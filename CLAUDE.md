@@ -1,28 +1,28 @@
 # TianTan Brain Metastases MDT Agent — AI 协作与开发协议
 
-> **版本**: v7.1  
-> **更新**: 2026-04-28  
+> **版本**: v8.1
+> **更新**: 2026-05-04
 > **宣言**: *"We build an intellectual Agent, not an LLM with skills."*
 
-本项目致力于打造具备**自适应路由、统计冲突量化、形式化安全保障、自进化能力**的医疗多智能体系统，面向 Nature Medicine 等顶级期刊。
+本项目致力于打造具备**自适应路由、统计冲突量化、形式化安全保障、自进化能力、视觉证据结晶化**的医疗多智能体系统，面向 Nature Medicine 等顶级期刊。
 
 ---
 
-## 1. 架构总览 (v7.1 Adaptive MDT Architecture)
+## 1. 架构总览 (v8.0 Adaptive MDT + Multi-Model + KG)
 
 ```
 用户输入（病历/影像报告）
        │
        ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Triage Gate (分诊门)  ←── WS-1 新增                        │
+│  Triage Gate (分诊门)  ←── WS-1                             │
 │  输出: complexity(simple/moderate/complex) + required_SAs   │
 └───────────────────────┬─────────────────────────────────────┘
                         │ Dynamic Routing
           ┌─────────────┼─────────────┐
           ▼             ▼             ▼
      [3 SA subset] [5 SA subset] [All 5 SA + Debate]
-          │
+          │                         (SA 自证: verified=T/F)
           ▼
 ┌─────────────────────────────────────────────────────────────┐
 │  Phase 1.5: Cross-Agent Validator + Conflict Calculator     │
@@ -34,7 +34,12 @@
                         │
                         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Evidence Auditor (三重审计: 物理/一致/EBM等级)               │
+│  Phase 2: Plan A 分层审计 (v8.1)                            │
+│  Step 2.1: 按 verified 分类引用                              │
+│  Step 2.2: 预审仅验证 verified=false 的引用 (物理溯源)        │
+│  Step 2.3: 修正失败引用 → 重新委派 SA                        │
+│  Step 2.4: 合成 9 模块报告草案                                │
+│  Step 2.5: Auditor 抽检 (跳过 verified=true, 10-20%抽检)     │
 └───────────────────────┬─────────────────────────────────────┘
                         │
                         ▼
@@ -49,21 +54,21 @@
 
 ## 2. SubAgent 完整矩阵 (v7.1: 1+7 体系)
 
-| # | Agent | 名称 | 标准输出 Schema | 核心职责 |
-|:--|:------|:-----|:----------------|:---------|
-| 0 | **triage-gate** | 分诊门 | `TriageOutput` | 病例复杂度分级 + SA 动态路由 |
-| 1 | **imaging-specialist** | 神经影像专家 | `ImagingOutput` | 客观几何参数提取（病灶数/大小/中线移位）|
-| 2 | **primary-oncology-specialist** | 原发系统专家 | `PrimaryOncologyOutput` | 原发灶状态 + CNS 穿透率 + 治疗线 |
-| 3 | **neurosurgery-specialist** | 神经外科专家 | `NeurosurgeryOutput` | 手术指征 + 围手术期风险 |
-| 4 | **radiation-oncology-specialist** | 放疗科专家 | `RadiationOutput` | SRS/WBRT 方案 + 双轨剂量验证 |
-| 5 | **molecular-pathology-specialist** | 分子病理专家 | `MolecularOutput` | OncoKB 证据解读 + 检测建议 |
-| 6 | **evidence-auditor** | 证据审计专家 | `AuditorOutput` | 三重审计 (物理/支撑一致/EBM等级) |
+| # | Agent | 名称 | 标准输出 Schema | 核心职责 | 工具预算 | 图片预算 |
+|:--|:------|:-----|:----------------|:---------|:--------:|:--------:|
+| 0 | **triage-gate** | 分诊门 | `TriageOutput` | 病例复杂度分级 + SA 动态路由 | 5 | 0 |
+| 1 | **imaging-specialist** | 神经影像专家 | `ImagingOutput` | 客观几何参数提取（病灶数/大小/中线移位）| 15 | 3 |
+| 2 | **primary-oncology-specialist** | 原发系统专家 | `PrimaryOncologyOutput` | 原发灶状态 + CNS 穿透率 + 治疗线 | 25 | 0 |
+| 3 | **neurosurgery-specialist** | 神经外科专家 | `NeurosurgeryOutput` | 手术指征 + 围手术期风险 | 15 | 3 |
+| 4 | **radiation-oncology-specialist** | 放疗科专家 | `RadiationOutput` | SRS/WBRT 方案 + 双轨剂量验证 | 20 | 3 |
+| 5 | **molecular-pathology-specialist** | 分子病理专家 | `MolecularOutput` | OncoKB 证据解读 + 检测建议 | 15 | 0 |
+| 6 | **evidence-auditor** | 证据审计专家 | `AuditorOutput` | 三重审计 (物理/支撑一致/EBM等级) | 30 | 3 |
 
 > Triage Gate 始终被 Orchestrator 首先调用。其余 SA 仅在 `required_subagents` 列表中时被激活。
 
 ---
 
-## 3. v7.1 核心创新点 (论文贡献点)
+## 3. v8.0 核心创新点 (论文贡献点)
 
 ### 3.1 WS-1: 自适应复杂度路由 (Triage Gate)
 - **文件**: `agents/triage_prompt.py`, `schemas/triage_schema.py`
@@ -103,6 +108,49 @@
   3. **Arbitration Weight Tuning** — JSON 配置可进化仲裁权重，开发者通过 `adjust_weight()` 微调
 - **进化不需要模型微调**: qwen3.6-plus 始终 API 调用，进化改变 prompt/context/规则参数
 
+### 3.8 WS-8: 视觉证据结晶化 (Visual Evidence Crystallization)
+- **文件**: `schemas/kg_schema.py`, `core/guideline_kg.py`, `core/vlm_kg_extractor.py`
+- **痛点**: pdf-inspector Dual-Track 每次遇到剂量/决策关键词触发 VLM 图片分析，单 case 10-20 次调用 (~30K tokens)
+- **机制**: VLM 输出从"一次性文本"升级为"可进化知识图谱"
+  - 5 种节点: Decision / Treatment (含剂量分层) / Condition / Evidence / Footnote
+  - 8 种边: LEADS_TO / REQUIRES / CONTRAINDICATES / SUPPORTED_BY / HAS_FOOTNOTE / FOLLOWS / UPDATES / CONFLICTS_WITH
+  - 置信度贝叶斯更新: `conf_new = conf_old + 0.1 × (1 - conf_old) × match_score`
+  - VLM 缓存: 同一页面同一查询不重复调用 VLM
+- **集成**: pdf-inspector 先查 KG → 命中则跳过 VLM → 未命中则提取后写入 KG
+- **价值**: 预期节省 70-80% VLM 调用，剂量查询从 ~5s 降至 <10ms，知识从"每次重算"变为"持续积累"
+
+### 3.9 WS-9: 分层审计协议 (Plan A: Layered Audit)
+- **文件**: `agents/orchestrator_prompt.py` (Phase 2), `agents/auditor_prompt.py`, `schemas/v6_expert_schemas.py`
+- **痛点**: v8.0 Auditor 全量三重审计与 SA 自身 Dual-Track 验证重复，单 case 1400+ 工具调用
+- **机制**:
+  - SA 输出的每条 `CitedClaim` 标记 `verified: bool`（True=已自证，False=未验证）
+  - Orchestrator Phase 2.2: 仅对 `verified=false` 做物理溯源预审
+  - Orchestrator Phase 2.5: Auditor 跳过 `verified=true`，仅做 10-20% 随机抽检
+  - 不通过的引用回传 SA 修正（最多 1 轮）
+- **价值**: 预期减少 60-70% Auditor 工具调用，同时保持审计覆盖率（抽检兜底）
+
+### 3.10 多模型后端 (Multi-Model Backend)
+- **文件**: `config.py`, `utils/llm_factory.py`
+- **机制**: Orchestrator 和 SubAgent 默认使用 `deepseek-v4-flash`（13B active, $0.14/M），VLM 使用 `qwen3-vl-plus`
+- **接入**: `ChatOpenAI` + DeepSeek OpenAI 兼容端点，零新依赖
+- **切换**: 环境变量 `BRAIN_MODEL_NAME` / `SUBAGENT_MODEL_NAME` / `VLM_MODEL_NAME`，无需改代码
+- **DeepSeek 兼容**: 通过 `extra_body={"thinking": {"type": "disabled"}}` 禁用思考模式
+- **价值**: 开发阶段成本降低 ~75%，生产环境可一键切回 qwen3.6-plus
+
+### 3.11 per-Agent 工具预算 + 用户审批 (Per-Agent Budget)
+- **文件**: `config.py`, `interactive_main.py`
+- **机制**: 每个 SubAgent 独立工具调用上限（5-30 次）+ 图片分析上限（3 次）
+- **审批**: 图片超限时终端弹出 `y/n` 提示，用户批准后该 Agent 本次任务后续 VLM 全部放行
+- **价值**: 从"全局 200 次粗控"升级为"per-Agent 细控 + 人工兜底"，防止 SubAgent 冗长循环
+
+### 3.12 工具调用安全治理 (v8.1)
+- **文件**: `interactive_main.py`
+- **强制停止**: `_force_stop` 标志触发后终止整个会话流（流式循环 `break`）
+- **重复检测**: 连续 5 次相同 `execute` 命令 → 自动触发强制停止
+- **Agent 追踪**: 通过 `msg.name` 和 task 结果中的 `agent_name` 自动设置当前活跃 Agent
+- **全局上限**: `MAX_TOOL_CALLS_PER_RUN = 500`，超限设 `_force_stop=True`
+- **价值**: 彻底解决 LLM 重试死循环（如 1323 次 echo "hello"）
+
 ---
 
 ## 4. 关键文件索引
@@ -110,19 +158,25 @@
 ### 4.1 必须了解的文件（修改前必读）
 | 文件 | 角色 | 修改风险 |
 |:-----|:-----|:-------:|
-| `interactive_main.py` | 全局入口，SA注册，三重关卡，工具调用上限，流式输出 | 🔴 极高 |
-| `agents/orchestrator_prompt.py` | 5阶段工作流协议 | 🔴 极高 |
-| `utils/llm_factory.py` | Orchestrator/SubAgent 独立 LLM 客户端工厂（thinking 模式分离） | 🟡 中 |
+| `interactive_main.py` | 全局入口，SA注册，三重关卡，per-Agent预算，用户审批，流式输出，强制停止，SA输出保存 | 🔴 极高 |
+| `agents/orchestrator_prompt.py` | 5阶段工作流协议 + Plan A 分层审计 + 效率优先协议 | 🔴 极高 |
+| `agents/auditor_prompt.py` | 三重审计协议 + 分层审计（跳过 verified + 抽检） | 🟡 中 |
+| `utils/llm_factory.py` | 多模型工厂（DashScope/DeepSeek/VLM），DeepSeek 思考模式禁用 | 🟡 中 |
+| `config.py` | 模型配置 / .env 自动加载 / per-Agent 预算常量 | 🟡 中 |
 | `core/safety_invariants.py` | 15条临床安全规则 | 🟡 中 |
-| `schemas/v6_expert_schemas.py` | 所有 SA 输出 Schema | 🟡 中 |
-| `config.py` | API Key / 阈值常量 | 🟢 低 |
+| `schemas/v6_expert_schemas.py` | 所有 SA 输出 Schema（含 verified 字段） | 🟡 中 |
+| `tools/cross_agent_validator.py` | 5条跨Agent一致性规则 (CR-001~CR-005) | 🟢 低 |
+| `tools/conflict_calculator.py` | Cohen's κ + Kendall's W 冲突量化 | 🟢 低 |
+| `skills/pdf-inspector/SKILL.md` | KG 集成的 Dual-Track 协议 (v3.1.0) | 🟡 中 |
+| `skills/pdf-inspector/scripts/kg_query.py` | KG 查询/存储入口脚本 | 🟢 低 |
 
-### 4.2 v7.0/v7.1 新增文件（可独立修改）
+### 4.2 v7.0~v8.0 新增文件（可独立修改）
 ```
 schemas/
   triage_schema.py          # Triage Gate 输出 Schema
   conflict_schema.py        # KDP投票/冲突记录/辩论协议
   debate_schema.py          # 辩论Schema导出
+  kg_schema.py              # WS-8: 知识图谱 Schema (5节点+8边+查询模型) ← v8.0 新增
 
 agents/
   triage_prompt.py          # 分诊门 System Prompt
@@ -132,6 +186,8 @@ core/
   arbitration_weights.py    # 可进化仲裁权重
   experience_library.py     # JSONL经验库存取
   episodic_memory.py        # SQLite FTS5跨会话记忆
+  guideline_kg.py           # WS-8: 知识图谱核心 (SQLite持久化+查询+置信度更新) ← v8.0 新增
+  vlm_kg_extractor.py       # WS-8: VLM-to-KG 结构化提取器 ← v8.0 新增
 
 tools/
   conflict_calculator.py    # Cohen's κ + Kendall's W计算
@@ -150,6 +206,7 @@ docs/
   V7_Implementation_Plan.md       # 技术实施方案 (v1.1)
   V7_Test_Plan_and_Config_Guide.md # 测试规划书 + 配置说明
   TiantanBM_Gap_Analysis.md       # 科研范式 Gap 分析
+  KG_Design_V1.md                 # WS-8: 知识图谱设计文档 ← v8.0 新增
 ```
 
 ---
@@ -167,8 +224,12 @@ docs/
 6. **单轮单机制**: 每个进化轮次（R1/R2/R3）只新增一个进化机制（增量消融设计）
 7. **权重阻尼**: `adjust_weight()` 每次调整 ≤ 5%，防止单 Case 导致过拟合
 8. **后台禁止**: 禁止在后台静默运行 `interactive_main.py`
-9. **工具调用上限**: `MAX_TOOL_CALLS_PER_RUN = 200`，每个 Case 最多 200 次 execute 调用，防止异常循环烧光预算
+9. **工具调用上限**: `MAX_TOOL_CALLS_PER_RUN = 500`，全局 Session 上限；per-Agent 预算为主要控制手段，重复命令检测（5次阈值）+ `_force_stop` 为兜底保护
 10. **流式输出**: 使用 `agent.stream()` 而非 `agent.invoke()`，确保终端实时可见 SubAgent 委派和工具调用状态
+11. **per-Agent 预算**: 每个 SubAgent 有独立工具调用上限（5-30 次），超限强制停止返回当前结果
+12. **图片分析审批**: VLM 调用超过 per-Agent 限额时，必须向用户请求批准，不得静默阻断
+13. **KG 查询优先**: pdf-inspector Dual-Track 中，VLM 调用前必须先查询知识图谱，KG 命中则跳过 VLM
+14. **模型后端隔离**: API Key 通过 `.env` 文件加载，严禁硬编码在 `config.py` 中
 
 ---
 
@@ -215,21 +276,30 @@ python3 evaluation/llm_as_judge.py --signals --round R0
 
 # 主交互入口
 python3 interactive_main.py
+
+# 使用 DeepSeek V4 作为 SubAgent 后端（开发阶段，低成本）
+SUBAGENT_MODEL_NAME=deepseek-v4-flash python3 interactive_main.py
 ```
 
 ### 7.1 必需环境变量
 ```bash
-DASHSCOPE_API_KEY   # Qwen3.6-plus 推理
+DASHSCOPE_API_KEY   # Qwen3.6-plus 推理 + VLM
 ONCOKB_API_KEY      # OncoKB 分子证据
 PUBMED_EMAIL        # PubMed 文献检索
 ```
 
 ### 7.2 可选环境变量
 ```bash
+DEEPSEEK_API_KEY    # DeepSeek V4 后端（替代 DashScope）
 NCBI_API_KEY        # PubMed 速率提升
 JUDGE_API_KEY       # Secondary LLM-as-Judge (optional)
 JUDGE_BASE_URL      # Secondary Judge API 地址
 JUDGE_MODEL         # Secondary Judge 模型名
+
+# 模型切换（通过环境变量，无需改代码）
+BRAIN_MODEL_NAME    # Orchestrator 模型（默认 deepseek-v4-flash）
+SUBAGENT_MODEL_NAME # SubAgent 模型（默认 deepseek-v4-flash）
+VLM_MODEL_NAME      # VLM 模型（默认 qwen3-vl-plus）
 ```
 
 ---

@@ -6,6 +6,425 @@
 
 ---
 
+## [v8.2.2] - 2026-05-04
+
+### 系统改进 (System Improvements)
+
+#### P1: 重复命令检测升级 — 从硬编码到智能低效模式检测
+
+- **问题**: 旧方案"5次完全相同命令"阈值太硬，正常多次查询（如多个突变靶点）会误触发；且归一化保留参数值，同脚本不同参数被认为是不同命令
+- **修复**:
+  1. 替换 `_recent_commands` 数据结构为 `_script_call_history` + `_recent_script_calls` 滑动窗口
+  2. 提取脚本名（丢弃参数），只检测"同一脚本重复调用"模式
+  3. 新增两种低效模式检测：
+     - **模式1**: 同一脚本在最近 8 次调用中占比 ≥75% 且总数 ≥6 → 强制停止
+     - **模式2**: 连续 4 次调用同一脚本 → 强制停止
+- **效果**: LLM bug 级重复查询（第 6 次 75% 阈值触发），正常多次查询（不同参数）不误触发
+- **影响文件**: `interactive_main.py` — 全局变量（第 145-151 行）、`_extract_script_name()` 函数（第 232 行）、`_check_tool_budget()` 低效检测逻辑（第 289-321 行）
+
+#### P1: 流式循环提前终止 — 防止多个 budget error chunks 被处理
+
+- **问题**: `_force_stop=True` 设置后，流式循环可能处理多个 budget error ToolMessage，导致 LLM 看到多个错误并产生异常行为
+- **修复**:
+  1. 新增 `_force_stop_emitted` 标志，确保终止消息只打印一次
+  2. 将 `_force_stop` 检查移到循环开头（处理 chunk 之前）
+  3. 首次检测到 `_force_stop` 时打印消息并 `break`，后续直接 `break`
+- **影响文件**: `interactive_main.py` — 流式循环终止逻辑（第 1336-1343 行）
+
+#### P2: 动态 per-Agent 预算 — 基于病例复杂度的自适应预算乘数
+
+- **问题**: 所有病例使用相同预算，simple 病例浪费，complex 病例不够
+- **修复**:
+  1. `config.py` 新增复杂度乘数配置：`simple=0.8x, moderate=1.0x, complex=1.5x`
+  2. `interactive_main.py` 新增 `_current_case_complexity` 全局变量
+  3. 新增 `_get_effective_budget()`、`_set_case_complexity()`、`_parse_triage_complexity()` 函数
+  4. Triage Gate 输出后自动解析 complexity 字段并更新动态预算
+  5. `_check_tool_budget()` per-Agent 检查使用 `_get_effective_budget()` 替代固定上限
+- **效果示例**: complex 病例下 `primary-oncology-specialist` 预算从 50 → 75，`imaging-specialist` 从 25 → 37
+- **影响文件**: `config.py`（第 63-68 行）、`interactive_main.py`（全局变量、辅助函数、预算检查、Triage 解析）
+
+#### P0 (Known Limitation): `write_todos` 工具不经过预算控制
+
+- **问题**: `write_todos` 由 `TodoListMiddleware` 注入，不经过 `budget_enforcement_middleware`，`_check_tool_budget` 无法追踪
+- **评估**: 可接受的限制，原因：
+  1. `write_todos` 是良性的任务管理工具，不涉及外部 API
+  2. 每次任务调用量极小（1-5 次）
+  3. 真正有威胁的工具调用（execute, read_file, analyze_image）都在预算控制下
+- **文档**: 在 `_check_tool_budget()` 函数中添加 Known Limitation 注释
+- **修复需要**: deepagents 框架级修改（monkey-patch TodoListMiddleware）
+
+---
+
+## [v8.2.1] - 2026-05-04
+
+### 关键 Bug 修复 (Critical Bug Fixes)
+
+#### Fix 1: `_force_stop` 无限重试循环 — 全局计数器 inflation 导致 120+ 次浪费调用
+
+- **严重程度**: 🔴 Critical
+- **问题**: 分子病理 SA 超限后，`_force_stop=True` 被设置，但 LLM 不停止，继续重试。每次重试都：
+  1. 中间件调用 `_check_tool_budget`
+  2. `_check_tool_budget` 第 190 行先执行 `_tool_call_count += 1`
+  3. 第 199 行才检查 `_force_stop` → 返回错误
+  4. 全局计数器 +1，但 agent_count 冻结（已超限不计数）
+  5. LLM 收到错误再重试 → 循环
+- **根因**: 计数器增量在 `_force_stop` 检查之前；中间件不独立检查 `_force_stop`
+- **现象**: 从 debug 日志看，分子病理 agent 超限后 global 从 89 涨到 197（+108），其中 90+ 次是 `ls`/`execute` 空转循环
+- **修复**:
+  1. `interactive_main.py`: `_check_tool_budget` 中把 `_force_stop` 检查移到 `_tool_call_count += 1` 之前
+  2. 新增 `is_force_stopped()` 函数暴露 `_force_stop` 标志
+  3. `budget_enforcement_middleware.py`: 添加 `_force_stop_checker`，中间件**先检查**再调 `_budget_checker`，force-stop 时直接返回错误不碰计数器
+  4. 在 `interactive_main.py` 模块初始化时调用 `set_force_stop_checker(is_force_stopped)` 绑定
+- **影响文件**:
+  - `core/budget_enforcement_middleware.py` — 新增 `set_force_stop_checker()` + 中间件独立拦截
+  - `interactive_main.py` — 新增 `is_force_stopped()` + 检查顺序调换 + 中间件绑定
+
+#### Fix 2: CORE_SKILLS 错误分配 — 分子病理 SA 读了无关的 pdf-inspector SKILL.md
+
+- **严重程度**: 🔴 Critical
+- **问题**: 旧代码定义 `CORE_SKILLS = [_PDF_INSPECTOR, _PUBMED]`，强制所有 SA 都挂 pdf-inspector。分子病理 SA 的 system prompt 里看到 `Available Skills` 列表中有 pdf-inspector，description 写着 "Multi-track PDF analysis engine for complex clinical guidelines"，SA 认为任务涉及 NCCN 指南查询于是 `read_file` 读了 pdf-inspector 的 SKILL.md（11次），然后开始 `ls` 探索目录（19次），浪费大量工具调用。
+- **根因**: skill 分配与 SA 实际职责不匹配。分子病理只需要 OncoKB 查分子证据，不需要 PDF 解析/VLM 视觉分析能力。
+- **现象**: 从 audit log 看，分子病理 SA 在 42 次调用中：
+  - 19次 `ls` — 盲目探索目录（找 scripts/、Guidelines/）
+  - 11次 `read_file` — 读 pdf-inspector SKILL.md 和相关文件
+  - 仅 22次 `execute`（实际有用的 OncoKB 查询）
+- **修复**:
+  1. 删除 `CORE_SKILLS` 常量
+  2. 按需分配 skill：
+     - `MOLECULAR_PATHOLOGY_SKILLS = [_ONCOKB, _PUBMED]`（不需要 pdf-inspector）
+     - `PRIMARY_ONCOLOGY_SKILLS = [_ONCOKB, _CNS_DB, _PUBMED]`（不需要 pdf-inspector）
+     - `NEUROSURGERY_SKILLS = [_PDF_INSPECTOR, _PERIOP, _DDI]`（不需要 pubmed）
+     - `RADIATION_SKILLS = [_PDF_INSPECTOR, _PUBMED]`
+     - `IMAGING_SKILLS = [_PDF_INSPECTOR]`
+     - `AUDITOR_SKILLS = [_PDF_INSPECTOR, _PUBMED]`
+  3. 各 SA prompt 新增明确的 Skill Usage Guidance段落，明确禁止读无关的 SKILL.md
+- **影响文件**:
+  - `interactive_main.py` — skill 分配重构（lines 294-320）
+  - `agents/molecular_pathology_prompt.py` — 新增 "不要读 pdf-inspector"
+  - `agents/neurosurgery_prompt.py` — 新增 "不要读 pubmed"
+  - `agents/radiation_prompt.py` — 新增 "不要读 oncokb/cns_db/ddi"
+  - `agents/imaging_prompt.py` — 新增 "不需要其他 skill"
+
+#### Fix 3: NCCN-first 工作流缺位 — SA 盲目探索而非先查预解析文本
+
+- **问题**: 分子病理 SA 在读 NCCN 时没有高效的查询路径，导致 19 次 `ls` 探索目录（而非先 grep 预解析的 NCCN_CNS.md）
+- **根因**: SA prompt 没有 NCCN-first 协议指导
+- **修复**: 所有涉及 NCCN 指南的 SA prompt 新增 "指南优先协议 (Guideline-First Protocol)" 段落：
+  - NCCN CNS 预解析文件路径: `workspace/sandbox/NCCN_CNS.md`
+  - NCCN 图片页码映射: `workspace/sandbox/NCCN_CNS_image_page_map.json`
+  - 查询方式: `grep -i "关键词" workspace/sandbox/NCCN_CNS.md`
+  - 线索 → 精确查询：NCCN 提供决策框架后，才调用对应 skill（如 OncoKB）
+- **影响文件**: `agents/molecular_pathology_prompt.py`, `agents/neurosurgery_prompt.py`, `agents/radiation_prompt.py`, `agents/imaging_prompt.py`, `agents/primary_oncology_prompt.py`
+
+---
+
+## [v8.2.0] - 2026-05-04
+
+### 可信溯源体系升级 — 自描述可验证声明 + 代码级验证路由
+
+> **核心目标**: 将 CitedClaim 从"扁平引用容器"升级为"自描述的可验证声明"，
+> 实现验证责任前移到 SubAgent，Auditor 从全量审计变为分级抽查。
+> **对标**: FUTURE-AI (BMJ 2025) Traceability + CiteGuard (NeurIPS 2025) 两阶段过滤 + TripleCheck (ACL 2025) 粒度化验证
+
+#### Phase 1: 核心 Schema 升级 + SA 前置验证
+
+- **P1.1 CitedClaim Schema 升级** (schemas/v6_expert_schemas.py)
+  - 新增 `claim_type`: 9 种声明类型枚举 (gene_drug_response / dose_regimen / surgical_indication / ...)
+  - 新增 `citation_type`: 4 种引用来源 (oncokb / pubmed / local_guideline / vlm_visual)
+  - 新增 `verification_method`: 7 种验证方法枚举
+  - 新增 `verification_evidence`: 验证的具体证据文本
+  - 新增 `source_agent`: 来源 SA 标识
+  - 新增 `propagation_path`: 跨 Agent 错误传播追踪路径 (P3.2)
+
+- **P1.2 SA 前置验证协议** (5 个 SA prompt 文件)
+  - 每个 SA prompt 新增"引用自证协议"段落
+  - 要求生成 CitedClaim 后必须自行验证并填 verification_method/evidence/verified
+
+- **P1.3 代码级抽检机制** (tools/audit_sampler.py + agents/orchestrator_prompt.py)
+  - `stratified_sample()`: 按 verified + claim_type + confidence 分层抽样
+  - `generate_auditor_task()`: 生成具体抽检指令替代纯 prompt 指令
+  - Orchestrator Step 2.5 重写为代码级分层审计
+
+#### Phase 2: 验证路由 + 后处理拦截
+
+- **P2.1 验证路由引擎** (core/claim_verifier.py)
+  - 9 个 verifier 函数按 claim_type 路由 (5 个纯代码 / 2 个 grep / 2 个需 API)
+  - `verify_batch()` + `generate_verification_report()` 批量处理
+
+- **P2.2 submit_mdt_report 代码级引用验证** (interactive_main.py)
+  - Gate 1.5: 扫描 SA 输出 JSON → verify_batch() → 高风险失败阻止提交
+  - 高风险 claim_type (dose_regimen / safety_contraindication / gene_drug_response) 验证失败 → block
+  - 非高风险失败 → warn (clinician review recommended)
+
+- **P2.3 Failure Mode Taxonomy** (schemas/failure_mode_schema.py)
+  - 12 种失败类型 (4 类: citation / clinical / structural / systemic)
+  - FailureRecord + CaseFailureProfile + FailureModeSummary
+
+#### Phase 3: 高级特性
+
+- **P3.1 Embedding 相似度验证** (core/claim_verifier.py)
+  - `verify_embedding_similarity()`: 字符 n-gram 余弦相似度 (阈值 0.3)
+  - 用于 meta_analysis_finding / epidemiology_data 的 Tier 2 验证
+  - 生产环境可替换为 text-embedding-3-small API
+
+- **P3.2 跨 Agent 错误传播追踪** (core/claim_verifier.py)
+  - `analyze_propagation()`: 检测传播链、方法冲突、孤立引用
+  - CitedClaim.propagation_path 字段记录 Agent 间传播路径
+
+- **P3.3 低 confidence 自动升级审计** (tools/audit_sampler.py)
+  - `LOW_CONFIDENCE_THRESHOLD = 0.5`
+  - confidence < 0.5 的 claim 自动升级为 full_audit
+
+#### 文件变更清单
+| 文件 | 变更类型 |
+|:-----|:-------:|
+| schemas/v6_expert_schemas.py | 修改 (CitedClaim +6 字段) |
+| schemas/failure_mode_schema.py | 新增 |
+| core/claim_verifier.py | 新增 (验证路由引擎 + P3.1/P3.2) |
+| tools/audit_sampler.py | 新增 (分层审计抽检器 + P3.3) |
+| tools/__init__.py | 新增 |
+| agents/orchestrator_prompt.py | 修改 (Step 2.5 重写) |
+| agents/imaging_prompt.py | 修改 (引用自证协议) |
+| agents/primary_oncology_prompt.py | 修改 (引用自证协议) |
+| agents/neurosurgery_prompt.py | 修改 (引用自证协议) |
+| agents/radiation_prompt.py | 修改 (引用自证协议) |
+| agents/molecular_pathology_prompt.py | 修改 (引用自证协议) |
+| interactive_main.py | 修改 (Gate 1.5 + imports) |
+
+---
+
+## [v8.1.0] - 2026-05-04
+
+### Plan A: 分层审计 — SA 自证 + Auditor 抽检
+
+> **核心问题**: v8.0 中 Auditor 对所有 SA 引用做全量三重审计，与 SA 自身的 Dual-Track 验证高度重复，
+> 导致单 case 1400+ 工具调用（其中 1323 次为 LLM 重试死循环）。
+> v8.1 引入分层审计：SA 自证 → Orchestrator 预审未验证引用 → Auditor 仅抽检已验证引用。
+
+#### 新增: CitedClaim.verified 字段 (schemas/v6_expert_schemas.py)
+- `verified: bool` (default=False) — 标记引用是否已由 SA 自行通过物理验证
+- `True` = SA 已通过 Dual-Track (文本+VLM) 或 grep 验证了引用存在性
+- `False` = 未验证，需要 Auditor 或预审步骤检查
+- 所有 5 个专科 Schema (ImagingOutput/PrimaryOncologyOutput/NeurosurgeryOutput/RadiationOutput/MolecularOutput) 的 CitedClaim 均继承此字段
+
+#### 变更: Orchestrator Phase 2 重写 (agents/orchestrator_prompt.py)
+- **Step 2.1**: 收集 SA 输出，按 `verified` 字段分类
+- **Step 2.2**: 轻量预审 — 仅对 `verified=false` 的引用做物理溯源（PubMed PMID 存在性 / OncoKB 验证 / 本地 MD 文件 grep）
+- **Step 2.3**: 修正不通过的引用 — 识别所属 SA，重新委派修正任务（最多 1 轮）
+- **Step 2.4**: 合成 9 模块报告草案
+- **Step 2.5**: Auditor 抽检 — 跳过 `verified=true`，完整审计 `verified=false`，随机抽检 10-20% 已验证引用
+
+#### 变更: Evidence Auditor 审计协议 (agents/auditor_prompt.py)
+- 审计范围规则：`verified=true` 跳过完整审计，仅做 10-20% 随机抽检
+- `verified=false` 执行完整三重审计（物理溯源 + 支撑一致性 + EBM 等级）
+- 抽检发现问题时扩大审计范围
+- 修复 Unicode 弯引号 (U+201C/201D) 导致的 SyntaxError
+
+#### 变更: SA 输出 JSON 自动保存 (interactive_main.py)
+- 当 `task` 工具返回 JSON 结果时，自动解析 `agent_name` 并保存到 `workspace/sandbox/sa_output_{agent_name}_{patient_id}.json`
+- 供 `cross_agent_validator.py` 和 `conflict_calculator.py` 直接读取
+
+### 工具调用安全治理
+
+#### 新增: 全局强制停止机制 (interactive_main.py)
+- `_force_stop` 标志 — 触发后终止整个会话流
+- 连续 5 次相同 `execute` 命令 → 自动触发强制停止
+- 流式循环检测 `_force_stop`，跳出 `agent.stream()` 迭代
+
+#### 新增: SubAgent 名称追踪 (interactive_main.py)
+- 通过 `msg.name` 检测当前活跃的 SubAgent（`orchestrator` → 清除，其他 → 设置）
+- 当 SA 通过 `task()` 工具委派时，从结果 JSON 提取 `agent_name` 设置当前 Agent
+- 解决了之前 `_set_current_agent` 从未被调用导致 per-Agent 预算完全失效的问题
+
+#### 变更: 全局工具调用上限 (interactive_main.py)
+- `MAX_TOOL_CALLS_PER_RUN` 从 200 提升至 500
+- 超限后设置 `_force_stop=True`，不再依赖 LLM 自行遵守错误消息
+
+#### 修复: DeepSeek V4 思考模式兼容 (utils/llm_factory.py)
+- DeepSeek V4 默认返回 `reasoning_content`，LangChain 无法处理导致 400 错误
+- 通过 `extra_body={"thinking": {"type": "disabled"}}` 禁用思考模式
+- 同时保留 DashScope Qwen 的 `enable_thinking=True`
+
+#### 修复: CompositeBackend 实例化 (interactive_main.py)
+- `make_backend(None)` 必须调用生成实例后传入 `create_deep_agent`
+- 修复了 isinstance 检查失败导致的 `/conversation_history` 权限错误
+- `artifacts_root` 设为 `SANDBOX_DIR` 避免写入根目录
+
+#### 修复: Unicode 弯引号 (多个 prompt 文件)
+- `agents/auditor_prompt.py`, `agents/imaging_prompt.py`, `agents/primary_oncology_prompt.py`
+- U+201C/201D (") → ASCII 直引号 (")，修复 Python SyntaxError
+
+#### 修复: SANDBOX_DIR 初始化顺序 (interactive_main.py)
+- `SANDBOX_DIR` 和 `PROJECT_ROOT` 移至 logger 初始化之前
+- 修复了启动时 `NameError: name 'SANDBOX_DIR' is not defined`
+
+### 模型默认配置变更
+
+| 角色 | v8.0 默认 | v8.1 默认 | 说明 |
+|:-----|:----------|:----------|:-----|
+| Orchestrator | `qwen3.6-plus` | `deepseek-v4-flash` | 开发阶段统一使用 DeepSeek 降低成本 |
+| SubAgent | `deepseek-v4-flash` | `deepseek-v4-flash` | 不变 |
+| VLM | `qwen3-vl-flash` | `qwen3-vl-plus` | 升级为更强的视觉模型 |
+
+### 跨 Agent 工具验证
+
+- `tools/cross_agent_validator.py` — 5 条一致性规则 (CR-001~CR-005) 已验证可执行
+- `tools/conflict_calculator.py` — Cohen's κ + Kendall's W 计算已验证可执行
+- 两个脚本均通过 `execute` 工具由 Orchestrator 调用，输入为 sandbox 中的 JSON 文件
+
+---
+
+## [v8.0.0] - 2026-05-03
+
+### 多模型后端 & SubAgent 效率治理
+
+#### 新增: DeepSeek V4 模型支持 (config.py, llm_factory.py)
+- `deepseek-v4-flash` (13B active, $0.14/M input) — **默认 SubAgent 模型**
+- `deepseek-v4-pro` (49B active, $1.74/M input) — Orchestrator 复杂推理可选
+- 通过 `SUBAGENT_MODEL_NAME` 环境变量切换，无需改代码
+- 通过 `langchain_openai.ChatOpenAI` + DeepSeek OpenAI 兼容端点接入（零新依赖）
+
+#### 新增: Qwen3-VL-Flash VLM 模型 (config.py)
+- **默认 VLM** 从 `qwen3.6-plus` 切换为 `qwen3-vl-flash`（开发阶段，轻量视觉模型）
+- 通过 `VLM_MODEL_NAME` 环境变量切换
+- 预期节省 80%+ VLM 成本
+
+#### 新增: .env 自动加载 (config.py)
+- `config.py` 启动时自动加载 `.env` 文件（通过 `python-dotenv`）
+- `.env` 已在 `.gitignore` 中，API Key 不会被提交
+- 当前存储: `DEEPSEEK_API_KEY`
+
+#### 新增: per-Agent 工具调用预算 (interactive_main.py, config.py)
+- 每个 SubAgent 有独立的工具调用上限（5-30 次不等）
+- 每个 SubAgent 最多 3 次 `analyze_image` 调用
+- triage-gate: 5 | imaging: 15 | primary-oncology: 25 | neurosurgery: 15 | radiation: 20 | molecular: 15 | auditor: 30
+
+#### 新增: 图片分析超限用户审批机制 (interactive_main.py)
+- `analyze_image` 超过 per-Agent 限额时，不再硬性阻断
+- 终端弹出提示，等待用户输入 `y/n`
+- 用户批准后，该 Agent 本次任务后续 VLM 调用全部放行（只问一次）
+- 用户拒绝后，Agent 改用文本分析
+
+#### 变更: 全部 7 个 SubAgent Prompt 添加效率约束
+- 每个 SA 新增 "效率约束 (Efficiency Constraints)" 段落
+- 明确工具调用上限、图片分析上限、"找到即停止"规则
+- radiation: 只对最终推荐方案的 1-2 个核心剂量做双轨验证
+- auditor: 批量验证优先，发现 fabricated 可立即判定 fail
+- molecular/primary-oncology: 禁止使用 analyze_image
+- orchestrator: 新增 "效率优先" 核心协议第 5 条
+
+#### 变更: pdf-inspector SKILL.md v3.1.0 — KG 集成
+- DUAL-TRACK 协议新增 Step 2.5: 知识图谱查询（VLM 前必查）
+- KG 命中时跳过 VLM 调用，标注 `[KG Cache: confidence=X]`
+- 新增 Step 3.5: VLM 结果自动写入 KG（渐进式积累）
+- 新增 KG 查询脚本: `skills/pdf-inspector/scripts/kg_query.py`
+- 新增红线: 禁止跳过 KG 直接调用 VLM；每 Agent 单次任务最多 3 次 VLM
+
+#### 变更: interactive_main.py v8.0
+- VLM 模型名使用 `VLM_MODEL_NAME`（不再硬编码 `SUBAGENT_MODEL_NAME`）
+- 注册 DeepSeek V4 模型 Profile（当 DEEPSEEK_API_KEY 有值时）
+- 启动信息显示完整的多模型配置和工具预算
+
+#### 模型默认配置
+
+| 角色 | 默认模型 | 可选 |
+|:-----|:---------|:-----|
+| Orchestrator | `qwen3.6-plus` | `deepseek-v4-pro` |
+| SubAgent | `deepseek-v4-flash` | `qwen3.6-plus`, `deepseek-v4-pro` |
+| VLM | `qwen3-vl-flash` | `qwen3.6-plus` |
+
+---
+
+### 架构里程碑：Visual Evidence Crystallization — 临床指南知识图谱 (WS-8)
+
+> 本次升级解决了 pdf-inspector Dual-Track 协议的核心痛点：每次遇到剂量/决策关键词都触发 VLM 图片分析，
+> 单 case 消耗 10-20 次 VLM 调用 (~30K tokens)。WS-8 将 VLM 从"每次重算"的推理引擎，
+> 升级为"首次提取、后续查询"的知识构建引擎。
+
+#### WS-8: 视觉证据结晶化 (Visual Evidence Crystallization)
+
+**新增文件**:
+- `schemas/kg_schema.py` — 知识图谱 Pydantic 数据模型
+  - 5 种节点类型: DecisionNode / TreatmentNode / ConditionNode / EvidenceNode / FootnoteNode
+  - 8 种边类型: LEADS_TO / REQUIRES / CONTRAINDICATES / SUPPORTED_BY / HAS_FOOTNOTE / FOLLOWS / UPDATES / CONFLICTS_WITH
+  - 查询结果模型: DecisionPath / KGStats / VLMExtractionResult
+  - 结构化条件表示: ConditionFeature (与 triage_schema / conflict_schema 的 KDP 对齐)
+  - 剂量分层映射: DoseSizeMapping (如 SRS ≤2cm=24Gy, 2-3cm=18Gy, >3cm=15Gy)
+
+- `core/guideline_kg.py` — 知识图谱核心类 (SQLite 持久化)
+  - `GuidelineKnowledgeGraph` 类: 初始化 / 节点 CRUD / 边 CRUD / 批量写入
+  - 查询 API: `query_decision()` (条件匹配决策路径) / `query_dose()` (剂量查询) / `query_contraindication()` (禁忌检查) / `fulltext_search()` (FTS5 全文搜索)
+  - 置信度贝叶斯更新: `confidence_new = confidence_old + 0.1 × (1 - confidence_old) × match_score`
+  - 冲突标记: `mark_conflict()` 创建 CONFLICTS_WITH 边，不静默覆盖
+  - VLM 缓存: `check_vlm_cache()` / `store_vlm_cache()` 避免重复解析同一页面
+  - 进化日志: `kg_evolution_log` 表记录所有知识变更
+  - 快照导出: `export_snapshot()` 导出 JSON 用于 diff/回滚/论文
+
+- `core/vlm_kg_extractor.py` — VLM-to-KG 结构化提取器
+  - `VLMKnowledgeExtractor` 类: 调用 LLM 将 VLM 自由文本响应解析为 KG 节点和边
+  - `EXTRACTION_SYSTEM_PROMPT`: 结构化提取专用 prompt (节点类型/边类型/字段规范)
+  - `query_or_extract()`: 一键查询降级函数 — 先查 KG，未命中则从 VLM 响应提取
+  - 支持 `dry_run` 模式 (只提取不写入)
+
+- `docs/KG_Design_V1.md` — 完整设计文档 (本体、Schema、持久化、集成方案、进化管线、预期收益)
+
+**数据库 Schema** (SQLite: `workspace/knowledge/guideline_kg.db`):
+- `kg_nodes` — 统一节点表 (JSON content 字段 + 置信度 + 版本控制)
+- `kg_edges` — 边表 (8 种边类型 + 验证历史 + 冲突解决记录)
+- `vlm_cache` — VLM 调用缓存 (pdf_name + page_number + query_hash 唯一约束)
+- `kg_evolution_log` — 知识进化日志 (create/update/verify/conflict/resolve)
+- `kg_nodes_fts` — FTS5 全文搜索虚拟表
+
+**核心设计原则**:
+| # | 原则 | 说明 |
+|:--|:-----|:-----|
+| P1 | 查询优先，VLM 降级 | KG 命中时直接返回，未命中才调用 VLM |
+| P2 | 来源可追溯 | 每条知识关联 PDF 文件名、页码、提取时间 |
+| P3 | 置信度量化 | 贝叶斯更新，随验证次数提升 |
+| P4 | 冲突感知 | 新旧知识矛盾时标记 CONFLICTS_WITH，不静默覆盖 |
+| P5 | 与现有架构兼容 | 复用 SQLite、Pydantic Schema、safety_invariants |
+| P6 | 渐进式构建 | 随 case 运行逐步积累 |
+
+**与现有架构的集成点**:
+- `pdf-inspector` SKILL → 查询 KG → 命中则跳过 VLM (预期节省 70-80% 图片处理)
+- `safety_invariants` → CONTRAINDICATES 边直接映射为安全规则 (如 SI-001: KRAS + anti-EGFR)
+- `experience_library` → case 完成后验证 KG 边 → 贝叶斯更新置信度
+- `conflict_schema` KDP → 投票结果作为 KG 验证信号
+- Triage Gate → KG 加速决策路由
+
+**预期收益**:
+| 指标 | 当前 | KG 后 (稳态) | 改善 |
+|:-----|:-----|:------------|:-----|
+| VLM 调用/case | 10-20 次 | 2-5 次 | **70-80% ↓** |
+| Token 消耗 (图片) | ~30K/case | ~6K/case | **80% ↓** |
+| 知识复用率 | 0% | ~85% | **从无到有** |
+| 剂量查询延迟 | ~5s (VLM) | <10ms (SQL) | **500x ↑** |
+
+### Bug 修复 (v7.1 遗留，2026-05-02)
+
+#### Fix 1: 工具调用预算统一
+- **问题**: 仅 `execute` 工具计数，`read_file` 和 `analyze_image` 不计数，可通过非 execute 工具绕过 200 次上限
+- **修复**: 抽取 `_check_tool_budget()` 函数，三个工具统一计数
+
+#### Fix 2: 安全不变量 check_repeat_regimen 实现
+- **问题**: `check_repeat_regimen()` 直接返回 True（占位实现），不检测已耐药方案
+- **修复**: 实现完整检测逻辑 — 失败描述模式匹配 + 5 类药物关键词 + 300 字符上下文窗口 + Module 2 定位
+
+#### Fix 3: 安全不变量 keyword_co_occurrence 检查类型
+- **新增**: `run_safety_check()` 支持 `keyword_co_occurrence` / `keyword_co_occurrence_check` 检查类型
+- **机制**: 两组关键词共现时，必须包含 `required_mention` 指定的安全提示
+
+#### Fix 4: SubAgent 全量日志系统
+- **问题**: SubAgent 内部工具调用不可追踪
+- **修复**: 所有 SA 的 `tools` 从 `CORE_TOOLS` 改为 `wrap_tools_for_agent()` 包装后的 `_wrapped_core_tools`
+- **额外**: Session ID 同步、委派日志补全、异常时 `finalize()`、运行结束统计
+
+#### Fix 5: Orchestrator Prompt 配置注入
+- **问题**: `AUDITOR_MAX_RETRY` 在 f-string 中因字面花括号转义失败
+- **修复**: 改为 `__AUDITOR_MAX_RETRY__` 占位符 + `.replace()` 注入
+
+---
+
 ## [v7.1.0] - 2026-04-28
 
 ### 关键 Bug 修复 (Critical Bug Fixes)
