@@ -46,6 +46,8 @@ from utils.subagent_full_logging import (
     wrap_tools_for_agent,
     set_current_logger,
     get_current_logger,
+    set_current_agent_name,
+    get_current_agent_name,
     generate_audit_report,
 )
 
@@ -189,8 +191,13 @@ def _set_current_agent(agent_name: Optional[str]):
         _agent_tool_counts[agent_name] = 0
         _agent_image_counts[agent_name] = 0
         _agent_image_approved[agent_name] = False
-    else:
+        # v8.3: 同步到 ContextVar（供 ToolCallLogger 使用）
+        set_current_agent_name(agent_name)
+    elif agent_name is None:
         _current_agent_name = agent_name
+    elif agent_name == _current_agent_name:
+        # 同一 agent，不需要重置计数器，但同步 ContextVar
+        pass
 
 
 def _normalize_command(cmd: str) -> str:
