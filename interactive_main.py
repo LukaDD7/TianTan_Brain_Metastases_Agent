@@ -138,6 +138,7 @@ _tool_call_count = 0           # 当前 run 的累计计数（Session级别）
 _agent_tool_counts: Dict[str, int] = {}
 _agent_image_counts: Dict[str, int] = {}
 _agent_image_approved: Dict[str, bool] = {}  # 用户已批准超限的 Agent
+_agent_tool_approved: Dict[str, bool] = {}   # 用户已批准超限的 Agent（工具调用）
 _current_agent_name: Optional[str] = None
 
 # v8.2 P1: 智能低效模式检测（替换 v8.1 的"5次相同命令"硬检测）
@@ -367,16 +368,34 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
 
     # v8.0: per-Agent 级检查（write_todos 不计入 per-Agent 预算，仅计入全局）
     # v8.2 P2: 使用基于复杂度的动态预算
+    # v8.3: 超限时向用户请求批准（类似 VLM 图片机制），用户批准后该 Agent 后续预算全部放行
     if _current_agent_name and tool_name != "write_todos":
         _agent_tool_counts[_current_agent_name] = _agent_tool_counts.get(_current_agent_name, 0) + 1
         agent_limit = _get_effective_budget(_current_agent_name)
         agent_count = _agent_tool_counts[_current_agent_name]
         if agent_count > agent_limit:
-            print(f"\n🚨 Agent '{_current_agent_name}' 工具调用预算超限 ({agent_count}/{agent_limit})，停止该Agent", flush=True)
-            return (
-                f"Error: Agent '{_current_agent_name}' exceeded tool call budget "
-                f"({agent_count}/{agent_limit}). Stop calling tools and return current findings."
-            )
+            if _agent_tool_approved.get(_current_agent_name):
+                # 用户已批准过，直接放行
+                pass
+            else:
+                print(f"\n{'='*60}", flush=True)
+                print(f"⚠️  工具调用预算超限", flush=True)
+                print(f"   Agent: {_current_agent_name}", flush=True)
+                print(f"   已用: {agent_count} 次 / 限额: {agent_limit} 次", flush=True)
+                print(f"{'='*60}", flush=True)
+                try:
+                    answer = input(f"   允许该 Agent 继续使用工具？(y/n): ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    answer = "n"
+                if answer == "y":
+                    _agent_tool_approved[_current_agent_name] = True
+                    print(f"   ✅ 已批准，后续不再询问\n", flush=True)
+                else:
+                    print(f"   ❌ 已拒绝，该 Agent 停止调用工具\n", flush=True)
+                    return (
+                        f"Error: Agent '{_current_agent_name}' exceeded tool call budget "
+                        f"({agent_count}/{agent_limit}). Stop calling tools and return current findings."
+                    )
 
         # per-Agent 图片分析检查（超限时向用户请求批准）
         if tool_name == "analyze_image":
