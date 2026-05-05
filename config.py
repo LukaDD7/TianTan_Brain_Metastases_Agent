@@ -22,7 +22,7 @@ else:
 
 # --- 2. THE EYES (VLM 视觉模型) ---
 # 开发阶段使用 qwen3-vl-flash 降低成本，生产环境可切回 qwen3.6-plus
-VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME", "qwen3-vl-plus")
+VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME", "qwen3-vl-flash")
 VLM_API_KEY = os.getenv("DASHSCOPE_API_KEY")
 VLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 

@@ -131,7 +131,7 @@
 
 ### 3.10 多模型后端 (Multi-Model Backend)
 - **文件**: `config.py`, `utils/llm_factory.py`
-- **机制**: Orchestrator 和 SubAgent 默认使用 `deepseek-v4-flash`（13B active, $0.14/M），VLM 使用 `qwen3-vl-plus`
+- **机制**: Orchestrator 和 SubAgent 默认使用 `deepseek-v4-flash`（13B active, $0.14/M），VLM 使用 `qwen3-vl-flash`
 - **接入**: `ChatOpenAI` + DeepSeek OpenAI 兼容端点，零新依赖
 - **切换**: 环境变量 `BRAIN_MODEL_NAME` / `SUBAGENT_MODEL_NAME` / `VLM_MODEL_NAME`，无需改代码
 - **DeepSeek 兼容**: 通过 `extra_body={"thinking": {"type": "disabled"}}` 禁用思考模式
@@ -299,7 +299,7 @@ JUDGE_MODEL         # Secondary Judge 模型名
 # 模型切换（通过环境变量，无需改代码）
 BRAIN_MODEL_NAME    # Orchestrator 模型（默认 deepseek-v4-flash）
 SUBAGENT_MODEL_NAME # SubAgent 模型（默认 deepseek-v4-flash）
-VLM_MODEL_NAME      # VLM 模型（默认 qwen3-vl-plus）
+VLM_MODEL_NAME      # VLM 模型（默认 qwen3-vl-flash）
 ```
 
 ---
