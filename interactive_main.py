@@ -145,10 +145,8 @@ _current_agent_name: Optional[str] = None
 _force_stop = False                     # 全局强制停止标志（触发后终止流）
 _script_call_history: Dict[Tuple[str, str], int] = {}  # (script_name, cmd_hash) → count in recent window
 _recent_script_calls: List[Tuple[str, str]] = []       # 最近 8 次 (script_name, cmd_hash) 调用
-_WINDOW_SIZE = 8                          # 滑动窗口大小
-_HIGH_FREQ_THRESHOLD = 6                  # 高频触发阈值（≥6次/8次 = 75%）
-_HIGH_FREQ_RATIO = 0.75                   # 占比阈值（≥75%）
-_CONSECUTIVE_THRESHOLD = 4              # 连续触发阈值（连续4次同一脚本）
+_WINDOW_SIZE = 8                          # 滑动窗口大小（用于去重）
+_CONSECUTIVE_THRESHOLD = 4              # 连续触发阈值（连续4次同一脚本+参数）
 
 # v8.2 P2: 基于病例复杂度的动态预算
 _current_case_complexity: str = COMPLEXITY_BUDGET_DEFAULT  # 当前病例复杂度（默认 moderate）
