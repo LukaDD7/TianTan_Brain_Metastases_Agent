@@ -22,7 +22,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend, StoreBackend
@@ -143,8 +143,8 @@ _current_agent_name: Optional[str] = None
 # v8.2 P1: 智能低效模式检测（替换 v8.1 的"5次相同命令"硬检测）
 # 只检测 LLM bug 级重复查询，不误判正常多次查询（如多个突变靶点查询）
 _force_stop = False                     # 全局强制停止标志（触发后终止流）
-_script_call_history: Dict[str, int] = {}  # script_name → count in recent window
-_recent_script_calls: List[str] = []        # 最近 8 次脚本调用（用于模式检测）
+_script_call_history: Dict[Tuple[str, str], int] = {}  # (script_name, cmd_hash) → count in recent window
+_recent_script_calls: List[Tuple[str, str]] = []       # 最近 8 次 (script_name, cmd_hash) 调用
 _WINDOW_SIZE = 8                          # 滑动窗口大小
 _HIGH_FREQ_THRESHOLD = 6                  # 高频触发阈值（≥6次/8次 = 75%）
 _HIGH_FREQ_RATIO = 0.75                   # 占比阈值（≥75%）
@@ -328,7 +328,8 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
         print(f"  [BUDGET-DEBUG] tool={tool_name}, agent={_agent_debug}, agent_count={_debug_count}, global={_tool_call_count}", flush=True)
 
     # v8.2 P1: 智能低效模式检测（仅对 execute 命令）
-    # 替换 v8.1 的"5次相同命令"检测 — 新方案只检测 LLM bug 级重复查询
+    # 只检测真正的 LLM bug 死循环（连续 4 次完全相同的脚本+参数）。
+    # 不检测脚本频率占比，因为多靶点查询时同一脚本多次调用是正常行为。
     if tool_name == "execute" and command_hint:
         script_name = _extract_script_name(command_hint)
         cmd_hash = _hash_command_hint(command_hint)
@@ -343,21 +344,8 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
             if _script_call_history[removed] <= 0:
                 del _script_call_history[removed]
 
-        # 模式1: 同一脚本高频占比 ≥75% 且总数 ≥6（不看参数，用于检测单脚本狂调）
-        if len(_recent_script_calls) >= _HIGH_FREQ_THRESHOLD:
-            script_only_counts = {}
-            for (s, _) in _recent_script_calls:
-                script_only_counts[s] = script_only_counts.get(s, 0) + 1
-            most_common_script, count = max(script_only_counts.items(), key=lambda x: x[1])
-            if count / len(_recent_script_calls) >= _HIGH_FREQ_RATIO:
-                _force_stop = True
-                print(f"\n🚨 低效模式检测: '{most_common_script}' 出现 {count}/{len(_recent_script_calls)} 次 (≥75%)，强制停止", flush=True)
-                return (
-                    f"Error: Inefficient pattern detected. Script '{most_common_script}' called {count}/{len(_recent_script_calls)} times (≥75%). "
-                    f"You MUST stop and return current findings."
-                )
-
-        # 模式2: 连续 4 次完全相同的调用（脚本名+参数完全相同 = 真正死循环）
+        # 模式: 连续 4 次完全相同的调用（脚本名+参数完全相同 = 真正死循环）
+        # 例如 LLM bug 导致反复查 EGFR T790M 而不继续工作流
         if len(_recent_script_calls) >= _CONSECUTIVE_THRESHOLD:
             recent_keys = [k for k in _recent_script_calls[-_CONSECUTIVE_THRESHOLD:]]
             if len(set(recent_keys)) == 1:
