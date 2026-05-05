@@ -6,6 +6,79 @@
 
 ---
 
+## [v8.2.3] - 2026-05-05
+
+### 关键 Bug 修复 (Critical Bug Fixes)
+
+#### P1: `_extract_script_name` 正则误匹配顶级路径前缀
+
+- **问题**: 原正则 `(?:/([^\s/]+))|([^\s]+)` 匹配第一个路径段，`/media/...` 路径的命令全部返回 `"media"` 而非实际脚本名（`query_oncokb.py`）
+- **影响**: 所有 Python 工具调用被误识别为同一脚本，连续 4 次 `"media"` 触发强制停止，正常多靶点查询被误杀
+- **修复**: 优先匹配 `.py` 文件名（`r'/([a-zA-Z0-9_\-]+\.py)\b'`），回退时过滤顶级路径前缀（media/home/usr/bin 等）
+- **影响文件**: `interactive_main.py` — `_extract_script_name()` 函数
+
+#### P1: 重复检测升级为"完全相同命令"检测（移除 75% 占比模式）
+
+- **问题**: 模式1（75% 占比）会误杀多靶点查询：8 次调用中 query_oncokb.py 占 6 次 = 75%，但这是正常临床流程（EGFR→T790M→ALK→MET→BRAF→KRAS）
+- **修复**:
+  1. 追踪 `(script_name, cmd_hash)` 元组而非仅 script_name
+  2. `_hash_command_hint()` 提取关键参数（`--gene`、`--alteration`、`--query` 等）生成参数哈希
+  3. 模式1（75% 占比）移除，只保留模式2：连续 4 次**完全相同**脚本+参数才触发
+  4. 类型注解从 `Dict[str, int]` 改为 `Dict[Tuple[str, str], int]`
+- **效果**: EGFR 19del 和 T790M 查询因参数不同产生不同哈希，不触发检测；只有 4x 完全相同调用才会强制停止
+- **影响文件**: `interactive_main.py` — 新增 `_hash_command_hint()` 函数、修改 `_check_tool_budget()` 重复检测逻辑、全局变量类型注解
+
+#### P1: per-agent 预算超限不再终止整个 Session
+
+- **问题**: 之前任何 SubAgent 超预算时设 `_force_stop=True`，整个流式循环 `break`，所有 Agent 停止，无法生成报告
+- **修复**: per-agent 超限只返回错误消息给该 Agent，其他 Agent 继续运行，orchestrator 可以继续合成并生成报告
+- **影响文件**: `interactive_main.py` — `_check_tool_budget()` per-agent 超限分支
+
+### 用户体验改进 (User Experience)
+
+#### P2: per-agent 工具调用预算超限时用户批准机制
+
+- **问题**: SubAgent 工具调用超限时直接停止，之前的调用结果全部丢失浪费
+- **新增行为**:
+  1. SubAgent 超预算时终端弹出 `⚠️ 工具调用预算超限` 提示，显示已用/限额
+  2. 用户输入 `y` 批准 → 该 Agent 后续预算全部放行，继续执行
+  3. 用户输入 `n` 拒绝 → 该 Agent 停止，其他 Agent 继续
+  4. `sys.stdin.flush()` 防止终端残留换行符被 `input()` 误读
+- **影响文件**: `interactive_main.py` — `_check_tool_budget()` 超限分支、新增 `_agent_tool_approved` 全局变量
+
+#### P2: 全面上调 per-agent 工具调用预算
+
+- **调整**: 所有 Agent 预算上调约 2 倍，complex 病例叠加 1.5x 乘数后实际更高
+
+| Agent | 原限额 | 新限额 |
+|-------|--------|--------|
+| molecular-pathology-specialist | 40 | **80** |
+| primary-oncology-specialist | 50 | **80** |
+| imaging-specialist | 25 | **40** |
+| neurosurgery-specialist | 30 | **50** |
+| radiation-oncology-specialist | 35 | **60** |
+| evidence-auditor | 50 | **80** |
+| default | 20 | **30** |
+
+- **影响文件**: `config.py` — `MAX_TOOL_CALLS_PER_AGENT` 字典
+
+### 配置修复 (Configuration Fix)
+
+#### P1: `.env` DEEPSEEK_API_KEY 更新
+
+- **问题**: 旧 key 已失效或为空，导致 Orchestrator 用空 API key 调用 DeepSeek API，进程卡死 5+ 分钟无响应
+- **修复**: 用户提供的新 key `sk-cf80234d282f4373be5a4cc2039b4bf2` 写入 `.env`，`config.py` 自动加载
+- **注意**: `.env` 已在 `.gitignore` 中排除，不会 git push
+
+### 已知待修复 (Known Issues)
+
+- **P4 (未实现)**: SubAgent 执行透明化 — deepagents 框架中 SA 完全远程执行，无法看到内部工具调用过程。已写入 `TODO.md Phase 4`
+  - 心跳日志机制（⏳ 待实现）
+  - 实时执行日志追加通知（⏳ 待实现）
+  - SA 内部工具调用过程捕获（⏳ 高成本）
+
+---
+
 ## [v8.2.2] - 2026-05-04
 
 ### 系统改进 (System Improvements)
