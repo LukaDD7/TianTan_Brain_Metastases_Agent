@@ -245,12 +245,18 @@ def _extract_script_name(command: str) -> str:
     import re
     # 去掉 Python 解释器路径 (python / python3 / /path/to/python)
     cmd = re.sub(r'^[^\s]*python[0-9.]*\s+', '', command.strip())
-    # 只保留脚本名（去掉所有参数）
-    # 提取第一个路径段作为脚本名（保留 .py 后缀）
-    match = re.search(r'(?:/([^\s/]+))|([^\s]+)', cmd)
-    if match:
-        name = match.group(1) or match.group(2)
-        if name:
+    # 优先匹配 .py 文件名（脚本路径通常包含 /scripts/scriptname.py 或 /tools/toolname.py）
+    # 这是主要模式：/path/to/scripts/scriptname.py 或 /path/to/tools/toolname.py
+    py_match = re.search(r'/([a-zA-Z0-9_\-]+\.py)\b', cmd)
+    if py_match:
+        return py_match.group(1)
+    # 回退：提取第一个路径段（用于 ls, cat, grep 等非 Python 命令）
+    # 但要避免误捕 /media, /home 等顶级路径前缀
+    first_segment = re.search(r'/([^\s/]+)', cmd)
+    if first_segment:
+        name = first_segment.group(1)
+        # 过滤掉常见的顶级路径前缀
+        if name not in ('media', 'home', 'usr', 'bin', 'tmp', 'var', 'opt', 'root', 'etc', 'workspace', 'scripts', 'tools', 'skills'):
             return name
     # 非 Python 命令（如 ls, cat）直接返回命令名
     return cmd.split()[0] if cmd.split() else command[:20]
