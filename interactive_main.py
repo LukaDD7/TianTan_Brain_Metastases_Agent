@@ -315,21 +315,30 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
 
     _tool_call_count += 1
 
-    # DEBUG: trace per-agent calls (skip write_todos since it's excluded from per-agent budget)
-    _agent_debug = _current_agent_name or "orchestrator"
-    if _agent_debug in ("primary-oncology-specialist", "molecular-pathology-specialist") and tool_name != "write_todos":
-        _debug_count = _agent_tool_counts.get(_agent_debug, 0) + 1
-        print(f"  [BUDGET-DEBUG] tool={tool_name}, agent={_agent_debug}, agent_count={_debug_count}, global={_tool_call_count}", flush=True)
-
-    # v8.2 P1 (已禁用): 重复命令检测已移除，实践证明正常多靶点查询会被误判
+    # 全局 Session 级检查：超限时向用户请求批准
     if _tool_call_count > MAX_TOOL_CALLS_PER_RUN:
-        _force_stop = True
-        print(f"\n🚨 全局工具调用上限 ({MAX_TOOL_CALLS_PER_RUN}) 已达到，强制停止", flush=True)
-        return (
-            f"Error: Maximum tool calls ({MAX_TOOL_CALLS_PER_RUN}) reached. "
-            f"FORCED STOP. You MUST stop calling tools immediately and return current findings. "
-            f"Do NOT attempt any more tool calls."
-        )
+        if not _global_tool_approved:
+            print(f"\n{'='*60}", flush=True)
+            print(f"⚠️  全局工具调用预算超限", flush=True)
+            print(f"   已用: {_tool_call_count} 次 / 限额: {MAX_TOOL_CALLS_PER_RUN} 次", flush=True)
+            print(f"{'='*60}", flush=True)
+            try:
+                import sys
+                sys.stdin.flush()
+                answer = input(f"   允许继续使用工具？(y/n): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "n"
+            if answer == "y":
+                _global_tool_approved = True
+                print(f"   ✅ 已批准，后续不再询问\n", flush=True)
+            else:
+                print(f"   ❌ 已拒绝，停止所有工具调用\n", flush=True)
+                _force_stop = True
+                return (
+                    f"Error: Maximum tool calls ({MAX_TOOL_CALLS_PER_RUN}) reached. "
+                    f"FORCED STOP. You MUST stop calling tools immediately and return current findings. "
+                    f"Do NOT attempt any more tool calls."
+                )
 
     # v8.0: per-Agent 级检查（write_todos 不计入 per-Agent 预算，仅计入全局）
     # v8.2 P2: 使用基于复杂度的动态预算
