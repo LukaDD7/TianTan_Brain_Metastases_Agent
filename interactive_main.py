@@ -140,6 +140,7 @@ _agent_image_counts: Dict[str, int] = {}
 _agent_image_approved: Dict[str, bool] = {}  # 用户已批准超限的 Agent
 _agent_tool_approved: Dict[str, bool] = {}   # 用户已批准超限的 Agent（工具调用）
 _current_agent_name: Optional[str] = None
+_sa_start_times: Dict[str, float] = {}    # SA 开始时间（用于计算耗时）
 
 # v8.2 P1: 智能低效模式检测（替换 v8.1 的"5次相同命令"硬检测）
 # 只检测 LLM bug 级重复查询，不误判正常多次查询（如多个突变靶点查询）
@@ -1441,7 +1442,8 @@ if __name__ == "__main__":
                                     tool_args = tc.get('args', {})
                                     if tool_name == "task":
                                         sa_name = tool_args.get('subagent_type', tool_args.get('name', '?'))
-                                        print(f"\n\n🔀 ═══ [委派] ═══ → {sa_name}")
+                                        _sa_start_times[sa_name] = time.time()
+                                        print(f"\n\n🔀 ═══ [委派] ═══ → {sa_name} (等待完成...)")
                                         execution_logger.log_agent_thinking(f"已委派给 SubAgent: {sa_name}", "delegate")
                                         _subagent_full_logger.log_agent_start(sa_name, [])
                                         _set_current_agent(sa_name)
@@ -1477,6 +1479,16 @@ if __name__ == "__main__":
                                             sa_out_path = os.path.join(SANDBOX_DIR, f"sa_output_{sa_name}_{patient_id or 'unknown'}.json")
                                             with open(sa_out_path, 'w', encoding='utf-8') as sa_f:
                                                 json.dump(sa_data, sa_f, ensure_ascii=False, indent=2)
+                                            # SA 完成通知（实时透明化）
+                                            elapsed = time.time() - _sa_start_times.get(sa_name, time.time())
+                                            # 从 relay 取工具调用次数
+                                            from utils.subagent_full_logging import ToolCallLogger
+                                            tool_count = ToolCallLogger._sa_counts_relay.get(sa_name, 0)
+                                            print(f"✅ ═══ [{sa_name}] 返回完成 (工具调用 {tool_count} 次, 耗时 {elapsed:.1f}s)")
+                                            if sa_name in _sa_start_times:
+                                                del _sa_start_times[sa_name]
+                                            if sa_name in ToolCallLogger._sa_counts_relay:
+                                                del ToolCallLogger._sa_counts_relay[sa_name]
                                             # v8.2 P2: Triage Gate 输出 → 解析复杂度并更新动态预算
                                             if sa_name == 'triage-gate':
                                                 complexity = _parse_triage_complexity(content)
