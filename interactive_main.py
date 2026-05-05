@@ -145,6 +145,7 @@ _current_agent_name: Optional[str] = None
 _sa_start_times: Dict[str, float] = {}    # SA 开始时间（用于计算耗时）
 
 _force_stop = False                     # 全局强制停止标志（触发后终止流）
+_global_tool_approved: bool = False   # 全局工具调用预算超限用户已批准标志
 
 # v8.2 P2: 基于病例复杂度的动态预算
 _current_case_complexity: str = COMPLEXITY_BUDGET_DEFAULT  # 当前病例复杂度（默认 moderate）
@@ -314,7 +315,7 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
 
     如果未来需要强制追踪，可考虑在 SubAgent 创建时用自定义 wrapper 替换 write_todos。
     """
-    global _tool_call_count, _force_stop, _script_call_history, _recent_script_calls
+    global _tool_call_count, _force_stop, _script_call_history, _recent_script_calls, _global_tool_approved
 
     # v8.1: Check force_stop BEFORE incrementing — prevents counter inflation on retries
     if _force_stop:
