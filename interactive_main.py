@@ -384,6 +384,9 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
                 print(f"   已用: {agent_count} 次 / 限额: {agent_limit} 次", flush=True)
                 print(f"{'='*60}", flush=True)
                 try:
+                    # 清除 stdin 缓冲区，避免之前残留的换行符被本次 input() 捕获
+                    import sys
+                    sys.stdin.flush()
                     answer = input(f"   允许该 Agent 继续使用工具？(y/n): ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     answer = "n"

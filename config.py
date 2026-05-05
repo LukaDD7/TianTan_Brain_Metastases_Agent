@@ -49,15 +49,15 @@ DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"       # 49B active, 适合 Orchestrator �
 # --- 6. v8.0 per-Agent 工具调用预算 ---
 # 每个 SubAgent 单次委派的最大工具调用次数（防止冗长循环）
 MAX_TOOL_CALLS_PER_AGENT = {
-    "triage-gate": 10,
-    "imaging-specialist": 25,
-    "primary-oncology-specialist": 50,
-    "neurosurgery-specialist": 30,
-    "radiation-oncology-specialist": 35,
-    "molecular-pathology-specialist": 40,
-    "evidence-auditor": 50,
+    "triage-gate": 20,
+    "imaging-specialist": 40,
+    "primary-oncology-specialist": 80,
+    "neurosurgery-specialist": 50,
+    "radiation-oncology-specialist": 60,
+    "molecular-pathology-specialist": 80,
+    "evidence-auditor": 80,
 }
-MAX_TOOL_CALLS_DEFAULT = 20  # 未列出的 agent 默认上限
+MAX_TOOL_CALLS_DEFAULT = 30  # 未列出的 agent 默认上限
 
 # --- 7. v8.2 基于病例复杂度的动态预算乘数 ---
 COMPLEXITY_BUDGET_MULTIPLIER = {
