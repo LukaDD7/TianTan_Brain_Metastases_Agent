@@ -142,13 +142,7 @@ _agent_tool_approved: Dict[str, bool] = {}   # 用户已批准超限的 Agent（
 _current_agent_name: Optional[str] = None
 _sa_start_times: Dict[str, float] = {}    # SA 开始时间（用于计算耗时）
 
-# v8.2 P1: 智能低效模式检测（替换 v8.1 的"5次相同命令"硬检测）
-# 只检测 LLM bug 级重复查询，不误判正常多次查询（如多个突变靶点查询）
 _force_stop = False                     # 全局强制停止标志（触发后终止流）
-_script_call_history: Dict[Tuple[str, str], int] = {}  # (script_name, cmd_hash) → count in recent window
-_recent_script_calls: List[Tuple[str, str]] = []       # 最近 8 次 (script_name, cmd_hash) 调用
-_WINDOW_SIZE = 8                          # 滑动窗口大小（用于去重）
-_CONSECUTIVE_THRESHOLD = 4              # 连续触发阈值（连续4次同一脚本+参数）
 
 # v8.2 P2: 基于病例复杂度的动态预算
 _current_case_complexity: str = COMPLEXITY_BUDGET_DEFAULT  # 当前病例复杂度（默认 moderate）
@@ -327,37 +321,7 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
         _debug_count = _agent_tool_counts.get(_agent_debug, 0) + 1
         print(f"  [BUDGET-DEBUG] tool={tool_name}, agent={_agent_debug}, agent_count={_debug_count}, global={_tool_call_count}", flush=True)
 
-    # v8.2 P1: 智能低效模式检测（仅对 execute 命令）
-    # 只检测真正的 LLM bug 死循环（连续 4 次完全相同的脚本+参数）。
-    # 不检测脚本频率占比，因为多靶点查询时同一脚本多次调用是正常行为。
-    if tool_name == "execute" and command_hint:
-        script_name = _extract_script_name(command_hint)
-        cmd_hash = _hash_command_hint(command_hint)
-        call_key = (script_name, cmd_hash)
-        _recent_script_calls.append(call_key)
-        _script_call_history[call_key] = _script_call_history.get(call_key, 0) + 1
-
-        # 滑动窗口：只保留最近 8 次
-        if len(_recent_script_calls) > _WINDOW_SIZE:
-            removed = _recent_script_calls.pop(0)
-            _script_call_history[removed] -= 1
-            if _script_call_history[removed] <= 0:
-                del _script_call_history[removed]
-
-        # 模式: 连续 4 次完全相同的调用（脚本名+参数完全相同 = 真正死循环）
-        # 例如 LLM bug 导致反复查 EGFR T790M 而不继续工作流
-        if len(_recent_script_calls) >= _CONSECUTIVE_THRESHOLD:
-            recent_keys = [k for k in _recent_script_calls[-_CONSECUTIVE_THRESHOLD:]]
-            if len(set(recent_keys)) == 1:
-                _force_stop = True
-                script, params = recent_keys[0]
-                print(f"\n🚨 低效模式检测: 连续 {_CONSECUTIVE_THRESHOLD} 次调用完全相同命令 'python ...{script} {params}'，强制停止", flush=True)
-                return (
-                    f"Error: Repeated identical operation detected (4x same script+params). "
-                    f"You MUST stop and return current findings."
-                )
-
-    # 全局 Session 级检查
+    # v8.2 P1 (已禁用): 重复命令检测已移除，实践证明正常多靶点查询会被误判
     if _tool_call_count > MAX_TOOL_CALLS_PER_RUN:
         _force_stop = True
         print(f"\n🚨 全局工具调用上限 ({MAX_TOOL_CALLS_PER_RUN}) 已达到，强制停止", flush=True)

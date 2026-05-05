@@ -10,6 +10,12 @@
 
 ### 关键 Bug 修复 (Critical Bug Fixes)
 
+#### P1: 重复命令检测已完全移除
+
+- **问题**: 多次尝试修复重复检测逻辑（包括 75% 占比、连续 4 次相同脚本+参数等方案）均持续误杀正常多靶点查询，且 bug 根因（`_extract_script_name` 正则误匹配 `media`）已修复但仍有问题
+- **决定**: 移除所有重复命令检测机制。实践证明正常临床查询（EGFR→T790M→ALK→MET 等）不应被判定为"低效"，per-agent 预算 + 用户批准机制已足够保护
+- **影响**: `interactive_main.py` 移除 `_script_call_history`、`_recent_script_calls`、`_WINDOW_SIZE`、`_CONSECUTIVE_THRESHOLD`、`_HIGH_FREQ_RATIO`、`_HIGH_FREQ_THRESHOLD` 全局变量；移除 `_check_tool_budget()` 中的重复检测逻辑；保留 `_hash_command_hint()` 和 `_extract_script_name()` 函数（无调用方，备下次使用）
+
 #### P1: `_extract_script_name` 正则误匹配顶级路径前缀
 
 - **问题**: 原正则 `(?:/([^\s/]+))|([^\s]+)` 匹配第一个路径段，`/media/...` 路径的命令全部返回 `"media"` 而非实际脚本名（`query_oncokb.py`）
