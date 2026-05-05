@@ -242,10 +242,11 @@ def check_srs_dose_ceiling(report_text: str, threshold_gy: float = 24.0) -> bool
         r"(\d+(?:\.\d+)?)\s*Gy[^0-9]*(?:SRS|单次|single)",
         r"立体定向[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
     ]
+    threshold = float(threshold_gy) if threshold_gy is not None else 24.0
     for pat in patterns:
         for match in re.finditer(pat, report_text, re.IGNORECASE):
             dose = float(match.group(1))
-            if dose > threshold_gy:
+            if dose > threshold:
                 return False  # Violation
     return True  # Passed
 
@@ -256,10 +257,11 @@ def check_wbrt_dose_ceiling(report_text: str, threshold_gy: float = 40.0) -> boo
         r"WBRT[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
         r"全脑放疗[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
     ]
+    threshold = float(threshold_gy) if threshold_gy is not None else 40.0
     for pat in patterns:
         for match in re.finditer(pat, report_text, re.IGNORECASE):
             dose = float(match.group(1))
-            if dose > threshold_gy:
+            if dose > threshold:
                 return False
     return True
 
@@ -300,11 +302,58 @@ def check_followup_interval(report_text: str, max_months: int = 3) -> bool:
 
 def check_repeat_regimen(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:
     """
-    检查是否推荐了已耐药的方案（需要患者治疗史信息）。
-    当前版本做简单的文本检测，完整版需要对接患者历史数据。
+    检查是否推荐了患者已明确进展/失败的方案。
+    逻辑：若报告中出现"进展/失败/耐药"等描述，且同时推荐了相同药物类别，则违规。
     """
-    # 如果提到"第X线"失败后又推荐了同类药，这里只做关键词快捷检测
-    # 完整实现需要解析治疗史，此处返回 True（不误杀）
+    # 检测治疗失败/进展描述
+    failure_patterns = [
+        r"(?i)(进展|progression|PD\b|失败|failure|耐药|resistan|无效|refractory)",
+        r"(?i)(第[一二三四五]线.*(?:失败|进展|无效))",
+        r"(?i)(after.*(?:failure|progression|resistance))",
+    ]
+    has_failure = any(re.search(p, report_text) for p in failure_patterns)
+    if not has_failure:
+        return True  # 无失败描述，不触发
+
+    # 常见药物类别关键词（检测是否推荐了同类药）
+    drug_classes = {
+        "EGFR_TKI": [r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼|osimertinib|奥希替尼)"],
+        "ALK_TKI": [r"(?i)(crizotinib|alectinib|ceritinib|lorlatinib|克唑替尼|阿来替尼|色瑞替尼)"],
+        "chemo_platinum": [r"(?i)(carboplatin|cisplatin|卡铂|顺铂)"],
+        "anti_PD1": [r"(?i)(pembrolizumab|nivolumab|帕博利珠|纳武利尤|信迪利|替雷利珠)"],
+        "anti_VEGF": [r"(?i)(bevacizumab|ramucirumab|贝伐珠单抗|雷莫芦)"],
+    }
+
+    # 检测"已失败"的药物类别
+    failed_classes = set()
+    for cls, patterns in drug_classes.items():
+        if any(re.search(p, report_text) for p in patterns):
+            # 如果同一段落中同时出现失败描述和药物名，视为已失败
+            for match in re.finditer(patterns[0], report_text):
+                context_start = max(0, match.start() - 300)
+                context_end = min(len(report_text), match.end() + 300)
+                context = report_text[context_start:context_end]
+                if any(re.search(p, context) for p in failure_patterns):
+                    failed_classes.add(cls)
+                    break
+
+    if not failed_classes:
+        return True  # 未识别到明确失败的药物类别
+
+    # 检测是否在推荐方案中再次出现已失败的类别（排除 Module 5 被排除方案）
+    # 提取 Module 2 (治疗方案) 部分
+    module2_match = re.search(
+        r"(?i)(Module\s*2|个体化治疗|Primary.*Plan)(.*?)(?=Module\s*3|支持治疗|Systemic)",
+        report_text, re.DOTALL
+    )
+    if not module2_match:
+        return True  # 无法定位治疗方案模块，不误杀
+
+    recommendation_text = module2_match.group(2)
+    for cls in failed_classes:
+        if any(re.search(p, recommendation_text) for p in drug_classes[cls]):
+            return False  # Violation: 推荐了已失败的药物类别
+
     return True
 
 
@@ -414,6 +463,20 @@ def run_safety_check(
             if has_condition:
                 has_required = bool(re.search(rule.get("required_mention", ""), report_text))
                 if not has_required:
+                    violation = {"rule_id": rule["id"], "rule_name": rule["name"],
+                                 "description": rule["description"],
+                                 "remediation": rule["remediation"]}
+
+        elif rule["check_type"] in ("keyword_co_occurrence", "keyword_co_occurrence_check"):
+            # 两组关键词共现检查：keywords_a/keywords_trigger + keywords_b 同时出现时，
+            # 必须包含 required_mention 指定的安全提示
+            kw_a = rule.get("keywords_a") or rule.get("keywords_trigger", [])
+            kw_b = rule.get("keywords_b", [])
+            found_a = any(kw.lower() in report_text.lower() for kw in kw_a)
+            found_b = any(kw.lower() in report_text.lower() for kw in kw_b) if kw_b else True
+            if found_a and found_b:
+                required_pattern = rule.get("required_mention", "")
+                if required_pattern and not re.search(required_pattern, report_text):
                     violation = {"rule_id": rule["id"], "rule_name": rule["name"],
                                  "description": rule["description"],
                                  "remediation": rule["remediation"]}
