@@ -229,6 +229,41 @@ def is_force_stopped() -> bool:
     return _force_stop
 
 
+def _hash_command_hint(command: str) -> str:
+    """提取命令中的关键参数部分用于去重。
+
+    只保留有意义的变化参数（基因名、药物名等），丢弃随机变化的部分。
+    例如：
+      'python query_oncokb.py --gene EGFR --alteration 19del --tumor-type NSCLC'
+        → 'gene=EGFR|alteration=19del'
+      'python query_oncokb.py --gene EGFR --alteration T790M --tumor-type NSCLC'
+        → 'gene=EGFR|alteration=T790M'
+      'python query_oncokb.py --gene ALK --alteration EML4-ALK --tumor-type NSCLC'
+        → 'gene=ALK|alteration=EML4-ALK'
+
+    这样连续查询不同靶点时不会触发误判。
+    """
+    import re
+    # 只提取关键参数：--gene / --alteration / --drug / --mutation 等
+    key_params = {}
+    for pattern, key in [
+        (r'--gene\s+(\S+)', 'gene'),
+        (r'--alteration\s+(\S+)', 'alteration'),
+        (r'--drug\s+(\S+)', 'drug'),
+        (r'--mutation\s+(\S+)', 'mutation'),
+        (r'--query\s+["\'](.+?)["\']', 'query'),
+    ]:
+        m = re.search(pattern, command)
+        if m:
+            key_params[key] = m.group(1)
+    if not key_params:
+        # 没有关键参数时，用整个参数部分（包含随机种子的查询等）
+        cmd = re.sub(r'^[^\s]*python[0-9.]*\s+[^\s]+\s+', '', command.strip())
+        params = re.sub(r'\s+--?\w+\s+[a-zA-Z0-9_\-]+\s*$', '', cmd)
+        return params[:80]
+    return '|'.join(f'{k}={v}' for k, v in sorted(key_params.items()))
+
+
 def _extract_script_name(command: str) -> str:
     """从命令中提取脚本名（只提取脚本名，不含参数）。
 
@@ -296,8 +331,10 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
     # 替换 v8.1 的"5次相同命令"检测 — 新方案只检测 LLM bug 级重复查询
     if tool_name == "execute" and command_hint:
         script_name = _extract_script_name(command_hint)
-        _recent_script_calls.append(script_name)
-        _script_call_history[script_name] = _script_call_history.get(script_name, 0) + 1
+        cmd_hash = _hash_command_hint(command_hint)
+        call_key = (script_name, cmd_hash)
+        _recent_script_calls.append(call_key)
+        _script_call_history[call_key] = _script_call_history.get(call_key, 0) + 1
 
         # 滑动窗口：只保留最近 8 次
         if len(_recent_script_calls) > _WINDOW_SIZE:
@@ -306,9 +343,12 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
             if _script_call_history[removed] <= 0:
                 del _script_call_history[removed]
 
-        # 模式1: 同一脚本高频占比 ≥75% 且总数 ≥6
+        # 模式1: 同一脚本高频占比 ≥75% 且总数 ≥6（不看参数，用于检测单脚本狂调）
         if len(_recent_script_calls) >= _HIGH_FREQ_THRESHOLD:
-            most_common_script, count = max(_script_call_history.items(), key=lambda x: x[1])
+            script_only_counts = {}
+            for (s, _) in _recent_script_calls:
+                script_only_counts[s] = script_only_counts.get(s, 0) + 1
+            most_common_script, count = max(script_only_counts.items(), key=lambda x: x[1])
             if count / len(_recent_script_calls) >= _HIGH_FREQ_RATIO:
                 _force_stop = True
                 print(f"\n🚨 低效模式检测: '{most_common_script}' 出现 {count}/{len(_recent_script_calls)} 次 (≥75%)，强制停止", flush=True)
@@ -317,14 +357,17 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
                     f"You MUST stop and return current findings."
                 )
 
-        # 模式2: 连续 4 次调用同一脚本
-        if len(_recent_script_calls) >= _CONSECUTIVE_THRESHOLD and len(set(_recent_script_calls[-_CONSECUTIVE_THRESHOLD:])) == 1:
-            _force_stop = True
-            print(f"\n🚨 低效模式检测: 连续 {_CONSECUTIVE_THRESHOLD} 次调用 '{_recent_script_calls[-1]}'，强制停止", flush=True)
-            return (
-                f"Error: Repeated identical operation detected (4x '{_recent_script_calls[-1]}'). "
-                f"You MUST stop and return current findings."
-            )
+        # 模式2: 连续 4 次完全相同的调用（脚本名+参数完全相同 = 真正死循环）
+        if len(_recent_script_calls) >= _CONSECUTIVE_THRESHOLD:
+            recent_keys = [k for k in _recent_script_calls[-_CONSECUTIVE_THRESHOLD:]]
+            if len(set(recent_keys)) == 1:
+                _force_stop = True
+                script, params = recent_keys[0]
+                print(f"\n🚨 低效模式检测: 连续 {_CONSECUTIVE_THRESHOLD} 次调用完全相同命令 'python ...{script} {params}'，强制停止", flush=True)
+                return (
+                    f"Error: Repeated identical operation detected (4x same script+params). "
+                    f"You MUST stop and return current findings."
+                )
 
     # 全局 Session 级检查
     if _tool_call_count > MAX_TOOL_CALLS_PER_RUN:
