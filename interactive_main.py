@@ -372,12 +372,10 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
         agent_limit = _get_effective_budget(_current_agent_name)
         agent_count = _agent_tool_counts[_current_agent_name]
         if agent_count > agent_limit:
-            _force_stop = True  # 强制停止整个 Session，防止 SubAgent 继续调用工具
-            print(f"\n🚨 Agent '{_current_agent_name}' 工具调用预算超限 ({agent_count}/{agent_limit})，强制停止", flush=True)
+            print(f"\n🚨 Agent '{_current_agent_name}' 工具调用预算超限 ({agent_count}/{agent_limit})，停止该Agent", flush=True)
             return (
                 f"Error: Agent '{_current_agent_name}' exceeded tool call budget "
-                f"({agent_count}/{agent_limit}). FORCED STOP. You MUST stop calling tools immediately and return current findings. "
-                f"Do NOT attempt any more tool calls."
+                f"({agent_count}/{agent_limit}). Stop calling tools and return current findings."
             )
 
         # per-Agent 图片分析检查（超限时向用户请求批准）
