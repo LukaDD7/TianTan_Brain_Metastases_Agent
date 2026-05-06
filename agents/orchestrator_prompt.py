@@ -167,12 +167,16 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidiscipl
    ```
    python tools/audit_sampler.py --claims-json /workspace/sandbox/all_claims_{patient_id}.json --patient-id {patient_id}
    ```
-3. 读取输出的 `audit_instruction`，将其作为 `task(evidence-auditor)` 的指令传入。
-4. Auditor 按分层结果执行：
-   - `full_audit` 条目（verified=false + 高风险 claim_type）→ 完整三重审计
-   - `spot_check` 条目（verified=true 低风险，代码随机选取 15%）→ 完整审计验证 SA 自证准确性
-   - `skip` 条目 → 跳过
-5. 若抽检发现问题 → 扩大审计范围：对同 claim_type 的所有 verified=true 引用重新审计。
+3. 将分层采样结果写入文件 `/workspace/sandbox/audit_instruction_{patient_id}.txt`，供 Auditor 自行读取：
+   ```
+   python tools/audit_sampler.py --claims-json /workspace/sandbox/all_claims_{patient_id}.json --patient-id {patient_id} --write-instruction
+   ```
+   注意：`audit_sampler.py` 提供 `write_instruction_file()` 函数，可直接调用写入文件。
+4. Auditor **必须严格**按以下分层结果执行，不要自行决定审计范围：
+   - `full_audit` 条目 → 执行完整三重审计
+   - `spot_check` 条目 → 执行完整三重审计
+   - `skip` 条目 → **必须跳过**，不要对 skip 条目进行任何工具调用
+5. Auditor 自行从 `audit_instruction` 文件读取分层采样结果（`/workspace/sandbox/audit_instruction_{patient_id}.txt`），不要依赖 Orchestrator 的 task 指令传入
 6. 分层依据：高风险 claim_type (dose_regimen / safety_contraindication / gene_drug_response) 永远 100% 审计。
 2. **递归闭环逻辑 (The Feedback Loop)**：
    - 若 `evidence-auditor` 返回 `pass_threshold: false`：
