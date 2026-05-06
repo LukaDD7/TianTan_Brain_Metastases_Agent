@@ -1,6 +1,6 @@
 ---
 name: pdf-inspector
-version: 3.0.0
+version: 3.1.0
 category: document_analysis
 description: |
   [FUNCTION]: Multi-track PDF analysis engine for complex clinical guidelines (NCCN, ESMO, ASCO) and Neuroradiology parameter extraction.
@@ -183,7 +183,34 @@ conda run -n mineru_env python \
     /workspace/sandbox/Guidelines/<FILE>.pdf \
     --pages <PAGE_NUMBER>
 ```
-3. 使用 Track 3 VLM 分析：
+
+**Step 2.5: 知识图谱查询（v8.0 WS-8，VLM 前必查）**
+
+在调用 VLM 之前，**必须先查询知识图谱 (KG)**。KG 中可能已缓存了该页面的结构化知识，命中则跳过 VLM 调用。
+
+```bash
+# 查询剂量
+conda run -n tiantanBM_agent python /skills/pdf-inspector/scripts/kg_query.py \
+    --query dose --modality SRS --size-condition "≤2cm"
+
+# 查询决策路径
+conda run -n tiantanBM_agent python /skills/pdf-inspector/scripts/kg_query.py \
+    --query decision --feature "lesion_count" --operator "<=" --value "4"
+
+# 全文搜索
+conda run -n tiantanBM_agent python /skills/pdf-inspector/scripts/kg_query.py \
+    --query search --text "SRS dose 24 Gy"
+```
+
+**判定逻辑**:
+| KG 结果 | 处理 |
+|:--------|:-----|
+| 命中 (exit code 0) | ✅ 直接使用 KG 结果，**跳过 VLM 调用**，引用标注 `[KG Cache: confidence=X]` |
+| 未命中 (exit code 1) | ⬇️ 继续执行 Step 3 的 VLM 分析 |
+
+**Step 3: VLM 分析（仅 KG 未命中时执行）**
+
+使用 Track 3 VLM 分析：
 ```python
 analyze_image(
     image_path="/workspace/sandbox/<FILE>_page_<N>.jpg",
@@ -191,7 +218,20 @@ analyze_image(
 )
 ```
 
-**Step 3: 比对与决策**
+**Step 3.5: VLM 结果写入 KG（v8.0 WS-8，自动积累）**
+
+VLM 分析完成后，将结构化结果写入 KG 供未来复用：
+```bash
+conda run -n tiantanBM_agent python /skills/pdf-inspector/scripts/kg_query.py \
+    --store \
+    --vlm-response "<VLM返回的文本>" \
+    --pdf-name "<FILE>.pdf" \
+    --page <PAGE_NUMBER> \
+    --section "<SECTION_ID>" \
+    --query-context "<原始查询>"
+```
+
+**Step 4: 比对与决策**
 | 结果 | 处理方式 |
 |:-----|:--------|
 | 文本 = 视觉（完全一致） | ✅ 使用文本值，引用标注 `[Dual-Track Verified ✓]` |
@@ -211,6 +251,8 @@ analyze_image(
   如果被引用的内容是剂量/停药天数/安全阈值，则必须额外完成视觉验证
 - **严禁**：视觉验证失败时仍使用文本数值而不标注差异
 - **严禁**：估算行号（`Line 约 380`）—— 必须实际 grep 定位
+- **严禁**：跳过 KG 查询直接调用 VLM（v8.0 新增红线）
+- **严禁**：同一 Agent 单次任务中调用超过 3 次 `analyze_image`（v8.0 新增红线）
 
 ---
 

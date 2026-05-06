@@ -6,6 +6,42 @@
 
 ---
 
+## [v8.3.0] - 2026-05-06
+
+### 诊断报告：640880 案例 Summit 死循环根因分析 (Diagnostic Report)
+
+#### 核心发现：6 个 Bug 导致 Summit 死循环
+
+| # | Bug | 影响 | 根因 |
+|:--|:----|:-----|:-----|
+| 1 | **SI-006 全文 regex 误杀** | 阿法替尼在报告中出现 12 次（病史、排除方案、OncoKB 验证），SI-006 正则匹配所有位置，不区分"推荐"还是"排除"，T790M 上下文存在时 → Critical violation → SUBMISSION BLOCKED | regex 无上下文感知 |
+| 2 | **SI-004 osimertinib/afatinib 同类别** | 两者都是 EGFR TKI 但分代和证据等级不同，SI-004 将其混为一类 | 药物分代缺失 |
+| 3 | **`check_followup_interval` NoneType crash** | Draft 报告上安全检查直接崩溃 | `sa_outputs=None` 覆盖 `max_months` 参数 |
+| 4 | **Neurosurgery SA 被召唤两次** | 第二次 76+ 工具调用浪费，可能导致卡死 | Orchestrator 委派 schema 修补给 SA |
+| 5 | **general-purpose 幽灵 agent** | 框架异常行为 | Agent 注册/追踪逻辑问题 |
+| 6 | **治疗线语义不一致** | SA JSON 输出 `treatment_line: 3`，KDP 投票 `third_line`，但报告写成 "2线" | 语义定义未统一 |
+
+完整诊断报告见 `diagnostic_report_640880.md`（`workspace/analysis_output/` 目录）。
+
+#### 🔧 修复配置：保留上一次可运行配置 (DeepSeek V4 + request_timeout)
+
+- **API 超时保护**: `request_timeout=120` 防止网络慢时无限期挂起（所有 LLM 客户端）
+- **DeepSeek 思考模式**: `extra_body={"thinking": {"type": "disabled"}}` — DeepSeek API 不支持 `enable_thinking`
+- **多后端支持**: `config.SUBAGENT_MODEL_NAME` 切换 DashScope/DeepSeek，无需改代码
+- **影响文件**: `utils/llm_factory.py`
+
+#### ⚠️ 逻辑冲突说明：Remote HEAD vs 本地版本
+
+| 函数 | Remote HEAD | 本地版本（可运行） | 冲突 |
+|:-----|:------------|:------------------|:-----|
+| `get_brain_client` | 所有模型用 `enable_thinking: True` | DeepSeek 用 `thinking: disabled` | **是** — DeepSeek 不支持 `enable_thinking` |
+| `get_subagent_client` | 无 `request_timeout` | `request_timeout=120` | **是** — 网络慢时可能挂起 |
+| `get_vlm_client` | 错误消息 `OPENAI_API_KEY` | 正确消息 `DASHSCOPE_API_KEY` | **是** — macOS 环境变量 |
+
+**建议**: 本地版本为生产可用配置，remote 需要同步上述修复后才能合并。
+
+---
+
 ## [v8.2.5] - 2026-05-06
 
 ### 安全规则修复 — 640880 案例 Summit 死循环全面排查 (Safety Invariant Fixes)

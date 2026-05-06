@@ -46,6 +46,82 @@ class CitedClaim(BaseModel):
         )
     )
 
+    # ─── v8.1: SA 自证标记（Plan A: 减少 Auditor 重复验证）─────────
+    verified: bool = Field(
+        default=False,
+        description=(
+            "该引用是否已由 SA 自行通过物理验证。"
+            "True = SA 已通过 Dual-Track (文本+VLM) 或 grep 验证了引用存在性; "
+            "False = 未验证，需要 Auditor 或预审步骤检查"
+        )
+    )
+
+    # ─── v8.2: 自描述可验证声明 (Self-Describing Verifiable Claim) ────
+    claim_type: Literal[
+        "gene_drug_response",
+        "dose_regimen",
+        "surgical_indication",
+        "radiation_modality",
+        "meta_analysis_finding",
+        "epidemiology_data",
+        "guideline_recommendation",
+        "safety_contraindication",
+        "prognostic_score",
+    ] = Field(
+        default="guideline_recommendation",
+        description=(
+            "声明的临床语义类型，用于验证路由和审计分级。"
+            "gene_drug_response=基因-药物-效应; dose_regimen=剂量方案; "
+            "surgical_indication=手术指征; radiation_modality=放疗技术选择; "
+            "meta_analysis_finding=Meta分析结论; epidemiology_data=流行病学数据; "
+            "guideline_recommendation=指南推荐等级; safety_contraindication=安全禁忌; "
+            "prognostic_score=预后评分"
+        )
+    )
+
+    citation_type: Literal[
+        "oncokb",
+        "pubmed",
+        "local_guideline",
+        "vlm_visual",
+    ] = Field(
+        default="pubmed",
+        description="引用来源类型: oncokb=OncoKB分子肿瘤库; pubmed=PubMed文献; local_guideline=本地指南; vlm_visual=VLM视觉证据"
+    )
+
+    verification_method: Optional[Literal[
+        "oncokb_api",
+        "pubmed_pmid_check",
+        "pubmed_abstract_match",
+        "local_grep",
+        "vlm_dual_track",
+        "safety_invariant",
+        "formula_calc",
+    ]] = Field(
+        default=None,
+        description="SA 用于验证该声明的方法。None=尚未执行验证"
+    )
+
+    verification_evidence: Optional[str] = Field(
+        default=None,
+        description="验证的具体证据摘要（如 OncoKB 返回的 Level、grep 匹配行、PMID 摘要关键句）"
+    )
+
+    source_agent: str = Field(
+        default="unknown",
+        description="生成此声明的 SubAgent 名称（如 imaging-specialist, radiation-oncology-specialist）"
+    )
+
+    # ─── v8.2 P3.2: 跨 Agent 错误传播追踪 ─────────────────────────────
+    propagation_path: List[str] = Field(
+        default_factory=list,
+        description=(
+            "该声明在 Agent 间传播的路径记录。"
+            "格式: ['imaging-specialist:created', 'neurosurgery-specialist:cited', ...]。"
+            "用于追踪错误传播源头和影响范围。"
+        )
+    )
+
 
 # ===========================================================
 # KDP 投票类型（用于 WS-2 冲突量化）
