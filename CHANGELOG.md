@@ -4,6 +4,55 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v8.4.0] - 2026-05-06
+
+### Auditor 死循环修复 — 640880 案例（复现诊断 + 根因定位）
+
+#### 核心发现：116 次重复 grep + 120 次工具调用的浪费
+
+- **Seq 78→198（121 次调用）**：Auditor 穷尽了从 report 草案中自行发现的关键词，
+  对 ASCO_SNO_ASTRO/NCCN/PubMed 等所有来源执行逐个 grep 验证
+- **Seq 199→314（116 次调用）**：同一 grep 命令重复执行，目标路径 `/work` 不存在
+- **根因**：Auditor 自由度过高 — 没有从 Orchestrator 拿到结构化审计指令，
+  自己从 report 读到的关键词就去 grep，导致"自我生成审计任务"然后陷入空转
+- **verified=true 链路完整性验证**：所有 Claims 的 verified 字段从未被改写，链路无错
+
+#### 修复 A：Auditor Prompt 强化
+
+- **先读 all_claims_*.json**：按 `verification_method` 分流
+  - `pubmed_pmid_check` / `oncokb_api` → 跳过（SA 已验证）
+  - `local_grep` → 仅验证路径存在性
+  - 其余 → 执行审计
+- **同一 grep 执行不超过 2 次**：空结果立即标记 `physical_traceability: false`，不重试
+- **文件化审计指令**：`/workspace/sandbox/audit_instruction_{patient_id}.txt`，Auditor 自行读取，不依赖 Orchestrator task 指令传入
+
+#### 修复 B：Orchestrator Phase 2.5 改进
+
+- Orchestrator 执行分层采样后，**写入 audit_instruction_{patient_id}.txt** 文件
+- Auditor 启动时自行读取该文件，严格按分层结果（full_audit / spot_check / skip）执行
+- **不再通过 task 指令传入**：避免 Auditor 忽略 Orchestrator 的分层指导
+
+#### 修复 C：重复命令软中断机制（v8.4 新增）
+
+- `core/budget_enforcement_middleware.py` 新增 `_get_repeat_warning()`
+- 检测同一 SubAgent 连续 **3 次**执行相同命令
+- 超过阈值 → 注入 `[REPEAT_WARNING]` 前缀的 ToolMessage，给 LLM 自我纠正机会
+- **不强制 kill**（对比 `_force_stop` 的 hard kill），提供软性干预
+
+#### 修复 D：audit_sampler.py 增强
+
+- 新增 `write_instruction_file()` 函数 + `--write-instruction` CLI 标志
+- 生成的 instruction 文件包含：分层结果摘要 + 高风险 claim_type 列表 + 执行要求
+
+#### 涉及文件
+
+| 文件 | 修改 |
+|:-----|:-----|
+| `agents/auditor_prompt.py` | 加 verification_method 分流 + 2 次重试上限 |
+| `agents/orchestrator_prompt.py` | 写 instruction 文件 + Auditor 自行读取规则 |
+| `core/budget_enforcement_middleware.py` | 新增重复命令检测 + 软中断 |
+| `tools/audit_sampler.py` | 新增 write_instruction_file() + CLI 标志 |
+
 ---
 
 ## [v8.3.0] - 2026-05-06
