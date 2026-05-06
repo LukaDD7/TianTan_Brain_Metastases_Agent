@@ -1,0 +1,498 @@
+{
+  "images": [
+    {
+      "image_name": "eb3988d4392709832e50649543395f5feb6c8fd81ba28889e6a37b859b6564fe.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/eb3988d4392709832e50649543395f5feb6c8fd81ba28889e6a37b859b6564fe.jpg",
+      "relative_path": "images/eb3988d4392709832e50649543395f5feb6c8fd81ba28889e6a37b859b6564fe.jpg",
+      "page_num": 11,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "b86c884a74852deed5b5262b7ca4a290eea297db41fc11c9a45389baef982f12.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/b86c884a74852deed5b5262b7ca4a290eea297db41fc11c9a45389baef982f12.jpg",
+      "relative_path": "images/b86c884a74852deed5b5262b7ca4a290eea297db41fc11c9a45389baef982f12.jpg",
+      "page_num": 12,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "12f2ce2e7ea1abc7cd0fd31b07b73624173e02c6e57dd57b43c5153d3e37fc13.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/12f2ce2e7ea1abc7cd0fd31b07b73624173e02c6e57dd57b43c5153d3e37fc13.jpg",
+      "relative_path": "images/12f2ce2e7ea1abc7cd0fd31b07b73624173e02c6e57dd57b43c5153d3e37fc13.jpg",
+      "page_num": 14,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "c5816bf126f9cfbe3522fe36061a271a50cb79e6080f1c773a412d58a0c30394.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/c5816bf126f9cfbe3522fe36061a271a50cb79e6080f1c773a412d58a0c30394.jpg",
+      "relative_path": "images/c5816bf126f9cfbe3522fe36061a271a50cb79e6080f1c773a412d58a0c30394.jpg",
+      "page_num": 15,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d4b7324097c5366535b0a00902bf93f9e4d767812ce4bfb38e1f3d12b20134ac.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d4b7324097c5366535b0a00902bf93f9e4d767812ce4bfb38e1f3d12b20134ac.jpg",
+      "relative_path": "images/d4b7324097c5366535b0a00902bf93f9e4d767812ce4bfb38e1f3d12b20134ac.jpg",
+      "page_num": 17,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d5915cea5b738f9f39190ec5bad40db7bf55f84e0cd189ca7155a648cb01a726.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d5915cea5b738f9f39190ec5bad40db7bf55f84e0cd189ca7155a648cb01a726.jpg",
+      "relative_path": "images/d5915cea5b738f9f39190ec5bad40db7bf55f84e0cd189ca7155a648cb01a726.jpg",
+      "page_num": 19,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "7111800db8a94bde9aa29aad80a050cfa1cbb5200bebee6b5c41c9afbe046f8c.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/7111800db8a94bde9aa29aad80a050cfa1cbb5200bebee6b5c41c9afbe046f8c.jpg",
+      "relative_path": "images/7111800db8a94bde9aa29aad80a050cfa1cbb5200bebee6b5c41c9afbe046f8c.jpg",
+      "page_num": 20,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "c65968d9b411ff5469ce28e69c98db6df0351838bf13aa13edf488e9da424df2.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/c65968d9b411ff5469ce28e69c98db6df0351838bf13aa13edf488e9da424df2.jpg",
+      "relative_path": "images/c65968d9b411ff5469ce28e69c98db6df0351838bf13aa13edf488e9da424df2.jpg",
+      "page_num": 21,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "6c64c16729eb00859401e51f2dc1c3fc28f070cbbac4eae45836e606abd39369.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/6c64c16729eb00859401e51f2dc1c3fc28f070cbbac4eae45836e606abd39369.jpg",
+      "relative_path": "images/6c64c16729eb00859401e51f2dc1c3fc28f070cbbac4eae45836e606abd39369.jpg",
+      "page_num": 22,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "54c26bb26e8bc1438ce66dce58b836a9985702283ad7eaa38b06ea6df16b62dc.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/54c26bb26e8bc1438ce66dce58b836a9985702283ad7eaa38b06ea6df16b62dc.jpg",
+      "relative_path": "images/54c26bb26e8bc1438ce66dce58b836a9985702283ad7eaa38b06ea6df16b62dc.jpg",
+      "page_num": 23,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d789fbac4e4b790a18eb74e11be80fbc2b8f1bc7d768672bf992fc5019b5cb7e.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d789fbac4e4b790a18eb74e11be80fbc2b8f1bc7d768672bf992fc5019b5cb7e.jpg",
+      "relative_path": "images/d789fbac4e4b790a18eb74e11be80fbc2b8f1bc7d768672bf992fc5019b5cb7e.jpg",
+      "page_num": 24,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d00b015aa72ad5b64116cf9023d12e14a64ff06ac26e5279750446c117f0dbc3.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d00b015aa72ad5b64116cf9023d12e14a64ff06ac26e5279750446c117f0dbc3.jpg",
+      "relative_path": "images/d00b015aa72ad5b64116cf9023d12e14a64ff06ac26e5279750446c117f0dbc3.jpg",
+      "page_num": 25,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "3b49d62461279e9d799f55c9a3f46b3de4830534f03f6a0aa761b64dd348ecfb.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/3b49d62461279e9d799f55c9a3f46b3de4830534f03f6a0aa761b64dd348ecfb.jpg",
+      "relative_path": "images/3b49d62461279e9d799f55c9a3f46b3de4830534f03f6a0aa761b64dd348ecfb.jpg",
+      "page_num": 25,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "62bf2fa7231aa5033fda3547636756576529c8f42e5f2a1a0819b5ea96324745.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/62bf2fa7231aa5033fda3547636756576529c8f42e5f2a1a0819b5ea96324745.jpg",
+      "relative_path": "images/62bf2fa7231aa5033fda3547636756576529c8f42e5f2a1a0819b5ea96324745.jpg",
+      "page_num": 26,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "7afbcc16a8ac963b9c859f3aa56e6b5374374125626edd63c145ca9c7c47fae0.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/7afbcc16a8ac963b9c859f3aa56e6b5374374125626edd63c145ca9c7c47fae0.jpg",
+      "relative_path": "images/7afbcc16a8ac963b9c859f3aa56e6b5374374125626edd63c145ca9c7c47fae0.jpg",
+      "page_num": 27,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "dad8c074020db7f3325338e5b8595dbb41e0b3bb9394666b5f5d8f2ba2943143.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/dad8c074020db7f3325338e5b8595dbb41e0b3bb9394666b5f5d8f2ba2943143.jpg",
+      "relative_path": "images/dad8c074020db7f3325338e5b8595dbb41e0b3bb9394666b5f5d8f2ba2943143.jpg",
+      "page_num": 29,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d294969ba8b120e04b10cf9e32d60215a5120aa6d7a406f3415744d810d52c48.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d294969ba8b120e04b10cf9e32d60215a5120aa6d7a406f3415744d810d52c48.jpg",
+      "relative_path": "images/d294969ba8b120e04b10cf9e32d60215a5120aa6d7a406f3415744d810d52c48.jpg",
+      "page_num": 31,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "2a34d8cdea796c90b32a11484cb8de8476be40aea81eeaefbd7e00d90eedcb4d.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/2a34d8cdea796c90b32a11484cb8de8476be40aea81eeaefbd7e00d90eedcb4d.jpg",
+      "relative_path": "images/2a34d8cdea796c90b32a11484cb8de8476be40aea81eeaefbd7e00d90eedcb4d.jpg",
+      "page_num": 35,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "e5a294ff03f20d2057b062abcba4279a580785d699628ca4ca4c5b826e2c8149.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/e5a294ff03f20d2057b062abcba4279a580785d699628ca4ca4c5b826e2c8149.jpg",
+      "relative_path": "images/e5a294ff03f20d2057b062abcba4279a580785d699628ca4ca4c5b826e2c8149.jpg",
+      "page_num": 36,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "b40959d3e23502497768148872dadd09f94688e27147fa1d005927b386fe544a.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/b40959d3e23502497768148872dadd09f94688e27147fa1d005927b386fe544a.jpg",
+      "relative_path": "images/b40959d3e23502497768148872dadd09f94688e27147fa1d005927b386fe544a.jpg",
+      "page_num": 37,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "40f07d103eb88efa08dc2929bb31660fc5fdaeb1ae6631566e832d38a29b5a15.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/40f07d103eb88efa08dc2929bb31660fc5fdaeb1ae6631566e832d38a29b5a15.jpg",
+      "relative_path": "images/40f07d103eb88efa08dc2929bb31660fc5fdaeb1ae6631566e832d38a29b5a15.jpg",
+      "page_num": 38,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "5e6a8d6683fa0543a920182f1a40a9e5c9e33d404181166199d6ae8b7191c058.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/5e6a8d6683fa0543a920182f1a40a9e5c9e33d404181166199d6ae8b7191c058.jpg",
+      "relative_path": "images/5e6a8d6683fa0543a920182f1a40a9e5c9e33d404181166199d6ae8b7191c058.jpg",
+      "page_num": 39,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "af6516ca1314a1a62864d7d75a151ba95fc9d7fc3ea8ba7b0a295a1b6913b897.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/af6516ca1314a1a62864d7d75a151ba95fc9d7fc3ea8ba7b0a295a1b6913b897.jpg",
+      "relative_path": "images/af6516ca1314a1a62864d7d75a151ba95fc9d7fc3ea8ba7b0a295a1b6913b897.jpg",
+      "page_num": 40,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "b85c443464405fb3edabc0aec52df433902e0f92568309e4f1c077448eeb91f8.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/b85c443464405fb3edabc0aec52df433902e0f92568309e4f1c077448eeb91f8.jpg",
+      "relative_path": "images/b85c443464405fb3edabc0aec52df433902e0f92568309e4f1c077448eeb91f8.jpg",
+      "page_num": 41,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "ac69b811bb7794fb8588ddf9e19694e982fd6aa4da0ec9d1228ae0012d8ee21c.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/ac69b811bb7794fb8588ddf9e19694e982fd6aa4da0ec9d1228ae0012d8ee21c.jpg",
+      "relative_path": "images/ac69b811bb7794fb8588ddf9e19694e982fd6aa4da0ec9d1228ae0012d8ee21c.jpg",
+      "page_num": 42,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "713a7c5cc0eebc60ad1e1dd0c65b84faac9755d970b21b31aaeadf5515c4b0b3.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/713a7c5cc0eebc60ad1e1dd0c65b84faac9755d970b21b31aaeadf5515c4b0b3.jpg",
+      "relative_path": "images/713a7c5cc0eebc60ad1e1dd0c65b84faac9755d970b21b31aaeadf5515c4b0b3.jpg",
+      "page_num": 43,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "1e5bea5dda740269aee1cb11ba678691f964e95c7f582cfdc7c429ee346a797e.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/1e5bea5dda740269aee1cb11ba678691f964e95c7f582cfdc7c429ee346a797e.jpg",
+      "relative_path": "images/1e5bea5dda740269aee1cb11ba678691f964e95c7f582cfdc7c429ee346a797e.jpg",
+      "page_num": 44,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "97d2fec3df9dfadb2b57b5ef886557add2f172a3fd3f9ee63860e3a8cb83fb33.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/97d2fec3df9dfadb2b57b5ef886557add2f172a3fd3f9ee63860e3a8cb83fb33.jpg",
+      "relative_path": "images/97d2fec3df9dfadb2b57b5ef886557add2f172a3fd3f9ee63860e3a8cb83fb33.jpg",
+      "page_num": 45,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "68b97aa9a08ec86d9d16149747dca6b5dff06c9eb8ba799ab5b9f11d0cf52ce3.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/68b97aa9a08ec86d9d16149747dca6b5dff06c9eb8ba799ab5b9f11d0cf52ce3.jpg",
+      "relative_path": "images/68b97aa9a08ec86d9d16149747dca6b5dff06c9eb8ba799ab5b9f11d0cf52ce3.jpg",
+      "page_num": 47,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "9e645703bfac605b92e837d02d2eef9d043e4efb56e283b3af66a39b9c03730c.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/9e645703bfac605b92e837d02d2eef9d043e4efb56e283b3af66a39b9c03730c.jpg",
+      "relative_path": "images/9e645703bfac605b92e837d02d2eef9d043e4efb56e283b3af66a39b9c03730c.jpg",
+      "page_num": 49,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "e1aefe3d2aeda4ab84772f45e5b51e994c28c4c8573d0ea5178231517a70c705.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/e1aefe3d2aeda4ab84772f45e5b51e994c28c4c8573d0ea5178231517a70c705.jpg",
+      "relative_path": "images/e1aefe3d2aeda4ab84772f45e5b51e994c28c4c8573d0ea5178231517a70c705.jpg",
+      "page_num": 52,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "c41ceab2f014c8e0f2582e999ba2f14e00399593cad49ec4333a8bf96664b498.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/c41ceab2f014c8e0f2582e999ba2f14e00399593cad49ec4333a8bf96664b498.jpg",
+      "relative_path": "images/c41ceab2f014c8e0f2582e999ba2f14e00399593cad49ec4333a8bf96664b498.jpg",
+      "page_num": 53,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "0a28ec4b2ffe4a3812ddd72deb6556468d8f6a3d8c47fc1f8e71f2be63fa6cc5.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/0a28ec4b2ffe4a3812ddd72deb6556468d8f6a3d8c47fc1f8e71f2be63fa6cc5.jpg",
+      "relative_path": "images/0a28ec4b2ffe4a3812ddd72deb6556468d8f6a3d8c47fc1f8e71f2be63fa6cc5.jpg",
+      "page_num": 54,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "fa04406fe06e6f1701b21bbf6d71f05be35db3f1bfe95ed43c23b5cfa65f3522.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/fa04406fe06e6f1701b21bbf6d71f05be35db3f1bfe95ed43c23b5cfa65f3522.jpg",
+      "relative_path": "images/fa04406fe06e6f1701b21bbf6d71f05be35db3f1bfe95ed43c23b5cfa65f3522.jpg",
+      "page_num": 55,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "76abb30ac4b35755e9918d1da9fe8c4bb25bd4a1549a731ee68666cda16571f5.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/76abb30ac4b35755e9918d1da9fe8c4bb25bd4a1549a731ee68666cda16571f5.jpg",
+      "relative_path": "images/76abb30ac4b35755e9918d1da9fe8c4bb25bd4a1549a731ee68666cda16571f5.jpg",
+      "page_num": 56,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "e5d5792e0480ad54e6d99a23a264f56f665113c21e70672111d0fc51e3a69e35.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/e5d5792e0480ad54e6d99a23a264f56f665113c21e70672111d0fc51e3a69e35.jpg",
+      "relative_path": "images/e5d5792e0480ad54e6d99a23a264f56f665113c21e70672111d0fc51e3a69e35.jpg",
+      "page_num": 57,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "e36a916403fbe0c97d12d00b41563d5144035c8d82b390bf3b1029178100f20f.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/e36a916403fbe0c97d12d00b41563d5144035c8d82b390bf3b1029178100f20f.jpg",
+      "relative_path": "images/e36a916403fbe0c97d12d00b41563d5144035c8d82b390bf3b1029178100f20f.jpg",
+      "page_num": 58,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "87f6e37356b0ec4d9e0acd3c8fb1b6e73ee7d6d77c40fced831cec1493903c8d.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/87f6e37356b0ec4d9e0acd3c8fb1b6e73ee7d6d77c40fced831cec1493903c8d.jpg",
+      "relative_path": "images/87f6e37356b0ec4d9e0acd3c8fb1b6e73ee7d6d77c40fced831cec1493903c8d.jpg",
+      "page_num": 59,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "bea5601daf755aaab6aa0ce2371c12de9e7239c8177a481e16276aec52722d7f.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/bea5601daf755aaab6aa0ce2371c12de9e7239c8177a481e16276aec52722d7f.jpg",
+      "relative_path": "images/bea5601daf755aaab6aa0ce2371c12de9e7239c8177a481e16276aec52722d7f.jpg",
+      "page_num": 60,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "31ff0433c9d8e87654684280da17074324db406ce7cd558002ce03d518b35650.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/31ff0433c9d8e87654684280da17074324db406ce7cd558002ce03d518b35650.jpg",
+      "relative_path": "images/31ff0433c9d8e87654684280da17074324db406ce7cd558002ce03d518b35650.jpg",
+      "page_num": 61,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "f7149449e2e208f65fde2ee3ac92d425e19b9891e27d91b32cac146653d5b5ca.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/f7149449e2e208f65fde2ee3ac92d425e19b9891e27d91b32cac146653d5b5ca.jpg",
+      "relative_path": "images/f7149449e2e208f65fde2ee3ac92d425e19b9891e27d91b32cac146653d5b5ca.jpg",
+      "page_num": 62,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "654de58a0176a2388cb66c387ba4c1474b54004c78a092598a31437687395813.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/654de58a0176a2388cb66c387ba4c1474b54004c78a092598a31437687395813.jpg",
+      "relative_path": "images/654de58a0176a2388cb66c387ba4c1474b54004c78a092598a31437687395813.jpg",
+      "page_num": 64,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "8a18b938d2f9aef6794ffa9ee1a0e6f2f2ee25f672fd3c73b24a034ab69748fb.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/8a18b938d2f9aef6794ffa9ee1a0e6f2f2ee25f672fd3c73b24a034ab69748fb.jpg",
+      "relative_path": "images/8a18b938d2f9aef6794ffa9ee1a0e6f2f2ee25f672fd3c73b24a034ab69748fb.jpg",
+      "page_num": 65,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "39f32f347939501117f1b1531528e2c4dfa89da4b91483c572a44c3469ac877f.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/39f32f347939501117f1b1531528e2c4dfa89da4b91483c572a44c3469ac877f.jpg",
+      "relative_path": "images/39f32f347939501117f1b1531528e2c4dfa89da4b91483c572a44c3469ac877f.jpg",
+      "page_num": 66,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "dfef88593fae3794bc75d3d779f68c7c498a21fc7e63c1852ed64feef02df5bb.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/dfef88593fae3794bc75d3d779f68c7c498a21fc7e63c1852ed64feef02df5bb.jpg",
+      "relative_path": "images/dfef88593fae3794bc75d3d779f68c7c498a21fc7e63c1852ed64feef02df5bb.jpg",
+      "page_num": 71,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "92c688948b79210bb2125acfbbc65e96a43b8831657d0fe8b067308b3d2c1d05.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/92c688948b79210bb2125acfbbc65e96a43b8831657d0fe8b067308b3d2c1d05.jpg",
+      "relative_path": "images/92c688948b79210bb2125acfbbc65e96a43b8831657d0fe8b067308b3d2c1d05.jpg",
+      "page_num": 72,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d32b220a71787404bc710ee77992b8c173d9451ebcfe9e446c7ce86d6c297462.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d32b220a71787404bc710ee77992b8c173d9451ebcfe9e446c7ce86d6c297462.jpg",
+      "relative_path": "images/d32b220a71787404bc710ee77992b8c173d9451ebcfe9e446c7ce86d6c297462.jpg",
+      "page_num": 73,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d50aaa4ad775e0aae97d5f618b532d1a9e686f1e1f70b2016add3e92e2ebedd6.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d50aaa4ad775e0aae97d5f618b532d1a9e686f1e1f70b2016add3e92e2ebedd6.jpg",
+      "relative_path": "images/d50aaa4ad775e0aae97d5f618b532d1a9e686f1e1f70b2016add3e92e2ebedd6.jpg",
+      "page_num": 76,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "5ce45bb90fd668b06290aa0e9c0d879a6e04698a1b4e9926ce0a178e6d84a1d3.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/5ce45bb90fd668b06290aa0e9c0d879a6e04698a1b4e9926ce0a178e6d84a1d3.jpg",
+      "relative_path": "images/5ce45bb90fd668b06290aa0e9c0d879a6e04698a1b4e9926ce0a178e6d84a1d3.jpg",
+      "page_num": 77,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "0cce960e791438c5ee2c38f23609593008df154f6b2d1c730131c996a51ab4b0.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/0cce960e791438c5ee2c38f23609593008df154f6b2d1c730131c996a51ab4b0.jpg",
+      "relative_path": "images/0cce960e791438c5ee2c38f23609593008df154f6b2d1c730131c996a51ab4b0.jpg",
+      "page_num": 78,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "ad22e0fefce94ce153ef5dfd6125fdb4781a9df3bb00771b05a545d75482872b.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/ad22e0fefce94ce153ef5dfd6125fdb4781a9df3bb00771b05a545d75482872b.jpg",
+      "relative_path": "images/ad22e0fefce94ce153ef5dfd6125fdb4781a9df3bb00771b05a545d75482872b.jpg",
+      "page_num": 108,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "c3d58a44f7d4c6f673be05b087039d5325f16d0bb281986dd3c6cd75b5b41ff6.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/c3d58a44f7d4c6f673be05b087039d5325f16d0bb281986dd3c6cd75b5b41ff6.jpg",
+      "relative_path": "images/c3d58a44f7d4c6f673be05b087039d5325f16d0bb281986dd3c6cd75b5b41ff6.jpg",
+      "page_num": 108,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d7a4e17892d27a1eb0332fe70f235a472d8dbb3f0b14ffcfb39f7d6d822ee142.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/d7a4e17892d27a1eb0332fe70f235a472d8dbb3f0b14ffcfb39f7d6d822ee142.jpg",
+      "relative_path": "images/d7a4e17892d27a1eb0332fe70f235a472d8dbb3f0b14ffcfb39f7d6d822ee142.jpg",
+      "page_num": 109,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "5f4354240392d3421c7fe0f16ac6d076b343b2d2439c0ac3230f2dc38706dc1c.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/NCCN_Clinical_Practice_Guidelines_in_Oncology_Central_Nervous_System_Cancers/images/5f4354240392d3421c7fe0f16ac6d076b343b2d2439c0ac3230f2dc38706dc1c.jpg",
+      "relative_path": "images/5f4354240392d3421c7fe0f16ac6d076b343b2d2439c0ac3230f2dc38706dc1c.jpg",
+      "page_num": 109,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    }
+  ],
+  "total_images": 54,
+  "exact_count": 54,
+  "inferred_count": 0,
+  "page_range": {
+    "start": 11,
+    "end": 109
+  },
+  "note": "页码提取：54张精准，0张推断"
+}

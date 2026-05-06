@@ -1,0 +1,75 @@
+{
+  "images": [
+    {
+      "image_name": "5050765b2366a9185769510350904bebf074596ee4579048cc726c85f90509d8.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/5050765b2366a9185769510350904bebf074596ee4579048cc726c85f90509d8.jpg",
+      "relative_path": "images/5050765b2366a9185769510350904bebf074596ee4579048cc726c85f90509d8.jpg",
+      "page_num": 1,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "4c6a0ccafb261835e9d6b859be9093b1a75392f8acc0f6b3ca5757cc3ebeb90b.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/4c6a0ccafb261835e9d6b859be9093b1a75392f8acc0f6b3ca5757cc3ebeb90b.jpg",
+      "relative_path": "images/4c6a0ccafb261835e9d6b859be9093b1a75392f8acc0f6b3ca5757cc3ebeb90b.jpg",
+      "page_num": 3,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "4f57d3a10b83496c8e30992bbe814b7035c952bb9422e545f74c2b9c40748afe.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/4f57d3a10b83496c8e30992bbe814b7035c952bb9422e545f74c2b9c40748afe.jpg",
+      "relative_path": "images/4f57d3a10b83496c8e30992bbe814b7035c952bb9422e545f74c2b9c40748afe.jpg",
+      "page_num": 5,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "d3942a7519fda0f1fe39db5c3605655163b8b012b434a980d9c4b0145d53fad2.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/d3942a7519fda0f1fe39db5c3605655163b8b012b434a980d9c4b0145d53fad2.jpg",
+      "relative_path": "images/d3942a7519fda0f1fe39db5c3605655163b8b012b434a980d9c4b0145d53fad2.jpg",
+      "page_num": 8,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "1599b5f04865913ffe54ceebae985ad90894202290166126a874e6d5a4541ae0.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/1599b5f04865913ffe54ceebae985ad90894202290166126a874e6d5a4541ae0.jpg",
+      "relative_path": "images/1599b5f04865913ffe54ceebae985ad90894202290166126a874e6d5a4541ae0.jpg",
+      "page_num": 9,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "2af036ecd1dd7decfd70e4124427abd59aa697c21c1e6ba202a07fe532398cf0.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/2af036ecd1dd7decfd70e4124427abd59aa697c21c1e6ba202a07fe532398cf0.jpg",
+      "relative_path": "images/2af036ecd1dd7decfd70e4124427abd59aa697c21c1e6ba202a07fe532398cf0.jpg",
+      "page_num": 11,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    },
+    {
+      "image_name": "8c377a86a8ba412ebd54258c4ca7ffbd1a2316b596d6a990d1c1e60c77852737.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/images/8c377a86a8ba412ebd54258c4ca7ffbd1a2316b596d6a990d1c1e60c77852737.jpg",
+      "relative_path": "images/8c377a86a8ba412ebd54258c4ca7ffbd1a2316b596d6a990d1c1e60c77852737.jpg",
+      "page_num": 15,
+      "alt_text": "",
+      "inferred": false,
+      "note": ""
+    }
+  ],
+  "total_images": 7,
+  "exact_count": 7,
+  "inferred_count": 0,
+  "page_range": {
+    "start": 1,
+    "end": 15
+  },
+  "note": "页码提取：7张精准，0张推断"
+}

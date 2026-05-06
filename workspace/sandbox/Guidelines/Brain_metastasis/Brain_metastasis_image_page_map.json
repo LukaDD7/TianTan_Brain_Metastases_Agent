@@ -1,0 +1,21 @@
+{
+  "images": [
+    {
+      "image_name": "668651ec2e9523ebe9b24a976911b6a7ee86bb8c9b495ee05fe337373cfc2fd1.jpg",
+      "image_path": "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines/images/668651ec2e9523ebe9b24a976911b6a7ee86bb8c9b495ee05fe337373cfc2fd1.jpg",
+      "relative_path": "images/668651ec2e9523ebe9b24a976911b6a7ee86bb8c9b495ee05fe337373cfc2fd1.jpg",
+      "page_num": 1,
+      "alt_text": "",
+      "inferred": true,
+      "note": "未在 Markdown 中找到引用"
+    }
+  ],
+  "total_images": 1,
+  "exact_count": 0,
+  "inferred_count": 1,
+  "page_range": {
+    "start": 1,
+    "end": 1
+  },
+  "note": "页码提取：0张精准，1张推断"
+}

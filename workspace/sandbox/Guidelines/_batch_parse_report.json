@@ -1,0 +1,68 @@
+{
+  "total": 12,
+  "success": 12,
+  "skipped": 0,
+  "errors": 0,
+  "details": [
+    {
+      "pdf": "Brain_metastasis",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Brain_Metastases_from_Colorectal_Cancer_A_Systematic_Review_of_the_Literature_and_Meta-Analysis_to_Establish_a_Guideline_for_Daily_Treatment",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Breast_Cancer_Brain_Metastasis_A_Comprehensive_Review",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Current_Multidisciplinary_Management_of_Brain_Metastases",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Neurosurgical_resection_of_multiple_brain_metastases_outcomes,_complications,_and_survival_rates_in_a_retrospective_analysis",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Stereotactic_radiosurgery_versus_whole-brain_radiotherapy_for_intracranial_metastases_A_systematic_review_and_meta-analysis",
+      "status": "success",
+      "gpu": 4
+    },
+    {
+      "pdf": "Immunotherapy_revolutionizing_brain_metastatic_cancer_treatment_personalized_strategies_for_transformative_outcomes",
+      "status": "success",
+      "gpu": 2
+    },
+    {
+      "pdf": "Surgical_resection_for_multiple_brain_metastases_a_systematic_review_and_meta-analysis_of_functional_and_survival_outcomes",
+      "status": "success",
+      "gpu": 4
+    },
+    {
+      "pdf": "Systemic_therapy_breakthroughs_in_the_management_of_brain_metastases_A_",
+      "status": "success",
+      "gpu": 4
+    },
+    {
+      "pdf": "Surgical_tumor_volume_reduction_in_patients_with_brain_metastases_A_systematic_review_and_meta-analysis",
+      "status": "success",
+      "gpu": 4
+    },
+    {
+      "pdf": "Update_on_the_Management_of_Brain_Metastasis",
+      "status": "success",
+      "gpu": 4
+    },
+    {
+      "pdf": "Treatment_Options_for_Brain_Metastases",
+      "status": "success",
+      "gpu": 4
+    }
+  ]
+}
