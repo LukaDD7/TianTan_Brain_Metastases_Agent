@@ -29,7 +29,7 @@ class EnhancedRAGEvaluator:
 
     def __init__(self, results_dir):
         self.results_dir = Path(results_dir)
-        self.guidelines_dir = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines")
+        self.guidelines_dir = Path("./workspace/sandbox/Guidelines")
 
     def load_report(self, filepath):
         """加载报告，处理不同格式"""
@@ -532,7 +532,7 @@ def print_summary(results):
 
 def main():
     """主函数"""
-    results_dir = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/baseline/results_enhanced"
+    results_dir = "./baseline/results_enhanced"
 
     print("="*100)
     print("Enhanced RAG Baseline - 完整评估指标计算（修复版）")

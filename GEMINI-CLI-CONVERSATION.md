@@ -9,7 +9,7 @@
 ## 会话开始
 
 ### 用户 (17:43:00)
-> 你能看到当前的目录吗，你在docker里，进入原本Linux服务器的：/media/luzhenyang/project/TianTan_Brain_Metastases_Agent
+> 你能看到当前的目录吗，你在docker里，进入原本Linux服务器的：.
 
 ### Gemini CLI (17:43:05)
 - **Action**: 执行 `list_directory` 确认项目结构。

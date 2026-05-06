@@ -27,7 +27,8 @@ VLM_API_KEY = os.getenv("DASHSCOPE_API_KEY")
 VLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 # --- 3. 环境路径 ---
-MEDICAL_PYTHON_PATH = "/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python"
+# 优先从环境变量获取，fallback 到服务器路径
+MEDICAL_PYTHON_PATH = os.getenv("MEDICAL_PYTHON_PATH", "/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python")
 
 # --- 4. v7.1 架构常量 ---
 # SubAgent 模型（统一，便于消融实验中替换对比）

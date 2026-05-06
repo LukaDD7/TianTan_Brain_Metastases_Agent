@@ -13,10 +13,10 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 # 配置
-PDF_DIR = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/Guidelines/脑转诊疗指南/Review_metastases"
-OUTPUT_BASE = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines"
+PDF_DIR = "./Guidelines/脑转诊疗指南/Review_metastases"
+OUTPUT_BASE = "./workspace/sandbox/Guidelines"
 MINERU_PYTHON = "/home/luzhenyang/anaconda3/envs/mineru_env/bin/python"
-PARSE_SCRIPT = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pdf-inspector/scripts/parse_pdf_to_md.py"
+PARSE_SCRIPT = "./skills/pdf-inspector/scripts/parse_pdf_to_md.py"
 
 # GPU分配
 GPU_MAP = {

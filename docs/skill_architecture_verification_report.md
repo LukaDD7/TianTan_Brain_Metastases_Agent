@@ -38,12 +38,12 @@
 ```markdown
 **轨道一调用**:
 /home/luzhenyang/anaconda3/envs/mineru_env/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pdf-inspector/scripts/parse_pdf_to_md.py \
+    ./skills/pdf-inspector/scripts/parse_pdf_to_md.py \
     <PDF_绝对路径> -o <输出目录>
 
 **轨道二调用**:
 /home/luzhenyang/anaconda3/envs/mineru_env/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pdf-inspector/scripts/render_pdf_page.py \
+    ./skills/pdf-inspector/scripts/render_pdf_page.py \
     <PDF_绝对路径> --pages <页码>
 ```
 

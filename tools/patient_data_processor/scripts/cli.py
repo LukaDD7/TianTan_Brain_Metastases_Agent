@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 # 添加项目根目录到路径
-PROJECT_ROOT = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent")
+PROJECT_ROOT = Path(".")
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from skills.patient_data_processor.scripts.processor_core import (

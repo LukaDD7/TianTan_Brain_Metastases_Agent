@@ -22,21 +22,21 @@ You MUST use your native `execute` tool to run the following scripts. **Paths ar
 ### 2.1 Point Mutations (e.g., L858R, V600E, T790M)
 ```bash
 /home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py mutation \
+    ./skills/oncokb_query_skill/scripts/query_oncokb.py mutation \
     --gene {GENE} --alteration {CHANGE} --tumor-type "{STANDARD_TYPE}"
 ```
 
 ### 2.2 Structural Variants & Fusions (e.g., EML4-ALK, RET fusion)
 ```bash
 /home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py fusion \
+    ./skills/oncokb_query_skill/scripts/query_oncokb.py fusion \
     --gene1 {GENE1} --gene2 {GENE2} --tumor-type "{STANDARD_TYPE}"
 ```
 
 ### 2.3 Copy Number Alterations (e.g., HER2 Amp, MET Amp)
 ```bash
 /home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py cna \
+    ./skills/oncokb_query_skill/scripts/query_oncokb.py cna \
     --gene {GENE} --type {Amplification|Deletion} --tumor-type "{STANDARD_TYPE}"
 ```
 

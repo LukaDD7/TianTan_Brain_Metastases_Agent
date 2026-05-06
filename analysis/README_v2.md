@@ -139,7 +139,7 @@
 
 如需重新生成图表:
 ```bash
-cd /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/analysis
+cd ./analysis
 python3 generate_unified_figures.py
 ```
 

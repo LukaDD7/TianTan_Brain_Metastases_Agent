@@ -268,7 +268,7 @@ def generate_review_report(results: List[SemanticReviewResult], output_path: str
 if __name__ == '__main__':
     import sys
 
-    project_root = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent")
+    project_root = Path(".")
     sandbox_dir = project_root / "workspace" / "sandbox"
     output_path = project_root / "workspace" / "processing_logs" / f"semantic_review_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
 

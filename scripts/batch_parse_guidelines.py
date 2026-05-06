@@ -65,9 +65,11 @@ def parse_single_pdf(
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(os.path.join(output_dir, "images"), exist_ok=True)
 
-    # 构建命令
-    script_path = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pdf-inspector/scripts/parse_pdf_to_md.py"
-    python_path = "/home/luzhenyang/anaconda3/envs/mineru_env/bin/python"
+    # 确定项目根目录
+    PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    
+    script_path = os.path.join(PROJECT_ROOT, "skills/pdf-inspector/scripts/parse_pdf_to_md.py")
+    python_path = "python3"  # 使用当前环境的 python
 
     cmd = [
         python_path,
@@ -164,14 +166,17 @@ def get_available_gpus() -> List[int]:
 
 def main():
     parser = argparse.ArgumentParser(description="批量解析临床指南 PDF")
+    # 确定项目根目录
+    PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
     parser.add_argument(
         "--guidelines-dir",
-        default="/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/Guidelines",
+        default=os.path.join(PROJECT_ROOT, "Guidelines"),
         help="指南 PDF 所在目录"
     )
     parser.add_argument(
         "--output-dir",
-        default="/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox",
+        default=os.path.join(PROJECT_ROOT, "workspace/sandbox"),
         help="输出基础目录"
     )
     parser.add_argument(

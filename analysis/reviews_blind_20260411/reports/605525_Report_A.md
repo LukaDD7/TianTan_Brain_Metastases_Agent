@@ -244,20 +244,20 @@ cat /Guidelines/EANOeESMO_Clinical_Practice_Guidelines_for_diagnosis_treatment_a
 
 ### 8.2 OncoKB 分子证据查询
 ```bash
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene KRAS --alteration G12V --tumor-type "Colorectal Cancer"
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene KRAS --alteration G12V --tumor-type "Colorectal Cancer"
 ```
 **结果**: KRAS G12V Oncogenic, Level 3B (Avutometinib+Defactinib), Level R1 (Cetuximab/Panitumumab 耐药)
 
 ### 8.3 PubMed 文献检索
 ```bash
 # 结直肠癌脑转移化疗剂量
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "colorectal cancer AND brain metastases AND chemotherapy AND dose" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "colorectal cancer AND brain metastases AND chemotherapy AND dose" --max-results 5
 
 # KRAS G12V 结直肠癌脑转移治疗
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "KRAS G12V colorectal cancer AND brain metastases AND treatment" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "KRAS G12V colorectal cancer AND brain metastases AND treatment" --max-results 5
 
 # SRS 剂量分割
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND fraction" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND fraction" --max-results 5
 ```
 
 ### 8.4 关键证据引用汇总

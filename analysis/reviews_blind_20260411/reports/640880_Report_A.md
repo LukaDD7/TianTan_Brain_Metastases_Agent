@@ -291,14 +291,14 @@
 6. **execute:** `cat Guidelines/*/*.md | grep -i -C 3 "Gy\|fraction\|dose\|surgery\|resection"` - 检索放疗剂量和手术指征
 
 ### 8.3 分子数据库查询阶段
-7. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene EGFR --alteration "L858R" --tumor-type "Non-Small Cell Lung Cancer"` - 查询 EGFR L858R 突变 OncoKB 证据
+7. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene EGFR --alteration "L858R" --tumor-type "Non-Small Cell Lung Cancer"` - 查询 EGFR L858R 突变 OncoKB 证据
 
 ### 8.4 PubMed 文献检索阶段
-8. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "EGFR AND afatinib resistance AND brain metastases AND osimertinib" --max-results 5` - 检索阿法替尼耐药后奥希替尼治疗证据
+8. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "EGFR AND afatinib resistance AND brain metastases AND osimertinib" --max-results 5` - 检索阿法替尼耐药后奥希替尼治疗证据
    - 返回 PMID: 27435396, 33028591, 36033903, 34649106, 29910653
-9. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND Gy AND fraction" --max-results 5` - 检索 SRS 剂量证据
+9. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND Gy AND fraction" --max-results 5` - 检索 SRS 剂量证据
    - 返回 PMID: 32921513, 27209508, 38720427, 33602305, 28687377
-10. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "osimertinib AND FLAURA AND phase III AND NSCLC" --max-results 5` - 检索 FLAURA 试验证据
+10. **execute:** `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "osimertinib AND FLAURA AND phase III AND NSCLC" --max-results 5` - 检索 FLAURA 试验证据
     - 返回 PMID: 29151359, 31751012, 33544337, 38813930, 39029876
 
 ### 8.5 强制检查点验证

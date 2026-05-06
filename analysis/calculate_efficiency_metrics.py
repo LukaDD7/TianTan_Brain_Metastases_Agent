@@ -22,7 +22,7 @@ from typing import Dict, List
 import statistics
 
 PATIENT_IDS = ['605525', '612908', '638114', '640880', '648772', '665548', '708387', '747724', '868183']
-ROOT = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent")
+ROOT = Path(".")
 
 # 初始化tiktoken编码器（使用cl100k_base，支持GPT-4/3.5）
 ENCODING = tiktoken.get_encoding("cl100k_base")

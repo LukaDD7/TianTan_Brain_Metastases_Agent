@@ -384,7 +384,7 @@
   - Systemic therapy options for NSCLC with driver mutations [Local: asco-sno-astro_guideline.md, Section: CLINICAL INTERPRETATION]
 
 **Step 2: OncoKB Molecular Query - MET Amplification**
-- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py cna --gene MET --type Amplification --tumor-type "Non-Small Cell Lung Cancer"`
+- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py cna --gene MET --type Amplification --tumor-type "Non-Small Cell Lung Cancer"`
 - Result:
   - Oncogenic: Oncogenic
   - Highest Sensitive Level: LEVEL_2
@@ -392,19 +392,19 @@
   - Resistance: Erlotinib, Gefitinib, Osimertinib (LEVEL_R2) [OncoKB: v7.0]
 
 **Step 3: OncoKB Molecular Query - MET Fusion**
-- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py fusion --gene1 MET --gene2 MET --tumor-type "Non-Small Cell Lung Cancer"`
+- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py fusion --gene1 MET --gene2 MET --tumor-type "Non-Small Cell Lung Cancer"`
 - Result:
   - Oncogenic: Likely Oncogenic
   - Highest Sensitive Level: LEVEL_4
   - Treatments: Crizotinib (LEVEL_4, PMIDs 29284707, 29102694, 29527595) [OncoKB: v7.0]
 
 **Step 4: PubMed Search - MET Inhibitors and Brain Metastases**
-- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "MET amplification AND brain metastases AND crizotinib OR capmatinib" --max-results 5`
+- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "MET amplification AND brain metastases AND crizotinib OR capmatinib" --max-results 5`
 - Results: 323 articles retrieved
 - Key PMIDs: 36441095 (review), 32877583 (capmatinib GEOMETRY trial), 38605928 (overview), 39362249 (capmatinib final results), 40681868 (review) [PubMed: PMID 32877583]
 
 **Step 5: PubMed Search - SRS Dose/Fractionation**
-- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND Gy AND fraction" --max-results 5`
+- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "stereotactic radiosurgery AND brain metastases AND dose AND Gy AND fraction" --max-results 5`
 - Results: 875 articles retrieved
 - Key PMIDs:
   - 32921513: SRS dose/volume tolerances
@@ -413,7 +413,7 @@
   - 28687377: Postoperative SRS vs WBRT (NCCTG N107C/CEC·3 trial) [PubMed: PMID 28687377, PMID 38720427]
 
 **Step 6: PubMed Search - Perioperative TKI Management**
-- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "crizotinib OR capmatinib AND perioperative AND surgery AND interruption" --max-results 5`
+- Command: `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "crizotinib OR capmatinib AND perioperative AND surgery AND interruption" --max-results 5`
 - Results: 0 articles (no specific evidence for MET inhibitor perioperative management)
 - Action: Used general consensus from ASCO guideline for TKI holding around radiation [Local: asco-sno-astro_guideline.md, Section: TIMING AND INTERACTION OF THERAPY]
 

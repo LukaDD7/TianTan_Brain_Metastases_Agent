@@ -1535,7 +1535,7 @@ result = agent.invoke(
 
 #### 本地知识库集成
 - **`LocalGuidelinesManager`** - 本地权威指南管理器类
-  - 扫描 `/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/Guidelines/脑转诊疗指南/` 目录
+  - 扫描 `./Guidelines/脑转诊疗指南/` 目录
   - 自动索引 21 个权威指南文件（9 个临床实践指南 + 12 个综述文章）
   - 生成 System Prompt 友好的指南索引格式
 - **`scripts/run_batch_eval.py`** - 扩展批量评估脚本

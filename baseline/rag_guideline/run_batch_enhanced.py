@@ -44,7 +44,7 @@ def run_single_patient(patient_id):
             capture_output=True,
             text=True,
             timeout=600,  # 10分钟超时
-            cwd="/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/baseline/rag_guideline"
+            cwd="./baseline/rag_guideline"
         )
 
         print(result.stdout)
@@ -104,7 +104,7 @@ def main():
     }
 
     output_filename = get_timestamped_filename("batch_summary", "json")
-    output_path = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/baseline/results_enhanced") / output_filename
+    output_path = Path("./baseline/results_enhanced") / output_filename
     with open(output_path, "w") as f:
         json.dump(summary, f, indent=2)
 

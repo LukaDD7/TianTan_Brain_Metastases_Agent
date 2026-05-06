@@ -315,16 +315,16 @@ cat Guidelines/*/*.md | grep -i -C 5 "temozolomide\|capecitabine\|dose\|mg"
 
 ### 8.2 执行的 OncoKB 查询命令
 ```bash
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene KRAS --alteration G12V --tumor-type "Colorectal Cancer"
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene KRAS --alteration G12V --tumor-type "Colorectal Cancer"
 ```
 **结果:** KRAS G12V 为 Oncogenic，最高敏感级别 LEVEL_3B，最高耐药级别 LEVEL_R1（西妥昔单抗、帕尼单抗、图卡替尼 + 曲妥珠单抗）
 
 ### 8.3 执行的 PubMed 检索命令
 ```bash
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "colorectal cancer brain metastases iversonib OR IBI302 OR Atezolizumab AND bevacizumab" --max-results 5
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "temozolomide AND dose AND brain metastases AND colorectal cancer" --max-results 5
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "capecitabine AND dose AND colorectal cancer AND brain metastases" --max-results 5
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "PD-1 inhibitor AND bevacizumab AND brain metastases AND colorectal cancer" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "colorectal cancer brain metastases iversonib OR IBI302 OR Atezolizumab AND bevacizumab" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "temozolomide AND dose AND brain metastases AND colorectal cancer" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "capecitabine AND dose AND colorectal cancer AND brain metastases" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "PD-1 inhibitor AND bevacizumab AND brain metastases AND colorectal cancer" --max-results 5
 ```
 
 ### 8.4 关键证据来源

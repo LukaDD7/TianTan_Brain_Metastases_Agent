@@ -17,7 +17,7 @@ matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
 matplotlib.rcParams['axes.unicode_minus'] = False
 
 # 创建输出目录
-output_dir = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/analysis/final_figures")
+output_dir = Path("./analysis/final_figures")
 output_dir.mkdir(exist_ok=True)
 
 # 数据定义

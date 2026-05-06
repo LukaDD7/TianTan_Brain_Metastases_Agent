@@ -7,7 +7,7 @@
 ### 1. 验证现有文件是否污染
 
 ```bash
-cd /media/luzhenyang/project/TianTan_Brain_Metastases_Agent
+cd .
 
 # 预览模式（只检测，不修改）
 python skills/patient_data_processor/scripts/clean_contaminated_files.py

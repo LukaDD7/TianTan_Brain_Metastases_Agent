@@ -925,7 +925,8 @@ def create_processor_from_default(
     Returns:
         PatientDataProcessor: 处理器实例
     """
-    project_root = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent")
+    # 自动获取项目根目录
+    project_root = Path(__file__).parent.parent.parent.parent
     source_path = project_root / "patients_folder" / source_name
     output_dir = project_root / "workspace" / "sandbox"
 

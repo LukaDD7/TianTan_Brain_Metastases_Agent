@@ -163,7 +163,7 @@ class SimpleRAGBaseline:
 
     def __init__(self, guidelines_dir: str = None):
         # 使用绝对路径
-        self.guidelines_dir = guidelines_dir or "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines"
+        self.guidelines_dir = guidelines_dir or "./workspace/sandbox/Guidelines"
         self.vector_store = None
         # 使用原生OpenAI client以获取准确usage数据
         self.client = get_openai_client()

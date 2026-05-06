@@ -212,7 +212,7 @@ def create_bm_agent_review(patient_id: str) -> Dict:
 
 
 def main():
-    base_path = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/analysis")
+    base_path = Path("./analysis")
 
     # 创建Direct LLM审查目录
     direct_dir = base_path / "reviews_direct_v2"

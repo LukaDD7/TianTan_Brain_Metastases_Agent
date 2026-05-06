@@ -2,7 +2,7 @@
 import os
 import glob
 
-sandbox = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox"
+sandbox = "./workspace/sandbox"
 
 # 统计清理前
 hash_jpgs = glob.glob(os.path.join(sandbox, "*.jpg"))

@@ -271,7 +271,7 @@ def extract_scores_from_review(review_data: Dict) -> ExpertScores:
 def process_all_reviews():
     """处理所有审查结果并生成报告"""
 
-    base_path = Path("/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/analysis")
+    base_path = Path("./analysis")
 
     # 患者列表
     patient_ids = ["605525", "612908", "638114", "640880", "648772", "665548", "708387", "747724", "868183"]

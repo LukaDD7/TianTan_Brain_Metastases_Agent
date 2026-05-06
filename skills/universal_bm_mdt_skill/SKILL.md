@@ -62,9 +62,9 @@ If a treatment is highly specific to one biomarker class, you may raise suspicio
 If a biomarker is only **suggested by treatment history**, do not convert it into a confirmed molecular status; instead, use it to justify an OncoKB query or to request molecular retesting.
 
 **Execution Method (Use your native `execute` tool):**
-* *For Mutations:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene {GENE} --alteration {ALTERATION} --tumor-type "{TUMOR_TYPE}"`
-* *For Fusions:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py fusion --gene1 {GENE1} --gene2 {GENE2} --tumor-type "{TUMOR_TYPE}"`
-* *For CNAs:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/oncokb_query_skill/scripts/query_oncokb.py cna --gene {GENE} --type {Amplification|Deletion} --tumor-type "{TUMOR_TYPE}"`
+* *For Mutations:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py mutation --gene {GENE} --alteration {ALTERATION} --tumor-type "{TUMOR_TYPE}"`
+* *For Fusions:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py fusion --gene1 {GENE1} --gene2 {GENE2} --tumor-type "{TUMOR_TYPE}"`
+* *For CNAs:* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/oncokb_query_skill/scripts/query_oncokb.py cna --gene {GENE} --type {Amplification|Deletion} --tumor-type "{TUMOR_TYPE}"`
 
 **Evidence Interpretation:**
 * `LEVEL_1` / `LEVEL_2`: Standard of care -> **Strongly Recommend**.
@@ -116,7 +116,7 @@ While **Parameter Gap** and **Evidence Gap** remain primary triggers, you should
 - **VUS/Low-Level**: OncoKB returns Level 3/4 evidence or VUS
 
 **Execution Method (Use your native `execute` tool):**
-* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "{STRICT_BOOLEAN_QUERY}" --max-results 5`
+* `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "{STRICT_BOOLEAN_QUERY}" --max-results 5`
 * *Query Constraint:* You must use strict Boolean logic and MeSH terms (e.g., `"Non-Small Cell Lung Cancer"[Mesh] AND Osimertinib AND Resistance`).
 
 **⚠️ CITATION FORMAT MANDATE:**
@@ -136,13 +136,13 @@ After executing a PubMed search, you **MUST ONLY cite PMIDs that were returned i
 - Search for specific gene recommendations:
   `cat Guidelines/*/*.md | grep -i -C 5 "BRAF\|EGFR\|ALK\|ROS1\|MET\|RET\|KRAS"`
 - If guideline coverage is insufficient, execute PubMed search:
-  `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "{CANCER_TYPE} AND (Biomarker Testing OR Molecular Profiling) AND Brain Metastases" --max-results 5`
+  `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "{CANCER_TYPE} AND (Biomarker Testing OR Molecular Profiling) AND Brain Metastases" --max-results 5`
 
 **For Module 6 (Peri-procedural Management):**
 - Search all guidelines for perioperative management:
   `cat Guidelines/*/*.md | grep -i -C 5 "perioperative\|holding\|interruption\|surgery"`
 - For specific drug holding windows not found in guidelines, execute PubMed search:
-  `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "{DRUG_NAME} AND (Perioperative Management OR Surgery Interruption OR Preoperative)" --max-results 5`
+  `/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "{DRUG_NAME} AND (Perioperative Management OR Surgery Interruption OR Preoperative)" --max-results 5`
 
 **Failure to execute these searches constitutes a violation of the Evidence Sovereignty principle.**
 

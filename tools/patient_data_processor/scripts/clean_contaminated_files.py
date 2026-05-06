@@ -227,7 +227,7 @@ class ContaminationCleaner:
 def main():
     parser = argparse.ArgumentParser(description='清理污染的输入文件')
     parser.add_argument('--sandbox-dir',
-                        default='/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox',
+                        default='./workspace/sandbox',
                         help='sandbox目录路径')
     parser.add_argument('--execute', action='store_true',
                         help='执行实际清理（默认仅预览）')

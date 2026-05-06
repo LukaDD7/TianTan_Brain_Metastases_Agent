@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 import json
 
-BASE_DIR = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines"
+BASE_DIR = "./workspace/sandbox/Guidelines"
 
 def organize_files():
     """将平铺的文件整理到子目录"""

@@ -121,4 +121,4 @@
 ---
 
 **归档时间**: 2026-04-06  
-**归档位置**: `/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/patient_input/Set-1/`
+**归档位置**: `./patient_input/Set-1/`

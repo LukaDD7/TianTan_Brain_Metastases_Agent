@@ -219,7 +219,8 @@ def _normalize_command(cmd: str) -> str:
     cmd = re.sub(r'^.*/scripts/', 'scripts/', cmd)
     cmd = re.sub(r'^.*/skills/', 'skills/', cmd)
     # 对于非 Python 命令 (ls, cat, head, wc 等)，去掉项目根目录绝对路径
-    cmd = re.sub(r'/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/', '', cmd)
+    # Normalize paths: replace PROJECT_ROOT with empty string to shorten commands in logs/hashes
+    cmd = cmd.replace(PROJECT_ROOT + '/', '')
     # 去掉续行符
     cmd = cmd.replace('\\\n', ' ').replace('\\\r\n', ' ')
     # 压缩多余空格

@@ -19,7 +19,7 @@ from typing import Dict, Any, List, Optional
 from pathlib import Path
 
 # 项目根目录
-PROJECT_ROOT = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 # 绝对路径配置

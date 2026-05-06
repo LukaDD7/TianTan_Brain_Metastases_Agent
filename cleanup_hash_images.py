@@ -2,7 +2,7 @@
 import os
 import re
 
-sandbox_dir = "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox"
+sandbox_dir = "./workspace/sandbox"
 
 # 获取所有 .jpg 文件
 jpg_files = [f for f in os.listdir(sandbox_dir) if f.endswith('.jpg')]

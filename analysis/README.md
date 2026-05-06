@@ -47,7 +47,7 @@ analysis/
 ### 1. 运行分析（当前仅3种Baseline）
 
 ```bash
-cd /media/luzhenyang/project/TianTan_Brain_Metastases_Agent
+cd .
 conda run -n tiantanBM_agent python analysis/unified_analysis.py
 ```
 

@@ -235,7 +235,7 @@ class EnhancedRAGBaseline:
 每个医学建议都必须有可追溯的来源。如果检索到的指南片段不足以支持结论，标注：`[Evidence: Insufficient in Retrieved Guidelines]`"""
 
     def __init__(self, guidelines_dir: str = None):
-        self.guidelines_dir = guidelines_dir or "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/Guidelines"
+        self.guidelines_dir = guidelines_dir or "./workspace/sandbox/Guidelines"
         self.vector_store = None
         self.llm = get_brain_client_langchain()
         self.splitter = TraceableTextSplitter(chunk_size=1000, chunk_overlap=200)
@@ -425,7 +425,7 @@ def run_rag_baseline(patient_id: str = "605525", patient_file: str = None, hospi
 
     # 默认患者文件路径
     if patient_file is None:
-        patient_file = f"/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_{patient_id}_input.txt"
+        patient_file = f"./workspace/sandbox/patient_{patient_id}_input.txt"
 
     print(f"\n{'='*70}")
     print(f"运行增强版RAG Baseline - 患者 {patient_id}")
@@ -506,7 +506,7 @@ def run_rag_baseline(patient_id: str = "605525", patient_file: str = None, hospi
     }
 
     # 保存结果
-    output_dir = f"/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/baseline/results_enhanced"
+    output_dir = f"./baseline/results_enhanced"
     import os
     os.makedirs(output_dir, exist_ok=True)
 
@@ -553,7 +553,7 @@ def run_batch_rag(patients: list, output_dir: str = None):
     from utils.timestamp_utils import get_timestamped_filename
 
     if output_dir is None:
-        output_dir = f"/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/baseline/results_enhanced"
+        output_dir = f"./baseline/results_enhanced"
 
     import os
     os.makedirs(output_dir, exist_ok=True)
@@ -657,14 +657,14 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "--batch":
         # 批量运行所有患者
         patients = [
-            ("Case1", "648772", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_648772_input.txt"),
-            ("Case2", "640880", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_640880_input.txt"),
-            ("Case3", "868183", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_868183_input.txt"),
-            ("Case4", "665548", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_665548_input.txt"),
-            ("Case6", "638114", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_638114_input.txt"),
-            ("Case7", "612908", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_612908_input.txt"),
-            ("Case9", "708387", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_708387_input.txt"),
-            ("Case10", "747724", "/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/workspace/sandbox/patient_747724_input.txt"),
+            ("Case1", "648772", "./workspace/sandbox/patient_648772_input.txt"),
+            ("Case2", "640880", "./workspace/sandbox/patient_640880_input.txt"),
+            ("Case3", "868183", "./workspace/sandbox/patient_868183_input.txt"),
+            ("Case4", "665548", "./workspace/sandbox/patient_665548_input.txt"),
+            ("Case6", "638114", "./workspace/sandbox/patient_638114_input.txt"),
+            ("Case7", "612908", "./workspace/sandbox/patient_612908_input.txt"),
+            ("Case9", "708387", "./workspace/sandbox/patient_708387_input.txt"),
+            ("Case10", "747724", "./workspace/sandbox/patient_747724_input.txt"),
         ]
         run_batch_rag(patients)
     else:

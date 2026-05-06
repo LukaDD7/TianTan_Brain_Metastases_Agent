@@ -1,6 +1,6 @@
 # Tools 目录索引
 
-**位置**: `/media/luzhenyang/project/TianTan_Brain_Metastases_Agent/tools/`
+**位置**: `./tools/`
 
 本目录包含项目开发和评估阶段的专用工具，供 Claude Code 使用（非BM Agent运行时组件）。
 
@@ -27,7 +27,7 @@
 **快速使用**:
 ```bash
 # 批量处理Set-1患者
-cd /media/luzhenyang/project/TianTan_Brain_Metastases_Agent
+cd .
 python tools/patient_data_processor/scripts/generate_set1.py
 
 # 验证文件是否污染

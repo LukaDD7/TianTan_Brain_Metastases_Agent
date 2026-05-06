@@ -230,9 +230,9 @@ grep -r -i "tucatinib\|HER2CLIMB" Guidelines/
 ### 8.2 PubMed 检索
 ```bash
 # 检索 Tucatinib 联合方案剂量和疗效证据
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "tucatinib trastuzumab capecitabine HER2CLIMB breast cancer brain metastases dose" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "tucatinib trastuzumab capecitabine HER2CLIMB breast cancer brain metastases dose" --max-results 5
 
-/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py --query "tucatinib 300mg capecitabine dose HER2 breast cancer" --max-results 5
+/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python ./skills/pubmed_search_skill/scripts/search_pubmed.py --query "tucatinib 300mg capecitabine dose HER2 breast cancer" --max-results 5
 ```
 
 ### 8.3 关键证据来源

@@ -21,7 +21,7 @@ Use your native `execute` tool to perform high-precision queries. **Do not use c
 
 ```bash
 /home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python \
-    /media/luzhenyang/project/TianTan_Brain_Metastases_Agent/skills/pubmed_search_skill/scripts/search_pubmed.py \
+    ./skills/pubmed_search_skill/scripts/search_pubmed.py \
     --query "{STRICT_BOOLEAN_QUERY}" \
     --max-results 5
 ```
