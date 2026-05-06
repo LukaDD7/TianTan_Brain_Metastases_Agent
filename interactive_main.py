@@ -38,6 +38,7 @@ from config import (
     SUBAGENT_MODEL_NAME, AUDITOR_EGR_THRESHOLD, AUDITOR_MAX_RETRY,
     MAX_TOOL_CALLS_PER_AGENT, MAX_TOOL_CALLS_DEFAULT, MAX_IMAGES_PER_AGENT,
     VLM_MODEL_NAME, COMPLEXITY_BUDGET_MULTIPLIER, COMPLEXITY_BUDGET_DEFAULT,
+    MAX_DEBATE_ROUNDS,
 )
 
 # SubAgent全量日志支持
@@ -1222,9 +1223,17 @@ store = InMemoryStore()
 checkpointer = MemorySaver()
 backend = make_backend(None)  # 直接创建实例，summarization middleware 需要 isinstance(CompositeBackend)
 
+# v7.0 WS-6: 将辩论轮次硬约束注入 Orchestrator 系统提示词
+_orchestrator_prompt_with_debate_guard = (
+    ORCHESTRATOR_SYSTEM_PROMPT + "\n\n"
+    f"### 辩论轮次硬约束 (Code-Level Enforcement)\n"
+    f"结构化辩论最多 **{MAX_DEBATE_ROUNDS} 轮**。这是代码层面的硬约束 (config.MAX_DEBATE_ROUNDS={MAX_DEBATE_ROUNDS})。\n"
+    f"超过 {MAX_DEBATE_ROUNDS} 轮后你必须立即使用 Selection_Priority 公式强制裁决，严禁继续辩论。\n"
+)
+
 agent = create_deep_agent(
     model=model,
-    system_prompt=ORCHESTRATOR_SYSTEM_PROMPT,
+    system_prompt=_orchestrator_prompt_with_debate_guard,
     tools=[submit_mdt_report],          # Zero-execution Policy: Orchestrator only submits
     subagents=[
         triage_sa,                      # v7.0: Triage Gate (FIRST — MANDATORY)

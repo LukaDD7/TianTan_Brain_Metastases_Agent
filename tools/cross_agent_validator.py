@@ -63,25 +63,72 @@ def _check_surgery_radiation_mutual_exclusion(outputs: Dict) -> Tuple[bool, str]
 
 def _check_treatment_line_consistency(outputs: Dict) -> Tuple[bool, str]:
     """
-    CR-003: 参与的所有 Agent 引用的治疗线数一致
+    CR-003: 内科声明的治疗线数与其他 Agent 的 KDP 投票 / 临床描述一致
+
+    跨 Agent 校验逻辑:
+      - primary-oncology 声明 treatment_line
+      - neurosurgery 的 KDP treatment_urgency 投票（从 kdp_votes 提取）
+      - radiation 的 KDP treatment_urgency 投票（从 kdp_votes 提取）
+      - neurosurgery 文本 rationale 中对治疗线的隐含引用
     """
-    lines: Dict[str, int] = {}
-
     oncology = outputs.get("primary-oncology-specialist", {})
-    if "treatment_line" in oncology:
-        val = oncology.get("treatment_line")
-        if isinstance(val, int) and val >= 0:
-            lines["primary-oncology-specialist"] = val
+    onc_line = oncology.get("treatment_line")
+    if not isinstance(onc_line, int) or onc_line < 0:
+        return True, "No valid treatment_line from primary-oncology-specialist, skipping CR-003"
 
-    # 其他 Agent 没有显式 treatment_line 字段，只检查 primary-oncology
-    if len(lines) <= 1:
-        return True, "Treatment line declared by primary-oncology-specialist only (OK)"
+    inconsistencies = []
 
-    unique_lines = set(lines.values())
-    if len(unique_lines) > 1:
-        return False, f"CR-003 VIOLATION: Treatment line inconsistency: {lines}"
+    # --- 检查 1: neurosurgery rationale 中的治疗线隐含引用 ---
+    neuro = outputs.get("neurosurgery-specialist", {})
+    neuro_rationale_texts = []
+    for claim in neuro.get("surgical_rationale", []):
+        if isinstance(claim, dict):
+            neuro_rationale_texts.append(claim.get("claim", "").lower())
+        elif isinstance(claim, str):
+            neuro_rationale_texts.append(claim.lower())
+    neuro_text = " ".join(neuro_rationale_texts)
 
-    return True, f"Treatment line consistent across agents: line {list(unique_lines)[0]}"
+    # 内科说初治/一线，但神外 rationale 提到"多线治疗失败"
+    if onc_line <= 1 and any(kw in neuro_text for kw in ["多线治疗失败", "三线", "末线", "后线", "heavily pretreated"]):
+        inconsistencies.append(
+            f"primary-oncology declares line={onc_line} (early-line) but "
+            f"neurosurgery rationale references multi-line failure language"
+        )
+
+    # 内科说三线+，但神外 rationale 提到"初治"
+    if onc_line >= 3 and any(kw in neuro_text for kw in ["初治", "treatment-naive", "一线"]):
+        inconsistencies.append(
+            f"primary-oncology declares line={onc_line} (late-line) but "
+            f"neurosurgery rationale references treatment-naive language"
+        )
+
+    # --- 检查 2: 各 Agent 的 KDP treatment_urgency 投票一致性 ---
+    urgency_votes: Dict[str, str] = {}
+    for agent_name in ["neurosurgery-specialist", "radiation-oncology-specialist",
+                        "primary-oncology-specialist"]:
+        agent_output = outputs.get(agent_name, {})
+        kdp_votes = agent_output.get("kdp_votes", [])
+        for vote in kdp_votes:
+            if isinstance(vote, dict) and vote.get("kdp_id") == "treatment_urgency":
+                urgency_votes[agent_name] = vote.get("chosen_option", "")
+
+    # 内科声明初治（line=0）但有 Agent 投 Emergency_24h（通常初治不应急诊，除非有占位）
+    # 注意：这是软警告，因为占位效应可以合理触发急诊
+    if onc_line == 0 and any(v == "Emergency_24h" for v in urgency_votes.values()):
+        # 检查是否有 midline_shift 作为合理解释
+        imaging = outputs.get("imaging-specialist", {})
+        if not imaging.get("midline_shift", False) and imaging.get("mass_effect_level", "none") == "none":
+            emergency_agents = [a for a, v in urgency_votes.items() if v == "Emergency_24h"]
+            inconsistencies.append(
+                f"primary-oncology declares line=0 (treatment-naive) and no imaging emergency, "
+                f"but {emergency_agents} voted Emergency_24h urgency"
+            )
+
+    if inconsistencies:
+        detail = "; ".join(inconsistencies)
+        return False, f"CR-003 VIOLATION: Treatment line cross-agent inconsistency: {detail}"
+
+    return True, f"Treatment line cross-agent consistency OK: primary-oncology line={onc_line}"
 
 
 def _check_mutation_drug_alignment(outputs: Dict) -> Tuple[bool, str]:

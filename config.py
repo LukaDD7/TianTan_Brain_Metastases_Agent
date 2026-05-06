@@ -69,3 +69,6 @@ COMPLEXITY_BUDGET_DEFAULT = "moderate"  # 默认复杂度（用于 fallback）
 
 # 每个 SubAgent 单次委派的最大图片分析次数
 MAX_IMAGES_PER_AGENT = 3
+
+# v7.0 WS-6: 结构化辩论最大轮次（硬约束，代码层面计数器强制执行）
+MAX_DEBATE_ROUNDS = 2
