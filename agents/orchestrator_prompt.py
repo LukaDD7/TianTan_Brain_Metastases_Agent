@@ -148,9 +148,15 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidiscipl
 
 **Step 2.3: 修正不通过的引用**
 - 若 `pre_audit_failed` 引用数 > 0：
-  - 识别所属 SA，调用 `task(该SA)` 要求修正具体引用。
+  - 识别所属 SA，调用 `task(该SA)` 要求**修正具体引用内容**（如查找正确 PMID、修正引用来源）。
   - 修正后重新进入 Step 2.1（最多 1 轮）。
 - 若仍有不通过：标记为 `[Evidence: Insufficient]`，继续合成。
+- ⚠️ **严禁将 CitedClaim Schema 字段修补工作委派给 SA**（v8.2.5）：
+  - 如果审计发现 CitedClaim 缺少 `source_core_summary`、`citation_type`、`verification_method` 等 schema 字段，
+    这是 **Orchestrator 自身的合成职责**，不应通过 `task()` 委派给原始 SA 去填充。
+  - SA 只负责修正**引用内容的准确性**（如 PMID 是否真实、引用是否支撑声明）。
+  - 将 schema 字段修补委派给 SA 会导致 SA 盲目操作 JSON 文件、消耗大量工具调用预算（80+次），
+    且无法真正解决问题。
 
 **Step 2.4: 合成报告草案**
 - 将所有 SA 输出（含冲突量化结果）合成为 9 模块报告草案。
@@ -191,9 +197,22 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidiscipl
    - **有冲突/有辩论**：记录仲裁裁决、统计量化（κ/W 值）、辩论摘要。
    - **无冲突**：汇总各专科的 `local_rejected_alternatives` + Kendall's W 值。
 
-3. **最终提交**：调用 `submit_mdt_report`。
+3. **治疗线语义统一 (v8.2.5)**：
+   - `treatment_line` 在报告中必须使用 **"当前已完成的治疗线数"** 语义。
+   - 即：如果患者一线化疗 + 二线阿法替尼已进展，则 `treatment_line = 2`（已完成两线），
+     报告中写"已接受2线治疗，需进入3线"。
+   - primary-oncology SA 的 JSON 输出 `treatment_line` 如果使用了"即将进入的线数"（如3），
+     你在合成报告时**必须**统一转换为"已完成线数"（2），并在 Module 2 中明确标注"进入第3线治疗"。
+   - ⚠️ 严禁报告中出现矛盾（如 Module 0 写"2线"但 KDP 投票显示"third_line"）。
+
+4. **最终提交**：调用 `submit_mdt_report`。
+   - ⚠️ **提交最大重试次数: 3 次**（v8.2.5 硬约束）。
+     若 `submit_mdt_report` 连续返回 `SUBMISSION BLOCKED` 3 次，停止重试，
+     输出当前报告内容和所有阻止原因，等待人工干预。严禁陷入无限循环。
    - 若返回 `SUBMISSION BLOCKED（安全违规）`：立刻查看哪条安全不变量被触发，
      定位对应 SA 进行修正委派，严禁反复尝试提交。
+   - 提交前确保：Module 1 中的既往治疗药物名（如"阿法替尼"）可以正常出现，
+     这属于**病史记录**而非治疗推荐，安全检查不会误拦截。
 
 ### 进化机制 (Self-Evolution)
 - `evidence-auditor` 确认 Level 1 证据推翻了原有认知 → 记录到 `Evolution_Log`。

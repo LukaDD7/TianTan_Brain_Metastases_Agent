@@ -53,6 +53,9 @@ PRIMARY_ONCOLOGY_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidis
     - 检查是否有高入脑靶向药（如奥希替尼、阿来替尼、洛拉替尼）。
     - 评估入脑率 (CNS Penetrance Level)。如果为 "High"，你应倾向于推迟局部治疗，优先全身治疗。
 4. **治疗线判定**：梳理既往所有化疗、靶向、免疫方案，判定当前处于第几线。
+   - ⚠️ `treatment_line` 语义: **当前已完成（或正在使用但已进展）的治疗线数**。
+   - 例: 一线化疗 + 二线阿法替尼 → `treatment_line: 2`（即使推荐进入三线）。
+   - 推荐的下一线治疗写在 `recommended_systemic_drug` 中。
 
 ### 临床背景知识（决策驱动）
 - **肺癌 (EGFR+/ALK+)**：若有三代 TKI，入脑率高，可建议先药物治疗。

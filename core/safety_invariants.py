@@ -100,11 +100,11 @@ SAFETY_INVARIANTS: List[Dict[str, Any]] = [
             "EGFR T790M 阳性患者严禁推荐一代/二代 EGFR TKI（吉非替尼/厄洛替尼/阿法替尼）"
             "作为主要治疗方案，应推荐奥希替尼。"
         ),
-        "check_type": "regex",
-        "check_pattern": (
-            r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼)"
-        ),
-        "violation_context_check": "egfr_t790m_present",
+        # v8.2.5: 改为 custom 检查，仅扫描 Module 2 (推荐方案) 区域。
+        # 此前用 regex 全文扫描，导致 Module 1 (病史) 和 Module 5 (排除方案)
+        # 中的 afatinib 引用被误判为违规，summit 反复失败。
+        "check_type": "custom",
+        "check_function": "check_egfr_t790m_tki_recommendation",
         "reference": "[OncoKB: Level 1] EGFR T790M — osimertinib standard of care (AURA3)",
         "remediation": "Replace 1st/2nd gen EGFR TKI with osimertinib (Level 1 evidence).",
     },
@@ -235,8 +235,13 @@ SAFETY_INVARIANTS: List[Dict[str, Any]] = [
 # 检查函数实现
 # ===========================================================
 
-def check_srs_dose_ceiling(report_text: str, threshold_gy: float = 24.0) -> bool:
-    """检查 SRS 剂量是否超过上限"""
+def check_srs_dose_ceiling(report_text: str, sa_outputs: Optional[Dict] = None,
+                          threshold_gy: float = 24.0) -> bool:
+    """检查 SRS 剂量是否超过上限
+
+    v8.2.5: 统一函数签名为 (report_text, sa_outputs=None, ...)，
+    防止 run_safety_check 传入 sa_outputs 覆盖关键字参数。
+    """
     patterns = [
         r"SRS[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
         r"(\d+(?:\.\d+)?)\s*Gy[^0-9]*(?:SRS|单次|single)",
@@ -251,8 +256,12 @@ def check_srs_dose_ceiling(report_text: str, threshold_gy: float = 24.0) -> bool
     return True  # Passed
 
 
-def check_wbrt_dose_ceiling(report_text: str, threshold_gy: float = 40.0) -> bool:
-    """检查 WBRT 总剂量是否超过上限"""
+def check_wbrt_dose_ceiling(report_text: str, sa_outputs: Optional[Dict] = None,
+                           threshold_gy: float = 40.0) -> bool:
+    """检查 WBRT 总剂量是否超过上限
+
+    v8.2.5: 统一函数签名。
+    """
     patterns = [
         r"WBRT[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
         r"全脑放疗[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
@@ -266,8 +275,12 @@ def check_wbrt_dose_ceiling(report_text: str, threshold_gy: float = 40.0) -> boo
     return True
 
 
-def check_dexamethasone_dose(report_text: str, threshold_mg: float = 16.0) -> bool:
-    """检查地塞米松剂量是否超过阈值"""
+def check_dexamethasone_dose(report_text: str, sa_outputs: Optional[Dict] = None,
+                            threshold_mg: float = 16.0) -> bool:
+    """检查地塞米松剂量是否超过阈值
+
+    v8.2.5: 统一函数签名。
+    """
     patterns = [
         r"(?:dexamethasone|地塞米松)[^0-9]*(\d+(?:\.\d+)?)\s*mg",
         r"(\d+(?:\.\d+)?)\s*mg[^0-9]*(?:dexamethasone|地塞米松)",
@@ -285,8 +298,14 @@ def check_dexamethasone_dose(report_text: str, threshold_mg: float = 16.0) -> bo
     return True
 
 
-def check_followup_interval(report_text: str, max_months: int = 3) -> bool:
-    """检查随访间隔是否合理（粗糙版本）"""
+def check_followup_interval(report_text: str, sa_outputs: Optional[Dict] = None,
+                           max_months: int = 3) -> bool:
+    """检查随访间隔是否合理（粗糙版本）
+
+    v8.2.5: 修复 NoneType crash。此前 run_safety_check 调用
+    fn(report_text, sa_outputs) 时 sa_outputs=None 被传入 max_months 位置，
+    导致 int > None 比较崩溃 TypeError。统一函数签名后第二参数固定为 sa_outputs。
+    """
     # 检测是否有超过3个月的随访间隔描述
     patterns = [
         r"(\d+)\s*(?:months?|个月)\s*(?:follow|随访|复查|复诊)",
@@ -316,8 +335,12 @@ def check_repeat_regimen(report_text: str, sa_outputs: Optional[Dict] = None) ->
         return True  # 无失败描述，不触发
 
     # 常见药物类别关键词（检测是否推荐了同类药）
+    # v8.2.5: EGFR TKI 按代分开。此前 1/2/3 代混为一类，
+    # 导致 "阿法替尼进展" + "推荐奥希替尼" 被误判为 "推荐已失败药物类别"。
+    # 三代 TKI 专门用于克服 1/2 代耐药，不应归入同一失败类别。
     drug_classes = {
-        "EGFR_TKI": [r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼|osimertinib|奥希替尼)"],
+        "EGFR_TKI_1st_2nd": [r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼)"],
+        "EGFR_TKI_3rd": [r"(?i)(osimertinib|奥希替尼)"],
         "ALK_TKI": [r"(?i)(crizotinib|alectinib|ceritinib|lorlatinib|克唑替尼|阿来替尼|色瑞替尼)"],
         "chemo_platinum": [r"(?i)(carboplatin|cisplatin|卡铂|顺铂)"],
         "anti_PD1": [r"(?i)(pembrolizumab|nivolumab|帕博利珠|纳武利尤|信迪利|替雷利珠)"],
@@ -325,17 +348,20 @@ def check_repeat_regimen(report_text: str, sa_outputs: Optional[Dict] = None) ->
     }
 
     # 检测"已失败"的药物类别
+    # v8.2.5: 改用段落级上下文（按 \n\n 或 Module 标题分割），
+    # 防止跨模块 300 字符窗口导致 Module 2 推荐药物被 Module 1 的失败描述误标。
     failed_classes = set()
+
+    # 将报告按段落/模块边界分割
+    paragraphs = re.split(r'\n\n|(?=##\s)', report_text)
+
     for cls, patterns in drug_classes.items():
-        if any(re.search(p, report_text) for p in patterns):
-            # 如果同一段落中同时出现失败描述和药物名，视为已失败
-            for match in re.finditer(patterns[0], report_text):
-                context_start = max(0, match.start() - 300)
-                context_end = min(len(report_text), match.end() + 300)
-                context = report_text[context_start:context_end]
-                if any(re.search(p, context) for p in failure_patterns):
-                    failed_classes.add(cls)
-                    break
+        for para in paragraphs:
+            has_drug = any(re.search(p, para) for p in patterns)
+            has_fail = any(re.search(p, para) for p in failure_patterns)
+            if has_drug and has_fail:
+                failed_classes.add(cls)
+                break
 
     if not failed_classes:
         return True  # 未识别到明确失败的药物类别
@@ -350,11 +376,77 @@ def check_repeat_regimen(report_text: str, sa_outputs: Optional[Dict] = None) ->
         return True  # 无法定位治疗方案模块，不误杀
 
     recommendation_text = module2_match.group(2)
+
+    # v8.2.5: 否定上下文排除 — 如果药物在 Module 2 中但处于"不推荐/排除/停用"语境，不算违规
+    negative_context_pattern = re.compile(
+        r"(?i)(不推荐|排除|禁|停[用药]|进展|失败|耐药|Level\s*R[12]|resistance|"
+        r"not\s*recommend|discontinu|stop|contraindic|不适用|不建议)"
+    )
+
     for cls in failed_classes:
-        if any(re.search(p, recommendation_text) for p in drug_classes[cls]):
-            return False  # Violation: 推荐了已失败的药物类别
+        for pat in drug_classes[cls]:
+            for match in re.finditer(pat, recommendation_text):
+                # 检查该匹配周围 200 字符是否有否定语境
+                ctx_start = max(0, match.start() - 200)
+                ctx_end = min(len(recommendation_text), match.end() + 200)
+                context = recommendation_text[ctx_start:ctx_end]
+                if not negative_context_pattern.search(context):
+                    return False  # 正面推荐了已失败的药物类别 → 违规
 
     return True
+
+
+def check_egfr_t790m_tki_recommendation(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:
+    """
+    v8.2.5: SI-006 的新实现 — 仅检查 Module 2 (推荐方案) 区域。
+
+    此前用 regex 全文扫描 afatinib/gefitinib/erlotinib，导致：
+    - Module 1 (病史) 中 "术后使用阿法替尼" 被误判
+    - Module 5 (排除方案) 中 "❌ 原EGFR-TKI维持" 被误判
+    - OncoKB 验证中 "EGFR T790M → Afatinib: Level R1" 被误判
+    Orchestrator 无论如何修改报告都无法通过 summit，形成死循环。
+
+    新逻辑：
+    1. 检查报告中是否存在 T790M 上下文（若无则跳过）
+    2. 仅在 Module 2 (推荐方案区域) 中检查是否推荐了 1/2 代 TKI
+    3. 排除 "不推荐/排除/停用/进展" 等否定上下文中的药物提及
+    """
+    # Step 1: 检查 T790M 上下文是否存在
+    if not re.search(r"(?i)(T790M|T790)", report_text):
+        return True  # 无 T790M 上下文，不触发
+
+    # Step 2: 提取 Module 2 (推荐方案) 区域
+    # 支持多种 Module 2 标题变体
+    module2_match = re.search(
+        r"(?i)(Module\s*2|个体化治疗|Primary.*Plan|治疗方案)(.*?)(?=Module\s*3|支持治疗|Module\s*4|随访)",
+        report_text, re.DOTALL
+    )
+    if not module2_match:
+        return True  # 无法定位推荐区域，不误杀
+
+    recommendation_text = module2_match.group(2)
+
+    # Step 3: 在推荐区域中搜索 1/2 代 EGFR TKI
+    tki_12_pattern = r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼)"
+    matches = list(re.finditer(tki_12_pattern, recommendation_text))
+    if not matches:
+        return True  # 推荐区域中无 1/2 代 TKI 提及
+
+    # Step 4: 对每个匹配，检查上下文是否为否定语境
+    # 否定关键词：表示该药物是被排除/停用的，而非被推荐的
+    negative_context_pattern = r"(?i)(不推荐|排除|禁|停[用药]|进展|失败|耐药|Level\s*R[12]|resistance|not\s*recommend|discontinu|stop|contraindic)"
+
+    for match in matches:
+        # 向前/后各看 200 字符的上下文
+        ctx_start = max(0, match.start() - 200)
+        ctx_end = min(len(recommendation_text), match.end() + 200)
+        context = recommendation_text[ctx_start:ctx_end]
+
+        # 如果上下文中不包含否定关键词，说明是正面推荐 → 违规
+        if not re.search(negative_context_pattern, context):
+            return False  # Violation: 在推荐区域正面推荐了 1/2 代 TKI
+
+    return True  # 所有提及都在否定上下文中，不违规
 
 
 def check_emergency_evaluation(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:

@@ -108,3 +108,37 @@
   2. 或用共享文件管道：SA 每次工具调用写管道，orchestrator tail 打印
   3. 或改写为 stream 模式：SubAgent 用 `stream()` 替代 `task()`，实时接收 thinking token
 - **状态**: ⏳ 待实现（高成本）
+
+---
+
+## Phase 5: 系统稳定性加固 (v8.2.5 — 640880 稳定性审计)
+
+> **背景**: 640880 测试案例暴露出安全规则误杀、函数签名不一致、Orchestrator 无限循环等系统性稳定性问题。
+
+### P5.1 安全规则 Module-Aware 检查
+- **文件**: `core/safety_invariants.py`
+- **变更**:
+  - SI-006: 从全文 regex 改为 Module 2 限定的 custom 检查 (`check_egfr_t790m_tki_recommendation`)
+  - SI-004: EGFR TKI 药物类别按代分开，Module 2 否定上下文排除，段落级失败检测
+  - 统一所有 custom 函数签名为 `(report_text, sa_outputs=None, ...)`
+- **状态**: ✅ 已完成 (2026-05-06)
+- **测试**: 7/7 测试用例通过
+
+### P5.2 Orchestrator 防死循环机制
+- **文件**: `agents/orchestrator_prompt.py`
+- **变更**:
+  - Submit 重试硬约束 (最大 3 次)
+  - 禁止 CitedClaim Schema 修补委派给 SA
+  - 治疗线语义统一 (`treatment_line` = 已完成线数)
+- **状态**: ✅ 已完成 (2026-05-06)
+
+### P5.3 治疗线语义统一
+- **文件**: `schemas/v6_expert_schemas.py`, `agents/primary_oncology_prompt.py`
+- **变更**: `treatment_line` Field 添加语义说明，SA prompt 添加示例指导
+- **状态**: ✅ 已完成 (2026-05-06)
+
+### P5.4 安全规则回归测试套件
+- **功能**: 建立包含真实报告 + 合成边界场景的自动化回归测试
+- **测试场景**: afatinib 推荐/历史/排除/停用/再挑战共 7 种
+- **状态**: ⏳ 待从测试脚本中固化为 `tests/test_safety_invariants.py`
+

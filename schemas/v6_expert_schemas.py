@@ -121,7 +121,14 @@ class PrimaryOncologyOutput(BaseModel):
     has_targetable_mutation: bool
     cns_penetrance_level: Literal["high", "medium", "low", "none"]
     recommended_systemic_drug: Optional[str]
-    treatment_line: int
+    treatment_line: int = Field(
+        description=(
+            "当前已完成的治疗线数（v8.2.5 语义统一）。"
+            "例：一线化疗+二线阿法替尼已进展 → treatment_line=2。"
+            "即将进入的新线数在 recommended_systemic_drug 中说明，"
+            "不要将 treatment_line 设为'即将进入的线数'。"
+        )
+    )
     oncology_citations: List[CitedClaim]
     local_rejected_alternatives: List[str] = Field(
         description="排除的治疗线判定或其他全身方案及其理由"

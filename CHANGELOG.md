@@ -6,6 +6,55 @@
 
 ---
 
+## [v8.2.5] - 2026-05-06
+
+### 安全规则修复 — 640880 案例 Summit 死循环全面排查 (Safety Invariant Fixes)
+
+#### 🔴 P0: SI-006 全文 regex 误杀排除方案中的 afatinib (Critical)
+
+- **问题**: SI-006 `EGFR_T790M_first_gen_TKI` 使用全文 regex 扫描 `afatinib|阿法替尼`，
+  导致 Module 1 (病史)、Module 5 (排除方案)、OncoKB 验证等**非推荐语境**中的药物提及被误判为违规。
+  Orchestrator 无论如何修改报告均无法通过 `submit_mdt_report`，形成 summit 死循环。
+- **修复**: 将 SI-006 从 `regex` 改为 `custom` 类型 (`check_egfr_t790m_tki_recommendation`)。
+  仅在 Module 2 (推荐方案区域) 检查 1/2 代 TKI，排除否定上下文。
+- **测试**: 7/7 测试用例通过（含 2 个真实报告 + 5 个合成边界场景）。
+- **影响文件**: `core/safety_invariants.py`
+
+#### 🔴 P0: `check_followup_interval` NoneType 崩溃 (Critical)
+
+- **问题**: `run_safety_check()` 用 `fn(report_text, sa_outputs)` 调用 custom 函数，
+  但 `check_followup_interval(report_text, max_months=3)` 签名导致 `sa_outputs=None`
+  覆盖 `max_months`，触发 `TypeError: '>' not supported between int and NoneType`。
+- **修复**: 统一所有 custom 函数签名为 `(report_text, sa_outputs=None, ...)`。
+- **影响文件**: `core/safety_invariants.py`
+
+#### 🟡 P1: SI-004 `check_repeat_regimen` EGFR TKI 分代 + 上下文修复
+
+- **药物类别拆分**: `EGFR_TKI` 拆为 `EGFR_TKI_1st_2nd` 和 `EGFR_TKI_3rd`。
+- **段落级失败检测**: 300字符固定窗口改为段落级（`\n\n`/`##` 分割），防止跨模块误标。
+- **Module 2 否定排除**: 排除方案语境 (不推荐/停用/耐药) 中的药物不再视为推荐。
+- **影响文件**: `core/safety_invariants.py`
+
+### Orchestrator 提示词强化 (Orchestrator Prompt Hardening)
+
+- **禁止 Schema 修补委派**: Step 2.3 明确 CitedClaim schema 字段修补是 Orchestrator 职责，
+  禁止委派给 SA（此前导致 neurosurgery 76 次工具调用浪费）。
+- **治疗线语义统一**: `treatment_line` = "当前已完成的治疗线数"（非"即将进入的线数"）。
+- **Submit 重试硬约束**: 最大 3 次，超过后输出阻止原因等待人工干预。
+- **影响文件**: `agents/orchestrator_prompt.py`, `schemas/v6_expert_schemas.py`,
+  `agents/primary_oncology_prompt.py`
+
+---
+
+## [v8.2.4] - 2026-05-06
+
+
+### 架构优化与环境适配 (Architecture Refinement)
+- **分诊门模态校验**: `agents/triage_prompt.py` 强化文本模态约束，明确不具备图像分析能力。
+- **辩论轮次硬控制**: `config.py` 与 `interactive_main.py` 协同实现 `MAX_DEBATE_ROUNDS=2` 的硬性提示词注入。
+- **治疗线一致性校验强化**: `tools/cross_agent_validator.py` 扩展 CR-003 规则，支持跨 Agent 的临床描述与 KDP 投票多维对齐。
+- **环境适配**: 修复 `scripts/batch_parse_guidelines.py` 等脚本中的硬编码绝对路径，增强 macOS 兼容性。
+
 ## [v8.2.3] - 2026-05-05
 
 ### 关键 Bug 修复 (Critical Bug Fixes)
