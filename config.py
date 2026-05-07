@@ -12,15 +12,15 @@ except ImportError:
 # --- 1. THE BRAIN (Orchestrator 主推理模型) ---
 # 默认 deepseek-v4-flash
 BRAIN_MODEL_NAME = os.getenv("BRAIN_MODEL_NAME", "deepseek-v4-flash")
-# 统一使用阿里云百炼 DashScope 兼容接口
-BRAIN_API_KEY = os.getenv("DASHSCOPE_API_KEY")
-BRAIN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# 优先使用 Azure/自建 API 的配置，Fallback 到 DashScope
+BRAIN_API_KEY = os.getenv("OPENAI_API_KEY", os.getenv("DASHSCOPE_API_KEY"))
+BRAIN_BASE_URL = os.getenv("OPENAI_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 
 # --- 2. THE EYES (VLM 视觉模型) ---
-# 使用百炼提供的 qwen3-vl-flash 模型
-VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME", "qwen3-vl-flash")
-VLM_API_KEY = os.getenv("DASHSCOPE_API_KEY")
-VLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME", "gpt-4o-mini")
+VLM_API_KEY = os.getenv("AZURE_OPENAI_API_KEY", os.getenv("DASHSCOPE_API_KEY"))
+VLM_BASE_URL = os.getenv("AZURE_OPENAI_ENDPOINT", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+VLM_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
 
 # --- 3. 环境路径 ---
 # 优先从环境变量获取，fallback 到服务器路径
@@ -29,7 +29,7 @@ MEDICAL_PYTHON_PATH = os.getenv("MEDICAL_PYTHON_PATH", "/Users/lucachangretta/an
 # --- 4. v7.1 架构常量 ---
 # SubAgent 模型（统一，便于消融实验中替换对比）
 # 可选: "qwen3.6-plus", "deepseek-v4-flash", "deepseek-v4-pro"
-SUBAGENT_MODEL_NAME = os.getenv("SUBAGENT_MODEL_NAME", "deepseek-v4-flash")
+SUBAGENT_MODEL_NAME = os.getenv("SUBAGENT_MODEL_NAME", "DeepSeek-V4-Flash")
 
 # Auditor 通过阈值（EGR: Evidence Grounding Rate）
 AUDITOR_EGR_THRESHOLD = 0.85

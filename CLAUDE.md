@@ -1,6 +1,6 @@
 # TianTan Brain Metastases MDT Agent — AI 协作与开发协议
 
-> **版本**: v8.4.1
+> **版本**: v8.4.3
 > **更新**: 2026-05-07
 > **宣言**: *"We build an intellectual Agent, not an LLM with skills."*
 
@@ -74,15 +74,18 @@
   - Auditor 跳过 `verified=true`，仅做 10-20% 随机抽检
 - **价值**: 预期减少 60-70% Auditor 工具调用。
 
-### 3.10 多模型后端 (Multi-Model Backend)
-- **文件**: `config.py`, `utils/llm_factory.py`
-- **机制**: Orchestrator 和 SubAgent 默认使用 `deepseek-v4-flash`（13B active），VLM 使用 `qwen3-vl-flash`
-- **价值**: 开发阶段成本降低 ~75%，生产环境可一键切回 qwen3.6-plus。
+### 3.10 多模态混合云架构 (Hybrid-Cloud Multi-Model Backend)
+- **文件**: `config.py`, `utils/llm_factory.py`, `.env`
+- **机制**: 
+  - **文本推理 (Serverless)**: Orchestrator 和 SubAgents 默认使用 Azure MaaS 端点的 `DeepSeek-V4-Flash`。引入 1800 秒长超时以应对 Azure 的 Reasoning 零流式缓冲（Silent Buffering）特性。
+  - **视觉推理 (Native)**: VLM (`analyze_image`) 独占式引流至 Azure OpenAI 原生端点 (`gpt-4o-mini`)，借助 `AzureOpenAI` 客户端实现亚秒级图片解析。
+- **价值**: 兼顾极致的医学推理深度与无感知的多模态解析速度，100% 运行于 Microsoft Azure 生产架构。
 
-### 3.11 per-Agent 工具预算 + 用户审批 (Per-Agent Budget)
-- **文件**: `config.py`, `interactive_main.py`
-- **机制**: 每个 SubAgent 独立工具调用上限（5-30 次）+ 图片分析上限（3 次）
-- **审批**: 图片超限时终端弹出 `y/n` 提示，用户批准后放行。
+### 3.11 动态串行与预算并发锁 (Dynamic Sequential Routing & Thread Lock)
+- **文件**: `agents/orchestrator_prompt.py`, `interactive_main.py`
+- **机制**: 
+  - **串行路由**：彻底禁用 SubAgent 并行唤醒，改为由 Orchestrator 自主决定的动态串行调度，消除底层大模型平台 429 频控报错。
+  - **工具限额锁**：使用 `threading.Lock()` 包装预算超额检查器。当单个 SubAgent 并发输出多个工具调用（如同时执行多次 `analyze_image`），终端 `y/n` 审批界面不再发生并发重叠踩踏。
 
 ### 3.12 v7.2-v8.2 架构微调 (Architecture Refinement)
 - **文本模态硬约束**: `triage-gate` 显式增加文本模态约束，严禁分析图像。

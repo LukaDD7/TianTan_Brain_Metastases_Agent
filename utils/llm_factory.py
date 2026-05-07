@@ -1,8 +1,8 @@
 import os
 import sys
 # 引入 LangChain 的封装，因为 DeepAgents 需要 LangChain 对象，而不是纯 OpenAI client
-from langchain_openai import ChatOpenAI
-from openai import OpenAI # 保留原生 Client 给 VLM 用
+from langchain_openai import ChatOpenAI, AzureChatOpenAI
+from openai import OpenAI, AzureOpenAI # 保留原生 Client 给 VLM 用
 
 # 动态加载根目录 config
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -39,9 +39,9 @@ _retry_monitor = RetryMonitorCallback()
 _shared_client = httpx.Client(
     http2=False,
     timeout=httpx.Timeout(
-        300.0,      # 总超时
+        1800.0,     # 总超时 (Azure: up to 29 mins for reasoning models)
         connect=30.0, # 建立连接超时
-        read=300.0,   # 读取响应超时
+        read=1800.0,  # 读取响应超时
         pool=10.0     # 连接池等待超时
     ),
     limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
@@ -63,38 +63,60 @@ def get_brain_client_langchain():
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.6,
-        request_timeout=300,  # v8.3: 增加到300秒，防止复杂推理超时
+        request_timeout=1800, # Azure requirement for DeepSeek-V4-Flash reasoning
         max_retries=3,        # 增加重试次数，应对网络波动
         http_client=_shared_client,
     )
     # 阿里云百炼无论是 Qwen 还是 DeepSeek 都使用相同的参数开启思考
-    kwargs["extra_body"] = {"enable_thinking": True}
+    if "dashscope" in config.BRAIN_BASE_URL:
+        kwargs["extra_body"] = {"enable_thinking": True}
+    elif "azure.com" in config.BRAIN_BASE_URL:
+        kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
 
     return ChatOpenAI(**kwargs)
 
 
 def get_subagent_client_langchain():
     """
-    [SubAgent] SubAgent 专用 LangChain 对象（关闭思考模式）
+    [SubAgent] SubAgent 专用 LangChain 对象
+    - 如果是 gpt-4o-mini，走 Azure 原生接口
+    - 如果是 DeepSeek，走 Serverless 接口
     """
     model_name = config.SUBAGENT_MODEL_NAME
+
+    # 如果配置为 gpt-4o-mini，切换到 Azure 原生接口，速度极快且不卡顿
+    if model_name == "gpt-4o-mini":
+        return AzureChatOpenAI(
+            azure_deployment=model_name,
+            api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+            azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+            api_key=os.getenv("AZURE_OPENAI_API_KEY"),
+            temperature=0.3,
+            request_timeout=60,  # 普通模型不需要长前摇
+            max_retries=3,
+            http_client=_shared_client,
+            callbacks=[_retry_monitor],
+        )
 
     if not config.BRAIN_API_KEY:
         raise ValueError("❌ MISSING: DASHSCOPE_API_KEY in env.")
 
-    return ChatOpenAI(
+    kwargs = dict(
         model=model_name,
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.3,
-        request_timeout=300,
+        request_timeout=1800,
         max_retries=3,
         http_client=_shared_client,
-        extra_body={
-            "enable_thinking": False,  # 必须显式关闭，DashScope 结构化输出要求
-        },
         callbacks=[_retry_monitor],
     )
+    if "dashscope" in config.BRAIN_BASE_URL:
+        kwargs["extra_body"] = {"enable_thinking": False}
+    elif "azure.com" in config.BRAIN_BASE_URL:
+        kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
+
+    return ChatOpenAI(**kwargs)
 
 
 def get_vlm_client():
@@ -102,12 +124,19 @@ def get_vlm_client():
     [Vision Tool] 获取 VLM 原生 Client (用于 analyze_image 工具)
 
     支持模型后端切换（通过 config.VLM_MODEL_NAME）：
-    - "qwen-vl-flash" → DashScope (开发阶段，低成本)
-    - "qwen3.6-plus" → DashScope (生产环境，高质量)
+    - Azure "gpt-4o-mini"
+    - DashScope "qwen-vl-flash"
     """
     model_name = config.VLM_MODEL_NAME
 
-    # 开发阶段: Qwen-VL-Flash (DashScope)
+    if "azure.com" in config.VLM_BASE_URL:
+        return AzureOpenAI(
+            api_version=getattr(config, "VLM_API_VERSION", "2024-12-01-preview"),
+            azure_endpoint=config.VLM_BASE_URL,
+            api_key=config.VLM_API_KEY,
+        )
+
+    # 默认 fallback 到兼容模式
     if "dashscope" in config.VLM_BASE_URL or not config.VLM_API_KEY:
         key = config.VLM_API_KEY or os.getenv("DASHSCOPE_API_KEY")
         if not key:

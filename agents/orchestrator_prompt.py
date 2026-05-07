@@ -62,15 +62,12 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidiscipl
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #### Phase 1: 委派 (Delegation)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-1. 若 required_subagents 包含 `imaging-specialist`：
-   - 调用 `task(imaging-specialist)`，注入 `cancer_type_hint` 和 `estimated_lesion_count`。
-2. 若 required_subagents 包含 `primary-oncology-specialist`：
-   - 调用 `task(primary-oncology-specialist)`，注入 `cancer_type_hint` 和 `estimated_treatment_line`。
-3. 待上述两者（或部分）返回后，将结果作为上下文，并行委派剩余 SA：
-   - `neurosurgery-specialist`（若在 required_subagents 中）
-   - `radiation-oncology-specialist`（若在 required_subagents 中）
-   - `molecular-pathology-specialist`（若在 required_subagents 中）
-4. 收集所有 SA 返回的 JSON（包含 `kdp_votes` 和 `decision_confidence` 字段）。
+1. **防限流强制约束 (Rate Limit Protocol)**：为了避免触发 API 429 Error，你**绝对禁止并行委派 (STRICTLY NO PARALLEL DELEGATION)**。所有 required_subagents 必须**严格串行**依次调用，必须等待上一个 SA 完全返回结果后，再启动下一个 SA。
+2. 在通过 `task()` 委派任务给任何 SA 时，你必须在其 `description` 参数末尾添加强制警告："⚠️ API限流警告：请极度克制你的工具调用频率。合并你的搜索查询，确保每分钟的工具请求次数绝对不超过 20 次！"
+3. **动态串行规划**：请根据 `required_subagents` 列表和你对病情的理解，自行决定最佳的串行委派顺序。
+   - 建议优先委派能提供全局上下文的专家（如 `imaging-specialist` 或 `primary-oncology-specialist`），并将其返回的关键结论注入给后续专家的 `task()` 描述中。
+   - **核心底线**：顺序由你定，但**绝对不能**同时启动两个任务。
+4. 收集所有串行执行的 SA 返回的 JSON（包含 `kdp_votes` 和 `decision_confidence` 字段）。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #### Phase 1.5: Cross-Agent 一致性验证 & 冲突量化（MANDATORY）

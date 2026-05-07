@@ -301,7 +301,10 @@ def _extract_script_name(command: str) -> str:
     return cmd.split()[0] if cmd.split() else command[:20]
 
 
-def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
+import threading
+_budget_lock = threading.Lock()
+
+def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[str]:
     """通用工具调用预算检查。超限返回错误消息，None 表示允许。
 
     注意 (Known Limitation - P0):
@@ -415,6 +418,10 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
                         )
 
     return None
+
+def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
+    with _budget_lock:
+        return _check_tool_budget_impl(tool_name, command_hint)
 
 # v8.1: 设置 budget checker 函数（供 budget_enforcement_middleware 使用）
 set_budget_checker(_check_tool_budget)

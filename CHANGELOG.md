@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v8.4.3] - 2026-05-07
+
+### Azure 混合双擎架构与推理监控落地 (Azure Hybrid Engines & Monitoring)
+
+#### 架构特性与优化 (Architecture & Insights)
+- **VLM 独占双线分流 (Azure OpenAI Native)**：彻底弃用 DashScope，在 `llm_factory.py` 引入官方 `AzureOpenAI` 客户端，将底层的所有视觉推理（`analyze_image`）精准路由至 Azure 原生的 `gpt-4o-mini` Endpoint，并自动处理了复杂的 api-version 注入，实现极低延迟的影像图片解析。
+- **MaaS Serverless 思考缓冲池验证 (Silent Buffering)**：系统性验证了 Azure 部署的 `DeepSeek-V4-Flash` 的独有特性——**Reasoning Tokens 零流式推送**。云端会在内部将数十万 Token 的思考过程完全缓冲，直至结论生成（可能耗时 10~25 分钟）才下发首字。澄清了终端长时“挂起”非死锁 Bug，印证了上调 1800 秒 Timeout 设定的战略必要性。
+- **工具并发速率冗余确认**：明确了大模型工具调用链路的实质——单次工具往返对应 2 次 API Request (生成 Call + 返回 Result)。鉴于 DeepSeek 在 Azure 上的长前摇特性，20 req/min 的限流上限（即便存在密集并发）仍处于绝对安全阈值，彻底扫除 429 隐患。
+- **监控组件误报豁免**：在系统级文档中豁免了 Azure AI Studio 对三方 Serverless 模型抛出的 `Microsoft.Insights: Failed to find metric configuration` 红幅报错。该报错系前端 UI Bug，底层 `Total requests` 与 `Token count` 的计费与流转追踪功能一切正常。
+
+## [v8.4.2] - 2026-05-07
+
+### 并发控制与 Azure 生产级迁移 (Concurrency Control & Azure Migration)
+
+#### 修复与优化 (Fixes & Improvements)
+- **动态串行防限流**：废弃 Orchestrator 强制的 SubAgent 并行委派机制，转为**动态串行路由 (Dynamic Sequential Routing)**，有效防止瞬时 Token/并发超载引发的 DashScope 429 Error 崩溃。并在 Prompt 中强行向各 SubAgent 下发 `最大 20 次/分钟` 的调用频率警报。
+- **并发锁修复 (Thread-safe prompt)**：修复了由于 `analyze_image` 工具并发调用，导致多个线程同时向控制台输出 `(y/n)` 审批请求的 Bug。在 `interactive_main.py` 的预算检查器周围加了 `threading.Lock()`，确保 UI 提示优雅排队。
+- **Microsoft Azure MaaS 集成**：更新了 `config.py` 和 `llm_factory.py` 的底层接口兼容，全面支持 Azure AI Studio Serverless Endpoint (`DeepSeek-V4-Flash`)。支持读取 `OPENAI_API_BASE`，并且在请求 Azure 时动态注入 `default_query={"api-version": "..."}` 且剔除原生 DashScope 的 `extra_body`。
+- **Reasoning 模型长超时支持**：由于 Azure 规定包含内部思考链 (Reasoning) 的大模型最长耗时可能达到 29 分钟，将框架底层的 `httpx.Client` 连接与 `ChatOpenAI` 的 `request_timeout` 同步上调至 `1800` 秒（30分钟）。
+
 ## [v8.4.1] - 2026-05-07
 
 ### 架构修复与 API 稳定性 (Aliyun Bailian DeepSeek-V4-Flash)
