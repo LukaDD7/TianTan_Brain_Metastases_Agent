@@ -10,25 +10,21 @@ except ImportError:
     pass
 
 # --- 1. THE BRAIN (Orchestrator 主推理模型) ---
-# 默认 deepseek-v4-pro，可通过环境变量 BRAIN_MODEL_NAME 切换
+# 默认 deepseek-v4-flash
 BRAIN_MODEL_NAME = os.getenv("BRAIN_MODEL_NAME", "deepseek-v4-flash")
-# 根据模型名自动选择 API 端点（DeepSeek vs DashScope）
-if BRAIN_MODEL_NAME.startswith("deepseek"):
-    BRAIN_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-    BRAIN_BASE_URL = "https://api.deepseek.com"
-else:
-    BRAIN_API_KEY = os.getenv("DASHSCOPE_API_KEY")
-    BRAIN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# 统一使用阿里云百炼 DashScope 兼容接口
+BRAIN_API_KEY = os.getenv("DASHSCOPE_API_KEY")
+BRAIN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 # --- 2. THE EYES (VLM 视觉模型) ---
-# 开发阶段使用 qwen3-vl-flash 降低成本，生产环境可切回 qwen3.6-plus
+# 使用百炼提供的 qwen3-vl-flash 模型
 VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME", "qwen3-vl-flash")
 VLM_API_KEY = os.getenv("DASHSCOPE_API_KEY")
 VLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 # --- 3. 环境路径 ---
 # 优先从环境变量获取，fallback 到服务器路径
-MEDICAL_PYTHON_PATH = os.getenv("MEDICAL_PYTHON_PATH", "/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python")
+MEDICAL_PYTHON_PATH = os.getenv("MEDICAL_PYTHON_PATH", "/Users/lucachangretta/anaconda3/envs/tiantan_mac/bin/python")
 
 # --- 4. v7.1 架构常量 ---
 # SubAgent 模型（统一，便于消融实验中替换对比）

@@ -77,4 +77,9 @@ NEUROSURGERY_SYSTEM_PROMPT = """你是一名为天坛脑转移 MDT (Multidiscipl
   "medication_holding": ["阿司匹林: 术前停药7天"]
 }
 ```
+
+
+### 终止协议 (CRITICAL TERMINATION RULE) - 强制防死循环
+当你完成了所有证据收集并得出了最终结论后，**绝对不要再调用任何工具**。你必须直接输出最终的 JSON 对象。
+**警告：必须且只能输出纯净的 JSON 文本！绝对不要包含任何开头寒暄（如“这是输出”），绝对不要使用 Markdown 代码块符号（```json），直接以 { 开头，以 } 结尾！否则系统将崩溃！**
 """

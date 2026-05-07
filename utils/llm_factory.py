@@ -7,6 +7,47 @@ from openai import OpenAI # 保留原生 Client 给 VLM 用
 # 动态加载根目录 config
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import config
+import httpx
+
+from langchain_core.callbacks import BaseCallbackHandler
+
+class RetryMonitorCallback(BaseCallbackHandler):
+    def __init__(self):
+        self.retry_count = 0
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        try:
+            if not messages or not messages[0]: return
+            last_msg = messages[0][-1]
+            content = getattr(last_msg, 'content', str(last_msg))
+            # 捕获常见的 JSON/Pydantic 解析报错关键字
+            if isinstance(content, str) and ('Failed to parse' in content or 'OutputParserException' in content or 'ValidationError' in content or 'valid json' in content.lower() or 'json decode error' in content.lower()):
+                self.retry_count += 1
+                if self.retry_count >= 3:
+                    print(f"\n{'🔥'*20}", flush=True)
+                    print(f"🚨 严重警告: 大模型陷入 JSON 格式解析死循环！(连续重试 {self.retry_count} 次)", flush=True)
+                    print(f"🚨 正在无意义地极速消耗 Token，请立即按下 Ctrl+C 强行终止！", flush=True)
+                    print(f"{'🔥'*20}\n", flush=True)
+            else:
+                self.retry_count = 0
+        except Exception:
+            pass
+
+_retry_monitor = RetryMonitorCallback()
+
+# 创建统一的底层 HTTP 客户端以增强稳定性
+_shared_client = httpx.Client(
+    http2=False,
+    timeout=httpx.Timeout(
+        300.0,      # 总超时
+        connect=30.0, # 建立连接超时
+        read=300.0,   # 读取响应超时
+        pool=10.0     # 连接池等待超时
+    ),
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
+    verify=True,
+    trust_env=True, 
+)
 
 
 def get_brain_client_langchain():
@@ -22,14 +63,12 @@ def get_brain_client_langchain():
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.6,
-        request_timeout=120,  # v8.3: 防止 API 响应慢时无限期挂起
+        request_timeout=300,  # v8.3: 增加到300秒，防止复杂推理超时
+        max_retries=3,        # 增加重试次数，应对网络波动
+        http_client=_shared_client,
     )
-    if config.BRAIN_MODEL_NAME.startswith("deepseek"):
-        # DeepSeek 默认开启 thinking mode，LangChain 不支持 reasoning_content 回传，必须关闭
-        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-    else:
-        # DashScope/Qwen 支持 enable_thinking
-        kwargs["extra_body"] = {"enable_thinking": True}
+    # 阿里云百炼无论是 Qwen 还是 DeepSeek 都使用相同的参数开启思考
+    kwargs["extra_body"] = {"enable_thinking": True}
 
     return ChatOpenAI(**kwargs)
 
@@ -37,29 +76,9 @@ def get_brain_client_langchain():
 def get_subagent_client_langchain():
     """
     [SubAgent] SubAgent 专用 LangChain 对象（关闭思考模式）
-
-    支持模型后端切换（通过 config.SUBAGENT_MODEL_NAME）：
-    - "qwen3.6-plus" → DashScope (enable_thinking=False)
-    - "deepseek-v4-flash" → DeepSeek API
-    - "deepseek-v4-pro" → DeepSeek API
     """
     model_name = config.SUBAGENT_MODEL_NAME
 
-    # DeepSeek V4 后端
-    if model_name.startswith("deepseek"):
-        if not config.DEEPSEEK_API_KEY:
-            raise ValueError("❌ MISSING: DEEPSEEK_API_KEY in env for DeepSeek models.")
-        return ChatOpenAI(
-            model=model_name,
-            api_key=config.DEEPSEEK_API_KEY,
-            base_url=config.DEEPSEEK_BASE_URL,
-            temperature=0.3,
-            max_tokens=8000,
-            request_timeout=120,  # v8.3: 防止 DeepSeek 响应慢时无限期挂起
-            extra_body={"thinking": {"type": "disabled"}},
-        )
-
-    # DashScope/Qwen 后端（默认）
     if not config.BRAIN_API_KEY:
         raise ValueError("❌ MISSING: DASHSCOPE_API_KEY in env.")
 
@@ -68,9 +87,13 @@ def get_subagent_client_langchain():
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.3,
+        request_timeout=300,
+        max_retries=3,
+        http_client=_shared_client,
         extra_body={
             "enable_thinking": False,  # 必须显式关闭，DashScope 结构化输出要求
         },
+        callbacks=[_retry_monitor],
     )
 
 

@@ -1,7 +1,7 @@
 # TianTan Brain Metastases MDT Agent — AI 协作与开发协议
 
-> **版本**: v8.2.5
-> **更新**: 2026-05-06
+> **版本**: v8.4.1
+> **更新**: 2026-05-07
 > **宣言**: *"We build an intellectual Agent, not an LLM with skills."*
 
 本项目致力于打造具备**自适应路由、统计冲突量化、形式化安全保障、自进化能力、视觉证据结晶化**的医疗多智能体系统，面向 Nature Medicine 等顶级期刊。
@@ -17,8 +17,9 @@
 ## 2. 交互与命令规范
 - **默认操作**: 使用 `python3 interactive_main.py` 启动交互。
 - **工具调用**: 严格遵守 `200` 次工具调用上限及 `15` 条安全不变量。
-- **输出格式**: 始终通过 Pydantic Schema 返回结构化 JSON。
-- **日志记录**: 所有交互记录在 `logs/`，重要决策点记录在 `CHANGELOG.md`。
+- **输出格式**: 始终通过 Pydantic Schema 返回结构化 JSON。绝不能在底层客户端强制使用 `response_format={"type": "json_object"}`，否则会破坏大模型的工具调用链路。
+- **API 与环境变量**: 所有通过 Shell 被唤醒的独立子脚本（如 `query_oncokb.py`）必须内建 `python-dotenv` 加载逻辑，并兼容 Aliyun Bailian 等平台的计费与鉴权协议。
+- **日志记录**: 运行日志必须使用 `run_{patient_id}_{timestamp}` 时间戳文件夹进行物理沙盒隔离归档，重要决策点记录在 `CHANGELOG.md`。
 
 ## 3. 架构组件 (Workflow States)
 

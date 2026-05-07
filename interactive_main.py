@@ -1252,7 +1252,7 @@ agent = create_deep_agent(
     interrupt_on={
         "submit_mdt_report": False,     # 已经有 Auditor + Safety Invariant 关卡
     },
-    name="mdt-orchestrator-v7",
+    name="mdt-orchestrator-v8.2",
 )
 
 
@@ -1375,11 +1375,25 @@ if __name__ == "__main__":
             # 使用 stream() 实时输出，替代 invoke() 阻塞式
             # stream_mode="updates" = 每个 step 的节点更新
             # stream_mode="messages" = LLM 输出的 token 级流
-            _stream_iter = agent.stream(
+            def safe_stream(stream):
+                try:
+                    for chunk in stream:
+                        yield chunk
+                except Exception as e:
+                    import traceback
+                    error_msg = str(e)
+                    if "insufficient_quota" in error_msg or "429" in error_msg:
+                        print(f"\n\n❌ [致命错误] API 额度耗尽！\n请前往阿里云百炼控制台确认是否开启了按量付费或模型调用权限。\n提示：即便账户有余额，也需要单独开通 DeepSeek 模型的调用权限。\n解决后输入 '重试' 即可从断点继续。")
+                    else:
+                        print(f"\n\n❌ [执行异常] {error_msg}\n输入 '重试' 尝试恢复执行。")
+                        if execution_logger:
+                            execution_logger.log_error(error_msg, "stream_exception", traceback.format_exc())
+
+            _stream_iter = safe_stream(agent.stream(
                 {"messages": [{"role": "user", "content": user_input}]},
                 config={"configurable": {"thread_id": patient_thread_id}},
                 stream_mode=["updates", "messages"]
-            )
+            ))
             _force_stop_emitted = False  # 确保只打印一次终止消息
             for stream_mode, chunk in _stream_iter:
                 # v8.1.1: 在处理 chunk 之前检查 _force_stop，防止处理多个 budget error chunks

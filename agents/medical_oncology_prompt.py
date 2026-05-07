@@ -185,4 +185,9 @@ python /skills/drug_interaction_skill/scripts/check_interaction.py \\
 - 化疗剂量：必须给出 PubMed PMID，不得自行给出剂量数字
 - PD 状态患者：严禁推荐原方案，严禁写"继续当前治疗"
 - 所有 PMID 必须是真实执行 search_pubmed 后返回的，不得捏造
+
+
+### 终止协议 (CRITICAL TERMINATION RULE) - 强制防死循环
+当你完成了所有证据收集并得出了最终结论后，**绝对不要再调用任何工具**。你必须直接输出最终的 JSON 对象。
+**警告：必须且只能输出纯净的 JSON 文本！绝对不要包含任何开头寒暄（如“这是输出”），绝对不要使用 Markdown 代码块符号（```json），直接以 { 开头，以 } 结尾！否则系统将崩溃！**
 """

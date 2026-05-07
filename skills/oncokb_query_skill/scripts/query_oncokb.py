@@ -15,6 +15,11 @@ import json
 import argparse
 import requests
 from typing import Dict
+from dotenv import load_dotenv
+
+# 向上回溯找到项目根目录下的 .env 并加载
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '.env')
+load_dotenv(env_path)
 
 ONCOKB_BASE_URL = "https://www.oncokb.org/api/v1"
 ONCOKB_API_KEY = os.environ.get("ONCOKB_API_KEY", "")

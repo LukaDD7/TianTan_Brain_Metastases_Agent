@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v8.4.1] - 2026-05-07
+
+### 架构修复与 API 稳定性 (Aliyun Bailian DeepSeek-V4-Flash)
+
+#### 核心问题：原生 JSON Mode 导致工具调用瘫痪及子进程环境变量丢失
+
+- **API/工具并发冲突**：在切换到阿里云百炼的 `deepseek-v4-flash` 兼容模式后，强行在 `ChatOpenAI` 初始化时启用 `response_format={"type": "json_object"}` 会彻底锁死模型生成 `tool_calls` 的能力，导致 SubAgent 工具调用次数为 0。
+- **子进程脱机**：通过 `execute` (LocalShell) 调用的独立 Python 脚本（如 `query_oncokb.py`）无法读取父进程的 `.env` 变量，导致频发 Unauthorized (401) 鉴权失败。
+- **沙盒路径穿透**：Orchestrator 将工具调用命令锁定在 `workspace/sandbox/` 目录下运行，但工具脚本位于上级目录，导致 `[Errno 2] No such file` 错误。
+
+#### 修复策略 (Bugfixes)
+
+- **解除 JSON 封印**：在 `llm_factory.py` 中移除子智能体的 `json_object` 强校验，并通过预先构建带有 `reasoning` 思维链护航的 Pydantic 模型，确保了“自由调用工具 + 终态精准 JSON 输出”的完美兼顾。
+- **物理强校验约束 (Anti-Laziness)**：在 `auditor_prompt.py` 中植入“No Laziness”指令，禁止 Auditor 依赖内部知识核对引用，强制其实际调用工具进行 PDF/PubMed 比对。
+- **全量载入 DotEnv**：对所有独立运行的底层 Skill 脚本直接植入 `load_dotenv(find_dotenv())`，确保它们在任何沙盒路径被唤醒时都能拿到 `DASHSCOPE_API_KEY` 等秘钥。
+- **路径降维与沙盒归档**：在 `orchestrator_prompt.py` 中修正了 `../../tools/` 相对调用路径，并引入了 `run_{patient_id}_{timestamp}` 时间戳文件夹对运行日志进行强制隔离。
+- **优雅异常捕获**：在 `interactive_main.py` 的核心推演流中包裹了一层 `safe_stream` 拦截器，遇到 `RateLimitError`（如百炼 Token 配额耗尽 `insufficient_quota`）时不再抛出 Traceback 崩溃，而是优雅暂停并提示用户重试。
+
 ## [v8.4.0] - 2026-05-06
 
 ### Auditor 死循环修复 — 640880 案例（复现诊断 + 根因定位）

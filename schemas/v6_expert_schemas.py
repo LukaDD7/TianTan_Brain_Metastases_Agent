@@ -150,6 +150,7 @@ class KDPVote(BaseModel):
 
 class ImagingOutput(BaseModel):
     """神经影像专家输出 (v7.0)"""
+    reasoning: str = Field(description="得出结论前的详细临床推导过程与图像解读（必须先输出）")
     max_diameter_cm: float
     lesion_count: int
     midline_shift: bool
@@ -190,6 +191,7 @@ class ImagingOutput(BaseModel):
 
 class PrimaryOncologyOutput(BaseModel):
     """原发系统治疗专家输出 (v7.0)"""
+    reasoning: str = Field(description="得出结论前的病史总结与指南靶向药推导过程（必须先输出）")
     primary_tumor_type: str
     histology: Optional[str]
     systemic_control_status: Literal["controlled", "stable", "progressive", "unknown"]
@@ -235,6 +237,7 @@ class PrimaryOncologyOutput(BaseModel):
 
 class NeurosurgeryOutput(BaseModel):
     """神经外科专家输出 (v7.0)"""
+    reasoning: str = Field(description="得出结论前的手术指征评估与围手术期风险推导（必须先输出）")
     surgical_urgency: Literal["emergency", "elective", "not_recommended"]
     surgical_goal: Literal["decompression", "resection", "biopsy", "none"]
     surgical_rationale: List[CitedClaim]
@@ -270,6 +273,7 @@ class NeurosurgeryOutput(BaseModel):
 
 class RadiationOutput(BaseModel):
     """放疗科专家输出 (v7.0)"""
+    reasoning: str = Field(description="得出结论前的放疗技术选择与剂量指南依据推导（必须先输出）")
     is_radioresistant_histology: bool
     radiation_modality: Literal["SRS", "fSRT", "WBRT", "Hippocampal-sparing WBRT", "none"]
     dose_fractionation: str
@@ -305,6 +309,7 @@ class RadiationOutput(BaseModel):
 
 class MolecularOutput(BaseModel):
     """分子病理专家输出 (v7.0)"""
+    reasoning: str = Field(description="得出结论前的基因突变解析与 OncoKB 证据级别推导（必须先输出）")
     oncokb_evidence_level: Optional[str]
     variant_details: List[str]
     further_testing_required: bool
@@ -349,6 +354,7 @@ class AuditFinding(BaseModel):
 
 class AuditorOutput(BaseModel):
     """审计专家输出"""
+    reasoning: str = Field(description="对整体证据支撑性和 EGR 阈值的核心审计逻辑（必须先输出）")
     evidence_grounding_rate: float
     support_consistency_rate: float = Field(description="支撑一致性比率")
     audit_findings: List[AuditFinding]
