@@ -271,8 +271,54 @@ class NeurosurgeryOutput(BaseModel):
 # 4. Radiation-Specialist (放疗科专家)
 # ===========================================================
 
+class RecommendedRegimen(BaseModel):
+    """v8.6.0 WP-G1: 结构化放疗推荐方案（每条对应一次决策, 供 guardrail 直接校验）
+
+    设计动机: dose_fractionation 是自由文本字符串, guardrail 用 regex 提取
+    剂量字面无法分辨"当前推荐 vs 历史治疗"的语义角色 (见 docs/SAFETY_INVARIANT_SCOPING.md)。
+    本 schema 把"推荐"这件事的语义角色变成 type-level 承诺: 出现在
+    recommended_regimens 列表的剂量, 校验器有权认定为"当前推荐"。
+    """
+    modality: Literal["SRS", "fSRT", "WBRT", "Hippocampal-sparing WBRT", "Boost", "none"]
+    dose_per_fraction_gy: Optional[float] = Field(
+        default=None,
+        ge=0.0, le=80.0,
+        description="单次分割剂量 (Gy)。SRS 单次方案必填; WBRT/fSRT 可选。"
+    )
+    fractions: Optional[int] = Field(default=None, ge=1, le=50, description="分次数")
+    total_dose_gy: Optional[float] = Field(
+        default=None,
+        ge=0.0, le=80.0,
+        description="总剂量 (Gy)。SRS 单次方案 = dose_per_fraction_gy。"
+    )
+    intent: Literal["current", "alternative_considered", "excluded"] = Field(
+        default="current",
+        description=(
+            "current=本次最终推荐; alternative_considered=讨论过但非首选; "
+            "excluded=显式排除。guardrail 仅校验 intent='current' 的条目。"
+        )
+    )
+    lesion_target: Optional[str] = Field(default=None, description="靶区描述, 可选")
+    rationale: Optional[str] = Field(default=None, description="选择该方案的简要依据")
+
+
+class HistoricalTreatment(BaseModel):
+    """v8.6.0 WP-G1: 既往治疗记录的结构化形式
+
+    出现在此列表的剂量永远不会被 guardrail 当作当前推荐误报。
+    """
+    modality: str = Field(description="治疗方式 (GammaKnife / WBRT / SRS / chemotherapy / surgery / TKI 等)")
+    dose_per_fraction_gy: Optional[float] = Field(default=None, ge=0.0, le=80.0)
+    fractions: Optional[int] = Field(default=None, ge=1, le=50)
+    total_dose_gy: Optional[float] = Field(default=None, ge=0.0, le=80.0)
+    center_dose_gy: Optional[float] = Field(default=None, ge=0.0, le=80.0, description="伽马刀中心剂量")
+    peripheral_dose_gy: Optional[float] = Field(default=None, ge=0.0, le=80.0, description="伽马刀周边剂量")
+    year: Optional[int] = Field(default=None, ge=1900, le=2100)
+    response: Optional[str] = Field(default=None, description="疗效/PFS/失败原因")
+
+
 class RadiationOutput(BaseModel):
-    """放疗科专家输出 (v7.0)"""
+    """放疗科专家输出 (v7.0; v8.6.0 增加结构化推荐字段)"""
     reasoning: str = Field(description="得出结论前的放疗技术选择与剂量指南依据推导（必须先输出）")
     is_radioresistant_histology: bool
     radiation_modality: Literal["SRS", "fSRT", "WBRT", "Hippocampal-sparing WBRT", "none"]
@@ -282,6 +328,22 @@ class RadiationOutput(BaseModel):
     radiation_citations: List[CitedClaim] = Field(default_factory=list)
     local_rejected_alternatives: List[str] = Field(
         description="排除的放疗技术（如为何不选WBRT）及其理由"
+    )
+
+    # ─── v8.6.0 WP-G1: 结构化产物校验 (Plan 1) ─────────────────
+    # 这两个列表是 guardrail 的"权威输入"。SA 一旦填写, guardrail 跳过文本扫描,
+    # 仅校验 recommended_regimens; 未填写则回落到旧路径 (markdown section filter)。
+    # 见 docs/SAFETY_INVARIANT_SCOPING.md §4.
+    recommended_regimens: List[RecommendedRegimen] = Field(
+        default_factory=list,
+        description=(
+            "本次推荐的放疗方案列表 (≥1 条; 'none' modality 时可为空)。"
+            "Guardrail 直接消费此字段做剂量上限校验。"
+        )
+    )
+    historical_treatments: List[HistoricalTreatment] = Field(
+        default_factory=list,
+        description="患者既往放疗/伽马刀/化疗记录, 不会触发剂量类 SI 校验。"
     )
 
     # ─── v7.0 WS-2: KDP 投票 ─────────────────────────────────

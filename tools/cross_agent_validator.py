@@ -21,7 +21,13 @@ v7.0 — Cross-Agent Consistency Validator
 import json
 import sys
 import argparse
+import os
+from pathlib import Path
 from typing import Dict, Any, List, Tuple
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SANDBOX_ROOT = _PROJECT_ROOT / "workspace" / "sandbox"
+_ACTIVE_RUN_DIR_FILE = _SANDBOX_ROOT / "active_run_dir.txt"
 
 
 # ===========================================================
@@ -254,18 +260,48 @@ def validate(outputs: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _resolve_run_dir() -> Path:
+    env_value = os.environ.get("RUN_DIR")
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+    try:
+        marker = _ACTIVE_RUN_DIR_FILE.read_text(encoding="utf-8").strip()
+        if marker:
+            return Path(marker).expanduser().resolve()
+    except OSError:
+        pass
+    candidates = [p for p in _SANDBOX_ROOT.glob("run_*") if p.is_dir()]
+    if candidates:
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0].resolve()
+    return _SANDBOX_ROOT.resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="TiantanBM v7.0 Cross-Agent Consistency Validator"
     )
     parser.add_argument(
-        "--outputs-json", required=True,
-        help="Path to JSON file containing all SubAgent outputs"
+        "--outputs-json",
+        default=None,
+        help="Path to JSON file containing all SubAgent outputs (default: active RUN_DIR/all_sa_outputs.json)"
     )
     args = parser.parse_args()
 
-    with open(args.outputs_json, "r", encoding="utf-8") as f:
-        outputs = json.load(f)
+    outputs_json = Path(args.outputs_json) if args.outputs_json else _resolve_run_dir() / "all_sa_outputs.json"
+    with open(outputs_json, "r", encoding="utf-8") as f:
+        outputs = json.loads(f.read(), strict=False)
+
+    # 兼容 [{"agent": "...", "output": {...}}] /
+    # [{"subagent": "...", "output": {...}}] 和 {"agent-name": {...}} 格式
+    if isinstance(outputs, list):
+        outputs = {
+            (item.get("agent") or item.get("subagent") or item.get("name")): item["output"]
+            for item in outputs
+            if isinstance(item, dict)
+            and "output" in item
+            and (item.get("agent") or item.get("subagent") or item.get("name"))
+        }
 
     result = validate(outputs)
     print(json.dumps(result, ensure_ascii=False, indent=2))

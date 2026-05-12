@@ -347,7 +347,8 @@ def main():
     parser.add_argument(
         "--pages", "-p",
         required=True,
-        help="页码规格 (如: 5, 1,3,5, 10-15)"
+        nargs='+',
+        help="页码规格 (如: 5, 1,3,5, 10-15 或 82 83 84)"
     )
     parser.add_argument(
         "--output-dir", "-o",
@@ -379,9 +380,9 @@ def main():
 
     args = parser.parse_args()
 
-    # 解析页码
     try:
-        page_numbers = parse_page_ranges(args.pages)
+        page_spec = ",".join(args.pages)
+        page_numbers = parse_page_ranges(page_spec)
     except ValueError as e:
         print(f"❌ 页码解析错误: {e}", file=sys.stderr)
         sys.exit(1)

@@ -9,31 +9,67 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import config
 import httpx
 
+import threading
 from langchain_core.callbacks import BaseCallbackHandler
 
 class RetryMonitorCallback(BaseCallbackHandler):
-    def __init__(self):
-        self.retry_count = 0
+    """v8.5.3 (R6): 仅在真正的 LLM 错误事件触发，并发安全。
 
-    def on_chat_model_start(self, serialized, messages, **kwargs):
+    旧实现挂在 on_chat_model_start 上检查用户/系统 prompt 字面，每次模型调用都做一次 O(L)
+    字符串扫描，且 retry_count 在多 SA 并行时被互相覆盖。新实现只看 on_llm_error。"""
+
+    _PARSE_KEYWORDS = (
+        "Failed to parse",
+        "OutputParserException",
+        "ValidationError",
+        "valid json",
+        "json decode error",
+    )
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._retry_count_by_agent: dict[str, int] = {}
+
+    def on_llm_error(self, error, **kwargs):
         try:
-            if not messages or not messages[0]: return
-            last_msg = messages[0][-1]
-            content = getattr(last_msg, 'content', str(last_msg))
-            # 捕获常见的 JSON/Pydantic 解析报错关键字
-            if isinstance(content, str) and ('Failed to parse' in content or 'OutputParserException' in content or 'ValidationError' in content or 'valid json' in content.lower() or 'json decode error' in content.lower()):
-                self.retry_count += 1
-                if self.retry_count >= 3:
-                    print(f"\n{'🔥'*20}", flush=True)
-                    print(f"🚨 严重警告: 大模型陷入 JSON 格式解析死循环！(连续重试 {self.retry_count} 次)", flush=True)
-                    print(f"🚨 正在无意义地极速消耗 Token，请立即按下 Ctrl+C 强行终止！", flush=True)
-                    print(f"{'🔥'*20}\n", flush=True)
-            else:
-                self.retry_count = 0
+            msg = str(error)
+            low = msg.lower()
+            if not any(kw.lower() in low for kw in self._PARSE_KEYWORDS):
+                return
+            try:
+                from utils.subagent_full_logging import get_current_agent_name
+                agent = get_current_agent_name() or "unknown"
+            except Exception:
+                agent = "unknown"
+            with self._lock:
+                n = self._retry_count_by_agent.get(agent, 0) + 1
+                self._retry_count_by_agent[agent] = n
+            if n >= 3:
+                print(
+                    f"\n🚨 [{agent}] LLM 解析重试 {n} 次（疑似 JSON 死循环）；"
+                    f"完整错误已写入 run_dir/execution_log.jsonl，可 Ctrl+C 终止。",
+                    flush=True,
+                )
+        except Exception:
+            pass
+
+    def on_llm_end(self, response, **kwargs):
+        try:
+            from utils.subagent_full_logging import get_current_agent_name
+            agent = get_current_agent_name() or "unknown"
+            with self._lock:
+                self._retry_count_by_agent.pop(agent, None)
         except Exception:
             pass
 
 _retry_monitor = RetryMonitorCallback()
+
+
+def _is_azure_openai(base_url: str) -> bool:
+    """cognitiveservices.azure.com = Azure OpenAI 原生端点，需用 AzureChatOpenAI。
+    services.ai.azure.com = Azure MaaS Serverless，用 ChatOpenAI + base_url 即可。"""
+    return bool(base_url and "cognitiveservices.azure.com" in base_url)
+
 
 # 创建统一的底层 HTTP 客户端以增强稳定性
 _shared_client = httpx.Client(
@@ -54,20 +90,36 @@ def get_brain_client_langchain():
     """
     [Orchestrator] 获取支持思考模式的 LangChain 对象
     用于复杂推理任务（仲裁、报告合成、多阶段规划）
+
+    路由规则:
+    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, timeout=120s
+    - Azure MaaS / DashScope → ChatOpenAI, timeout=1800s (DeepSeek silent buffering)
     """
     if not config.BRAIN_API_KEY:
         raise ValueError(f"❌ MISSING: API key for model '{config.BRAIN_MODEL_NAME}'.")
+
+    if _is_azure_openai(config.BRAIN_BASE_URL):
+        return AzureChatOpenAI(
+            azure_deployment=config.BRAIN_MODEL_NAME,
+            azure_endpoint=config.BRAIN_BASE_URL,
+            api_version=getattr(config, "BRAIN_API_VERSION", None) or os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
+            api_key=config.BRAIN_API_KEY,
+            temperature=0.6,
+            request_timeout=120,  # GPT 无 silent buffering，120s 充裕
+            max_retries=3,
+            http_client=_shared_client,
+            callbacks=[_retry_monitor],
+        )
 
     kwargs = dict(
         model=config.BRAIN_MODEL_NAME,
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.6,
-        request_timeout=1800, # Azure requirement for DeepSeek-V4-Flash reasoning
-        max_retries=3,        # 增加重试次数，应对网络波动
+        request_timeout=1800,  # DeepSeek reasoning silent buffering 需要长超时
+        max_retries=3,
         http_client=_shared_client,
     )
-    # 阿里云百炼无论是 Qwen 还是 DeepSeek 都使用相同的参数开启思考
     if "dashscope" in config.BRAIN_BASE_URL:
         kwargs["extra_body"] = {"enable_thinking": True}
     elif "azure.com" in config.BRAIN_BASE_URL:
@@ -79,41 +131,47 @@ def get_brain_client_langchain():
 def get_subagent_client_langchain():
     """
     [SubAgent] SubAgent 专用 LangChain 对象
-    - 如果是 gpt-4o-mini，走 Azure 原生接口
-    - 如果是 DeepSeek，走 Serverless 接口
-    """
-    model_name = config.SUBAGENT_MODEL_NAME
 
-    # 如果配置为 gpt-4o-mini，切换到 Azure 原生接口，速度极快且不卡顿
-    if model_name == "gpt-4o-mini":
+    路由规则:
+    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, timeout=120s
+    - Azure MaaS / DashScope → ChatOpenAI, timeout=1800s (DeepSeek silent buffering)
+    """
+    # v8.5.3 (F1, R1): SA 默认 streaming=False。LangChain AIMessageChunk 合并对带
+    # tool_calls 的结构化输出是 O(N²) (参见 docs/ROOT_CAUSE_HANG_AND_CPU.md §R1)。
+    # 调试需要时设 MDT_SA_STREAMING=1 临时打开。
+    _sa_streaming = os.environ.get("MDT_SA_STREAMING", "0") == "1"
+
+    if _is_azure_openai(config.SUBAGENT_BASE_URL):
         return AzureChatOpenAI(
-            azure_deployment=model_name,
-            api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
-            azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-            api_key=os.getenv("AZURE_OPENAI_API_KEY"),
+            azure_deployment=config.SUBAGENT_MODEL_NAME,
+            azure_endpoint=config.SUBAGENT_BASE_URL,
+            api_version=getattr(config, "SUBAGENT_API_VERSION", None) or os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
+            api_key=config.SUBAGENT_API_KEY,
             temperature=0.3,
-            request_timeout=60,  # 普通模型不需要长前摇
+            streaming=_sa_streaming,
+            request_timeout=120,  # GPT 无 silent buffering，120s 充裕
             max_retries=3,
             http_client=_shared_client,
             callbacks=[_retry_monitor],
         )
 
-    if not config.BRAIN_API_KEY:
-        raise ValueError("❌ MISSING: DASHSCOPE_API_KEY in env.")
+    if not config.SUBAGENT_API_KEY:
+        raise ValueError("❌ MISSING: API KEY for SubAgent")
 
     kwargs = dict(
-        model=model_name,
-        api_key=config.BRAIN_API_KEY,
-        base_url=config.BRAIN_BASE_URL,
+        model=config.SUBAGENT_MODEL_NAME,
+        api_key=config.SUBAGENT_API_KEY,
+        base_url=config.SUBAGENT_BASE_URL,
         temperature=0.3,
-        request_timeout=1800,
+        streaming=_sa_streaming,  # v8.5.3 (F1): 默认 False，避免 R1 O(N²) 合并
+        request_timeout=1800,  # DeepSeek reasoning silent buffering 需要长超时
         max_retries=3,
         http_client=_shared_client,
         callbacks=[_retry_monitor],
     )
-    if "dashscope" in config.BRAIN_BASE_URL:
-        kwargs["extra_body"] = {"enable_thinking": False}
-    elif "azure.com" in config.BRAIN_BASE_URL:
+    if "dashscope" in config.SUBAGENT_BASE_URL:
+        kwargs["extra_body"] = {"enable_thinking": True}
+    elif "azure.com" in config.SUBAGENT_BASE_URL:
         kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
 
     return ChatOpenAI(**kwargs)

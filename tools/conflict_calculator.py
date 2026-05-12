@@ -38,9 +38,15 @@ v7.0 — 冲突量化计算工具
 import json
 import sys
 import argparse
+import os
+from pathlib import Path
 from itertools import combinations
 from collections import Counter
 from typing import Dict, List, Tuple, Any
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SANDBOX_ROOT = _PROJECT_ROOT / "workspace" / "sandbox"
+_ACTIVE_RUN_DIR_FILE = _SANDBOX_ROOT / "active_run_dir.txt"
 
 # KDP 中认为是"弃权"的标记值（不参与冲突检测）
 ABSTAIN_VALUES = {"Not_Applicable", "N/A", "NA", "none", "None", ""}
@@ -141,13 +147,31 @@ def compute_kendall_w_approx(per_kdp: Dict[str, float]) -> float:
     return round(sum(per_kdp.values()) / len(per_kdp), 4)
 
 
+def _resolve_run_dir() -> Path:
+    env_value = os.environ.get("RUN_DIR")
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+    try:
+        marker = _ACTIVE_RUN_DIR_FILE.read_text(encoding="utf-8").strip()
+        if marker:
+            return Path(marker).expanduser().resolve()
+    except OSError:
+        pass
+    candidates = [p for p in _SANDBOX_ROOT.glob("run_*") if p.is_dir()]
+    if candidates:
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0].resolve()
+    return _SANDBOX_ROOT.resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="TiantanBM v7.0 Conflict Calculator — Computes κ/W/Agreement Matrix"
     )
     parser.add_argument(
-        "--votes-json", required=True,
-        help="Path to votes JSON file (agent → kdp_id → chosen_option)"
+        "--votes-json",
+        default=None,
+        help="Path to votes JSON file (default: active RUN_DIR/votes.json)"
     )
     parser.add_argument(
         "--kdps", nargs="+",
@@ -163,15 +187,24 @@ def main():
     args = parser.parse_args()
 
     # Load votes
-    with open(args.votes_json, "r", encoding="utf-8") as f:
+    votes_json = Path(args.votes_json) if args.votes_json else _resolve_run_dir() / "votes.json"
+    with open(votes_json, "r", encoding="utf-8") as f:
         data: Dict[str, Dict[str, str]] = json.load(f)
 
     if len(data) < 2:
         print(json.dumps({
-            "error": "At least 2 agents required for agreement calculation",
-            "agents_found": list(data.keys())
+            "kendall_w_approx": None,
+            "mean_pairwise_kappa": None,
+            "pairwise_kappa": {},
+            "per_kdp_agreement": {},
+            "total_agents_participating": len(data),
+            "agents": list(data.keys()),
+            "total_conflicts": 0,
+            "conflicts": [],
+            "conflict_heatmap_summary": "Insufficient agent votes for agreement calculation",
+            "warning": "At least 2 agents required for agreement calculation; skipped conflict quantification",
         }, ensure_ascii=False, indent=2))
-        sys.exit(1)
+        sys.exit(0)
 
     agents = list(data.keys())
     kdps = args.kdps

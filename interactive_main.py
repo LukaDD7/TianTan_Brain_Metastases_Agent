@@ -24,16 +24,91 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
-from deepagents import create_deep_agent
-from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend, StoreBackend
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.store.memory import InMemoryStore
+# WP-6: 最早检测 runtime，后续 import 守卫依赖此值
+_MDT_RUNTIME = os.environ.get("MDT_RUNTIME", "deepagents")
+if "--runtime" in sys.argv:
+    _rt_idx = sys.argv.index("--runtime")
+    if _rt_idx + 1 < len(sys.argv):
+        _MDT_RUNTIME = sys.argv[_rt_idx + 1]
+_REQUESTED_MDT_RUNTIME = _MDT_RUNTIME
+if _MDT_RUNTIME == "phase-runner":
+    # v8.5 rollback: keep DeepAgents as the production runtime. PhaseRunner files
+    # have been removed/quarantined because clinical evidence/tool parity was
+    # incomplete. Keep the CLI flag non-fatal by falling back to DeepAgents.
+    _MDT_RUNTIME = "deepagents"
 
-# v8.1: Budget enforcement middleware
-from core.budget_enforcement_middleware import set_budget_checker, set_force_stop_checker, budget_enforcement_middleware
-from langchain.tools import tool
 
-from utils.llm_factory import get_brain_client_langchain, get_subagent_client_langchain
+def _hard_exit_after_interrupt(code: int = 130) -> None:
+    """Terminate the CLI process after Ctrl+C.
+
+    DeepAgents/LangGraph may keep non-daemon worker threads alive after the
+    main stream is interrupted. A plain `break`/`sys.exit()` can leave an orphan
+    Python process spinning at high CPU. For this interactive clinical harness,
+    Ctrl+C means "stop this run now", so the safest behavior is to flush stdout
+    and exit the process boundary.
+    """
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        if os.environ.get("MDT_HARD_EXIT_ON_INTERRUPT", "1") == "1":
+            os._exit(code)
+        raise SystemExit(code)
+
+
+def _console_verbose() -> bool:
+    """Print detailed live tool events to the terminal only when requested."""
+    return os.environ.get("MDT_CONSOLE_VERBOSE", "0") == "1"
+
+
+def _stream_orchestrator_tokens() -> bool:
+    """Token-level terminal streaming can be expensive in Electron terminals."""
+    return os.environ.get("MDT_STREAM_ORCHESTRATOR_TOKENS", "0") == "1"
+
+
+def _stream_messages_mode() -> bool:
+    """v8.5.3 (F3, R3): 默认只订阅 updates，避免 LangGraph 双路 chunk 派发开销。
+
+    详见 docs/ROOT_CAUSE_HANG_AND_CPU.md §R3。仅当显式调试 token 流时打开。"""
+    return (
+        os.environ.get("MDT_STREAM_MESSAGES", "0") == "1"
+        or _stream_orchestrator_tokens()
+    )
+
+
+def _build_stream_modes() -> list:
+    return ["updates", "messages"] if _stream_messages_mode() else ["updates"]
+
+try:
+    from deepagents import create_deep_agent
+    from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend, StoreBackend
+    _DEEPAGENTS_AVAILABLE = True
+except ImportError:
+    create_deep_agent = None  # type: ignore[assignment]
+    CompositeBackend = FilesystemBackend = LocalShellBackend = StoreBackend = None  # type: ignore[assignment,misc]
+    _DEEPAGENTS_AVAILABLE = False
+try:
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.store.memory import InMemoryStore
+    from langchain.tools import tool
+    from langchain_core.callbacks import BaseCallbackHandler
+    _LANGGRAPH_AVAILABLE = True
+except ImportError:
+    MemorySaver = InMemoryStore = BaseCallbackHandler = None  # type: ignore[assignment,misc]
+    _LANGGRAPH_AVAILABLE = False
+    def tool(func=None, **kwargs):  # type: ignore[misc]
+        """No-op fallback when langchain is not installed."""
+        if func is not None:
+            return func
+        return lambda f: f
+
+# v8.1: Budget enforcement middleware (langchain dependency guarded for import-time robustness)
+try:
+    from core.budget_enforcement_middleware import set_budget_checker, set_force_stop_checker, budget_enforcement_middleware
+    from utils.llm_factory import get_brain_client_langchain, get_subagent_client_langchain
+except ImportError:
+    set_budget_checker = set_force_stop_checker = budget_enforcement_middleware = None  # type: ignore[assignment]
+    get_brain_client_langchain = get_subagent_client_langchain = None  # type: ignore[assignment]
 from config import (
     SUBAGENT_MODEL_NAME, AUDITOR_EGR_THRESHOLD, AUDITOR_MAX_RETRY,
     MAX_TOOL_CALLS_PER_AGENT, MAX_TOOL_CALLS_DEFAULT, MAX_IMAGES_PER_AGENT,
@@ -57,20 +132,29 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 SKILLS_DIR = os.path.join(PROJECT_ROOT, "skills")
 SANDBOX_DIR = os.path.join(PROJECT_ROOT, "workspace", "sandbox")
 
-# 全局SubAgent日志器（模块级初始化，__main__ 中更新 session_id）
-_subagent_full_logger = create_full_logger(
-    session_id="init",
-    sandbox_dir=SANDBOX_DIR,
-)
+# 全局SubAgent日志器 (v8.5 WP-D.4.1: lazy init，仅在 __main__ 创建，避免 import 产生 init 垃圾文件)
+# MDT_LOG_LEGACY=1 可退回 v8.4.5 行为（模块级立即初始化）
+if os.environ.get("MDT_LOG_LEGACY", "0") == "1":
+    _subagent_full_logger = create_full_logger(
+        session_id="init",
+        sandbox_dir=SANDBOX_DIR,
+    )
+else:
+    _subagent_full_logger: Optional[Any] = None  # lazy, created in __main__
 
-# Import SubAgent system prompts
-from agents.orchestrator_prompt import ORCHESTRATOR_SYSTEM_PROMPT
-from agents.imaging_prompt import IMAGING_SYSTEM_PROMPT
-from agents.primary_oncology_prompt import PRIMARY_ONCOLOGY_SYSTEM_PROMPT
-from agents.neurosurgery_prompt import NEUROSURGERY_SYSTEM_PROMPT
-from agents.radiation_prompt import RADIATION_SYSTEM_PROMPT
-from agents.molecular_pathology_prompt import MOLECULAR_PATHOLOGY_SYSTEM_PROMPT
-from agents.auditor_prompt import AUDITOR_SYSTEM_PROMPT
+# Import SubAgent system prompts (guarded: only needed for DeepAgents path)
+try:
+    from agents.orchestrator_prompt import ORCHESTRATOR_SYSTEM_PROMPT
+    from agents.imaging_prompt import IMAGING_SYSTEM_PROMPT
+    from agents.primary_oncology_prompt import PRIMARY_ONCOLOGY_SYSTEM_PROMPT
+    from agents.neurosurgery_prompt import NEUROSURGERY_SYSTEM_PROMPT
+    from agents.radiation_prompt import RADIATION_SYSTEM_PROMPT
+    from agents.molecular_pathology_prompt import MOLECULAR_PATHOLOGY_SYSTEM_PROMPT
+    from agents.auditor_prompt import AUDITOR_SYSTEM_PROMPT
+except ImportError:
+    ORCHESTRATOR_SYSTEM_PROMPT = IMAGING_SYSTEM_PROMPT = PRIMARY_ONCOLOGY_SYSTEM_PROMPT = ""  # type: ignore[assignment]
+    NEUROSURGERY_SYSTEM_PROMPT = RADIATION_SYSTEM_PROMPT = MOLECULAR_PATHOLOGY_SYSTEM_PROMPT = ""  # type: ignore[assignment]
+    AUDITOR_SYSTEM_PROMPT = ""  # type: ignore[assignment]
 from agents.triage_prompt import TRIAGE_SYSTEM_PROMPT  # v7.0 WS-1
 
 # Import v7.0 Schemas
@@ -80,8 +164,19 @@ from schemas.v6_expert_schemas import (
 )
 from schemas.triage_schema import TriageOutput  # v7.0 WS-1
 
+# v8.5 WP-B: Schema 治理工具（H1.a ToolStrategy + H1.b SA 出口验证）
+from core.schema_utils import make_tool_strategy, safe_validate, attach_warnings
+from utils.run_dir import get_active_run_dir, create_run_dir, set_active_run_dir
+
 # Import v7.0 Core Modules
 from core.safety_invariants import run_safety_check  # v7.0 WS-5
+# v8.5 WP-E: Streaming guardrail runner (Phase 1.5 fail-fast)
+try:
+    from core.guardrail_runner import run_streaming as _guardrail_run_streaming  # type: ignore
+    _GUARDRAIL_AVAILABLE = True
+except ImportError:
+    _GUARDRAIL_AVAILABLE = False
+    _guardrail_run_streaming = None  # type: ignore
 from core.arbitration_weights import load_weights     # v7.0 WS-7
 from core.claim_verifier import verify_batch, BatchVerificationResult  # v8.2 P2.2
 from tools.audit_sampler import HIGH_RISK_CLAIM_TYPES  # v8.2 P2.2
@@ -89,30 +184,33 @@ from tools.audit_sampler import HIGH_RISK_CLAIM_TYPES  # v8.2 P2.2
 # =============================================================================
 # 注册 DashScope/Qwen 模型 Profile（让 deepagents 知道如何初始化 qwen 模型）
 # =============================================================================
-from deepagents.profiles import _register_harness_profile, _HarnessProfile
+try:
+    from deepagents.profiles import _register_harness_profile, _HarnessProfile
+except ImportError:
+    _register_harness_profile = _HarnessProfile = None  # type: ignore[assignment,misc]
 import config as _config
 
-_register_harness_profile("qwen3.6-plus", _HarnessProfile(
-    init_kwargs_factory=lambda: {
-        "model_provider": "openai",
-        **{"base_url": _config.BRAIN_BASE_URL, "api_key": _config.BRAIN_API_KEY},
-    }
-))
-
-# v8.0: DeepSeek V4 模型 Profile 注册
-if _config.DEEPSEEK_API_KEY:
-    _register_harness_profile("deepseek-v4-flash", _HarnessProfile(
+if _DEEPAGENTS_AVAILABLE and _register_harness_profile and _HarnessProfile:
+    _register_harness_profile("qwen3.6-plus", _HarnessProfile(
         init_kwargs_factory=lambda: {
             "model_provider": "openai",
-            **{"base_url": _config.DEEPSEEK_BASE_URL, "api_key": _config.DEEPSEEK_API_KEY},
+            **{"base_url": _config.BRAIN_BASE_URL, "api_key": _config.BRAIN_API_KEY},
         }
     ))
-    _register_harness_profile("deepseek-v4-pro", _HarnessProfile(
-        init_kwargs_factory=lambda: {
-            "model_provider": "openai",
-            **{"base_url": _config.DEEPSEEK_BASE_URL, "api_key": _config.DEEPSEEK_API_KEY},
-        }
-    ))
+    # v8.0: DeepSeek V4 模型 Profile 注册
+    if _config.DEEPSEEK_API_KEY:
+        _register_harness_profile("deepseek-v4-flash", _HarnessProfile(
+            init_kwargs_factory=lambda: {
+                "model_provider": "openai",
+                **{"base_url": _config.DEEPSEEK_BASE_URL, "api_key": _config.DEEPSEEK_API_KEY},
+            }
+        ))
+        _register_harness_profile("deepseek-v4-pro", _HarnessProfile(
+            init_kwargs_factory=lambda: {
+                "model_provider": "openai",
+                **{"base_url": _config.DEEPSEEK_BASE_URL, "api_key": _config.DEEPSEEK_API_KEY},
+            }
+        ))
 
 # =============================================================================
 # 配置常量
@@ -134,7 +232,7 @@ os.environ["SANDBOX_ROOT"] = SANDBOX_DIR
 
 # --- 工具调用次数上限（防止异常循环烧光预算）---
 # 所有工具调用（execute/read_file/analyze_image）都计数，达到上限后拒绝执行
-MAX_TOOL_CALLS_PER_RUN = 200   # 全局 Session 级上限（per-Agent预算为主要控制手段，此为兜底）
+MAX_TOOL_CALLS_PER_RUN = 1000  # 全局 Session 级上限（复杂肿瘤病例需要更多 Refinement 轮次）
 _tool_call_count = 0           # 当前 run 的累计计数（Session级别）
 
 # v8.0: per-Agent 工具调用计数（每次 task() 委派重置）
@@ -147,6 +245,129 @@ _sa_start_times: Dict[str, float] = {}    # SA 开始时间（用于计算耗时
 
 _force_stop = False                     # 全局强制停止标志（触发后终止流）
 _global_tool_approved: bool = False   # 全局工具调用预算超限用户已批准标志
+_report_submitted = False             # submit_mdt_report 成功时置 True，主循环读取后重置
+
+# v8.5 WP-E: per-run SA output accumulator for streaming guardrail (Phase 1.5)
+_streaming_sa_outputs: Dict[str, Any] = {}   # agent_name → sa_data dict
+_script_call_history: Dict[Tuple[str, str], int] = {}  # (agent_name, script_name) → count
+_recent_script_calls: List[Tuple[str, str]] = []        # reserved for future diagnostics
+
+
+# =============================================================================
+# v8.5.3 (F5, R-monitoring): Heartbeat Watchdog
+# 因为终端默认不打印 token 流（避免 R1/R3 卡死），需要一个心跳让用户知道系统活着；
+# 一旦 SA invoke 长时间无事件，watchdog 也会输出，方便用户决定是否 Ctrl+C。
+# =============================================================================
+
+import threading as _threading
+
+_HEARTBEAT_INTERVAL_S = float(os.environ.get("MDT_HEARTBEAT_INTERVAL", "10"))
+_heartbeat_state = {
+    "last_event_ts": time.time(),
+    "last_event_desc": "init",
+    "stop": False,
+}
+_heartbeat_lock = _threading.Lock()
+
+
+def _heartbeat_touch(desc: str) -> None:
+    with _heartbeat_lock:
+        _heartbeat_state["last_event_ts"] = time.time()
+        _heartbeat_state["last_event_desc"] = desc
+
+
+def _heartbeat_loop():
+    while not _heartbeat_state["stop"]:
+        time.sleep(_HEARTBEAT_INTERVAL_S)
+        try:
+            with _heartbeat_lock:
+                idle = time.time() - _heartbeat_state["last_event_ts"]
+                desc = _heartbeat_state["last_event_desc"]
+            if idle >= _HEARTBEAT_INTERVAL_S:
+                active = _current_agent_name or "orchestrator"
+                print(
+                    f"  ⏱  [heartbeat] active={active} idle={idle:.0f}s "
+                    f"last={desc} (Ctrl+C 可终止；完整日志见 run_dir/execution_log.jsonl)",
+                    flush=True,
+                )
+        except Exception:
+            pass
+
+
+_heartbeat_thread = _threading.Thread(
+    target=_heartbeat_loop, name="mdt-heartbeat", daemon=True
+)
+_heartbeat_thread.start()
+
+
+# =============================================================================
+# v8.5.3 (F10, R8): 终端节流写入器
+# Electron Renderer (Antigravity / Codex Helper) 每段 ANSI 输出都触发 ANSI 解析 +
+# 文本回流 + virtual DOM diff，长会诊累计可让 Renderer 进程吃 30-60% CPU。
+# 节流到固定 200ms / 一次合并 flush，紧急路径 (Ctrl+C / GUARDRAIL) 仍立即 flush。
+#
+# 默认关闭 (MDT_TERM_THROTTLE=0)；手动开启: MDT_TERM_THROTTLE=1
+# =============================================================================
+
+_TERM_THROTTLE = os.environ.get("MDT_TERM_THROTTLE", "0") == "1"
+_TERM_FLUSH_MS = int(os.environ.get("MDT_TERM_FLUSH_MS", "200"))
+_term_buf: list[str] = []
+_term_lock = _threading.Lock()
+_term_state = {"stop": False}
+
+
+def term_print(text: str = "", end: str = "\n", flush: bool = False) -> None:
+    """节流 print：批量合并 + 200ms flush。flush=True 立即清空。
+
+    在节流关闭时直接走 builtin print。"""
+    if not _TERM_THROTTLE:
+        print(text, end=end, flush=flush)
+        return
+    line = (text or "") + (end or "")
+    with _term_lock:
+        _term_buf.append(line)
+        if flush:
+            out = "".join(_term_buf)
+            _term_buf.clear()
+        else:
+            out = None
+    if out is not None:
+        try:
+            import sys as _sys
+            _sys.stdout.write(out)
+            _sys.stdout.flush()
+        except Exception:
+            pass
+
+
+def _term_flush_now() -> None:
+    """供 Ctrl+C / 紧急路径调用，立即把缓冲全部刷出。"""
+    if not _TERM_THROTTLE:
+        return
+    with _term_lock:
+        if not _term_buf:
+            return
+        out = "".join(_term_buf)
+        _term_buf.clear()
+    try:
+        import sys as _sys
+        _sys.stdout.write(out)
+        _sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def _term_flusher_loop() -> None:
+    interval = max(_TERM_FLUSH_MS, 50) / 1000.0
+    while not _term_state["stop"]:
+        time.sleep(interval)
+        _term_flush_now()
+
+
+if _TERM_THROTTLE:
+    _threading.Thread(
+        target=_term_flusher_loop, name="mdt-term-flusher", daemon=True
+    ).start()
 
 # v8.2 P2: 基于病例复杂度的动态预算
 _current_case_complexity: str = COMPLEXITY_BUDGET_DEFAULT  # 当前病例复杂度（默认 moderate）
@@ -175,8 +396,8 @@ def _set_case_complexity(complexity: str) -> bool:
 def _parse_triage_complexity(json_output: str) -> str:
     """从 Triage Gate 的 JSON 输出中解析 complexity 字段。"""
     try:
-        triage_data = json.loads(json_output)
-        complexity = triage_data.get("complexity", COMPLEXITY_BUDGET_DEFAULT)
+        triage_data = _extract_json_object(json_output) or {}
+        complexity = triage_data.get("complexity_level") or triage_data.get("complexity", COMPLEXITY_BUDGET_DEFAULT)
         complexity = complexity.lower().strip()
         if complexity not in COMPLEXITY_BUDGET_MULTIPLIER:
             complexity = COMPLEXITY_BUDGET_DEFAULT
@@ -185,16 +406,51 @@ def _parse_triage_complexity(json_output: str) -> str:
         return COMPLEXITY_BUDGET_DEFAULT
 
 
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """从 LLM/tool 文本中提取第一个 JSON object。
+
+    并行 task 返回有时会带前后缀或 Markdown code fence，不能只判断
+    content.strip().startswith("{")，否则 SA 输出不会落盘。
+
+    实测说明 (2026-05-10)：曾尝试用 raw_decode(s, idx) 偏移替代切片（v8.5.3 F2），
+    但 CPython 的 JSON decoder 在带 idx 进入大字符串时反而比切片版本慢 20×（295KB
+    输入: 切片 58ms / 偏移 1141ms）。维持切片实现。R2 不是主要 CPU 来源；真正瓶颈
+    在 LangChain AIMessageChunk 合并 (R1) 与 stream_mode 双订阅 (R3)。
+    """
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    stripped = text.strip()
+    for start in [0] + [i for i, ch in enumerate(stripped) if ch == "{"]:
+        if start >= len(stripped) or stripped[start] != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(stripped[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
 def _set_current_agent(agent_name: Optional[str]):
-    """设置当前活跃的 SubAgent 名称（在 task() 委派时调用）"""
+    """设置当前活跃的 SubAgent 名称（在 task() 委派时调用）
+    v8.5 WP-D.4.3: 同时 hook log_agent_start（仅在非 None 且 logger 已初始化时）
+    """
     global _current_agent_name
     if agent_name and agent_name != _current_agent_name:
         _current_agent_name = agent_name
         _agent_tool_counts[agent_name] = 0
         _agent_image_counts[agent_name] = 0
         _agent_image_approved[agent_name] = False
+        for key in list(_script_call_history):
+            if isinstance(key, tuple) and key[0] == agent_name:
+                _script_call_history.pop(key, None)
         # v8.3: 同步到 ContextVar（供 ToolCallLogger 使用）
         set_current_agent_name(agent_name)
+        # v8.5 WP-D.4.3: log_agent_start hook
+        if _subagent_full_logger is not None:
+            _subagent_full_logger.log_agent_start(agent_name, skills=[])
     elif agent_name is None:
         _current_agent_name = agent_name
     elif agent_name == _current_agent_name:
@@ -304,8 +560,43 @@ def _extract_script_name(command: str) -> str:
 import threading
 _budget_lock = threading.Lock()
 
+def _guardrail_stop(code: str, message: str) -> str:
+    """Return a non-exception guardrail observation for the agent.
+
+    Do not prefix these messages with "Error:". Some models treat tool errors as
+    recoverable execution failures and keep retrying. Guardrail stops are
+    successful safety interventions: the tool was intentionally not executed and
+    the agent must summarize with current evidence.
+    """
+    return (
+        f"{code}: {message}\n"
+        "This is a safety guardrail observation, not a tool failure. "
+        "Do not retry this tool call or switch to another tool for the same goal. "
+        "Stop calling tools now and return the required structured JSON using "
+        "unknown/unverified/null fields where evidence is insufficient."
+    )
+
+
+def _budget_approval_required(code: str, message: str) -> str:
+    """Return a budget approval request for non-interactive runs.
+
+    Interactive terminal runs ask the user directly and continue on approval.
+    This message is only used when interactive approval is explicitly disabled,
+    so the agent must surface the approval request instead of treating it as an
+    execution error.
+    """
+    return (
+        f"{code}: {message}\n"
+        "Budget guardrail reached. This is not a tool failure. "
+        "Ask the user for approval to continue using tools for this complex case. "
+        "Until approval is granted, do not call more tools. "
+        "If approval is denied or unavailable, return the required structured JSON "
+        "using unknown/unverified/null fields where evidence is insufficient."
+    )
+
+
 def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[str]:
-    """通用工具调用预算检查。超限返回错误消息，None 表示允许。
+    """通用工具调用预算检查。超限返回护栏消息，None 表示允许。
 
     注意 (Known Limitation - P0):
     write_todos 工具由 TodoListMiddleware 注入，绕过 budget_enforcement_middleware，
@@ -324,13 +615,49 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
 
     # v8.1: Check force_stop BEFORE incrementing — prevents counter inflation on retries
     if _force_stop:
-        return "Error: Session terminated. Stop all tool calls immediately."
+        return _guardrail_stop(
+            "SESSION_GUARDRAIL_STOP",
+            "The session has been terminated by the host runtime.",
+        )
 
     _tool_call_count += 1
+
+    # v8.5.2: script-family loop breaker. This catches cases where an SA keeps
+    # issuing varied PubMed/OncoKB/grep commands so exact fingerprint repeat
+    # detection never fires, but the clinical work is clearly stuck.
+    if _current_agent_name and tool_name == "execute" and command_hint:
+        script_name = _extract_script_name(command_hint)
+        key = (_current_agent_name, script_name)
+        _script_call_history[key] = _script_call_history.get(key, 0) + 1
+        script_count = _script_call_history[key]
+        molecular_limited = (
+            _current_agent_name == "molecular-pathology-specialist"
+            and script_name in {"query_oncokb.py", "search_pubmed.py"}
+        )
+        soft_limit = 4 if molecular_limited else int(os.environ.get("MDT_SCRIPT_SOFT_LIMIT", "8"))
+        hard_limit = 6 if molecular_limited else int(os.environ.get("MDT_SCRIPT_HARD_LIMIT", "12"))
+        if script_count >= hard_limit:
+            return _guardrail_stop(
+                "TOOL_LOOP_GUARDRAIL_STOP",
+                f"Agent '{_current_agent_name}' called {script_name} "
+                f"{script_count} times (limit {hard_limit}).",
+            )
+        if script_count >= soft_limit:
+            return (
+                f"[SCRIPT_REPEAT_WARNING] Agent '{_current_agent_name}' has called {script_name} "
+                f"{script_count} times. Do not keep searching. Summarize current evidence, "
+                f"mark remaining items as unverified/unknown, and output final JSON."
+            )
 
     # 全局 Session 级检查：超限时向用户请求批准
     if _tool_call_count > MAX_TOOL_CALLS_PER_RUN:
         if not _global_tool_approved:
+            if os.environ.get("MDT_INTERACTIVE_BUDGET_APPROVAL", "1") != "1":
+                return _budget_approval_required(
+                    "GLOBAL_BUDGET_APPROVAL_REQUIRED",
+                    f"Maximum session tool calls reached "
+                    f"({_tool_call_count}/{MAX_TOOL_CALLS_PER_RUN}).",
+                )
             print(f"\n{'='*60}", flush=True)
             print(f"⚠️  全局工具调用预算超限", flush=True)
             print(f"   已用: {_tool_call_count} 次 / 限额: {MAX_TOOL_CALLS_PER_RUN} 次", flush=True)
@@ -347,10 +674,10 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
             else:
                 print(f"   ❌ 已拒绝，停止所有工具调用\n", flush=True)
                 _force_stop = True
-                return (
-                    f"Error: Maximum tool calls ({MAX_TOOL_CALLS_PER_RUN}) reached. "
-                    f"FORCED STOP. You MUST stop calling tools immediately and return current findings. "
-                    f"Do NOT attempt any more tool calls."
+                return _guardrail_stop(
+                    "GLOBAL_BUDGET_GUARDRAIL_STOP",
+                    f"Maximum session tool calls reached "
+                    f"({_tool_call_count}/{MAX_TOOL_CALLS_PER_RUN}); user denied extension.",
                 )
 
     # v8.0: per-Agent 级检查（write_todos 不计入 per-Agent 预算，仅计入全局）
@@ -365,6 +692,12 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
                 # 用户已批准过，直接放行
                 pass
             else:
+                if os.environ.get("MDT_INTERACTIVE_BUDGET_APPROVAL", "1") != "1":
+                    return _budget_approval_required(
+                        "AGENT_BUDGET_APPROVAL_REQUIRED",
+                        f"Agent '{_current_agent_name}' exceeded tool call budget "
+                        f"({agent_count}/{agent_limit}).",
+                    )
                 print(f"\n{'='*60}", flush=True)
                 print(f"⚠️  工具调用预算超限", flush=True)
                 print(f"   Agent: {_current_agent_name}", flush=True)
@@ -382,9 +715,10 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
                     print(f"   ✅ 已批准，后续不再询问\n", flush=True)
                 else:
                     print(f"   ❌ 已拒绝，该 Agent 停止调用工具\n", flush=True)
-                    return (
-                        f"Error: Agent '{_current_agent_name}' exceeded tool call budget "
-                        f"({agent_count}/{agent_limit}). Stop calling tools and return current findings."
+                    return _guardrail_stop(
+                        "AGENT_BUDGET_GUARDRAIL_STOP",
+                        f"Agent '{_current_agent_name}' exceeded tool call budget "
+                        f"({agent_count}/{agent_limit}); user denied extension.",
                     )
 
         # per-Agent 图片分析检查（超限时向用户请求批准）
@@ -396,6 +730,12 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
                 if _agent_image_approved.get(_current_agent_name):
                     pass
                 else:
+                    if os.environ.get("MDT_INTERACTIVE_BUDGET_APPROVAL", "1") != "1":
+                        return _budget_approval_required(
+                            "IMAGE_BUDGET_APPROVAL_REQUIRED",
+                            f"Agent '{_current_agent_name}' exceeded image analysis budget "
+                            f"({img_count}/{MAX_IMAGES_PER_AGENT}). Use text-based analysis instead.",
+                        )
                     # 向用户请求批准
                     print(f"\n{'='*60}", flush=True)
                     print(f"⚠️  图片分析预算超限", flush=True)
@@ -411,10 +751,11 @@ def _check_tool_budget_impl(tool_name: str, command_hint: str = "") -> Optional[
                         print(f"   ✅ 已批准，后续不再询问\n", flush=True)
                     else:
                         print(f"   ❌ 已拒绝，Agent 应使用文本分析\n", flush=True)
-                        return (
-                            f"Error: Agent '{_current_agent_name}' exceeded image analysis budget "
-                            f"({img_count}/{MAX_IMAGES_PER_AGENT}). User denied additional VLM calls. "
-                            f"Use text-based analysis instead."
+                        return _guardrail_stop(
+                            "IMAGE_BUDGET_GUARDRAIL_STOP",
+                            f"Agent '{_current_agent_name}' exceeded image analysis budget "
+                            f"({img_count}/{MAX_IMAGES_PER_AGENT}); user denied extension. "
+                            f"Use text-based analysis instead.",
                         )
 
     return None
@@ -424,46 +765,38 @@ def _check_tool_budget(tool_name: str, command_hint: str = "") -> Optional[str]:
         return _check_tool_budget_impl(tool_name, command_hint)
 
 # v8.1: 设置 budget checker 函数（供 budget_enforcement_middleware 使用）
-set_budget_checker(_check_tool_budget)
-set_force_stop_checker(is_force_stopped)
+if set_budget_checker and set_force_stop_checker:
+    set_budget_checker(_check_tool_budget)
+    set_force_stop_checker(is_force_stopped)
 
-# Skills 路径常量（用于 SubAgent skills 分配）
-_S = lambda name: os.path.join(SKILLS_DIR, name)
-
-# 单个 Skill 路径
-_PDF_INSPECTOR = _S("pdf-inspector")              # PDF 解析 + VLM 视觉验证
-_PUBMED        = _S("pubmed_search_skill")         # PubMed 文献检索
-_CNS_DB        = _S("cns_drug_db_skill")           # CNS 穿透性数据库
-_PERIOP        = _S("perioperative_safety_skill")   # 围手术期停药数据库
-_DDI           = _S("drug_interaction_skill")       # 药物相互作用 RxNav API
-_ONCOKB        = _S("oncokb_query_skill")           # OncoKB 分子靶点
-_PROG          = _S("prognostic_scoring_skill")     # DS-GPA 预后评分
+# Skills source 路径常量（DeepAgents 需要“包含 skill 子目录的 source”，
+# 不是单个 SKILL.md 所在目录；每个 Agent 只暴露少量相关 skill metadata）。
+_AGENT_SKILL_SOURCE = lambda name: f"/skills/_agent_sources/{name}/"
 
 # v8.2: 按需分配 Skill（不再使用 CORE_SKILLS 强制所有 SA 读 pdf-inspector + pubmed）
 # 规则：只分配 SA 实际需要的 skill，减少无关 SKILL.md 读取
 
 # 影像：只需 pdf-inspector（提取影像参数 + VLM 验证）
-IMAGING_SKILLS = [_PDF_INSPECTOR]
+IMAGING_SKILLS = [_AGENT_SKILL_SOURCE("imaging")]
 
 # 原发肿瘤：pdf-inspector(指南) + OncoKB(靶点) + CNS 穿透性 + pubmed(文献)
-PRIMARY_ONCOLOGY_SKILLS = [_ONCOKB, _CNS_DB, _PUBMED]
+PRIMARY_ONCOLOGY_SKILLS = [_AGENT_SKILL_SOURCE("primary-oncology")]
 
 # 神经外科：pdf-inspector(指南) + 围手术期停药 + 药物相互作用
-NEUROSURGERY_SKILLS = [_PDF_INSPECTOR, _PERIOP, _DDI]
+NEUROSURGERY_SKILLS = [_AGENT_SKILL_SOURCE("neurosurgery")]
 
 # 放疗：pdf-inspector(指南剂量提取) + pubmed(Level 1-2 fallback)
-RADIATION_SKILLS = [_PDF_INSPECTOR, _PUBMED]
+RADIATION_SKILLS = [_AGENT_SKILL_SOURCE("radiation-oncology")]
 
 # 分子病理：OncoKB(核心) + pubmed(Level 1-2 fallback)。不需要 pdf-inspector（分子病理不看影像/指南PDF）
-MOLECULAR_PATHOLOGY_SKILLS = [_ONCOKB, _PUBMED]
+MOLECULAR_PATHOLOGY_SKILLS = [_AGENT_SKILL_SOURCE("molecular-pathology")]
 
 # Evidence Auditor：pdf-inspector(验证引用来源) + pubmed(验证文献)
-AUDITOR_SKILLS = [_PDF_INSPECTOR, _PUBMED]
+AUDITOR_SKILLS = [_AGENT_SKILL_SOURCE("evidence-auditor")]
 
 # Orchestrator：报告模板 + 预后评分
 ORCHESTRATOR_SKILLS = [
-    _S("universal_bm_mdt_skill"),
-    _PROG,
+    _AGENT_SKILL_SOURCE("orchestrator"),
 ]
 
 
@@ -496,7 +829,10 @@ class ExecutionLogger:
             EXECUTION_LOGS_DIR,
             f"session_{session_id}_structured.jsonl"
         )
-        self.audit_log_path = os.path.join(SANDBOX_DIR, "execution_audit_log.txt")
+        self.audit_log_path = os.path.join(
+            EXECUTION_LOGS_DIR,
+            f"session_{session_id}_audit.log"
+        )
         self._write_header()
 
     def set_patient_id(self, patient_id: str):
@@ -519,6 +855,9 @@ class ExecutionLogger:
                 os.rename(self.json_log_path, new_json)
             self.main_log_path = new_main
             self.json_log_path = new_json
+            active_run_dir = get_active_run_dir()
+            if active_run_dir is not None:
+                self.audit_log_path = str(Path(active_run_dir) / "execution_audit_log.txt")
         except Exception:
             pass
 
@@ -626,6 +965,11 @@ def analyze_image(image_path: str, query: str = "Analyze this image and describe
     # Budget enforcement handled by budget_enforcement_middleware (no double-counting)
 
     try:
+        _heartbeat_touch(f"tool:analyze_image", is_tool=True)
+        global _agent_consecutive_execute_counts
+        agent_name = _current_agent_name or "unknown"
+        _agent_consecutive_execute_counts[agent_name] = 0
+
         actual_path = image_path
         if image_path.startswith("/workspace/sandbox/"):
             relative = image_path[len("/workspace/sandbox/"):]
@@ -708,6 +1052,7 @@ def read_file(path: str, limit: int = 2000, offset: int = 0) -> str:
     # Budget enforcement handled by budget_enforcement_middleware (no double-counting)
 
     try:
+        path = os.path.expandvars(path)
         actual_path = path
         if path.startswith("/skills/"):
             relative = path[len("/skills/"):]
@@ -721,6 +1066,29 @@ def read_file(path: str, limit: int = 2000, offset: int = 0) -> str:
 
         if not os.path.exists(actual_path):
             return f"Error: File not found: {path} (resolved to {actual_path})"
+
+        active_run_dir = get_active_run_dir()
+        volatile_names = {
+            "imaging_extraction.md",
+            "all_sa_outputs.json",
+            "votes.json",
+            "all_claims.json",
+            "audit_instruction.txt",
+        }
+        actual_path_obj = Path(actual_path).resolve()
+        if (
+            active_run_dir is not None
+            and actual_path_obj.name in volatile_names
+            and Path(SANDBOX_DIR).resolve() in actual_path_obj.parents
+            and Path(active_run_dir).resolve() not in actual_path_obj.parents
+        ):
+            return (
+                "STALE_ARTIFACT_GUARDRAIL_STOP: You attempted to read a volatile "
+                f"sandbox artifact outside the active RUN_DIR: {actual_path}. "
+                f"Use the active run artifact under {active_run_dir}, or rely on "
+                "the Orchestrator-provided patient context/SA outputs. Do not use "
+                "global sandbox artifacts from previous runs."
+            )
 
         with open(actual_path, 'r', encoding='utf-8') as f:
             lines = f.readlines()
@@ -759,12 +1127,36 @@ def read_file(path: str, limit: int = 2000, offset: int = 0) -> str:
 # 自定义工具：execute (shell)
 # =============================================================================
 
-ALLOWED_PREFIXES = (
-    "/home/luzhenyang/anaconda3/envs/mineru_env/bin/python",
-    "/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python",
+# v8.5.4: 白名单从硬编码 Linux 路径改为运行时检测当前 venv，
+# 兼容任意服务器 / Mac / 其他 conda 环境。允许多入口指向同一 python。
+def _build_allowed_python_prefixes():
+    import sys as _sys
+    cands = set()
+    # 当前进程的 python 解释器（最权威）
+    if getattr(_sys, "executable", None):
+        cands.add(_sys.executable)
+    # 同 venv 下的 bin 目录前缀（覆盖 python / python3 / pip / 其他脚本）
+    if getattr(_sys, "prefix", None):
+        cands.add(os.path.join(_sys.prefix, "bin") + "/")
+    # base prefix（venv 嵌套时）
+    base_prefix = getattr(_sys, "base_prefix", None)
+    if base_prefix and base_prefix != getattr(_sys, "prefix", None):
+        cands.add(os.path.join(base_prefix, "bin") + "/")
+    # 允许用户用 env 追加额外入口（冒号分隔）
+    extra = os.environ.get("MDT_EXEC_EXTRA_PREFIXES", "")
+    for p in extra.split(":"):
+        p = p.strip()
+        if p:
+            cands.add(p)
+    return tuple(sorted(cands, key=len, reverse=True))
+
+_DYNAMIC_PYTHON_PREFIXES = _build_allowed_python_prefixes()
+
+ALLOWED_PREFIXES = _DYNAMIC_PYTHON_PREFIXES + (
     "ls ", "cat ", "head ", "tail ", "grep ", "find .",
     "echo ", "mkdir ", "pwd", "cd ", "wc ", "diff ",
     "sort ", "uniq ", "awk ", "sed ", "python ", "python3 ",
+    "date", "which ", "env",
 )
 
 DANGEROUS_PATTERNS = (
@@ -787,24 +1179,28 @@ def _resolve_virtual_path(command: str) -> str:
     import re
 
     # /skills/ -> SKILLS_DIR
-    # 只匹配命令开头的 /skills/（前面是空格或命令起始），不匹配完整路径中的片段
+    # 匹配命令开头、空格后、等号后的虚拟路径前缀
     command = re.sub(
-        r'(?:^|(?<= ))(/skills/)',
+        r'(?:^|(?<=[ =]))(/skills/)',
         f'{SKILLS_DIR}/',
         command
     )
     # /workspace/sandbox/ -> SANDBOX_DIR
+    # 同时匹配空格后（如 mkdir -p /workspace/...）和等号后（如 VAR=/workspace/...）
     command = re.sub(
-        r'(?:^|(?<= ))(/workspace/sandbox/)',
+        r'(?:^|(?<=[ =]))(/workspace/sandbox/)',
         f'{SANDBOX_DIR}/',
         command
     )
     # /memories/ -> SANDBOX_DIR/memories
     command = re.sub(
-        r'(?:^|(?<= ))(/memories/)',
+        r'(?:^|(?<=[ =]))(/memories/)',
         f'{SANDBOX_DIR}/memories/',
         command
     )
+    active_run_dir = get_active_run_dir()
+    if active_run_dir is not None:
+        command = command.replace("{RUN_DIR}", str(active_run_dir))
     return command
 
 
@@ -824,6 +1220,29 @@ def execute(command: str, timeout: int = 600, max_output_bytes: int = 100000) ->
         Command output dict with exit_code, stdout, stderr
     """
     start_time = time.time()
+    
+    _heartbeat_touch("tool:execute", is_tool=True)
+
+    # SA Circuit breaker for consecutive execute calls
+    global _agent_consecutive_execute_counts
+    agent_name = _current_agent_name or "unknown"
+    _agent_consecutive_execute_counts[agent_name] = _agent_consecutive_execute_counts.get(agent_name, 0) + 1
+    cons_count = _agent_consecutive_execute_counts[agent_name]
+
+    if cons_count >= 10:
+        error_msg = f"Error: SA loop detected (>=10 consecutive execute calls). Aborting SA execution."
+        if get_logger():
+            get_logger().log_tool_call("execute", {"command": command}, {"error": error_msg}, 0)
+        raise Exception(f"SA Circuit Breaker Triggered: Agent {agent_name} stuck in execute loop.")
+    elif cons_count >= 6 or command.strip().startswith("echo ") or command.strip().startswith("python -c ") or command.strip() in ("date", "true"):
+        msg = (
+            "System Warning: Stop calling 'execute' tool to prepare or format JSON output! "
+            "You MUST use the dedicated Schema Tool to submit your final JSON response directly. "
+            "Calling execute with echo/print is strictly forbidden. Return final JSON NOW."
+        )
+        if get_logger():
+            get_logger().log_tool_call("execute", {"command": command}, {"msg": msg}, 0)
+        return msg
 
     # Budget enforcement handled by budget_enforcement_middleware (no double-counting)
 
@@ -850,10 +1269,15 @@ def execute(command: str, timeout: int = 600, max_output_bytes: int = 100000) ->
         return error_msg
 
     try:
+        exec_env = {**os.environ, "SANDBOX_ROOT": SANDBOX_DIR}
+        active_run_dir = get_active_run_dir()
+        if active_run_dir is not None:
+            exec_env["RUN_DIR"] = str(active_run_dir)
+
         result = subprocess.run(
             command, shell=True, capture_output=True, text=True,
             timeout=timeout, cwd=SANDBOX_DIR,
-            env={**os.environ, "SANDBOX_ROOT": SANDBOX_DIR}
+            env=exec_env,
         )
 
         output = result.stdout
@@ -876,8 +1300,12 @@ def execute(command: str, timeout: int = 600, max_output_bytes: int = 100000) ->
         if get_logger():
             get_logger().log_tool_call("execute", {"command": command}, result_dict, duration_ms)
 
-        # 保持向后兼容的审计日志
-        audit_log_path = os.path.join(SANDBOX_DIR, "execution_audit_log.txt")
+        # 保持向后兼容的审计日志，但作用域必须落在当前 run_dir。
+        # 旧版写到 SANDBOX_DIR/execution_audit_log.txt，会跨病例污染并诱导
+        # Agent 读取全局旧证据。
+        audit_log_dir = active_run_dir if active_run_dir is not None else Path(SANDBOX_DIR)
+        audit_log_path = Path(audit_log_dir) / "execution_audit_log.txt"
+        audit_log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(audit_log_path, "a", encoding="utf-8") as f:
             f.write(f"\n{'='*40}\n")
             f.write(f"TIME: {datetime.now().isoformat()}\n")
@@ -904,6 +1332,144 @@ def execute(command: str, timeout: int = 600, max_output_bytes: int = 100000) ->
 
 
 # =============================================================================
+# Orchestrator Harness Tools
+# =============================================================================
+
+def _active_run_dir_required() -> Path:
+    run_dir = get_active_run_dir()
+    if run_dir is None:
+        raise RuntimeError("No active RUN_DIR. Host must create/set run_dir before MDT workflow.")
+    return Path(run_dir)
+
+
+def _run_mdt_script(script_name: str, args: Optional[List[str]] = None, timeout: int = 300) -> str:
+    """Run a deterministic MDT helper script against the active run_dir."""
+    run_dir = _active_run_dir_required()
+    script_path = Path(PROJECT_ROOT) / "tools" / script_name
+    if not script_path.exists():
+        return json.dumps(
+            {"ok": False, "error": f"Script not found: {script_name}", "run_dir": str(run_dir)},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    cmd = [sys.executable, str(script_path)] + list(args or [])
+    env = {**os.environ, "SANDBOX_ROOT": SANDBOX_DIR, "RUN_DIR": str(run_dir)}
+    started = time.time()
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=SANDBOX_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        payload = {
+            "ok": result.returncode == 0,
+            "script": script_name,
+            "returncode": result.returncode,
+            "run_dir": str(run_dir),
+            "stdout": (result.stdout or "")[-12000:],
+            "stderr": (result.stderr or "")[-12000:],
+            "elapsed_ms": int((time.time() - started) * 1000),
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+    except subprocess.TimeoutExpired as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "script": script_name,
+                "error": f"timeout after {timeout}s",
+                "run_dir": str(run_dir),
+                "stdout": (exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
+                "stderr": (exc.stderr or "")[-4000:] if isinstance(exc.stderr, str) else "",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"ok": False, "script": script_name, "error": str(exc), "run_dir": str(run_dir)},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+
+@tool
+def mdt_get_run_context() -> str:
+    """Return the active MDT run_dir and key artifact paths. Do not ask the user for RUN_DIR."""
+    try:
+        run_dir = _active_run_dir_required()
+        payload = {
+            "ok": True,
+            "run_dir": str(run_dir),
+            "patient_input_file": str(run_dir / "input" / "patient_input.txt"),
+            "sa_outputs_dir": str(run_dir / "sa_outputs"),
+            "all_sa_outputs_json": str(run_dir / "all_sa_outputs.json"),
+            "votes_json": str(run_dir / "votes.json"),
+            "all_claims_json": str(run_dir / "all_claims.json"),
+            "audit_instruction": str(run_dir / "audit_instruction.txt"),
+            "existing_files": sorted(p.name for p in run_dir.glob("*")) if run_dir.exists() else [],
+        }
+    except Exception as exc:
+        payload = {"ok": False, "error": str(exc)}
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@tool
+def mdt_aggregate_sa_outputs() -> str:
+    """Aggregate validated SubAgent outputs into active RUN_DIR/all_sa_outputs.json."""
+    return _run_mdt_script("aggregate_sa_outputs.py")
+
+
+@tool
+def mdt_cross_agent_validate() -> str:
+    """Run cross-agent clinical consistency validation using active RUN_DIR/all_sa_outputs.json."""
+    return _run_mdt_script("cross_agent_validator.py")
+
+
+@tool
+def mdt_aggregate_votes() -> str:
+    """Aggregate KDP votes into active RUN_DIR/votes.json. Never hand-merge votes."""
+    return _run_mdt_script("aggregate_votes.py")
+
+
+@tool
+def mdt_calculate_conflicts() -> str:
+    """Calculate agreement and conflict metrics from active RUN_DIR/votes.json."""
+    return _run_mdt_script("conflict_calculator.py")
+
+
+@tool
+def mdt_aggregate_claims() -> str:
+    """Aggregate CitedClaims into active RUN_DIR/all_claims.json. Never hand-merge claims."""
+    return _run_mdt_script("aggregate_claims.py")
+
+
+@tool
+def mdt_sample_audit_claims(patient_id: Optional[str] = None, write_instruction: bool = True) -> str:
+    """Create layered audit sampling output and optionally active RUN_DIR/audit_instruction.txt."""
+    args: List[str] = []
+    if patient_id:
+        args.extend(["--patient-id", patient_id])
+    if write_instruction:
+        args.append("--write-instruction")
+    return _run_mdt_script("audit_sampler.py", args=args)
+
+
+ORCHESTRATOR_HARNESS_TOOLS = [
+    mdt_get_run_context,
+    mdt_aggregate_sa_outputs,
+    mdt_cross_agent_validate,
+    mdt_aggregate_votes,
+    mdt_calculate_conflicts,
+    mdt_aggregate_claims,
+    mdt_sample_audit_claims,
+]
+
+
+# =============================================================================
 # 自定义工具：submit_mdt_report (v7.0 — 三重关卡: Audit + Structure + Safety)
 # =============================================================================
 
@@ -913,11 +1479,14 @@ def submit_mdt_report(patient_id: str, report_content: str, config: Any = None) 
 
     v7.0 Gates:
       Gate 1: Evidence Auditor pass check (audit marker scan)
+      Gate 1.5: Code-level citation verification (advisory by default;
+                blocking only when MDT_SUBMIT_STRICT_CITATIONS=1)
       Gate 2: Structural validation (all 9 modules present)
       Gate 3: Safety Invariants check (15 formal clinical rules)
 
-    MANDATORY: All three gates must pass before submission is allowed.
-    If any gate fails, fix the issue and retry — do NOT loop submit.
+    MANDATORY: Gate 1, Gate 2, and Critical Gate 3 must pass before submission
+    is allowed. If any hard gate fails, fix the issue and retry — do NOT loop
+    submit.
 
     Args:
         patient_id: Patient identifier
@@ -940,11 +1509,26 @@ def submit_mdt_report(patient_id: str, report_content: str, config: Any = None) 
         )
 
     # ─── Gate 1.5: v8.2 Code-Level Citation Verification ──────────────────────
-    # Scan SA outputs for this patient, run claim_verifier on all CitedClaims.
-    # High-risk failures (dose/safety) → block; others → warn.
+    # Scope to the active run_dir first. Falling back to legacy global
+    # sa_output_* files is allowed only when no active run outputs exist, because
+    # stale same-patient files can otherwise block a valid current submission.
+    #
+    # In v8.5 rollback mode this gate is advisory by default: the dedicated
+    # Evidence Auditor and Critical Safety Invariants are the hard clinical
+    # gates. Set MDT_SUBMIT_STRICT_CITATIONS=1 to restore blocking behavior for
+    # high-risk claim verifier failures during ablation/benchmark runs.
     try:
         _sa_claims = []
-        for _sa_file in Path(SANDBOX_DIR).glob(f"sa_output_*_{patient_id}.json"):
+        _sa_files = []
+        _active_run_dir = get_active_run_dir()
+        if _active_run_dir is not None:
+            _run_sa_dir = Path(_active_run_dir) / "sa_outputs"
+            if _run_sa_dir.exists():
+                _sa_files = sorted(_run_sa_dir.glob("*.json"))
+        if not _sa_files:
+            _sa_files = sorted(Path(SANDBOX_DIR).glob(f"sa_output_*_{patient_id}.json"))
+
+        for _sa_file in _sa_files:
             try:
                 with open(_sa_file) as _f:
                     _sa_data = json.load(_f)
@@ -970,13 +1554,20 @@ def submit_mdt_report(patient_id: str, report_content: str, config: Any = None) 
                 _fail_summary = "; ".join(
                     f"[{r.claim_type}] {r.evidence[:80]}" for r in _high_risk_fails[:5]
                 )
-                return (
-                    f"❌ SUBMISSION BLOCKED (Code-Level Citation Verification): "
-                    f"{len(_high_risk_fails)} high-risk claims failed verification.\n"
-                    f"Details: {_fail_summary}\n"
-                    f"High-risk claim_types (dose_regimen, safety_contraindication, gene_drug_response) "
-                    f"MUST pass code-level verification before submission.\n"
-                    f"Fix the flagged claims in the SA outputs and resubmit."
+                if os.environ.get("MDT_SUBMIT_STRICT_CITATIONS") == "1":
+                    return (
+                        f"❌ SUBMISSION BLOCKED (Code-Level Citation Verification): "
+                        f"{len(_high_risk_fails)} high-risk claims failed verification.\n"
+                        f"Details: {_fail_summary}\n"
+                        f"High-risk claim_types (dose_regimen, safety_contraindication, gene_drug_response) "
+                        f"MUST pass code-level verification before submission.\n"
+                        f"Fix the flagged claims in the SA outputs and resubmit."
+                    )
+                major_warn += (
+                    f"\n⚠️  Code-Level Citation Verification: "
+                    f"{len(_high_risk_fails)} high-risk claims failed verification "
+                    f"(advisory; Evidence Auditor + Safety Invariants remain hard gates): "
+                    f"{_fail_summary}"
                 )
 
             # Non-high-risk failures → warn but allow
@@ -1039,6 +1630,17 @@ def submit_mdt_report(patient_id: str, report_content: str, config: Any = None) 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(report_content)
 
+    # Also mirror the accepted report into the active run sandbox for debugging
+    # and paper traceability. The canonical report remains under
+    # workspace/analysis_output/patients/.
+    _active_run_dir = get_active_run_dir()
+    if _active_run_dir is not None:
+        try:
+            _run_report_path = Path(_active_run_dir) / "mdt_report.md"
+            _run_report_path.write_text(report_content, encoding="utf-8")
+        except Exception as _mirror_err:
+            major_warn += f"\n⚠️  Failed to mirror report to run_dir: {str(_mirror_err)[:100]}"
+
     # Save safety audit log alongside report
     safety_log_path = file_path.replace(".md", "_safety_audit.json")
     with open(safety_log_path, "w", encoding="utf-8") as f:
@@ -1060,6 +1662,10 @@ def submit_mdt_report(patient_id: str, report_content: str, config: Any = None) 
              "safety_violations": safety_result["total_violations"]},
             duration_ms
         )
+
+    # 报告提交成功：通知主循环下次输入应视为新病例
+    global _report_submitted
+    _report_submitted = True
 
     return result_msg
 
@@ -1102,7 +1708,40 @@ _wrapped_core_tools = wrap_tools_for_agent(CORE_TOOLS, _subagent_full_logger, "s
 
 # SubAgent 专用模型客户端（关闭 thinking mode，兼容结构化输出）
 # 注意：thinking mode 与 tool_choice=required 互斥，SubAgent 必须关闭
-_subagent_model = get_subagent_client_langchain()
+_subagent_model = get_subagent_client_langchain() if get_subagent_client_langchain else None
+
+
+class _SAStreamingCallback(BaseCallbackHandler or object):
+    """实时打印 SA LLM token（deepagents 的 task 工具用 invoke() 不走父图 stream，
+    必须通过 model-level callback 才能让 SA 输出可见）。"""
+
+    def __init__(self):
+        super().__init__()
+        self._header_shown = False
+
+    def on_llm_new_token(self, token: str, **kwargs):
+        if _current_agent_name and "orchestrator" not in _current_agent_name.lower():
+            if not self._header_shown:
+                print(f"\n  💬 [{_current_agent_name}] ", end="", flush=True)
+                self._header_shown = True
+            print(token, end="", flush=True)
+
+    def on_llm_end(self, response, **kwargs):
+        if self._header_shown:
+            print("", flush=True)
+            self._header_shown = False
+
+    def on_llm_error(self, error, **kwargs):
+        if self._header_shown:
+            print("", flush=True)
+            self._header_shown = False
+
+
+_sa_streaming_cb = _SAStreamingCallback()
+# 并行 task 场景下，model-level token callback 无法可靠区分不同 SA 的并发 token。
+# 默认关闭逐 token SA 打印，避免把所有输出误标成最后启动的 SA；需要调试时可显式开启。
+if os.environ.get("MDT_STREAM_SA_TOKENS", "0") == "1":
+    _subagent_model.callbacks = list(_subagent_model.callbacks or []) + [_sa_streaming_cb]
 
 imaging_sa = {
     "name": "imaging-specialist",
@@ -1113,7 +1752,7 @@ imaging_sa = {
     "system_prompt": IMAGING_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": IMAGING_SKILLS,
-    "response_format": ImagingOutput,
+    "response_format": make_tool_strategy(ImagingOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1128,7 +1767,7 @@ primary_oncology_sa = {
     "system_prompt": PRIMARY_ONCOLOGY_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": PRIMARY_ONCOLOGY_SKILLS,
-    "response_format": PrimaryOncologyOutput,
+    "response_format": make_tool_strategy(PrimaryOncologyOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1142,7 +1781,7 @@ neurosurgery_sa = {
     "system_prompt": NEUROSURGERY_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": NEUROSURGERY_SKILLS,
-    "response_format": NeurosurgeryOutput,
+    "response_format": make_tool_strategy(NeurosurgeryOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1156,7 +1795,7 @@ radiation_sa = {
     "system_prompt": RADIATION_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": RADIATION_SKILLS,
-    "response_format": RadiationOutput,
+    "response_format": make_tool_strategy(RadiationOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1170,7 +1809,7 @@ molecular_pathology_sa = {
     "system_prompt": MOLECULAR_PATHOLOGY_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": MOLECULAR_PATHOLOGY_SKILLS,
-    "response_format": MolecularOutput,
+    "response_format": make_tool_strategy(MolecularOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1184,7 +1823,7 @@ evidence_auditor_sa = {
     "system_prompt": AUDITOR_SYSTEM_PROMPT,
     "tools": _wrapped_core_tools,
     "skills": AUDITOR_SKILLS,
-    "response_format": AuditorOutput,
+    "response_format": make_tool_strategy(AuditorOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1208,7 +1847,7 @@ triage_sa = {
     ),
     "system_prompt": TRIAGE_SYSTEM_PROMPT,
     "tools": [read_file],               # 只需读取患者文件，不需要 execute 或 analyze_image
-    "response_format": TriageOutput,
+    "response_format": make_tool_strategy(TriageOutput),
     "model": _subagent_model,
     "middleware": [budget_enforcement_middleware],
 }
@@ -1227,9 +1866,47 @@ print(f"   Sandbox  ：{SANDBOX_DIR}")
 _arb_weights = load_weights()  # 加载或初始化仲裁权重
 print(f"   仲裁权重 ：{_arb_weights['version']}")
 
-store = InMemoryStore()
-checkpointer = MemorySaver()
-backend = make_backend(None)  # 直接创建实例，summarization middleware 需要 isinstance(CompositeBackend)
+def _make_checkpointer():
+    """v8.5.3 (F8, R4): SqliteSaver 默认；缺包或显式 MDT_CHECKPOINTER=memory 时回退到 MemorySaver。
+
+    MemorySaver 每步 deepcopy 整张 LangGraph state，复杂病例 SA 累积后
+    state 5-20 MB，每步 50-500 ms 烧 CPU；SqliteSaver 改增量 SQL，且支持
+    断点恢复。详见 docs/ROOT_CAUSE_HANG_AND_CPU.md §R4 / §F8。
+
+    显式回退: MDT_CHECKPOINTER=memory python3 interactive_main.py
+    """
+    if not (_LANGGRAPH_AVAILABLE and InMemoryStore):
+        return None
+    mode = os.environ.get("MDT_CHECKPOINTER", "sqlite").lower()
+    if mode == "sqlite":
+        try:
+            import sqlite3
+            import atexit
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            db_path = os.path.join(SANDBOX_DIR, "langgraph_checkpoint.db")
+            os.makedirs(SANDBOX_DIR, exist_ok=True)
+            # Own the connection ourselves — `from_conn_string` returns a contextmanager
+            # whose __exit__ closes the conn; if we let it get GC'd, the DB closes mid-run.
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            saver = SqliteSaver(conn)
+            atexit.register(lambda c=conn: (c.close() if c else None))
+            print(f"💾 [F8] 使用 SqliteSaver checkpoint: {db_path}", flush=True)
+            return saver
+        except Exception as _err:
+            print(
+                f"⚠️  [F8] SqliteSaver 初始化失败 ({_err})，回退 MemorySaver。"
+                f" 修复: pip install langgraph-checkpoint-sqlite",
+                flush=True,
+            )
+    return MemorySaver()
+
+
+if _LANGGRAPH_AVAILABLE and InMemoryStore:
+    store = InMemoryStore()
+    checkpointer = _make_checkpointer()
+    backend = make_backend(None) if _DEEPAGENTS_AVAILABLE else None
+else:
+    store = checkpointer = backend = None
 
 # v7.0 WS-6: 将辩论轮次硬约束注入 Orchestrator 系统提示词
 _orchestrator_prompt_with_debate_guard = (
@@ -1242,7 +1919,7 @@ _orchestrator_prompt_with_debate_guard = (
 agent = create_deep_agent(
     model=model,
     system_prompt=_orchestrator_prompt_with_debate_guard,
-    tools=[submit_mdt_report],          # Zero-execution Policy: Orchestrator only submits
+    tools=[submit_mdt_report, *ORCHESTRATOR_HARNESS_TOOLS],
     subagents=[
         triage_sa,                      # v7.0: Triage Gate (FIRST — MANDATORY)
         imaging_sa,
@@ -1252,7 +1929,7 @@ agent = create_deep_agent(
         molecular_pathology_sa,
         evidence_auditor_sa,
     ],
-    skills=ORCHESTRATOR_SKILLS,         # 报告模板 + 预后评分
+    skills=ORCHESTRATOR_SKILLS,         # harness workflow + 报告模板 + 预后评分
     backend=backend,
     store=store,
     checkpointer=checkpointer,
@@ -1268,15 +1945,31 @@ agent = create_deep_agent(
 # =============================================================================
 
 if __name__ == "__main__":
-    patient_thread_id = str(uuid.uuid4())
+    if _REQUESTED_MDT_RUNTIME == "phase-runner" and _MDT_RUNTIME == "deepagents":
+        print(
+            "⚠️  PhaseRunner 已回退为实验路径；本次将使用 DeepAgents 主流程。"
+        )
+
+    # ── DeepAgents 路径（以下保持原样）────────────────────────────────────────
+
+    patient_thread_id = str(uuid.uuid4())   # session 标识符（不变）
+    _run_thread_id = patient_thread_id      # 每次提交独立生成，重试时复用
     execution_logger = ExecutionLogger(patient_thread_id)
 
-    # 用真实 session_id 更新 SubAgent 全量日志器
-    _subagent_full_logger.session_id = patient_thread_id
-    _subagent_full_logger.meta["session_id"] = patient_thread_id
-    _subagent_full_logger.log_file = _subagent_full_logger.log_dir / f"mdt_full_log_{patient_thread_id[:12]}.jsonl"
-    _subagent_full_logger.audit_file = _subagent_full_logger.log_dir / f"mdt_audit_{patient_thread_id[:12]}.txt"
-    set_current_logger(_subagent_full_logger)
+    # v8.5 WP-D.4.1: lazy 创建全量日志器（仅在 __main__ 时，避免 import 产生 init 垃圾文件）
+    # 收集 SA prompt 文本用于 D.4.5 prompt_versions hash
+    _prompt_texts_for_meta = {
+        "orchestrator": ORCHESTRATOR_SYSTEM_PROMPT,
+        "imaging": IMAGING_SYSTEM_PROMPT,
+        "primary_oncology": PRIMARY_ONCOLOGY_SYSTEM_PROMPT,
+        "neurosurgery": NEUROSURGERY_SYSTEM_PROMPT,
+        "radiation": RADIATION_SYSTEM_PROMPT,
+        "molecular_pathology": MOLECULAR_PATHOLOGY_SYSTEM_PROMPT,
+        "auditor": AUDITOR_SYSTEM_PROMPT,
+        "triage": TRIAGE_SYSTEM_PROMPT,
+    }
+    # v8.5 WP-D.4.1: lazy init，在 while 循环内根据 patient_id 动态创建/更新
+    _subagent_full_logger: Optional[Any] = None
 
     print(f"\n✅ 天坛医疗大脑 v7.1 已就绪。Session ID: {patient_thread_id}", flush=True)
     print(f"📝 执行日志: {execution_logger.main_log_path}", flush=True)
@@ -1284,124 +1977,309 @@ if __name__ == "__main__":
     print(f"💡 输入 exit 退出", flush=True)
     print("-" * 60, flush=True)
 
+    # 超时重试状态: None=首次输入, str=重试时复用的上一次 user_input
+    _retry_user_input: Optional[str] = None
+    _retry_run_dir: Optional[Any] = None    # 重试时复用的 run_dir
+    _retry_run_thread_id: Optional[str] = None  # 重试时复用的 LangGraph thread_id
+    _current_run_dir: Optional[Any] = None  # 当前活跃 run dir（续谈时复用）
+    _timed_out = [False]  # 用 list 包装，使闭包内无需 nonlocal（模块级代码无法用 nonlocal）
+    _case_complete = [False]     # 上次 stream 结束时是否已成功提交报告（读 _report_submitted 更新）
+    _pending_task_calls: Dict[str, str] = {}  # tool_call_id -> subagent name，用于并行 task 返回归属
+
     while True:
         try:
-            print("\n🧑‍⚕️ 请输入患者信息（输入空行结束，输入 exit 退出）：", end="", flush=True)
-            lines = []
-            empty_line_count = 0
-            while True:
-                try:
-                    line = sys.stdin.readline()
-                    if not line:
+            # ── 超时重试快捷路径 ──────────────────────────────────────────
+            if _retry_user_input is not None:
+                user_input = _retry_user_input
+                _current_run_dir = _retry_run_dir
+                set_active_run_dir(_current_run_dir)
+                _run_thread_id = _retry_run_thread_id  # 复用上一次的 LangGraph thread（保留 checkpoint）
+                _retry_user_input = None
+                _retry_run_dir = None
+                _retry_run_thread_id = None
+                print(f"\n🔄 重试中... 复用沙盒: {_current_run_dir.relative_to(PROJECT_ROOT)}")
+                # 跳过 input() 和 create_run_dir()，直接进入 agent.stream()
+                _timed_out[0] = False
+                _tool_call_count = 0
+                _force_stop = False
+                _streaming_sa_outputs = {}
+                _script_call_history = {}
+                _recent_script_calls = []
+                _current_case_complexity = COMPLEXITY_BUDGET_DEFAULT
+                msgs_seen = set()
+
+                def safe_stream(stream):
+                    try:
+                        for chunk in stream:
+                            yield chunk
+                    except Exception as e:
+                        import traceback as _tb
+                        error_msg = str(e)
+                        etype = type(e).__name__
+                        _is_network = (
+                            "ReadTimeout" in etype or "TimeoutError" in etype
+                            or "ConnectError" in etype or "APIConnectionError" in etype
+                            or "NetworkError" in etype or "RemoteProtocolError" in etype
+                            or "timed out" in error_msg.lower()
+                            or ("connection" in error_msg.lower() and any(
+                                k in error_msg.lower() for k in ("refused", "reset", "aborted", "broken")
+                            ))
+                        )
+                        if _is_network:
+                            _timed_out[0] = True
+                            print(f"\n\n🌐 [网络/超时] Azure 连接失败: {error_msg[:120]}")
+                            print(f"   LangGraph 检查点已保留，恢复网络后可重试。")
+                        elif "insufficient_quota" in error_msg or "429" in error_msg:
+                            print(f"\n\n❌ [限流错误] Azure 429 触发！")
+                            print(f"   当前配额: 250 RPM / 250K TPM。")
+                            print(f"   如持续出现，请前往 Azure AI Studio 申请配额提升。")
+                            print(f"   解决后重新输入患者信息继续。")
+                        else:
+                            print(f"\n\n❌ [执行异常] {error_msg}")
+                            if execution_logger:
+                                execution_logger.log_error(error_msg, "stream_exception", _tb.format_exc())
+                    finally:
+                        # v8.5.3 (F9, R7): 显式关闭 LangGraph 流，释放 worker 线程与 SSE 连接，
+                        # 避免 Ctrl+C 后 httpx pool / langgraph worker 残留导致 CPU 99%。
+                        try:
+                            close_fn = getattr(stream, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+                        except Exception:
+                            pass
+
+                _orchestrator_input = (
+                    "## 宿主注入的病例上下文（必须传给 triage 和后续 SA）\n"
+                    f"RUN_DIR: {_current_run_dir}\n"
+                    f"PATIENT_INPUT_FILE: {os.environ.get('PATIENT_INPUT_FILE', '')}\n\n"
+                    "## 患者原始输入全文\n"
+                    f"{user_input}\n"
+                )
+
+                _stream_iter = safe_stream(agent.stream(
+                    {"messages": [{"role": "user", "content": _orchestrator_input}]},
+                    config={"configurable": {"thread_id": _run_thread_id}},
+                    stream_mode=_build_stream_modes()
+                ))
+                _force_stop_emitted = False
+                # 直接跳到 stream 处理循环（goto 替代 —— 用 goto_stream 标志）
+                _goto_stream = True
+            else:
+                _goto_stream = False
+
+            if not _goto_stream:
+                # ── 正常路径: 读取输入 + 创建沙盒目录 ──────────────────
+                print("\n🧑‍⚕️ 请输入患者信息（输入空行结束，输入 exit 退出）：", end="", flush=True)
+                lines = []
+                empty_line_count = 0
+                while True:
+                    try:
+                        line = sys.stdin.readline()
+                        if not line:
+                            break
+
+                        if line.strip().lower() in ["exit", "quit"] and len(lines) == 0:
+                            print("👋 再见！", flush=True)
+                            sys.exit(0)
+
+                        if line.strip() == "" or line.strip() == "---":
+                            empty_line_count += 1
+                            if empty_line_count >= 1 or line.strip() == "---":
+                                break
+                        else:
+                            empty_line_count = 0
+
+                        lines.append(line)
+
+                    except EOFError:
                         break
 
-                    if line.strip().lower() in ["exit", "quit"] and len(lines) == 0:
-                        print("👋 再见！", flush=True)
-                        sys.exit(0)
+                user_input = "\n".join(lines).strip()
+                if not user_input:
+                    continue
+                _is_continue_command = user_input.strip().lower() in {
+                    "继续",
+                    "续谈",
+                    "继续当前会诊",
+                    "continue",
+                    "resume",
+                    "c",
+                }
+                if _is_continue_command:
+                    user_input = "请继续当前会诊，从上一次中断处推进，不要创建新病例。"
 
-                    if line.strip() == "" or line.strip() == "---":
-                        empty_line_count += 1
-                        if empty_line_count >= 1 or line.strip() == "---":
-                            break
-                    else:
-                        empty_line_count = 0
-
-                    lines.append(line)
-
-                except EOFError:
-                    break
-
-            user_input = "\n".join(lines).strip()
-            if not user_input:
-                continue
-
-            # 文件路径自动读取
-            potential_paths = [
-                user_input.split()[0] if user_input.split() else user_input,
-                user_input.strip().replace('"', '').replace("'", ""),
-            ]
-
-            file_read_success = False
-            for potential_path in potential_paths:
-                paths_to_try = [
-                    potential_path,
-                    os.path.join(SANDBOX_DIR, potential_path),
-                    os.path.join(os.getcwd(), potential_path),
-                    os.path.join(PROJECT_ROOT, potential_path),
-                    os.path.join(PROJECT_ROOT, "patient_input", "Set-1", potential_path),
-                    os.path.join(PROJECT_ROOT, "patient_input", "Set-2，0402", potential_path),
+                # 文件路径自动读取
+                potential_paths = [
+                    user_input.split()[0] if user_input.split() else user_input,
+                    user_input.strip().replace('"', '').replace("'", ""),
                 ]
-                for path in paths_to_try:
-                    if os.path.isfile(path) or os.path.isfile(f"{path}.txt"):
-                        actual_path = path if os.path.isfile(path) else f"{path}.txt"
-                        print(f"📄 检测到文件路径，正在读取: {actual_path}")
-                        try:
-                            with open(actual_path, 'r', encoding='utf-8') as f:
-                                user_input = f.read()
-                            print(f"✅ 已读取文件，{len(user_input)} 字符")
-                            file_read_success = True
-                            break
-                        except Exception as e:
-                            print(f"⚠️  读取失败: {e}")
-                if file_read_success:
-                    break
 
-            # 提取患者ID
-            patient_id = None
-            patient_match = re.search(r'住院号\s*(\d+)', user_input)
-            if patient_match:
-                patient_id = patient_match.group(1)
+                file_read_success = False
+                for potential_path in potential_paths:
+                    paths_to_try = [
+                        potential_path,
+                        os.path.join(SANDBOX_DIR, potential_path),
+                        os.path.join(os.getcwd(), potential_path),
+                        os.path.join(PROJECT_ROOT, potential_path),
+                        os.path.join(PROJECT_ROOT, "patient_input", "Set-1", potential_path),
+                        os.path.join(PROJECT_ROOT, "patient_input", "Set-2，0402", potential_path),
+                    ]
+                    for path in paths_to_try:
+                        if os.path.isfile(path) or os.path.isfile(f"{path}.txt"):
+                            actual_path = path if os.path.isfile(path) else f"{path}.txt"
+                            print(f"📄 检测到文件路径，正在读取: {actual_path}")
+                            try:
+                                with open(actual_path, 'r', encoding='utf-8') as f:
+                                    user_input = f.read()
+                                print(f"✅ 已读取文件，{len(user_input)} 字符")
+                                file_read_success = True
+                                break
+                            except Exception as e:
+                                print(f"⚠️  读取失败: {e}")
+                    if file_read_success:
+                        break
 
-            # 记录输入文件名（用于追溯）
-            input_filename = None
-            if file_read_success and 'actual_path' in locals():
-                input_filename = os.path.basename(actual_path)
+                # 提取患者ID
+                patient_id = None
+                patient_match = re.search(r'住院号\s*(\d+)', user_input)
+                if patient_match:
+                    patient_id = patient_match.group(1)
+                elif _is_continue_command and _current_run_dir is not None:
+                    run_match = re.match(r"run_([^_]+)_", Path(_current_run_dir).name)
+                    if run_match:
+                        patient_id = run_match.group(1)
 
-            execution_logger.log_user_input(user_input, patient_id)
-            if patient_id:
-                execution_logger.set_patient_id(patient_id)
-            if input_filename:
-                execution_logger.log_agent_thinking(f"患者输入文件: {input_filename}", "input_source")
+                # 记录输入文件名（用于追溯）
+                input_filename = None
+                if file_read_success and 'actual_path' in locals():
+                    input_filename = os.path.basename(actual_path)
 
-            print(f"\n⏳ MDT Orchestrator 正在协调多专科会诊... (Patient ID: {patient_id or 'N/A'})")
-            print(f"   → 并行委派给: 神外 | 放疗 | 内科 | 分子病理")
-            print(f"   → 合成后经 Evidence Auditor 审计 (EGR ≥ {AUDITOR_EGR_THRESHOLD})")
-            print(f"\n{'='*60}")
-            print("  实时监控（工具调用+LLM思考逐步输出）")
-            print(f"{'='*60}\n")
+                execution_logger.log_user_input(user_input, patient_id)
+                if patient_id:
+                    execution_logger.set_patient_id(patient_id)
+                if input_filename:
+                    execution_logger.log_agent_thinking(f"患者输入文件: {input_filename}", "input_source")
 
-            # 重置工具调用计数器（每个新 Case 从 0 开始）
-            _tool_call_count = 0
-            _force_stop = False
-            # v8.2 P1: 重置低效模式检测数据结构
-            _script_call_history = {}
-            _recent_script_calls = []
-            _current_case_complexity = COMPLEXITY_BUDGET_DEFAULT  # v8.2 P2: 重置复杂度
-            msgs_seen = set()  # Track seen message IDs across streaming chunks
+                # v8.5 WP-A/D: 创建 per-case 运行目录并初始化对应的 logger
+                _target_id = patient_id or patient_thread_id[:8]
+                # 判断是否是新病例：仅当上次 submit_mdt_report 成功、或 session 首次提交
+                # 其余情况（mid-flow 问答、网络中断续跑、预算超限续跑）一律复用 thread
+                _can_continue_current = (
+                    _is_continue_command
+                    and _current_run_dir is not None
+                    and _run_thread_id != patient_thread_id
+                )
+                _is_new_case = (
+                    not _can_continue_current
+                    and (_case_complete[0] or (_run_thread_id == patient_thread_id))
+                )
+                if _is_new_case:
+                    _current_run_dir = create_run_dir(_target_id)
+                    set_active_run_dir(_current_run_dir)
+                    _run_thread_id = f"{patient_thread_id}_{uuid.uuid4().hex[:8]}"
+                    _case_complete[0] = False  # 重置，等待下一次 submit 成功
+                # else: 复用 _run_thread_id 和 _current_run_dir，Orchestrator 从 checkpoint 继续
 
-            # 使用 stream() 实时输出，替代 invoke() 阻塞式
-            # stream_mode="updates" = 每个 step 的节点更新
-            # stream_mode="messages" = LLM 输出的 token 级流
-            def safe_stream(stream):
-                try:
-                    for chunk in stream:
-                        yield chunk
-                except Exception as e:
-                    import traceback
-                    error_msg = str(e)
-                    if "insufficient_quota" in error_msg or "429" in error_msg:
-                        print(f"\n\n❌ [致命错误] API 额度耗尽！\n请前往阿里云百炼控制台确认是否开启了按量付费或模型调用权限。\n提示：即便账户有余额，也需要单独开通 DeepSeek 模型的调用权限。\n解决后输入 '重试' 即可从断点继续。")
+                if _current_run_dir is not None:
+                    _input_dir = _current_run_dir / "input"
+                    _input_dir.mkdir(parents=True, exist_ok=True)
+                    _patient_input_path = _input_dir / "patient_input.txt"
+                    with open(_patient_input_path, "w", encoding="utf-8") as _pif:
+                        _pif.write(user_input)
+                    os.environ["PATIENT_INPUT_FILE"] = str(_patient_input_path)
+
+                _subagent_full_logger = create_full_logger(
+                    session_id=patient_thread_id,
+                    sandbox_dir=SANDBOX_DIR,
+                    patient_id=patient_id,
+                    run_dir=_current_run_dir,
+                    prompt_texts=_prompt_texts_for_meta,
+                )
+                set_current_logger(_subagent_full_logger)
+
+                print(f"📂 本次会诊沙盒: {_current_run_dir.relative_to(PROJECT_ROOT)}")
+                print(f"📊 完整执行日志: {_subagent_full_logger.log_file.relative_to(PROJECT_ROOT)}\n")
+
+                if _is_new_case:
+                    print(f"\n⏳ MDT Orchestrator 正在协调多专科会诊... (Patient ID: {patient_id or 'N/A'})")
+                    print(f"   → 自适应委派（允许并行）: 影像 | 神外 | 放疗 | 内科 | 分子病理")
+                    print(f"   → 合成后经 Evidence Auditor 审计 (EGR ≥ {AUDITOR_EGR_THRESHOLD})")
+                    print(f"\n{'='*60}")
+                    if _console_verbose() or _stream_orchestrator_tokens():
+                        print("  实时监控（详细工具调用/LLM token 已开启）")
                     else:
-                        print(f"\n\n❌ [执行异常] {error_msg}\n输入 '重试' 尝试恢复执行。")
-                        if execution_logger:
-                            execution_logger.log_error(error_msg, "stream_exception", traceback.format_exc())
+                        print("  实时监控（精简模式；完整 trace 写入 execution_log.jsonl）")
+                    print(f"{'='*60}\n")
+                    # 新病例重置所有计数器
+                    _tool_call_count = 0
+                    _streaming_sa_outputs = {}
+                    _script_call_history = {}
+                    _recent_script_calls = []
+                    _current_case_complexity = COMPLEXITY_BUDGET_DEFAULT
+                    msgs_seen = set()
+                else:
+                    print(f"\n↩️  [续谈] 继续当前会诊 (thread: {_run_thread_id[-8:]})\n")
 
-            _stream_iter = safe_stream(agent.stream(
-                {"messages": [{"role": "user", "content": user_input}]},
-                config={"configurable": {"thread_id": patient_thread_id}},
-                stream_mode=["updates", "messages"]
-            ))
-            _force_stop_emitted = False  # 确保只打印一次终止消息
+                _force_stop = False
+
+                # 使用 stream() 实时输出，替代 invoke() 阻塞式
+                _timed_out[0] = False
+                _report_submitted = False  # 每次 stream 开始前重置
+
+                def safe_stream(stream):
+                    try:
+                        for chunk in stream:
+                            yield chunk
+                    except Exception as e:
+                        import traceback as _tb
+                        error_msg = str(e)
+                        etype = type(e).__name__
+                        _is_network = (
+                            "ReadTimeout" in etype or "TimeoutError" in etype
+                            or "ConnectError" in etype or "APIConnectionError" in etype
+                            or "NetworkError" in etype or "RemoteProtocolError" in etype
+                            or "timed out" in error_msg.lower()
+                            or ("connection" in error_msg.lower() and any(
+                                k in error_msg.lower() for k in ("refused", "reset", "aborted", "broken")
+                            ))
+                        )
+                        if _is_network:
+                            _timed_out[0] = True
+                            print(f"\n\n🌐 [网络/超时] Azure 连接失败: {error_msg[:120]}")
+                            print(f"   LangGraph 检查点已保留，恢复网络后可重试。")
+                        elif "insufficient_quota" in error_msg or "429" in error_msg:
+                            print(f"\n\n❌ [限流错误] Azure 429 触发！")
+                            print(f"   当前配额: 250 RPM / 250K TPM。")
+                            print(f"   如持续出现，请前往 Azure AI Studio 申请配额提升。")
+                            print(f"   解决后重新输入患者信息继续。")
+                        else:
+                            print(f"\n\n❌ [执行异常] {error_msg}")
+                            if execution_logger:
+                                execution_logger.log_error(error_msg, "stream_exception", _tb.format_exc())
+                    finally:
+                        # v8.5.3 (F9, R7): 显式关闭 LangGraph 流，释放 worker 线程与 SSE 连接，
+                        # 避免 Ctrl+C 后 httpx pool / langgraph worker 残留导致 CPU 99%。
+                        try:
+                            close_fn = getattr(stream, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+                        except Exception:
+                            pass
+
+                _orchestrator_input = (
+                    "## 宿主注入的病例上下文（必须传给 triage 和后续 SA）\n"
+                    f"RUN_DIR: {_current_run_dir}\n"
+                    f"PATIENT_INPUT_FILE: {os.environ.get('PATIENT_INPUT_FILE', '')}\n\n"
+                    "## 患者原始输入全文\n"
+                    f"{user_input}\n"
+                )
+
+                _stream_iter = safe_stream(agent.stream(
+                    {"messages": [{"role": "user", "content": _orchestrator_input}]},
+                    config={"configurable": {"thread_id": _run_thread_id}},
+                    stream_mode=_build_stream_modes()
+                ))
+                _force_stop_emitted = False
             for stream_mode, chunk in _stream_iter:
                 # v8.1.1: 在处理 chunk 之前检查 _force_stop，防止处理多个 budget error chunks
                 if _force_stop:
@@ -1412,6 +2290,8 @@ if __name__ == "__main__":
 
                 # === stream_mode="messages" : LLM token 级输出 ===
                 if stream_mode == "messages":
+                    if not _stream_orchestrator_tokens():
+                        continue
                     for msg_chunk in chunk:
                         if hasattr(msg_chunk, 'content') and msg_chunk.content:
                             # LLM 思考内容（reasoning）
@@ -1454,18 +2334,23 @@ if __name__ == "__main__":
                                     tool_args = tc.get('args', {})
                                     if tool_name == "task":
                                         sa_name = tool_args.get('subagent_type', tool_args.get('name', '?'))
+                                        tc_id = tc.get('id')
+                                        if tc_id:
+                                            _pending_task_calls[tc_id] = sa_name
                                         _sa_start_times[sa_name] = time.time()
                                         print(f"\n\n🔀 ═══ [委派] ═══ → {sa_name} (等待完成...)")
+                                        _heartbeat_touch(f"delegate→{sa_name}", reset_tool_calls=True)
                                         execution_logger.log_agent_thinking(f"已委派给 SubAgent: {sa_name}", "delegate")
                                         _subagent_full_logger.log_agent_start(sa_name, [])
                                         _set_current_agent(sa_name)
                                     elif tool_name == "submit_mdt_report":
                                         print(f"\n\n📋 ═══ [提交报告] ═══")
+                                        _heartbeat_touch("submit_mdt_report")
                                         execution_logger.log_agent_thinking("Orchestrator 提交最终报告", "submit")
-                                    elif tool_name == "execute":
+                                    elif _console_verbose() and tool_name == "execute":
                                         cmd = tool_args.get('command', '')[:80]
                                         print(f"\n⚙️  ═══ [执行] ═══ {cmd}")
-                                    else:
+                                    elif _console_verbose():
                                         print(f"\n⚙️  ═══ [{msg_name or msg_role}] ═══ {tool_name}")
                                     execution_logger.log_tool_call(tool_name, tool_args, None, 0)
 
@@ -1474,7 +2359,8 @@ if __name__ == "__main__":
                                 content = getattr(msg, 'content', '')
                                 if content:
                                     preview = content[:200].replace('\n', ' ')
-                                    print(f"   ↩ {preview}{'...' if len(content) > 200 else ''}")
+                                    if _console_verbose():
+                                        print(f"   ↩ {preview}{'...' if len(content) > 200 else ''}")
                                     # 记录到 SubAgent 全量日志
                                     _subagent_full_logger.log_tool_call(
                                         tool_name=getattr(msg, 'name', 'unknown'),
@@ -1484,10 +2370,19 @@ if __name__ == "__main__":
                                         agent_name=getattr(msg, 'name', 'unknown'),
                                     )
                                     # v8.1: 保存 SA 输出到 JSON（供 cross_agent_validator / conflict_calculator 使用）
-                                    if getattr(msg, 'name', '') == 'task' and content.strip().startswith('{'):
+                                    if getattr(msg, 'name', '') == 'task':
                                         try:
-                                            sa_data = json.loads(content)
-                                            sa_name = sa_data.get('agent_name', 'unknown')
+                                            sa_data = _extract_json_object(content)
+                                            if not sa_data:
+                                                continue
+                                            tool_call_id = getattr(msg, 'tool_call_id', None)
+                                            sa_name = (
+                                                sa_data.get('agent_name')
+                                                or _pending_task_calls.get(tool_call_id or "")
+                                                or sa_data.get("source_agent")
+                                                or "unknown"
+                                            )
+                                            sa_data.setdefault("agent_name", sa_name)
                                             sa_out_path = os.path.join(SANDBOX_DIR, f"sa_output_{sa_name}_{patient_id or 'unknown'}.json")
                                             with open(sa_out_path, 'w', encoding='utf-8') as sa_f:
                                                 json.dump(sa_data, sa_f, ensure_ascii=False, indent=2)
@@ -1497,6 +2392,7 @@ if __name__ == "__main__":
                                             from utils.subagent_full_logging import ToolCallLogger
                                             tool_count = ToolCallLogger._sa_counts_relay.get(sa_name, 0)
                                             print(f"✅ ═══ [{sa_name}] 返回完成 (工具调用 {tool_count} 次, 耗时 {elapsed:.1f}s)")
+                                            _heartbeat_touch(f"SA-return:{sa_name}({tool_count}calls,{elapsed:.0f}s)")
                                             if sa_name in _sa_start_times:
                                                 del _sa_start_times[sa_name]
                                             if sa_name in ToolCallLogger._sa_counts_relay:
@@ -1505,13 +2401,140 @@ if __name__ == "__main__":
                                             if sa_name == 'triage-gate':
                                                 complexity = _parse_triage_complexity(content)
                                                 _set_case_complexity(complexity)
+                                            # v8.5 WP-D.4.3: log_agent_end hook
+                                            _sa_elapsed_ms = int(elapsed * 1000)
+                                            _subagent_full_logger.log_agent_end(
+                                                sa_name,
+                                                total_calls=tool_count,
+                                                duration_ms=_sa_elapsed_ms,
+                                            )
+                                            # v8.5 WP-D.4.3: log_llm_response for SA raw output
+                                            # Extract reasoning_content if present in SA data
+                                            _sa_reasoning = sa_data.get('reasoning_content') or sa_data.get('thinking')
+                                            _subagent_full_logger.log_llm_response(
+                                                content=content,
+                                                agent_name=sa_name,
+                                                role="assistant",
+                                                usage=sa_data.get('usage_metadata') or sa_data.get('usage'),
+                                                reasoning_content=_sa_reasoning,
+                                            )
+                                            # v8.5 WP-B H1.b: SA 出口验证 + 落盘到 run_dir/sa_outputs/
+                                            _SA_SCHEMA_MAP = {
+                                                "imaging-specialist": ImagingOutput,
+                                                "primary-oncology-specialist": PrimaryOncologyOutput,
+                                                "neurosurgery-specialist": NeurosurgeryOutput,
+                                                "radiation-oncology-specialist": RadiationOutput,
+                                                "molecular-pathology-specialist": MolecularOutput,
+                                                "evidence-auditor": AuditorOutput,
+                                                "triage-gate": TriageOutput,
+                                            }
+                                            schema_cls = _SA_SCHEMA_MAP.get(sa_name)
+                                            if schema_cls is not None:
+                                                validated_obj, warnings = safe_validate(
+                                                    schema_cls, sa_data, source=sa_name
+                                                )
+                                                validated_dict = attach_warnings(validated_obj, warnings)
+                                                # 落盘到 run_dir/sa_outputs/（若 run_dir 已设置）
+                                                _run_dir = get_active_run_dir()
+                                                if _run_dir is not None:
+                                                    _sa_outputs_dir = _run_dir / "sa_outputs"
+                                                    _sa_outputs_dir.mkdir(parents=True, exist_ok=True)
+                                                    # 计算 seq number（已有同 agent 的文件数 + 1）
+                                                    _existing = list(_sa_outputs_dir.glob(f"{sa_name}_seq*.json"))
+                                                    _seq = len(_existing) + 1
+                                                    _sa_val_path = _sa_outputs_dir / f"{sa_name}_seq{_seq}.json"
+                                                    with open(_sa_val_path, 'w', encoding='utf-8') as _svf:
+                                                        json.dump(validated_dict, _svf, ensure_ascii=False, indent=2)
+                                                    # v8.5.3 (F6): 同时落盘 SA 完整原始返回，供医学审计与回溯。
+                                                    # validated_dict 已经过 schema 降级，原始 content 才是 ground truth。
+                                                    _sa_raw_path = _sa_outputs_dir / f"{sa_name}_seq{_seq}_raw.json"
+                                                    try:
+                                                        _raw_record = {
+                                                            "sa_name": sa_name,
+                                                            "seq": _seq,
+                                                            "is_debate_round": _seq > 1,
+                                                            "timestamp": datetime.now().isoformat(),
+                                                            "patient_id": patient_id,
+                                                            "tool_call_id": tool_call_id,
+                                                            "raw_content": content,
+                                                            "parsed_sa_data": sa_data,
+                                                            "reasoning_content": _sa_reasoning,
+                                                            "usage": sa_data.get("usage_metadata") or sa_data.get("usage"),
+                                                            "tool_calls_count": ToolCallLogger._sa_counts_relay.get(sa_name, tool_count),
+                                                            "elapsed_s": elapsed,
+                                                            "schema_warnings": warnings,
+                                                        }
+                                                        with open(_sa_raw_path, "w", encoding="utf-8") as _srf:
+                                                            json.dump(_raw_record, _srf, ensure_ascii=False, indent=2)
+                                                    except Exception as _raw_err:
+                                                        # 落盘失败不能阻断主流程，只警告
+                                                        print(f"⚠️  [{sa_name}] raw audit dump failed: {_raw_err}")
+                                                    # v8.5.3 (F7): 多轮（seq>1）= 辩论轮次，追加到 debate_log.jsonl
+                                                    if _seq > 1:
+                                                        try:
+                                                            _debate_log = _run_dir / "debate_log.jsonl"
+                                                            with open(_debate_log, "a", encoding="utf-8") as _df:
+                                                                _df.write(json.dumps({
+                                                                    "timestamp": datetime.now().isoformat(),
+                                                                    "sa_name": sa_name,
+                                                                    "round": _seq,
+                                                                    "raw_path": str(_sa_raw_path),
+                                                                    "validated_path": str(_sa_val_path),
+                                                                }, ensure_ascii=False) + "\n")
+                                                        except Exception:
+                                                            pass
+                                                    if warnings:
+                                                        print(f"⚠️  [{sa_name}] SA 出口验证降级 ({len(warnings)} 警告): {warnings[0][:120]}")
+
+                                            # v8.5 WP-E: Streaming Guardrail Hook (Phase 1.5)
+                                            # Run after each specialist SA returns.
+                                            # Skipped in legacy mode, or if guardrail not available.
+                                            _SPECIALIST_SAS = {
+                                                "primary-oncology-specialist",
+                                                "molecular-pathology-specialist",
+                                                "radiation-oncology-specialist",
+                                                "neurosurgery-specialist",
+                                                "imaging-specialist",
+                                            }
+                                            _GUARDRAIL_MODE = os.environ.get("MDT_GUARDRAIL_MODE", "streaming")
+                                            if (
+                                                _GUARDRAIL_AVAILABLE
+                                                and _GUARDRAIL_MODE != "legacy"
+                                                and sa_name in _SPECIALIST_SAS
+                                            ):
+                                                # Accumulate SA outputs for concurrent check
+                                                _streaming_sa_outputs[sa_name] = sa_data
+                                                # Run guardrail check with current accumulated outputs
+                                                try:
+                                                    _gr_run_dir = get_active_run_dir()
+                                                    _gr_violations = _guardrail_run_streaming(
+                                                        _streaming_sa_outputs,
+                                                        run_dir=_gr_run_dir,
+                                                    )
+                                                    if _gr_violations:
+                                                        _viol_summary = "; ".join(
+                                                            f"{v.rule_id}: {v.message[:80]}"
+                                                            for v in _gr_violations
+                                                        )
+                                                        print(
+                                                            f"\n🚨 [GUARDRAIL VIOLATION — Phase 1.5] "
+                                                            f"{len(_gr_violations)} Critical rule(s) breached:\n"
+                                                            f"  {_viol_summary}\n"
+                                                            f"  ⛔ 强制终止 — 会诊不得继续进入 Debate/Auditor 阶段。\n"
+                                                            f"  请检查 SA 推荐并纠正后重新提交。",
+                                                            flush=True,
+                                                        )
+                                                        _force_stop = True
+                                                except Exception as _gr_exc:
+                                                    # Guardrail errors must never block normal flow
+                                                    print(f"⚠️  [Guardrail] 检查异常 (不阻断): {_gr_exc}")
                                         except (json.JSONDecodeError, Exception):
                                             pass
 
                             # LLM 文本回复
                             content = getattr(msg, 'content', '')
                             if content and msg_role not in ('tool', 'system'):
-                                if msg_name:
+                                if msg_name and (_console_verbose() or msg_name == "mdt-orchestrator-v8.2"):
                                     print(f"\n📥 [{msg_name}] {content[:300]}{'...' if len(content) > 300 else ''}")
                                 else:
                                     print(f"\n🤖 [{msg_role}] {content[:300]}{'...' if len(content) > 300 else ''}")
@@ -1523,7 +2546,7 @@ if __name__ == "__main__":
                                 if reasoning:
                                     print(f"\n🧠 [深度思考] {reasoning[:500]}{'...' if len(reasoning) > 500 else ''}")
 
-                            # Token usage
+                            # Token usage (v8.5 WP-D.4.4: OTel cache token fields透传)
                             usage = {}
                             if hasattr(msg, 'response_metadata') and msg.response_metadata:
                                 token_usage = msg.response_metadata.get('token_usage', {})
@@ -1533,9 +2556,24 @@ if __name__ == "__main__":
                                         "output_tokens": token_usage.get('completion_tokens', 0),
                                         "total_tokens": token_usage.get('total_tokens', 0)
                                     }
+                            # v8.5 WP-D.4.4: also capture LangChain usage_metadata for cache tokens
+                            _lc_usage_meta = getattr(msg, 'usage_metadata', None)
+                            if _lc_usage_meta and isinstance(_lc_usage_meta, dict):
+                                usage.update(_lc_usage_meta)
                             if usage:
                                 execution_logger.log_llm_response(content, role=msg_role,
                                                                   model=SUBAGENT_MODEL_NAME, usage=usage)
+                                # v8.5 WP-D.4.3: hook _subagent_full_logger.log_llm_response for orchestrator msgs
+                                _msg_reasoning = None
+                                if hasattr(msg, 'additional_kwargs'):
+                                    _msg_reasoning = msg.additional_kwargs.get('reasoning_content')
+                                _subagent_full_logger.log_llm_response(
+                                    content=content or "",
+                                    agent_name=msg_name or "orchestrator",
+                                    role=msg_role,
+                                    usage=usage,
+                                    reasoning_content=_msg_reasoning,
+                                )
 
             # 打印本次运行的工具调用统计
             print(f"\n{'='*60}")
@@ -1552,11 +2590,50 @@ if __name__ == "__main__":
                     print(f"   {sa_name}: {count} 次工具调用")
             print(f"{'='*60}")
 
+            # 更新病例完成状态：仅 submit_mdt_report 成功才标记完成
+            _case_complete[0] = _report_submitted
+
+            # ── 超时重试询问 ──────────────────────────────────────────────
+            if _timed_out[0]:
+                print(f"\n🌐 网络/超时中断。LangGraph 检查点已保留，重试将从当前 SA 断点继续。")
+                print(f"   沙盒目录: {_current_run_dir.relative_to(PROJECT_ROOT)}")
+                try:
+                    choice = input("   是否重试? [y/N]: ").strip().lower()
+                except EOFError:
+                    choice = "n"
+                if choice == "y":
+                    _retry_user_input = user_input
+                    _retry_run_dir = _current_run_dir
+                    _retry_run_thread_id = _run_thread_id  # 保留 thread 以复用 checkpoint
+                    print("   → 将在下一轮重试，复用当前沙盒和 LangGraph 检查点。")
+                else:
+                    print("   → 放弃，返回主菜单。")
+
         except KeyboardInterrupt:
             print("\n会诊被用户强行终止。")
+            _force_stop = True
+            _heartbeat_state["stop"] = True
+            _term_state["stop"] = True
+            # v8.5.3 (F10, R8): 立即把节流终端缓冲刷出，避免最后几行丢失
+            try:
+                _term_flush_now()
+            except Exception:
+                pass
+            # v8.5.3 (F9, R7): 主动关闭外层 stream + 共享 httpx 客户端，避免 worker / SSE 残留
+            try:
+                _si = locals().get("_stream_iter")
+                if _si is not None and hasattr(_si, "close"):
+                    _si.close()
+            except Exception:
+                pass
+            try:
+                from utils.llm_factory import _shared_client as _http_client
+                _http_client.close()
+            except Exception:
+                pass
             execution_logger.log_agent_thinking("Session interrupted by KeyboardInterrupt", "system")
             _subagent_full_logger.finalize()
-            break
+            _hard_exit_after_interrupt(130)
         except Exception as e:
             error_msg = f"\n❌ 执行遇到严重错误：{e}"
             print(error_msg)

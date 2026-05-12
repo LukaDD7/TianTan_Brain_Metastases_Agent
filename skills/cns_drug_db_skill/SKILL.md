@@ -1,5 +1,5 @@
 ---
-name: cns_drug_db_skill
+name: cns-drug-db
 version: 1.0.0
 category: pharmacology
 description: |

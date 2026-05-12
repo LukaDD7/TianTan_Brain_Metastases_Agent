@@ -1,10 +1,12 @@
 import subprocess
 import os
+import sys
 from langchain.tools import tool
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-# 强制指定你的医疗专属虚拟环境 Python 解释器绝对路径
-MEDICAL_PYTHON_EXE = "/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin/python"
+# v8.5.4: 改为运行时检测当前 venv，跨 Mac / Linux / 任意 conda env 通用
+MEDICAL_PYTHON_EXE = sys.executable
+_VENV_BIN_DIR = os.path.dirname(MEDICAL_PYTHON_EXE)
 
 @tool
 def execute_shell_command(command: str) -> str:
@@ -24,7 +26,7 @@ def execute_shell_command(command: str) -> str:
     try:
         # 为了更彻底地传递 Conda 环境，我们在环境变量中强行加入
         env = os.environ.copy()
-        env["PATH"] = f"/home/luzhenyang/anaconda3/envs/tiantanBM_agent/bin:{env.get('PATH', '')}"
+        env["PATH"] = f"{_VENV_BIN_DIR}:{env.get('PATH', '')}"
         
         result = subprocess.run(
             command, 

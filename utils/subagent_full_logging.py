@@ -11,6 +11,13 @@ SubAgent全量日志系统 - 完整实现
 - ContextVar: 跨协程共享agent上下文
 - Middleware: 在before_agent/after_agent注入日志逻辑
 - 工具包装: 自动记录所有工具调用
+
+v8.5 WP-D 扩展：
+- SubAgentFullLogger 接受可选 run_dir: Path，优先写入 run_dir/execution_log.jsonl
+- log_llm_response 不再截断 content（医学需要完整内容）
+- 新增 OTel 对齐的 prompt cache token 字段
+- session_start 元数据扩展: git_commit, prompt_versions, si_rules_version
+- MDT_LOG_LEGACY=1 退回 v8.4.5 行为的 escape hatch
 """
 
 import os
@@ -22,6 +29,16 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set
 from contextvars import ContextVar, copy_context
 from pathlib import Path
+
+
+def _console_verbose() -> bool:
+    """Whether to print every tool call to the terminal.
+
+    Full-fidelity traces are always written to JSONL/audit files. Terminal
+    verbosity is kept off by default because Electron renderers can consume a
+    full CPU core when hundreds of agent tool events are streamed live.
+    """
+    return os.environ.get("MDT_CONSOLE_VERBOSE", "0") == "1"
 
 # =============================================================================
 # 上下文变量 - 跨协程共享agent信息
@@ -51,6 +68,86 @@ def set_current_logger(logger: 'SubAgentFullLogger') -> None:
 
 
 # =============================================================================
+# v8.5 WP-D 辅助函数
+# =============================================================================
+
+def _get_git_commit() -> str:
+    """读取 HEAD commit hash，失败返回 'unknown'."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+            cwd=str(Path(__file__).resolve().parent.parent)
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _hash_prompt_texts(prompt_texts: Dict[str, str]) -> Dict[str, str]:
+    """对各 SA prompt 文本计算 SHA-256 指纹."""
+    import hashlib
+    result = {}
+    for sa_name, text in prompt_texts.items():
+        result[sa_name] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return result
+
+
+def _get_si_rules_version() -> str:
+    """从 core/safety_invariants.py 读模块常量 SI_RULES_VERSION，失败给 'v8.4.5'."""
+    try:
+        import importlib.util
+        si_path = Path(__file__).resolve().parent.parent / "core" / "safety_invariants.py"
+        spec = importlib.util.spec_from_file_location("safety_invariants", si_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)  # type: ignore[attr-defined]
+            ver = getattr(mod, "SI_RULES_VERSION", None) or getattr(mod, "VERSION", None)
+            if ver:
+                return str(ver)
+    except Exception:
+        pass
+    return "v8.4.5"
+
+
+def _extract_otel_usage(usage: Dict) -> Dict:
+    """从 LangChain usage_metadata 提取 OTel 对齐字段.
+
+    LangChain ChatOpenAI.usage_metadata 结构:
+      {
+        "input_tokens": int,
+        "output_tokens": int,
+        "total_tokens": int,
+        "input_token_details": {"cache_read": int, "cache_creation": int},
+      }
+    """
+    result: Dict[str, Any] = {}
+
+    # Passthrough standard tokens
+    for k in ("input_tokens", "output_tokens", "total_tokens"):
+        if k in usage:
+            result[f"gen_ai.usage.{k}"] = usage[k]
+
+    # Flatten cache detail sub-dict
+    details = usage.get("input_token_details", {})
+    if not isinstance(details, dict):
+        details = {}
+    cache_read = details.get("cache_read", usage.get("cache_read_tokens", 0))
+    cache_creation = details.get("cache_creation", usage.get("cache_creation_tokens", 0))
+    if cache_read:
+        result["gen_ai.usage.cache_read_tokens"] = cache_read
+    if cache_creation:
+        result["gen_ai.usage.cache_creation_tokens"] = cache_creation
+
+    # Also keep the raw usage for backward compat
+    result["_raw_usage"] = usage
+    return result
+
+
+# =============================================================================
 # 核心Logger类
 # =============================================================================
 
@@ -69,10 +166,17 @@ class SubAgentFullLogger:
         self,
         session_id: str,
         log_dir: str,
-        patient_id: Optional[str] = None
+        patient_id: Optional[str] = None,
+        run_dir: Optional[Path] = None,
+        prompt_texts: Optional[Dict[str, str]] = None,
     ):
         self.session_id = session_id
         self.patient_id = patient_id
+        self.run_dir = run_dir  # v8.5 WP-D: per-case run directory
+
+        # Legacy mode escape hatch: MDT_LOG_LEGACY=1 -> v8.4.5 behaviour
+        self._legacy_mode = os.environ.get("MDT_LOG_LEGACY", "0") == "1"
+
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -81,15 +185,27 @@ class SubAgentFullLogger:
         safe_session = session_id.replace('-', '')[:12]
         safe_patient = f"_{patient_id}" if patient_id else ""
 
-        # 日志文件路径
-        self.log_file = self.log_dir / f"mdt_full_log_{safe_session}{safe_patient}_{timestamp}.jsonl"
-        self.audit_file = self.log_dir / f"mdt_audit_{safe_session}{safe_patient}_{timestamp}.txt"
-        self.agent_index_file = self.log_dir / f"mdt_agent_index_{safe_session}{safe_patient}_{timestamp}.json"
+        # v8.5 WP-D: per-case log path takes priority when run_dir is provided
+        if run_dir and not self._legacy_mode:
+            Path(run_dir).mkdir(parents=True, exist_ok=True)
+            self.log_file = Path(run_dir) / "execution_log.jsonl"
+            self.audit_file = Path(run_dir) / "execution_audit.txt"
+            self.agent_index_file = Path(run_dir) / "agent_index.json"
+        else:
+            # 日志文件路径 (global execution_logs/ fallback / legacy)
+            self.log_file = self.log_dir / f"mdt_full_log_{safe_session}{safe_patient}_{timestamp}.jsonl"
+            self.audit_file = self.log_dir / f"mdt_audit_{safe_session}{safe_patient}_{timestamp}.txt"
+            self.agent_index_file = self.log_dir / f"mdt_agent_index_{safe_session}{safe_patient}_{timestamp}.json"
 
         self._lock = threading.RLock()
         self._seq = 0
         self._active_agents: Set[str] = set()
         self._agent_call_counts: Dict[str, int] = {}
+
+        # v8.5 WP-D.4.5: extended session metadata
+        git_commit = _get_git_commit()
+        prompt_versions = _hash_prompt_texts(prompt_texts) if prompt_texts else {}
+        si_rules_version = _get_si_rules_version()
 
         # 会话元信息
         self.meta = {
@@ -97,11 +213,20 @@ class SubAgentFullLogger:
             "patient_id": patient_id,
             "start_time": datetime.now().isoformat(),
             "log_file": str(self.log_file),
-            "version": "1.0"
+            "version": "1.0",
+            # v8.5 WP-D.4.5 extended fields
+            "git_commit": git_commit,
+            "prompt_versions": prompt_versions,
+            "si_rules_version": si_rules_version,
         }
 
         # 初始化索引
         self._agent_index: Dict[str, List[int]] = {}
+
+        self._ensure_log_paths()
+
+        # v8.5 WP-D: cross-case manifest entry (always written to global log_dir)
+        self._write_manifest_entry()
 
         self._write_log({
             "type": "session_start",
@@ -115,10 +240,23 @@ class SubAgentFullLogger:
             self._seq += 1
             return self._seq
 
+    def _ensure_log_paths(self) -> None:
+        """Ensure log destinations exist before every write.
+
+        Logging must be best-effort but quiet: if run_dir was restored from a
+        checkpoint/env marker or recreated after cleanup, the logger should
+        repair the directory layout instead of printing repeated write errors.
+        """
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        self.audit_file.parent.mkdir(parents=True, exist_ok=True)
+        self.agent_index_file.parent.mkdir(parents=True, exist_ok=True)
+        self.log_file.touch(exist_ok=True)
+
     def _write_log(self, entry: Dict) -> None:
         """线程安全的JSONL写入"""
         with self._lock:
             try:
+                self._ensure_log_paths()
                 with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -135,11 +273,34 @@ class SubAgentFullLogger:
         """写入人类可读审计日志"""
         with self._lock:
             try:
+                self._ensure_log_paths()
                 with open(self.audit_file, "a", encoding="utf-8") as f:
                     ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
                     f.write(f"[{ts}] {text}\n")
             except Exception:
                 pass
+
+    def _write_manifest_entry(self) -> None:
+        """v8.5 WP-D: 向 execution_logs/ 全局 manifest 追加轻量索引行.
+
+        每 case 一行 JSON，包含 session_id / patient_id / run_dir / log_file 等信息。
+        旧 case 不受影响（只追加，不改写）。
+        """
+        try:
+            manifest_file = self.log_dir / "cross_case_manifest.jsonl"
+            entry = {
+                "type": "manifest_entry",
+                "session_id": self.session_id,
+                "patient_id": self.patient_id,
+                "run_dir": str(self.run_dir) if self.run_dir else None,
+                "log_file": str(self.log_file),
+                "start_time": datetime.now().isoformat(),
+            }
+            manifest_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(manifest_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass  # manifest is best-effort, never crash the logger
 
     # -------------------------------------------------------------------------
     # 记录方法
@@ -219,10 +380,18 @@ class SubAgentFullLogger:
         agent_name: Optional[str] = None,
         role: str = "assistant",
         usage: Optional[Dict] = None,
-        thinking_preview: Optional[str] = None
+        thinking_preview: Optional[str] = None,
+        reasoning_content: Optional[str] = None,
     ) -> None:
-        """记录LLM响应"""
+        """记录LLM响应 (v8.5 WP-D: 不截断 content；OTel cache token 字段透传)"""
         agent = agent_name or get_current_agent_name()
+
+        # v8.5 WP-D.4.4: OTel-aligned cache token fields from LangChain usage_metadata
+        otel_usage = _extract_otel_usage(usage or {})
+
+        # v8.5 WP-D: reasoning_content — mark silent buffering when provider doesn't return it
+        if reasoning_content is None and not self._legacy_mode:
+            reasoning_content = "<<silently_buffered_by_provider>>"
 
         entry = {
             "type": "llm_response",
@@ -230,10 +399,12 @@ class SubAgentFullLogger:
             "timestamp": datetime.now().isoformat(),
             "agent_name": agent,
             "role": role,
-            "content_length": len(content),
-            "content_preview": content[:300] if content else "",
-            "thinking_preview": thinking_preview[:300] if thinking_preview else None,
-            "usage": usage or {},
+            "content_length": len(content) if content else 0,
+            # v8.5 WP-D: no truncation — medical content requires full fidelity
+            "content": content if content else "",
+            "reasoning_content": reasoning_content,
+            "thinking_preview": thinking_preview if thinking_preview else None,
+            "usage": otel_usage,
             "session_id": self.session_id
         }
         self._write_log(entry)
@@ -337,6 +508,7 @@ class SubAgentFullLogger:
 
         # 保存索引文件
         try:
+            self._ensure_log_paths()
             with open(self.agent_index_file, "w", encoding="utf-8") as f:
                 json.dump({
                     "meta": self.meta,
@@ -375,13 +547,17 @@ class ToolCallLogger:
             tool_name = getattr(func, '__name__', 'unknown')
             start_time = time.time()
 
+            # v8.5 修复: 动态获取当前活跃的 logger（优先使用实例绑定的，fallback 到全局 ContextVar）
+            active_logger = self.logger or get_current_logger()
+
             # 追踪 SA 工具调用次数（通过共享 relay）
             if agent_name:
                 ToolCallLogger._sa_counts_relay[agent_name] = ToolCallLogger._sa_counts_relay.get(agent_name, 0) + 1
 
             # 构建命令预览（用于 print）
             args_str = str(args)[:80]
-            print(f"  ⚙️  [{agent_name}] {tool_name} ← {args_str}", flush=True)
+            if _console_verbose():
+                print(f"  ⚙️  [{agent_name}] {tool_name} ← {args_str}", flush=True)
 
             try:
                 result = func(*args, **kwargs)
@@ -395,30 +571,32 @@ class ToolCallLogger:
                 else:
                     preview = str(result)[:200]
 
-                self.logger.log_tool_call(
-                    tool_name=tool_name,
-                    arguments={"args": str(args)[:200], "kwargs": str(kwargs)[:200]},
-                    result_preview=preview,
-                    duration_ms=duration_ms,
-                    agent_name=agent_name,
-                    success=True
-                )
+                if active_logger:
+                    active_logger.log_tool_call(
+                        tool_name=tool_name,
+                        arguments={"args": str(args)[:200], "kwargs": str(kwargs)[:200]},
+                        result_preview=preview,
+                        duration_ms=duration_ms,
+                        agent_name=agent_name,
+                        success=True
+                    )
 
                 return result
 
             except Exception as e:
                 duration_ms = int((time.time() - start_time) * 1000)
                 import traceback as tb
-                self.logger.log_tool_call(
-                    tool_name=tool_name,
-                    arguments={"args": str(args)[:200], "kwargs": str(kwargs)[:200]},
-                    result_preview="",
-                    duration_ms=duration_ms,
-                    agent_name=agent_name,
-                    success=False,
-                    error=str(e)
-                )
-                self.logger.log_error(str(e), agent_name, type(e).__name__, tb.format_exc())
+                if active_logger:
+                    active_logger.log_tool_call(
+                        tool_name=tool_name,
+                        arguments={"args": str(args)[:200], "kwargs": str(kwargs)[:200]},
+                        result_preview="",
+                        duration_ms=duration_ms,
+                        agent_name=agent_name,
+                        success=False,
+                        error=str(e)
+                    )
+                    active_logger.log_error(str(e), agent_name, type(e).__name__, tb.format_exc())
                 raise
 
         return wrapper
@@ -476,14 +654,18 @@ def wrap_tools_for_agent(
 def create_full_logger(
     session_id: str,
     sandbox_dir: str,
-    patient_id: Optional[str] = None
+    patient_id: Optional[str] = None,
+    run_dir: Optional[Path] = None,
+    prompt_texts: Optional[Dict[str, str]] = None,
 ) -> SubAgentFullLogger:
-    """创建全量日志记录器"""
+    """创建全量日志记录器 (v8.5 WP-D: 可选 run_dir 参数)"""
     log_dir = os.path.join(sandbox_dir, "execution_logs")
     return SubAgentFullLogger(
         session_id=session_id,
         log_dir=log_dir,
-        patient_id=patient_id
+        patient_id=patient_id,
+        run_dir=run_dir,
+        prompt_texts=prompt_texts,
     )
 
 

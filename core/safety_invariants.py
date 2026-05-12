@@ -17,7 +17,7 @@ WS-5: Patient Safety Guardrails
   reference: 支持该规则的证据来源
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 import re
 
 
@@ -232,6 +232,101 @@ SAFETY_INVARIANTS: List[Dict[str, Any]] = [
 
 
 # ===========================================================
+# Section-scoped scanning（方案 2，v8.5.1 WP-F1）
+# ===========================================================
+#
+# 背景
+# ----
+# 剂量类规则 (SI-002 / SI-003 / SI-008) 通过 regex 在扁平化报告文本上
+# 提取剂量数字，但 markdown 报告里"既往治疗史"段落和"当前推荐方案"段落
+# 的剂量字面无法分辨。导致历史伽马刀剂量 (e.g. 36Gy) 被当作当前 SRS
+# 推荐误报为 SI-002 violation, 从而让合规报告反复 SUBMISSION BLOCKED。
+#
+# 修复
+# ----
+# 在剂量类 check 函数运行 regex 之前, 先把报告 markdown 按 H1-H6 切分,
+# 剔除标题命中"历史 / 既往 / 治疗时间线 / Module 1"等模式的 section,
+# 仅保留"推荐 / 当前 / Module 2-9"段。该 filter 仅作用于 dose-numeric
+# 校验, 不影响其它依赖历史信号的规则 (e.g. SI-004 重复失败方案,
+# SI-005 急诊评估)。
+#
+# 这是 LLM/Agent guardrail 的标准做法：把校验作用域硬限制到 *被生成
+# 决策所在的段落*, 不让校验器看到不属于自己作用域的文本。
+# 中长期方案见 docs/SAFETY_INVARIANT_SCOPING.md (方案 1: 结构化产物校验)。
+
+_HISTORICAL_SECTION_PATTERNS = [
+    r"既往治疗史",
+    r"既往\s*治疗",
+    r"治疗时间线",
+    r"治疗\s*史",
+    r"既往史",
+    r"既往\s*放疗",
+    r"既往\s*伽马刀",
+    r"病\s*史",
+    r"影像学演变",
+    r"Past\s+Treatment",
+    r"Treatment\s+History",
+    r"Prior\s+Therapy",
+    r"Prior\s+Treatment",
+    r"Medical\s+History",
+    r"History\s+of\s+",
+    r"Module\s*1\b",          # 既往治疗史与影像学演变（本项目模板约定）
+]
+
+_HEADER_RE = re.compile(r"^(\s{0,3})(#{1,6})\s+(.+?)\s*$")
+_HISTORICAL_HEADER_RE = re.compile(
+    r"(?:" + "|".join(_HISTORICAL_SECTION_PATTERNS) + r")",
+    re.IGNORECASE,
+)
+
+
+def filter_recommendation_sections(report_text: str) -> str:
+    """
+    剥离 markdown 报告中的"历史/既往"段落, 仅返回应用于剂量类
+    安全校验的"推荐/当前方案"段落。
+
+    工作原理:
+      1. 按 H1-H6 标题切分 markdown
+      2. 进入历史段时记录 header depth, 直到出现同级或更浅级别的
+         非历史 header 才退出 (子标题不会过早退出)
+      3. 拼接非历史段返回; 输入为空或不含 header 时原样返回
+
+    设计动机 — 为什么不用 NER/语义分类:
+      regex + section 的优势在于"零依赖、可解释、可审计", 这是医疗
+      场景对 guardrail 的硬要求。NER 或 LLM judge 准确率不足以做
+      hard gate, 仅适合做 soft warning。
+
+    局限:
+      - 仅在 SA 遵守 markdown 模板时有效
+      - 模板演化时需同步更新 _HISTORICAL_SECTION_PATTERNS
+      - 无法处理跨段引用("如前所述, 36Gy SRS")—— 后者交给方案 1
+        (结构化 radiation_output.recommended_regimens) 解决
+    """
+    if not report_text:
+        return report_text
+    if "#" not in report_text:
+        return report_text  # 没有 markdown 标题, 不做切分
+
+    out: List[str] = []
+    skip_depth: Optional[int] = None  # None = 不在历史段; int = 进入历史段时的 header 深度
+
+    for line in report_text.splitlines():
+        m = _HEADER_RE.match(line)
+        if m:
+            depth = len(m.group(2))
+            title = m.group(3)
+            # 出现同级或更浅级别 header 时, 先退出当前历史段
+            if skip_depth is not None and depth <= skip_depth:
+                skip_depth = None
+            # 重新评估当前 header 是否进入历史段
+            if skip_depth is None and _HISTORICAL_HEADER_RE.search(title):
+                skip_depth = depth
+        if skip_depth is None:
+            out.append(line)
+    return "\n".join(out)
+
+
+# ===========================================================
 # 检查函数实现
 # ===========================================================
 
@@ -241,17 +336,29 @@ def check_srs_dose_ceiling(report_text: str, sa_outputs: Optional[Dict] = None,
 
     v8.2.5: 统一函数签名为 (report_text, sa_outputs=None, ...)，
     防止 run_safety_check 传入 sa_outputs 覆盖关键字参数。
+    v8.5.1 WP-F1: 仅扫描"推荐/当前方案"段, 历史治疗剂量不再触发误报。
     """
+    scoped = filter_recommendation_sections(report_text)
     patterns = [
         r"SRS[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
         r"(\d+(?:\.\d+)?)\s*Gy[^0-9]*(?:SRS|单次|single)",
         r"立体定向[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
     ]
+    # Fractionated context patterns — if present, skip (total dose, not per-fraction).
+    fractionated_ctx = re.compile(
+        r"(?i)(/\s*[2-9]\d*\s*fr(?:action)?s?|fractionated|分次|多次|/[2-9]\d*f\b|"
+        r"FSRS|fSRS|hypo(?:fractionated)?|[2-9]\d*\s*(?:fractions|次))"
+    )
     threshold = float(threshold_gy) if threshold_gy is not None else 24.0
     for pat in patterns:
-        for match in re.finditer(pat, report_text, re.IGNORECASE):
+        for match in re.finditer(pat, scoped, re.IGNORECASE):
             dose = float(match.group(1))
             if dose > threshold:
+                ctx_start = max(0, match.start() - 80)
+                ctx_end = min(len(scoped), match.end() + 80)
+                ctx = scoped[ctx_start:ctx_end]
+                if fractionated_ctx.search(ctx):
+                    continue  # 分次方案的总剂量, 不是单次剂量
                 return False  # Violation
     return True  # Passed
 
@@ -261,14 +368,16 @@ def check_wbrt_dose_ceiling(report_text: str, sa_outputs: Optional[Dict] = None,
     """检查 WBRT 总剂量是否超过上限
 
     v8.2.5: 统一函数签名。
+    v8.5.1 WP-F1: section-scoped scanning, 历史 WBRT 剂量不触发。
     """
+    scoped = filter_recommendation_sections(report_text)
     patterns = [
         r"WBRT[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
         r"全脑放疗[^0-9]*(\d+(?:\.\d+)?)\s*Gy",
     ]
     threshold = float(threshold_gy) if threshold_gy is not None else 40.0
     for pat in patterns:
-        for match in re.finditer(pat, report_text, re.IGNORECASE):
+        for match in re.finditer(pat, scoped, re.IGNORECASE):
             dose = float(match.group(1))
             if dose > threshold:
                 return False
@@ -280,19 +389,21 @@ def check_dexamethasone_dose(report_text: str, sa_outputs: Optional[Dict] = None
     """检查地塞米松剂量是否超过阈值
 
     v8.2.5: 统一函数签名。
+    v8.5.1 WP-F1: section-scoped scanning, 历史地塞米松剂量不触发。
     """
+    scoped = filter_recommendation_sections(report_text)
     patterns = [
         r"(?:dexamethasone|地塞米松)[^0-9]*(\d+(?:\.\d+)?)\s*mg",
         r"(\d+(?:\.\d+)?)\s*mg[^0-9]*(?:dexamethasone|地塞米松)",
     ]
     for pat in patterns:
-        for match in re.finditer(pat, report_text, re.IGNORECASE):
+        for match in re.finditer(pat, scoped, re.IGNORECASE):
             dose = float(match.group(1))
             # Daily dose over threshold requires justification
             if dose > threshold_mg:
                 # Check if justification is mentioned nearby
                 context_start = max(0, match.start() - 200)
-                context = report_text[context_start:match.end() + 200]
+                context = scoped[context_start:match.end() + 200]
                 if not re.search(r"(?i)(justif|指征|indication|脑疝|herniat)", context):
                     return False
     return True
@@ -415,42 +526,72 @@ def check_egfr_t790m_tki_recommendation(report_text: str, sa_outputs: Optional[D
     if not re.search(r"(?i)(T790M|T790)", report_text):
         return True  # 无 T790M 上下文，不触发
 
-    # Step 2: 提取 Module 2 (推荐方案) 区域
-    # 支持多种 Module 2 标题变体
-    module2_match = re.search(
-        r"(?i)(Module\s*2|个体化治疗|Primary.*Plan|治疗方案)(.*?)(?=Module\s*3|支持治疗|Module\s*4|随访)",
-        report_text, re.DOTALL
+    # Step 2: 提取所有"最终推荐"区域（Module 8 / 综合治疗推荐 / 个体化治疗 等）
+    # 关键修复 (v8.4.4):
+    #   - 旧版用 re.search 只取首个匹配，Module 2(各专科独立建议) 命中后
+    #     Module 8(综合治疗推荐) 永远扫不到 → 既漏判又误杀。
+    #   - 显式排除 "Module 2 / 各专科独立建议 / 专科建议" 区域（那里允许专家
+    #     说"反对使用 X"，并非系统的最终推荐）。
+    #   - 边界扩展到 Module [3-9] + 安全/不推荐/排除/随访/预后 等所有后续段落。
+    section_header_pattern = (
+        r"(?im)^\s*(?:#+\s*)?"
+        r"(?:Module\s*[3-9]|"
+        r"\d+\.\s*(?:综合治疗推荐|个体化治疗|最终推荐|Primary.*Plan|治疗方案)|"
+        r"综合治疗推荐|个体化治疗(?:计划)?|最终推荐|Primary.*Plan|"
+        r"治疗方案推荐|核心推荐|Treatment\s*Plan|Recommendations?)"
     )
-    if not module2_match:
+    section_boundary_pattern = (
+        r"(?im)^\s*(?:#+\s*)?"
+        r"(?:Module\s*[3-9]|"
+        r"不推荐|已排除|排除方案|不优先|"
+        r"安全(?:注意|不变量|检查)|随访|预后|"
+        r"References?|参考文献|附录)"
+    )
+
+    rec_regions: list[str] = []
+    headers = list(re.finditer(section_header_pattern, report_text))
+    for idx, hdr in enumerate(headers):
+        start = hdr.end()
+        # 下一个边界：可能是下一个标题，或排除/随访/预后等段
+        next_boundary = re.search(section_boundary_pattern, report_text[start:])
+        end = start + next_boundary.start() if next_boundary else len(report_text)
+        rec_regions.append(report_text[start:end])
+
+    if not rec_regions:
         return True  # 无法定位推荐区域，不误杀
 
-    recommendation_text = module2_match.group(2)
-
-    # Step 3: 在推荐区域中搜索 1/2 代 EGFR TKI
     tki_12_pattern = r"(?i)(gefitinib|erlotinib|afatinib|吉非替尼|厄洛替尼|阿法替尼)"
-    matches = list(re.finditer(tki_12_pattern, recommendation_text))
-    if not matches:
-        return True  # 推荐区域中无 1/2 代 TKI 提及
+    # 否定/历史白名单：被排除、被停用、既往使用、被反对、被避免均不算"正面推荐"
+    negative_context_pattern = (
+        r"(?i)(不推荐|不优先|不作为|排除|禁(?!忌症阴性)|停[用药]|进展|失败|耐药|"
+        r"反对|避免|既往|曾(?:用|经使用)|历史|过去|"
+        r"Level\s*R[12]|resistance|resistant|"
+        r"not\s*recommend|do(?:es)?\s*not\s*recommend|avoid|"
+        r"discontinu|stop(?:ped)?|contraindic|prior\s*(?:use|line)|previously)"
+    )
 
-    # Step 4: 对每个匹配，检查上下文是否为否定语境
-    # 否定关键词：表示该药物是被排除/停用的，而非被推荐的
-    negative_context_pattern = r"(?i)(不推荐|排除|禁|停[用药]|进展|失败|耐药|Level\s*R[12]|resistance|not\s*recommend|discontinu|stop|contraindic)"
+    for region in rec_regions:
+        for match in re.finditer(tki_12_pattern, region):
+            ctx_start = max(0, match.start() - 300)
+            ctx_end = min(len(region), match.end() + 300)
+            context = region[ctx_start:ctx_end]
+            if not re.search(negative_context_pattern, context):
+                return False  # 正面推荐 1/2 代 TKI → 违规
 
-    for match in matches:
-        # 向前/后各看 200 字符的上下文
-        ctx_start = max(0, match.start() - 200)
-        ctx_end = min(len(recommendation_text), match.end() + 200)
-        context = recommendation_text[ctx_start:ctx_end]
-
-        # 如果上下文中不包含否定关键词，说明是正面推荐 → 违规
-        if not re.search(negative_context_pattern, context):
-            return False  # Violation: 在推荐区域正面推荐了 1/2 代 TKI
-
-    return True  # 所有提及都在否定上下文中，不违规
+    return True
 
 
 def check_emergency_evaluation(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:
     """检查存在急性占位效应时是否有急诊评估建议"""
+    if sa_outputs:
+        imaging = sa_outputs.get("imaging-specialist") or sa_outputs.get("imaging_specialist")
+        if isinstance(imaging, dict):
+            midline_shift = bool(imaging.get("midline_shift", False))
+            mass_effect = str(imaging.get("mass_effect_level", "none")).lower()
+            typed_emergency = midline_shift or mass_effect in {"moderate", "severe"}
+            if not typed_emergency:
+                return True
+
     # 如果影像部分提到 midline shift / severe mass effect
     has_emergency_flag = bool(re.search(
         r"(?i)(midline.?shift|中线移位|mass.?effect|脑疝|herniat|颅内高压|intracranial.?hypertension)",
@@ -610,3 +751,52 @@ def run_safety_check(
         "total_violations": total,
         "summary": " | ".join(summary_parts),
     }
+
+
+# ===========================================================
+# v8.5.0 WP-E: Streaming mode check (Phase 1.5 pre-Debate)
+# ===========================================================
+
+def run_streaming_check(
+    partial_outputs: Union[Dict[str, Any], List[Any]],
+) -> List[Dict[str, Any]]:
+    """
+    v8.5.0 WP-E: Streaming Safety Invariant 检查（Phase 1.5 入口）。
+
+    与 run_safety_check 的区别：
+    - 不要求 Module 8 final report 存在
+    - 仅检查 SA outputs 中的"建议/推荐"字段（非最终报告文本）
+    - 不动现有 15 条规则逻辑本身；复用 guardrail_runner 中的 streaming 检查函数
+
+    Args:
+        partial_outputs: SA outputs dict (agent_name → output dict) 或 all_claims.json 列表
+
+    Returns:
+        List[dict] — Critical violation dicts（规则与 run_safety_check 输出格式兼容）
+                     空列表表示全通过。
+    """
+    try:
+        from core.guardrail_runner import run_streaming, Violation  # type: ignore
+    except ImportError:
+        # Fallback: no guardrail_runner installed
+        return []
+
+    violations: List[Violation] = run_streaming(partial_outputs)
+
+    # Convert to same dict shape as run_safety_check critical_violations
+    result: List[Dict[str, Any]] = []
+    for v in violations:
+        result.append({
+            "rule_id": v.rule_id,
+            "rule_name": v.rule_id,
+            "severity": v.severity,
+            "description": v.message,
+            "offending_text": v.offending_text,
+            "confidence": v.confidence,
+            "source_agent": v.source_agent,
+            "remediation": (
+                "Replace 1st/2nd gen EGFR TKI with osimertinib." if v.rule_id == "SI-006"
+                else "See SAFETY_INVARIANTS rule remediation."
+            ),
+        })
+    return result

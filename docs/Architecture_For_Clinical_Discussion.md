@@ -229,45 +229,76 @@ submit_mdt_report                    Conflict Calc (κ / W)
 
 ### 3.7 自进化引擎（WS-7，论文核心创新点）
 
-> **核心论点**: "进化不需要模型微调。qwen3.6-plus 始终通过 API 调用，进化改变的是 Prompt 文本 / Context 注入 / 规则参数。"
+> **核心论点**: "进化不需要模型微调。底座模型始终通过 API 调用；进化改变的是 **Prompt 程序 (Layer A) + Workflow 记忆 (Layer B) + 仲裁参数 (Layer C)** 三层抽象。"
 
-#### 三要素
+#### 3.7.1 学术坐标系（明确我们站在哪一层）
 
-1. **Prompt Refinement (R1)**  
-   - 触发：R0 完成后 EGR < 0.85 或 ESR < 30/40 的 Case  
-   - 主体：开发者 + LLM 辅助分析（**人在回路**，避免 prompt 自动重写带来的不可控漂移）  
-   - 操作：基于失败模式分类，修改对应 SA 的 `*_prompt.py`，每次只动一个 SA + git tag  
-   - 防过拟合：每次只新增"强制规则 / 输出示例 / 警告强调"三类内容，禁止动核心角色定义  
-2. **Experience Library (R2)**  
-   - 形式：JSONL（`workspace/evolution/experience_library.jsonl`），每条 Case 一行 (`core/experience_library.py:33-90`)  
-   - 索引：4 维加权打分（cancer_type +4 / mutation +3 / treatment_line +2 / complexity +1），高质量 (ESR≥30) 优先  
-   - 注入位置：每个 Case 启动前由批处理脚本将检索结果格式化为 user message 头部前缀，**不污染 system prompt**  
-3. **Arbitration Weight Tuning (R3)**  
-   - 形式：JSON 配置 (`workspace/evolution/arbitration_weights.json`)，运行时由 `compute_selection_priority()` 实时读取  
-   - 阻尼：`damping=0.05` 单次调整 ≤ 5%（防过拟合单 Case）；连续 ≤ 3 次同一因子后必须验证 5 例历史 Case  
-   - 触发：发现某类冲突被系统性裁错（专家与系统 ≥ 3 次不一致）
+国际进化型 Agent 系统按"改的是什么"可分五层。我们的设计**明确锁定在 Layer A/B/C，不进入 Layer D/E**。
 
-#### 增量消融设计
+| 层 | 改的是 | 代表方法 (2024-2026) | 我方采纳 |
+|---|---|---|---|
+| **A · Prompt-level** | 系统提示文本 | DSPy MIPROv2 / OPRO / TextGrad / PromptBreeder | ✅ R1 |
+| **B · Memory/Few-shot-level** | 上下文注入的范例与工作流 | BootstrapFewShot / **Agent Workflow Memory (AWM, ICML 2025)** | ✅ R2 (升级方向) |
+| **C · Arbitration / Weight-level** | 决策聚合的可微参数 | Bandit 仲裁 / EBM-Priority 权重 | ✅ R3 (本系统独有) |
+| D · Workflow-graph-level | Agent 拓扑结构本身 | ADAS Meta Agent Search (ICLR 2025) | ⚠️ 仅作 v9 探索 |
+| E · Weight-level | 模型参数 (LoRA/RLAIF) | Agent Lightning (arXiv 2508.03680) | ❌ 不做 |
+
+**Standing Point — 为什么停在 C 层**：(1) 临床数据量级永远不够 RLHF；(2) D 层让 Agent 拓扑漂移会摧毁医生的 mental model；(3) A/B/C 三层组合在论文叙事上已经覆盖 "符号 / 上下文 / 决策" 三个独立 abstraction，足以支撑核心创新点。
+
+#### 3.7.2 三要素（保留原叙事，每条标注学术对标 + 升级方向）
+
+**R1 · Prompt Refinement (Layer A)**
+- **当前实现**：触发条件 EGR < 0.85 或 ESR < 30/40；开发者 + LLM 辅助手工修改 `agents/*_prompt.py`；每次只动一个 SA + git tag (`evaluation/llm_as_judge.py:419-493` 提供 evolution_signals)。
+- **学术对标**：纯人工 ≈ Reflexion + Self-Refine 的 oracle 上界；DSPy MIPROv2 是当前自动化 SOTA。
+- **升级路径 (R1.5)**：引入 **DSPy MIPROv2 半自动**——离线在 56 例 golden set 上 Bayesian 联合搜索 instruction + few-shot；输出**候选 prompt** 进入 §3.7.4 的 eval-gate；临床 owner 必须签字才合并到 prod 分支。
+- **防过拟合**：禁止改 SA 的"角色定义"段；只允许新增"强制规则 / 输出示例 / 警告强调"三类。
+
+**R2 · Experience Library (Layer B)**
+- **当前实现**：JSONL (`workspace/evolution/experience_library.jsonl`)；4 维加权检索 (cancer_type +4 / mutation +3 / treatment_line +2 / complexity +1)；ESR≥30 优先；user message 头部注入，不污染 system prompt (`core/experience_library.py:33-90`)。
+- **学术对标**：当前 ≈ K-NN over case features；与 **AWM (Wang et al., ICML 2025)** 的差距是"注入了 case 而非 procedure"，存在 LLM 抄具体答案的 leak 风险。
+- **升级路径 (R2.5 → AWM)**：把成功 trajectory 蒸馏为**抽象化 Workflow 模板**（如"NSCLC 寡转移多次 SRS 后疑复发的诊断 workup"），不带具体患者数据。AWM 论文报告长程任务 +8.9~14 分。
+- **保留**：FTS5 + 4 维加权作为 fallback 检索，AWM 作为优先级更高的 procedure-level 命中。
+
+**R3 · Arbitration Weight Tuning (Layer C)**
+- **当前实现**：JSON 配置 (`workspace/evolution/arbitration_weights.json`)；运行时 `compute_selection_priority()` 读取；damping=0.05；连续 3 次同因子后强制 5 例历史回归。
+- **学术对标**：临床多专家仲裁的可微参数化 — 文献中最接近的是 contextual bandit on expert advice，但**临床场景下"专家权重显式可读"是合规刚需**，故采用透明的 EBM × Priority 公式而非黑盒 bandit。
+- **升级路径 (R3.5)**：5 例回归 → **Bootstrap CI 验证**：每次调权后在 56 例 golden set 上 bootstrap 1000 次，要求 ESR / EGR 的 95% CI 下界 ≥ 调权前 prod 值；否则自动回滚。
+
+#### 3.7.3 增量消融设计（不变 — 论文核心 Figure）
 
 | 轮次 | 进化机制 | 改动 | 论文 Figure |
 |:----:|:---------|:-----|:----:|
 | R0 | 无 | 56 例基线测量 | baseline |
 | R1 | + Prompt Refinement | `*_prompt.py` git tag | Δ vs R0 |
-| R2 | + Experience Library | `experience_library.jsonl` 填充 | Δ vs R1 |
-| R3 | + Weight Tuning | `arbitration_weights.json` 微调 | Δ vs R2 |
+| R2 | + Experience Library (AWM-aware) | `experience_library.jsonl` + workflow templates | Δ vs R1 |
+| R3 | + Weight Tuning (bootstrap-validated) | `arbitration_weights.json` 微调 | Δ vs R2 |
 
 > X 轴 = Round (0/1/2/3)，Y 轴 = 各指标，多条折线 → 边际贡献清晰可见。
 
-#### Standing Point（Self-Evolution 的方法学立场）
+#### 3.7.4 进化护栏四件套（PR > 实验，全部新增）
 
-- **Why three mechanisms, not one**：单点进化（如只调 prompt）容易把所有改进归到 LLM 层面，无法支持"Multi-Agent 自身有结构性优势"的 narrative。三要素覆盖了**符号层（prompt）+ 上下文层（context）+ 决策层（weights）**三个不同 abstraction。
-- **Why not RLHF / fine-tuning**：本项目刻意避开模型微调，理由是：(1) 临床 Case 数量级根本不够支撑可信 fine-tune；(2) 失去对 base model 升级的兼容性；(3) 难以审计变化。我们用"外部参数 + 阻尼微调 + git tag 全程可追溯"换取**可解释、可回滚、可向监管解释**。
-- **Why human-in-the-loop**：Prompt Refinement 不自动化，是因为医疗领域对"系统自己改自己"的容忍度极低，需要保留 git diff 的可审计路径。
+> **实施层文档**: 前两件 (Golden Set + Prompt Registry) 的并行 work-package 见 [`docs/V85_Harness_Implementation_Plan.md`](./V85_Harness_Implementation_Plan.md) WP-G；后两件 (Eval Gate + Canary) 留 v8.6。
 
-#### 已知限制
+进化必须可被监管解释；任何"系统改系统"的环节都套上以下四道闸门：
 
-- 三要素之间不正交：调权重也可能让原本好的 Case 变坏——必须配合 R3 阶段的 5 例历史 Case 回归。
+1. **Golden Eval Set 冻结** — 56 例 + hash 锁版，任何进化候选必须在此集上评测。新增 case **不得进入** golden set，只能进入 holdout。
+2. **Prompt Registry** — 每个 prompt 文本 SHA256 化，session_start 落盘 `prompt_versions: {orchestrator: hash, ...}`；prod / canary / dev 三环境标签强制隔离。
+3. **Eval Gate (三轴)** — 候选 prompt 必须在 (a) accuracy（ESR/EGR）、(b) safety（Critical SI 通过率 100%、Major 警告 ≤ prod）、(c) cost/latency（token 总数 ≤ prod × 1.1） 三个轴上**全部 ≥ prod** 才能晋升 canary。
+4. **Canary Rollout + Auto-Rollback** — 5% → 25% → 100% 流量灰度；监控仲裁分歧率、refusal rate、Auditor EGR 漂移；任一指标超阈值自动回滚到 last-known-good prompt hash。
+
+#### 3.7.5 Standing Point（Self-Evolution 的方法学立场）
+
+- **Why three mechanisms, not one**：覆盖**符号 (Prompt) / 上下文 (Workflow Memory) / 决策 (Arbitration Weight)** 三种独立 abstraction。任意单层进化都会让审稿人质疑"是不是只是 LLM 变强了"——三层联动才能讲清"Multi-Agent 系统自身在进化"。
+- **Why not RLHF / fine-tuning**：(1) 临床 Case 量级根本不够；(2) 失去 base model 升级兼容性；(3) 微调权重难以向 NMPA / FDA 解释变更。外部参数 + 阻尼微调 + git tag + bootstrap CI **= 可解释 + 可回滚 + 可向监管解释**。
+- **Why human-in-the-loop on prompt commits**：DSPy 提供候选，临床 owner 拥有 veto。医疗 AI 对"系统自己改自己"的容忍度极低 — 必须保留 git diff 的人工审计路径。
+- **Why bootstrap CI for weights**：5 例回归在统计学上几乎等同于猜——R3.5 用 1000 次 bootstrap 95% CI 是 minimal viable rigor。
+
+#### 3.7.6 已知限制
+
+- 三要素之间不正交：调权重也可能让原本好的 Case 变坏——R3.5 的 bootstrap 验证是缓解，不是消除。
 - Experience Library 在 < 50 例时检索质量不稳——R0 必须达到 ≥ 56 例才能进入 R2。
+- AWM workflow 蒸馏是 **R2.5 阶段任务**，需要先在 R0/R1 积累足够 trajectory。
+- DSPy MIPROv2 在领域 prompt 上可能搜出"看起来好但漏关键临床警告"的解 — 因此 eval-gate 的 (b) safety 轴必须保持硬阻断。
 
 ---
 
@@ -293,6 +324,156 @@ Layer 3 · Semantic Memory  ←  workspace/evolution/distilled_insights.json + �
 - **Standing Point**：
   - **不要求 Judge 是"金标准"**，只要求"独立 + 可重现"。最终金标准仍是 §6 的人工专家评分。
   - 同款 Judge 用于度量自我评估偏差（self-eval bias）；为论文提供"我们诚实测量了 LLM 自评不可信度"的方法学坦白。
+
+---
+
+### 3.10 Agent Harness 设计原则（v8.5+ 工程升级，对标 Anthropic / OpenAI 2025 实践）
+
+> **实施层文档**: 本节 H1-H7 的并行 work-package 拆解、验收清单、测试命令见 [`docs/V85_Harness_Implementation_Plan.md`](./V85_Harness_Implementation_Plan.md) (WP-A ~ WP-G)。本节聚焦"为什么"，实施文档聚焦"怎么做+怎么验"。
+
+> **核心论点**: "Schema 严格 vs 宽松不是对立 — 用错机制才是。约束解码 (constrained decoding) 让模型物理上无法输出错的结构；Harness 层的重试 / 缓存 / 流式 / 护栏才是决定可靠性与 Token 效率的真正变量。"
+
+#### 3.10.1 历史教训：JSON Mode × tool_calls 互斥
+
+v8.4.1 案例：在 ChatOpenAI 强制 `response_format={"type":"json_object"}` 后，DeepSeek-V4-Flash 的 `tool_calls` 能力被彻底锁死，导致 SA 工具调用次数为 0、推理空转、预算被吃满。**根因不是模型不行，是 Harness 选错了输出约束机制**。
+
+#### 3.10.2 七项 Harness 改造（H1-H7，按 ROI 排序）
+
+| # | 改造 | 解决问题 | 学术/工业对标 | 状态 |
+|---|---|---|---|---|
+| **H1** | **Tool-call 替代 JSON Mode**：每个 SA 的最终 commit = 一次 `submit_<role>_output(...)` tool 调用，参数 = Pydantic schema。约束解码物理保证字段完整。 | Schema 漂移 / JSON 解析死循环 | Anthropic Tool Use；OpenAI Structured Outputs `strict:true` | 🚧 v8.5 实施 |
+| **H2** | **Stream chunk 持久化 + 断点续传**：流式落盘每个 chunk；`incomplete chunked read` 时基于已收 chunk 拼接，而非全量重做。 | Azure DeepSeek 25 分钟长思考被网络断流浪费 | Anthropic *Effective harnesses for long-running agents* | 📋 v8.6 |
+| **H3** | **Prompt Cache 切线 + per-case 物理归档**：System prompt + 工具定义 + Skills 索引保持字节稳定；per-case 数据放在 cache breakpoint 之后；execution_log 直接写入 `run_<pid>_<ts>/` 而非全局共享目录。 | 成本 / TTFT / 日志可溯源 | Anthropic Prompt Caching; arXiv 2601.06007 *Don't Break the Cache* | 📋 v8.6 |
+| **H4** | **Skills/Tool Search 模式**：80+ 工具不全注入 prompt，用一个 `search_tools` 元工具按需 lazy-load schema；frontmatter (name+description) 始终在线，body 按需展开。 | 缩小可缓存前缀；减少幻觉 | Anthropic *Equipping agents with Agent Skills* | 📋 v9 |
+| **H5** | **Guardrail 并行 + fail-fast**：输入端 PHI/jailbreak 与输出端 SI 检查与主推理并发执行，违规立刻熔断。SI 不再"生成完才发现违规→触发死循环重写"。 | SI-006 死循环模式根治 | OpenAI Agents SDK Guardrails | 🚧 v8.5 |
+| **H6** | **Repeat-fingerprint 软中断**：3 次相同命令 → 升级为"语义指纹"（命令 + 主参数 hash）；命中即注入 `[REPEAT_WARNING]` 并强制要求换思路或返回失败。 | 612908 放疗科 137 次的根因 | v8.4 已部分实现，需扩展 | 🚧 v8.5 |
+| **H7** | **Idempotency Key + Per-Trace 预算**：每个 tool call 携带 `idempotency_key=case:agent:turn:tool`；重试不双扣预算；预算计算从全局可变迁移到 per-trace context。 | 全局可变状态的并发风险；重试预算泄漏 | OpenAI Agents SDK; OTel trace_id 标准 | 📋 v8.6 |
+
+#### 3.10.3 Trade-off 解析（直面之前踩过的坑）
+
+| 痛点 | 错误做法 | 正确做法 | 备注 |
+|---|---|---|---|
+| Pydantic 太严，LLM 输出失败 | 强制 `json_object` 模式重生成 | **Tool schema + 约束解码**；失败时降级到 raw + 落盘标记，N=1 重试封顶 | LLM 物理上无法输出错的结构 (H1) |
+| Pydantic 太松，字段漂移 | 信任字典裸流转 | SA 出口强制 `Output.model_validate()`，缺字段用 default 补齐 + `_schema_warnings` 记录 | 契约不流入下游脏数据 |
+| 长思考挂起 30 分钟 | 1800s timeout 死等 | Stream 落盘 + 心跳 + 已收 chunk 拼接 | H2 |
+| Token 烧太快 | 每次重发完整指南 | Prompt cache 切线 + Skills 渐进式加载 | H3 + H4 |
+| SA 死循环 | 提高全局预算上限 | Repeat-fingerprint + per-agent budget + 语义指纹 | H6 + H7（治本而非治标） |
+
+#### 3.10.4 Standing Point
+
+- **Tool schema 优于 JSON mode** — 这是 Anthropic / OpenAI / DeepSeek 三家文档的共识（DeepSeek 文档明示 json_object 与 tool_calls 互斥）。本系统未来所有结构化输出统一走 tool_use 路径。
+- **Harness 是"系统能力"的一部分** — 论文 Methods 必须诚实标注：例如 H3 prompt-caching 让我们在相同模型下成本下降 ≈60%，这是工程贡献，不是模型贡献，**两者要分开计量**。
+- **不发明轮子** — Observability 用 OpenTelemetry GenAI Convention（详见 §3.11），prompt registry / trace 优先选 Langfuse 自部署（本地，临床数据合规）；DSPy 做 prompt 优化；不自造框架。
+
+#### 3.10.5 已知争议与回答
+
+- **Q**: H1 改造工作量？  
+  **A**: 每个 SA 增加 1 个 `submit_<role>_output` tool（schema = 现有 Pydantic），prompt 末尾加一句"必须以调用此工具结束，不得自由输出 JSON"。约 1-2 天/SA，5 个 SA + Auditor + Triage = 1 周。
+- **Q**: 如果底层 LLM Provider 不支持 strict tool schema 怎么办？  
+  **A**: Anthropic、OpenAI、DeepSeek、Qwen-Plus、Azure-OpenAI 均已支持。退化路径是"普通 tool schema + Pydantic 后置校验 + N=1 重试 + degraded 落盘"，仍优于 json_object 模式。
+- **Q**: H3 prompt cache 切线后，`prompt_versions` hash 变化怎么处理？  
+  **A**: cache breakpoint 之前的部分（system prompt + tools + skills index）就是被 hash 的内容，**变化即冷启动一次新 cache**，这是设计内行为。Hash 进入 §3.11 的 session_start 元数据。
+
+---
+
+### 3.11 Observability — 最小可复现记录（OTel GenAI 标准）
+
+> **核心论点**: "对医学，不透明即不可靠。每一次 LLM 调用都必须留下足以离线复现该决策的元数据 — 这是论文的可重复性，也是临床的可审计性。"
+
+#### 3.11.1 现状缺口（从 638114 / 605525 / 612908 三例日志反推）
+
+| 应记录而未记录 | 后果 |
+|---|---|
+| `llm_response` 完整内容（非 500-char preview） | SA 决策无法回放 |
+| `agent_start` / `agent_end` 时间戳 | 无法分析 SA 内部耗时 |
+| Prompt / SI rules / git commit 版本 hash | 跨 Round 比较失去基线 |
+| Cache hit/miss token 分项 | Prompt-cache 退化看不见 |
+| Reasoning content（Azure DeepSeek silent buffering） | "为什么这么决策"永久丢失 |
+| 与 `run_<pid>_<ts>/` 目录的物理挂接 | patient-centric 检索全靠 timestamp grep |
+
+#### 3.11.2 Minimum Viable Record（每次 LLM call 持久化字段）
+
+对齐 **OpenTelemetry GenAI Semantic Convention v1.37**（`gen_ai.*` 命名空间）— 与 Langfuse / LangSmith / Arize Phoenix / Datadog 全部互通，不锁定任一 vendor。
+
+```jsonc
+{
+  "trace_id": "uuid-v7",
+  "span_id":  "uuid-v7",
+  "parent_span_id": "uuid-v7|null",
+  "session_id": "case-mdt-2026-05-07-638114",
+  "patient_id": "638114",                   // 强制挂接 — 解决物理归档问题
+
+  "agent": {"name":"radiation-oncology", "role":"specialist", "version":"git-sha"},
+  "gen_ai.operation.name":   "chat|tool|embeddings",
+  "gen_ai.provider.name":    "anthropic|openai|deepseek|azure",
+  "gen_ai.request.model":    "DeepSeek-V4-Flash",
+  "gen_ai.request.parameters": {"temperature":0.1, "max_tokens":4096, "seed":42},
+
+  "prompt_registry":  {"prompt_id":"radiation.v17", "hash":"sha256:..."},
+  "si_rules_version": "v8.4.5",             // 安全规则版本一并记录
+  "skills_loaded":   ["radiation-pdf-dose@1.4"],
+  "tools_available": ["analyze_image@2.1","pubmed_search@1.0"],
+
+  "input":  {"messages_hash":"sha256:...", "messages_ref":"file://run_638114_.../input/turn3.json"},
+  "output": {"text":"...", "tool_calls":[...], "finish_reason":"tool_use|stop|length|safety",
+             "reasoning_content":"...|null|<<silently_buffered_by_provider>>"},
+
+  "gen_ai.usage.input_tokens":         12483,
+  "gen_ai.usage.output_tokens":         642,
+  "gen_ai.usage.cache_read_tokens":   11900,   // 必须分项,看 H3 是否生效
+  "gen_ai.usage.cache_creation_tokens":   0,
+
+  "latency_ms":   {"ttft":412, "total":3870},
+  "cost_usd":     0.018,
+
+  "guardrails":   {"input":[{"name":"phi","passed":true}],
+                   "output":[{"name":"si006_t790m","passed":true}]},
+  "evaluator":    {"verifier_agent":"critic-v3", "verdict":"approved", "score":0.92},
+
+  "error":           null,
+  "retry_count":     0,
+  "idempotency_key": "case-638114:radiation:turn-3:analyze_image",
+  "user_feedback":   null,                  // 留空槽,为未来 RLAIF 准备
+  "reward":          null
+}
+```
+
+#### 3.11.3 落盘策略
+
+```
+workspace/sandbox/run_<pid>_<ts>/
+├── execution_log.jsonl          ← 每次 LLM call 一行,本节 schema
+├── input/
+│   ├── turn0_user.json          ← messages_hash 的物化原文(PHI 脱敏)
+│   └── turn3_radiation.json
+├── sa_outputs/                  ← 完整 SA 输出(不截断)
+│   ├── triage_seq001.json
+│   ├── radiation_seq042.json
+│   └── ...
+├── all_claims.json
+├── votes.json
+├── safety_audit.json
+├── mdt_report_final.md
+└── prompt_versions.json         ← session_start 快照
+```
+
+#### 3.11.4 Standing Point
+
+- **OTel + 文件落盘双轨**：OTel span 走 Langfuse 做实时观测；文件落盘做长期审计与论文素材。前者会过期，后者对监管/IRB 永久可查。
+- **三个非显然的设计**：
+  1. **input/output 用引用而非内联** — 大型病历 100KB+，inline 进 jsonl 让分析工具瘫痪；用 ref + content-addressable hash 既省空间又防篡改。
+  2. **cache_read / cache_creation 分项** — 否则 H3 退化（如有人在 system prompt 里加了一个时间戳）会静默吃掉 60% 成本，无人发现。
+  3. **`reward` / `user_feedback` 字段保留 null 槽** — 哪怕今天不用，将来要做 DSPy / Agent Lightning 评估时不需要 schema migration。
+- **强制挂接 `patient_id`**：医学场景下"按 patient 检索全程"是基本要求，不是 nice-to-have。
+
+#### 3.11.5 已知争议与回答
+
+- **Q**: 把每次 LLM call 全文落盘 PHI 风险？  
+  **A**: 落盘前必经 `redaction` pipeline（姓名 / ID / 联系方式 / 地址脱敏）；只在沙盒目录留全文，PHI 字段单独加密存到 `phi_vault/` 由权限隔离。
+- **Q**: Reasoning content 在 Azure DeepSeek 上拿不到，记什么？  
+  **A**: 显式记录 `"reasoning_content": "<<silently_buffered_by_provider>>"`，向论文与监管"诚实交代我们询问过但平台未返回"，比假装它不存在更可信。
+- **Q**: 现在的 `SubAgentFullLogger` 怎么办？  
+  **A**: 保留 API 不变，内部 schema 升级到 OTel `gen_ai.*` 字段；额外补齐当前未调用的 `log_agent_start / log_agent_end / log_llm_response` 钩子（CLAUDE.md §5.3 承诺过但实际未写入）。
 
 ---
 

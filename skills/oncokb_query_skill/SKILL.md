@@ -1,5 +1,5 @@
 ---
-name: oncokb_query_skill
+name: oncokb-query
 version: 2.0.0
 category: molecular_pathology
 description: |

@@ -1,5 +1,5 @@
 ---
-name: drug_interaction_skill
+name: drug-interaction
 version: 1.0.0
 category: pharmacology
 description: |

@@ -1,5 +1,5 @@
 ---
-name: prognostic_scoring_skill
+name: prognostic-scoring
 version: 1.0.0
 category: clinical_decision_support
 description: |

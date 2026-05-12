@@ -1,5 +1,5 @@
 ---
-name: pubmed_search_skill
+name: pubmed-search
 version: 2.2.0
 category: literature_research
 description: |

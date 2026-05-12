@@ -14,8 +14,13 @@ v8.2 新增:
 import random
 import json
 import argparse
+import os
 from typing import List, Dict, Any, Optional
 from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SANDBOX_ROOT = _PROJECT_ROOT / "workspace" / "sandbox"
+_ACTIVE_RUN_DIR_FILE = _SANDBOX_ROOT / "active_run_dir.txt"
 
 
 # 高风险 claim_type，这些永远 100% 审计
@@ -91,13 +96,16 @@ def stratified_sample(
 
     skip_indices = [i for i in spot_check_candidates if i not in spot_check_indices]
 
+    def _claim_preview(index: int) -> str:
+        return str(claims[index].get("claim") or "")[:80]
+
     # 生成审计指令
     instruction_parts = []
     if full_audit_indices:
         instruction_parts.append(
             f"以下 {len(full_audit_indices)} 条引用必须执行完整三重审计（物理溯源+支撑一致性+EBM等级）："
             + "\n".join(
-                f"  [{i}] {claims[i].get('claim', '')[:80]}..."
+                f"  [{i}] {_claim_preview(i)}..."
                 for i in full_audit_indices
             )
         )
@@ -105,7 +113,7 @@ def stratified_sample(
         instruction_parts.append(
             f"\n以下 {len(spot_check_indices)} 条引用为随机抽检（已验证+低风险），请执行完整审计验证 SA 自证的准确性："
             + "\n".join(
-                f"  [{i}] {claims[i].get('claim', '')[:80]}..."
+                f"  [{i}] {_claim_preview(i)}..."
                 for i in spot_check_indices
             )
         )
@@ -234,23 +242,51 @@ def load_sa_outputs(sandbox_dir: str, patient_id: str) -> List[Dict[str, Any]]:
     return all_claims
 
 
+def _resolve_run_dir() -> Path:
+    env_value = os.environ.get("RUN_DIR")
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+    try:
+        marker = _ACTIVE_RUN_DIR_FILE.read_text(encoding="utf-8").strip()
+        if marker:
+            return Path(marker).expanduser().resolve()
+    except OSError:
+        pass
+    candidates = [p for p in _SANDBOX_ROOT.glob("run_*") if p.is_dir()]
+    if candidates:
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0].resolve()
+    return _SANDBOX_ROOT.resolve()
+
+
+def _infer_patient_id(run_dir: Path) -> str:
+    if run_dir.name.startswith("run_"):
+        parts = run_dir.name.split("_")
+        if len(parts) >= 2:
+            return parts[1]
+    return "unknown"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CitedClaim 分层审计抽检器")
-    parser.add_argument("--claims-json", required=True, help="CitedClaim 列表 JSON 文件")
-    parser.add_argument("--patient-id", required=True, help="患者 ID")
+    parser.add_argument("--claims-json", default=None, help="CitedClaim 列表 JSON 文件（默认: active RUN_DIR/all_claims.json）")
+    parser.add_argument("--patient-id", default=None, help="患者 ID（默认从 active RUN_DIR 推断）")
     parser.add_argument("--seed", type=int, default=None, help="随机种子（可复现）")
     parser.add_argument("--write-instruction", action="store_true",
                         help="将 audit_instruction 写入 audit_instruction_{patient_id}.txt")
     args = parser.parse_args()
 
-    with open(args.claims_json) as f:
+    run_dir = _resolve_run_dir()
+    claims_json = Path(args.claims_json) if args.claims_json else run_dir / "all_claims.json"
+    patient_id = args.patient_id or _infer_patient_id(run_dir)
+
+    with open(claims_json) as f:
         claims = json.load(f)
 
-    task = generate_auditor_task(claims, args.patient_id, seed=args.seed)
+    task = generate_auditor_task(claims, patient_id, seed=args.seed)
     print(task)
 
     if args.write_instruction:
-        import os
-        sandbox_dir = os.path.dirname(args.claims_json) or "."
-        path = write_instruction_file(claims, args.patient_id, sandbox_dir, seed=args.seed)
+        sandbox_dir = str(claims_json.parent)
+        path = write_instruction_file(claims, patient_id, sandbox_dir, seed=args.seed)
         print(f"\n[audit_sampler] Instruction file written to: {path}")

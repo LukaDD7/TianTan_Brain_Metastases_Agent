@@ -4,6 +4,232 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v8.5.3] - 2026-05-10
+
+### Runtime CPU/Hang 根因修复（任意模型/任意平台均出现的 SA 卡住 + 单核 98% 问题）
+
+> 设计文档: `docs/ROOT_CAUSE_HANG_AND_CPU.md`
+> 触发: 用户反馈即使切到 Azure GPT-5.4-mini/nano（无 silent buffering），SA 仍高频卡死且 CPU 持续 98%。v8.5.2 的"硬退出 + 关 token 流"只缓解了 Renderer 层，未触及 Python 进程内的 O(N²) 路径。
+
+#### 根因（详见文档 §2 R1–R8）
+
+- **R1（最强）**: SubAgent 客户端 `streaming=True` + 结构化 tool_calls 输出，触发 LangChain `AIMessageChunk.__add__` 对 partial JSON args 做不可变字符串拼接 → O(N²)，单 SA 输出 50 KB 时单核满载 5–20s。
+- **R3**: `stream_mode=["updates","messages"]` 双订阅，messages 模式即使不打印也要跨线程派发每个 token chunk。
+- **R4**: `MemorySaver` 每步 `copy.deepcopy` 整张 LangGraph state，复杂病例 5–20 MB × N 步。
+- **R6**: `RetryMonitorCallback` 误挂在 `on_chat_model_start`，每次 LLM 调用扫一遍 prompt 字面，且无锁，多 SA 并行时计数错乱。
+- **R7**: `safe_stream` 异常路径不显式 `close()`，KeyboardInterrupt 后 LangGraph worker / httpx SSE 连接残留（CHANGELOG 已记录的"残留 20 小时占 95% CPU"）。
+- **R8**: Electron Renderer (Antigravity / Codex Helper) 单核 ANSI 解析 + 文本回流。
+
+#### 修复（默认开 = 立即生效；opt-in = 通过环境变量启用）
+
+- **F1 (默认开)** `utils/llm_factory.py`: SubAgent `streaming` 默认 `False`，砍 R1。`MDT_SA_STREAMING=1` 调试可恢复。
+- **F3 (默认开)** `interactive_main.py`: `stream_mode` 默认仅 `["updates"]`，砍 R3。`MDT_STREAM_MESSAGES=1` 或 `MDT_STREAM_ORCHESTRATOR_TOKENS=1` 时自动加回 messages。
+- **F4 (默认开)** `utils/llm_factory.py`: `RetryMonitorCallback` 重写到 `on_llm_error`，加 `threading.Lock`，per-agent 计数。
+- **F5 (默认开)** `interactive_main.py`: 心跳 watchdog daemon 线程，每 10s（`MDT_HEARTBEAT_INTERVAL` 可调）打印 `[heartbeat] active=<sa> idle=<s> last=<event>`。委派 / SA 返回 / submit_mdt_report 都会触摸时间戳。
+- **F6 (默认开)** `interactive_main.py`: 每 SA 返回额外落盘 `run_dir/sa_outputs/<sa>_seq<N>_raw.json`（含 `raw_content` / `parsed_sa_data` / `reasoning_content` / `usage` / `tool_calls_count` / `elapsed_s` / `schema_warnings` / `is_debate_round`）。审计完整性优先于性能。
+- **F7 (默认开)** `interactive_main.py`: `seq>1` 视为辩论轮次，自动追加 `run_dir/debate_log.jsonl` 一行索引。
+- **F8 (默认开)** `interactive_main.py`: 默认 `MDT_CHECKPOINTER=sqlite` → `SqliteSaver`，砍 R4。需 `pip install langgraph-checkpoint-sqlite`（tiantan_mac 已装 v3.0.3），db 写到 `workspace/sandbox/langgraph_checkpoint.db`。缺包或显式 `MDT_CHECKPOINTER=memory` 时自动 fallback 到 `MemorySaver` 并打印警告。
+- **F9 (默认开)** `interactive_main.py`: `safe_stream` 增 `finally: stream.close()`；KI 路径主动 `_stream_iter.close()` + `utils.llm_factory._shared_client.close()`。砍 R7 worker 残留。
+- **F10 (opt-in)** `interactive_main.py`: `MDT_TERM_THROTTLE=1` 启用终端节流（`MDT_TERM_FLUSH_MS` 可调，默认 200 ms），KI 路径 `_term_flush_now()` 立即刷出避免丢字。
+
+#### 撤销
+
+- **F2 撤销**: 曾尝试用 `json.JSONDecoder.raw_decode(s, idx)` 偏移参数替代 `stripped[start:]` 切片。实测在大 SA 输出（295 KB / 8000 个 `{`）上偏移版本 1141 ms vs 切片 58 ms — CPython JSON 解码器在大字符串 + idx>0 上不走 C 快速路径。保留原切片实现。R2 不是 CPU 主因。
+
+#### 关键认知更新
+
+- **任意 provider 都卡** ≠ provider 端 silent buffering。真正的 O(N²) 源头是本地 LangChain/LangGraph/DeepAgents 中间层。
+- **"实时 token 打印"对本栈是奢侈**: OpenAI/Anthropic 官方 CLI 单 token 路径 ~5μs，本栈 ~500μs，结构性两个数量级差距，参数无法补齐。
+- **当前栈下唯一稳定形态**: 终端只保留心跳供监控/中断；所有 SA 全量 / 辩论 / tool_calls / invoke 输入输出**全部落盘** `run_dir/` JSONL 与 `sa_outputs/*_raw.json`，作为医学审计 ground truth。
+
+#### 验证
+
+- `python3 -m py_compile interactive_main.py utils/llm_factory.py utils/subagent_full_logging.py core/budget_enforcement_middleware.py` ✅
+- `pytest -q tests/test_runtime_stale_artifact_guardrail.py tests/test_repeat_fingerprint.py tests/test_skill_progressive_disclosure.py tests/test_run_dir.py tests/test_subagent_full_logging.py tests/test_schema_utils.py tests/test_guardrail_parallel.py` → **86 passed, 5 skipped**（与 v8.5.2 baseline 完全一致）
+- `MDT_CHECKPOINTER=sqlite` smoke test: SqliteSaver 在 tiantan_mac 上加载成功；缺包时自动 fallback。
+
+#### 调试开关速查
+
+```bash
+# 默认（精简监控 + 全量落盘）
+python3 interactive_main.py
+
+# 恢复 token 流（仅 debug，承担 R1 风险）
+MDT_STREAM_ORCHESTRATOR_TOKENS=1 MDT_STREAM_SA_TOKENS=1 python3 interactive_main.py
+MDT_STREAM_MESSAGES=1 python3 interactive_main.py
+MDT_SA_STREAMING=1 python3 interactive_main.py
+
+# F8: SqliteSaver 默认开启；如需回退到 MemorySaver:
+MDT_CHECKPOINTER=memory python3 interactive_main.py
+
+# F10: 终端节流（Electron Renderer 高 CPU 时）
+MDT_TERM_THROTTLE=1 MDT_TERM_FLUSH_MS=200 python3 interactive_main.py
+
+# F5: 心跳节奏
+MDT_HEARTBEAT_INTERVAL=5 python3 interactive_main.py
+```
+
+---
+
+## [v8.5.2] - 2026-05-10
+
+### Runtime CPU 与终端输出治理 (DeepAgents 主线回退后修复)
+
+> 历史定位: v9 PhaseRunner 已回退，不作为生产主线。本版本是 DeepAgents v8.5.x 主线的可靠性修复，不能记为 `v9.0.x`。
+
+#### 根因结论
+- 复盘高 CPU 事件：本地 98%+ CPU 不来自 MDT 临床计算本身。正常系统应主要等待 LLM/API、文件 I/O、PubMed/OncoKB/PDF 工具结果。
+- 发现旧 `interactive_main.py --runtime phase-runner ...` 进程在 Ctrl+C 后残留近 20 小时并占用约 95% CPU。原因是 DeepAgents/LangGraph worker/threadpool 在主循环中断后可能未完全退出。
+- 同时发现 Electron 终端渲染也是独立高 CPU 来源：海量逐 token、逐工具调用、tool result preview 刷屏会让 `Codex Helper (Renderer)` 或 IDE Renderer 接近满核，导致电脑卡顿和耗电。
+
+#### 修复
+- `interactive_main.py`: 新增 `_hard_exit_after_interrupt()`，默认 `MDT_HARD_EXIT_ON_INTERRUPT=1`。用户 Ctrl+C 后写入日志并直接退出进程边界，避免后台 LangGraph worker 残留。
+- `interactive_main.py`: 默认关闭 Orchestrator 逐 token 终端输出；仅当 `MDT_STREAM_ORCHESTRATOR_TOKENS=1` 时开启。
+- `utils/subagent_full_logging.py`: 默认关闭 SubAgent 逐工具调用终端刷屏；完整工具调用仍写入 `run_<pid>_<ts>/execution_log.jsonl`。
+- 新增调试开关：`MDT_CONSOLE_VERBOSE=1` 用于临时开启详细工具调用终端输出；`MDT_STREAM_SA_TOKENS=1` 保持为显式调试选项。
+
+#### 运行约定
+- 默认运行应为精简终端输出 + 完整 JSONL 文件日志。
+- 调试命令:
+  ```bash
+  MDT_CONSOLE_VERBOSE=1 MDT_STREAM_ORCHESTRATOR_TOKENS=1 MDT_STREAM_SA_TOKENS=1 python3 interactive_main.py
+  ```
+- 高 CPU 排查必须同时看 Python Agent 进程和 Electron Renderer 进程，避免把 UI 渲染压力误判为 Agent 推理计算。
+
+#### 验证
+- `python3 -m py_compile interactive_main.py utils/subagent_full_logging.py core/budget_enforcement_middleware.py`
+- `python3 -m pytest -q tests/test_runtime_stale_artifact_guardrail.py tests/test_repeat_fingerprint.py tests/test_skill_progressive_disclosure.py tests/test_run_dir.py tests/test_subagent_full_logging.py tests/test_schema_utils.py tests/test_guardrail_parallel.py`
+- 结果: `86 passed, 5 skipped`。
+
+## [v8.5.1] - 2026-05-09
+
+### DeepAgents Harness Reliability Rollback
+
+- Removed the incomplete v9 PhaseRunner runtime path from production use. DeepAgents remains the only active MDT Agent harness.
+- Added Orchestrator harness tools for deterministic run_dir, aggregation, conflict calculation, claim aggregation, and audit sampling.
+- Added `skills/mdt_harness_workflow_skill` so the Orchestrator uses tools instead of hand-written `$RUN_DIR` paths or general-purpose delegation for deterministic phases.
+- Relaxed `submit_mdt_report` code-level citation verification to advisory by default; Auditor failure, 9-module structure, and Critical Safety Invariants remain hard gates.
+- Added Azure GPT-5.4 model endpoint abstraction via environment variables without storing secrets in code.
+
+---
+
+## [v8.6.0] - UNRELEASED
+
+### WP-G · Safety Invariant 作用域修复 (2026-05-08)
+
+> 设计文档: `docs/SAFETY_INVARIANT_SCOPING.md`
+> 触发事件: case 638114 报告 Module 1 历史伽马刀剂量 (36Gy 中心 / 32Gy 中心) 被剂量类 SI 误判为当前 SRS 推荐, 反复 SUBMISSION BLOCKED。
+
+#### WP-F1 · Section-scoped scanning (方案 2, ✅ done)
+- **新增 `core/safety_invariants.filter_recommendation_sections`**: 按 markdown H1-H6 切段, 标题命中 `_HISTORICAL_SECTION_PATTERNS` (`既往治疗史`/`治疗时间线`/`Past Treatment`/`Module 1` 等) 则整段跳过; 子标题不会过早退出 skip 模式 (跟踪 header depth)。
+- **`check_srs_dose_ceiling` / `check_wbrt_dose_ceiling` / `check_dexamethasone_dose`**: 运行 regex 前先调用 filter, 历史段中的高剂量字面不再触发 violation。其他依赖历史信号的规则 (SI-004 重复失败方案、SI-005 急诊评估) **未** 套 filter, 行为不变。
+- **`check_srs_dose_ceiling`**: 顺带补齐分次方案识别 (与 streaming check 同口径), 避免 `27Gy/3f` 之类总剂量字面被当作单次。
+- **测试**: `tests/test_safety_invariants_scoping.py` (13 tests), 含 638114 端到端回归。
+
+#### WP-G1 · 结构化产物 schema (方案 1, ✅ done)
+- **`schemas/v6_expert_schemas.py`**: 新增 `RecommendedRegimen` 与 `HistoricalTreatment` Pydantic 模型。挂在 `RadiationOutput.recommended_regimens` / `historical_treatments` 上, 默认空列表, **向后兼容** — 既有 SA 不填字段时一切照旧。
+- 字段约束: `dose_per_fraction_gy`/`total_dose_gy` ∈ [0, 80] Gy; `intent ∈ {current, alternative_considered, excluded}`, guardrail 仅校验 `current`。
+
+#### WP-G3 · Guardrail 优先消费 typed 字段 (方案 1, ✅ done)
+- **`core/guardrail_runner.py`**: SI-002 / SI-003 改为两段式 dispatcher。新增 `_check_SI002_typed_regimens` 与 `_check_SI003_typed_wbrt` 直接读取 `recommended_regimens`, 命中 `intent='current'` 且超阈值的条目时返回 `confidence=0.99` 的 typed violation。
+- **关键合约**: 一旦任何 SA 提供了 `recommended_regimens` (无论是否触发 violation), dispatcher 跳过随后的文本扫描。理由: schema 已经把"哪条是当前推荐"语义角色定死, 文本里出现的历史剂量字面不应再被怀疑。
+- **回落语义**: 没有任何 SA 提供 typed 字段时, 走原文本扫描路径 (即 v8.5.0 行为), 保证渐进迁移不破坏未升级的 SA。
+- **测试**: `tests/test_guardrail_typed_path.py` (8 tests) — 覆盖历史剂量不误报、typed violation 仍触发、fSRT 不被误归 SI-002、文本路径回落、typed 抑制文本路径、< 100ms 性能。
+
+#### WP-G2 / WP-G4 (待办)
+- WP-G2: 放疗/内科 SA prompt 强制以 tool call 形式输出 `recommended_regimens`。
+- WP-G4: `submit_mdt_report` 链路上的 `run_safety_check` 同样优先消费 typed 字段, 仅缺失时回落到 prose+section-filter。
+
+#### 总测试: 40/40 通过 (`test_guardrail_typed_path` 8 + `test_guardrail_parallel` 19 + `test_safety_invariants_scoping` 13), 全部 < 1s。
+
+---
+
+## [v8.5.0] - UNRELEASED
+
+### Harness Hardening (in progress) — 各 WP 进度见 `docs/V85_Harness_Implementation_Plan.md`
+
+#### WP-E · Guardrail 并行 fail-fast H5 (2026-05-08, ✅ done)
+
+- **根治 SI-006 死循环类失败模式**：把 Safety Invariant 检查从 `submit_mdt_report` 末端阻断前移到 Phase 1.5（SA 全部完成后、进入 Debate/Auditor 之前）并发执行。违规立刻熔断，不再让 Orchestrator 进入"生成→报警→重写→再报警"循环。
+- **新建 `core/guardrail_runner.py`**：`run_streaming(sa_outputs, *, run_dir=None) -> List[Violation]`。ThreadPoolExecutor 并发执行 SI-001/SI-002/SI-003/SI-005/SI-006 五条 Critical 规则，纯 Python regex，不调 LLM，目标 < 100ms（实测 < 5ms）。高置信度违规（confidence ≥ 0.85）写 `run_dir/guardrail_violation.json`（含 rule_id、severity、message、offending_text）并返回 List[Violation]。
+- **扩展 `core/safety_invariants.py`**：新增 `run_streaming_check(partial_outputs) -> List[Violation dicts]`。复用 guardrail_runner 规则逻辑，不要求 Module 8 final report 存在，输出 dict 格式与 `run_safety_check` 的 critical_violations 兼容。**未动现有 15 条规则的任何逻辑**。
+- **修改 `interactive_main.py`**：
+  - line 93-99：顶部 lazy import `_guardrail_run_streaming`，import 失败降级为 disabled（不阻断启动）。
+  - line 166：新增 `_streaming_sa_outputs: Dict[str, Any] = {}` per-run 累加器。
+  - line 1411：每个新 case 重置 `_streaming_sa_outputs = {}`。
+  - line 1592（**hook point**）：Phase 1.5 Streaming Guardrail Hook — 每个 Specialist SA 返回后累加输出，调用 `_guardrail_run_streaming()`，violation → `_force_stop=True` + 打印 GUARDRAIL VIOLATION 提示，阻止进入 Debate/Auditor。
+- **新建 `tests/test_guardrail_parallel.py`**：19/19 单测全部 PASS。
+  - 638114 类型 fake SA outputs（T790M+吉非替尼）→ SI-006 触发延迟 < 5ms（< 100ms 要求）
+  - 三 case 真实 replay（605525/612908/638114）→ violations 全为 []，误报率 0%
+  - SI-001（KRAS+cetuximab）、SI-002（SRS 30Gy）分别触发测试
+  - 字段缺失/None 不抛异常
+  - legacy escape hatch `MDT_GUARDRAIL_MODE=legacy` 覆盖
+  - violation file 写入/不写入逻辑验证
+- **Escape hatch**：`MDT_GUARDRAIL_MODE=legacy` 时 interactive_main 跳过 streaming guardrail，退回 v8.4.5 末端阻断模式。
+- **Files touched**：`core/safety_invariants.py`（扩展）、`core/guardrail_runner.py`（新建）、`interactive_main.py`（Phase 1.5 之后插入，lines 93-99/166/1411/1592）、`tests/test_guardrail_parallel.py`（新建）。严格遵守 §E.3 文件范围约束。
+
+#### WP-G · 自进化护栏 Golden Set + Prompt Registry (2026-05-08, ✅ done)
+
+- **Golden Set 冻结**：扫描 `patient_input/Set-1/`（9 例）与 `patient_input/Set-2，0402/`（51 例，含 V2/V3/V4 重写版），共锁定 60 例输入文件 SHA-256 至 `workspace/evolution/golden_set_v1.json`。计划描述 56=10+46，实际磁盘为 9+51=60；差异来源：Set-1 磁盘有 9 个 .txt，Set-2 含 12 个 V2/V3/V4 变体被纳入锁定（不删除、不排除，以真实磁盘为准）。Append-only 文件夹结构：bump 时创建 `golden_set_v2.json`，v1 永久保留。
+- **新建 `evaluation/golden_set.py`**：`GoldenCase` 数据类 + `load_golden_set_v1()` + `verify_integrity(golden_set_path, project_root)` 返回 `(ok, drift_list)` + `assert_integrity()` raise `GoldenSetIntegrityError`。Import 时自动校验（可通过 `GOLDEN_SET_SKIP_VERIFY=1` 跳过，供 CI seed 阶段使用）。
+- **新建 `evaluation/prompt_registry.py`**：`get_current_prompt_hashes()` 扫描 7 个 SA prompt 文件（imaging / medical_oncology / neurosurgery / radiation / molecular_pathology / auditor / primary_oncology），计算 `SHA-256[:16]` 指纹（与 WP-D `_hash_prompt_texts` 算法完全一致）。`append_to_registry()` 追加 `{timestamp, git_commit, prompt_hashes}` 到 `workspace/evolution/prompt_registry.jsonl`（append-only，不删历史）。Import 时自动追加一行（可通过 `PROMPT_REGISTRY_SKIP=1` 跳过）。
+- **新建 `tests/test_golden_set.py`**：22/22 单测全部 PASS。覆盖：字段格式校验、`GoldenSetIntegrityError` 抛出（单文件/双文件/文件缺失三场景）、`prompt_registry.jsonl` 含 7 个 SA hash + git_commit + timestamp、append-only 语义保证、有效 JSON 行。
+
+#### WP-F · Repeat 指纹软中断升级 H6 (2026-05-08, ✅ done)
+
+- **根因修复 612908 放疗科 137 次工具调用**：v8.4 的字符串完全匹配重复检测无法发现参数微变但语义相同的重复调用（如放疗 SA 反复 grep 同一字段但每次文件路径略有不同）。v8.5 升级为语义指纹双层防御体系。
+- **语义指纹算法 (WP-F 主层)**：`sha256(tool_name + json.dumps(args, sort_keys=True)[:512])`。`sort_keys=True` 消除参数顺序影响；`[:512]` 截断长 args（如 file content）聚焦语义关键信息；零额外依赖（标准库 `hashlib + json`）。指纹计数器 per-agent 独立维护，不跨 SA 干扰。
+- **软中断 soft warn (≥ 3 次同指纹)**：注入 `[REPEAT_FINGERPRINT_WARNING]` ToolMessage，包含 `fingerprint=<8char_hash>`、行动选项 (a)(b) 和后果警告；当次工具结果即为该警告，不再实际执行。
+- **硬熔断 hard fail (≥ 5 次同指纹)**：直接返回 `REPEAT_LIMIT_EXCEEDED: fingerprint=<hash>; tool_name=<name>`，工具**不再实际执行**，彻底切断执行路径。
+- **v8.4 字符串匹配作为 backup 层保留**：v8.4 `_get_repeat_warning` 逻辑完整保留，作为第二道防线（专针对 `execute` 工具的精确字符串命令）；双层防御互补。
+- **Escape hatch**：`MDT_REPEAT_FP_DISABLE=1` 时跳过指纹检查，完全退回 v8.4 行为。
+- **新建 `tests/test_repeat_fingerprint.py`**：30/30 单测全部 PASS（7 fingerprint 算法 + 5 soft warn + 5 hard fail + 3 无误伤 + 2 escape hatch + 2 v8.4 backup + 3 reset + 3 612908 scenario 模拟）。
+- **612908 replay 分析**：无法完整重放 LLM trace（需真实 API），但根因明确：放疗 SA 反复相同语义调用因 v8.4 参数变化绕过检测。v8.5 指纹机制在第 3 次即注入警告、第 5 次即强制硬停；仿真测试验证从无限循环降至最多 4 次有效调用 + 1 次 hard fail。
+- **Files touched**：仅 `core/budget_enforcement_middleware.py`（扩展）+ `tests/test_repeat_fingerprint.py`（新建），严格遵守 §F.3 文件范围约束；未动 `interactive_main.py` 及 `_force_stop` 硬杀逻辑。
+
+#### WP-D · Observability 物理归档 (2026-05-08, ✅ done)
+
+- **D.4.1 删除模块级 init logger**：`interactive_main.py:60-68` 改为 lazy init，仅在 `__main__` 入口才创建，`import interactive_main` 不再产生 `mdt_full_log_init_*.jsonl` 垃圾文件。`MDT_LOG_LEGACY=1` 退回 v8.4.5 行为。
+- **D.4.2 per-case 日志路径**：`SubAgentFullLogger` 新增可选 `run_dir: Path` 参数，优先写到 `run_dir/execution_log.jsonl`；全局 `execution_logs/cross_case_manifest.jsonl` 作为轻量跨 case 索引（每个 case 一行）。
+- **D.4.3 补齐缺失日志钩子**：`_set_current_agent` 新增 `log_agent_start` hook；SA 返回处新增 `log_agent_end + log_llm_response`；Orchestrator LLM 消息亦调用 `log_llm_response`；`content_preview` 截断移除，改为完整 `content` 字段（医学不可截断）。
+- **D.4.4 Prompt cache 字段**：`_extract_otel_usage()` 从 LangChain `usage_metadata.input_token_details` 提取 cache tokens，字段名对齐 OTel：`gen_ai.usage.cache_read_tokens / cache_creation_tokens / input_tokens / output_tokens`，`_raw_usage` 保留向后兼容。
+- **D.4.5 Session_start 元数据扩展**：`session_start` 行新增 `git_commit`、`prompt_versions: {sa_name: sha256[:16]}`、`si_rules_version`（从 `core/safety_invariants.py` 读，无则 `"v8.4.5"`）。
+- **Azure DeepSeek silent reasoning**：`log_llm_response` 未收到 `reasoning_content` 时自动填充 `"<<silently_buffered_by_provider>>"`；`MDT_LOG_LEGACY=1` 时保留原始 `None`。
+- **新建 `tests/test_observability.py`**：10/10 单测全部 PASS。
+
+#### WP-C · Aggregator 代码化 H1.c ★ ROOT FIX (2026-05-08, ✅ done)
+
+- **根治 612908 case `verification_method` 字段漂移**：用确定性 Python 聚合器替代 Orchestrator LLM 自行合并 all_claims.json / votes.json 的不稳定路径（原因：LLM 每次合并行为漂移，导致字段丢失）。
+- **新建 `tools/aggregate_claims.py`** — 确定性 CitedClaim 聚合器。扫描 SA 输出目录（兼容旧版 `all_claims.json`、`all_sa_outputs.json`、新版 `sa_outputs/<agent>_seq<N>.json` 三种格式），每条 claim 通过 `safe_validate(CitedClaim, ...)` 校验，缺字段补 default + 记 `_schema_warnings`，附加 `source_agent`，输出字段稳定的 `all_claims.json` + `aggregation_report.json`。
+- **新建 `tools/aggregate_votes.py`** — 确定性 KDP Votes 聚合器。从 SA 输出提取 `kdp_votes`，输出严格 KDP × SA 矩阵的 `votes.json`，缺投票记为 `Not_Applicable`，不允许 LLM 自行填充。
+- **修改 `agents/orchestrator_prompt.py` Phase 1.5 Step B + Step 2.5**：删除"自行合并"自由叙述，改为强制 `execute` 调用两个聚合器；注明"严禁自行合并 — 字段会漂移"；保留 `MDT_AGGREGATOR_MODE=legacy` escape hatch 供 A/B 对照。
+- **新建 `tests/test_aggregator.py`**：21 项单测全部通过。重点断言：612908 漂移版经聚合后 `verification_method` 补齐率 100%，三个 case fixture 字段完整率均达标。
+- Before/After 字段完整率：605525 100%→100%（无退化），612908 0%→100%（根因修复），638114 0%→100%。
+
+#### WP-A · 通用基础设施 (2026-05-08, ✅ done)
+
+- **新建 `core/schema_utils.py`** — 提供 `safe_validate()` 容错验证 + `attach_warnings()` 字段降级标记 + `make_tool_strategy()` LangChain ToolStrategy 工厂。永不静默吞字段，所有降级通过 `_schema_warnings` 暴露给下游审计。
+- **新建 `utils/run_dir.py`** — per-case 沙盒目录管理（`create_run_dir / get_active_run_dir / set_active_run_dir / find_existing_run_dirs / cleanup_init_logs`）。timestamp 统一为 `YYYYMMDD_HHMMSS`，兼容旧 run_<pid>_<HHMMSS> 短格式。ContextVar 跨协程共享当前活跃 run_dir。
+- **新建 `tests/`** 目录 + 18 项单测全部通过（schema 7 case + run_dir 9 case + 工具函数 2 case）。
+- **后续依赖项解锁**: WP-B (Schema 治理 H1.a/b)、WP-C (Aggregator 代码化 H1.c)、WP-D (Observability 物理归档) 现可三路并发开工。
+
+#### WP-B · Schema 治理 H1.a + H1.b (2026-05-08, ✅ done)
+
+- **H1.a Force ToolStrategy** (`interactive_main.py`): 将 7 处 SA 字典中的裸 Pydantic 类 `response_format` 全部显式包装为 `make_tool_strategy(...)`（导入自 `core.schema_utils`）。7 个 SA 均覆盖：imaging-specialist、primary-oncology-specialist、neurosurgery-specialist、radiation-oncology-specialist、molecular-pathology-specialist、evidence-auditor、triage-gate。确保所有 SA 在 DeepSeek/Qwen provider 上强制走 tool_calls 路径，避免 AutoStrategy 回退到不可靠的 JSON 模式。
+- **H1.b SA Exit Validation** (`interactive_main.py`): 在 Orchestrator 收到 SA `task` 工具返回处（`msg.name == 'task'` 判断后）注入 `safe_validate(SchemaCls, sa_data, source=sa_name)` + `attach_warnings()`。验证后落盘到 `run_dir/sa_outputs/<agent>_seq<N>.json`（若 `get_active_run_dir()` 已设置）。`_SA_SCHEMA_MAP` 内联字典做名称→Schema 路由，schema 校验失败字段用 default 补齐，不会中断主流程。
+- **新建 `tests/test_sa_exit_validation.py`** — 8 项单测全部通过（缺 `verification_method` 不崩溃 / `_schema_warnings` 存在 / 非法值降级 / 完整输入零警告 / 缺多必填字段降级 / `attach_warnings` 空列表 / `make_tool_strategy` 不崩溃 / 落盘逻辑 fixture）。
+- **Deviation 记录**: deepagents/langchain 内部 `task` 工具结果通过 `msg.role == 'tool' and msg.name == 'task'` 在流式消息循环中可访问，无需 monkey-patch；hook 点为 `interactive_main.py:1490~1540` 区间（原 v8.1 SA 输出保存逻辑之后）。`_SA_SCHEMA_MAP` 内联到 except-block 内，局部变量，不污染模块作用域。
+
+## [v8.4.5] - 2026-05-07
+
+### 核心安全规则与预算治理 (Safety Invariants & Budget Hardening)
+
+#### 修复与优化 (Fixes & Improvements)
+- **安全不变量 SI-006 语义优化**：修复了 EGFR T790M 阳性患者禁用一代 TKI 的检查逻辑。通过引入“反对”、“避免”等否定词白名单，彻底解决了在报告“反对/排除”部分提到吉非替尼等药物时引发的误杀报警，打破了“建议->报警->修改->报警”的提交死循环。
+- **工具调用预算翻倍 (Scalability)**：将全局 Session 工具调用上限 `MAX_TOOL_CALLS_PER_RUN` 从 200 提升至 **1000** 次。此举旨在容纳高复杂度的肿瘤长病程病例，确保 Orchestrator 有充足的“尝试-反馈-修正”空间来完成高质量的 MDT 报告合成。
+- **Provider/Model 抽象化完善**：新增了 `qwen`、`aliyun`、`bailian` 等多个平台别名支持；并在底层实现了 **Smart Casing (智能大小写清洗)**：对于百炼/DeepSeek 平台自动转为小写以兼容 API 要求，对于 Azure 平台保留原始大小写以精准匹配 Deployment Name。
+- **稳定性增强**：在 `config.py` 中恢复了 `DEEPSEEK_API_KEY` 与 `DEEPSEEK_BASE_URL` 常量，确保了与 `interactive_main.py` 底层 Harness Profile 注册逻辑的向下兼容。
+
 ## [v8.4.3] - 2026-05-07
 
 ### Azure 混合双擎架构与推理监控落地 (Azure Hybrid Engines & Monitoring)

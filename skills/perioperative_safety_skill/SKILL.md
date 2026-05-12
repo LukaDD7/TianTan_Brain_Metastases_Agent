@@ -1,5 +1,5 @@
 ---
-name: perioperative_safety_skill
+name: perioperative-safety
 version: 1.0.0
 category: safety_guideline
 description: |

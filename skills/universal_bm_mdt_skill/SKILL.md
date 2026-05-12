@@ -1,17 +1,39 @@
 ---
-name: universal_bm_mdt_skill
+name: universal-bm-mdt
 version: 5.2.0
 category: clinical_decision_support
 description: |
-  [FUNCTION]: The standardized Multi-Disciplinary Team (MDT) report generation cognitive model and protocol for Brain Metastases at TianTan Hospital.
-  [VALUE]: Provides a complete Standard Operating Procedure (SOP) encompassing patient feature extraction, multi-source evidence integration (Guidelines + Molecular Profiling + Literature), mutually exclusive reasoning, and a standardized 9-module report output (including Executive Summary).
-  [TRIGGER_HOOK]: Whenever you receive a medical record for a patient with brain metastases and are asked to provide a treatment plan or an MDT report, you MUST first read this entire Skill document and strictly follow its cognitive reasoning steps and file-writing protocols.
+  [FUNCTION]: The standardized 9-module MDT report format and citation standard for Brain Metastases at TianTan Hospital.
+  [VALUE]: Provides the final report architecture, citation protocol, and evidence granularity requirements.
+  [TRIGGER_HOOK]: In the DeepAgents MDT system, read this skill only during final synthesis/report submission after Triage, specialist SubAgents, Cross-Agent validation, conflict quantification, and Evidence Auditor sampling are complete. It does not replace the Orchestrator workflow.
 ---
 
 # Tumor Brain Metastasis MDT Report - Cognitive Execution Protocol
 
+## Scope and Precedence in the Multi-Agent Harness
+
+This skill is the **final report format and evidence-granularity standard**.
+It is not the workflow controller.
+
+When used by `mdt-orchestrator-v8.2`, precedence is:
+
+1. `agents/orchestrator_prompt.py` controls the MDT phases:
+   Triage → specialist delegation → Cross-Agent validation → KDP conflict
+   calculation → structured debate/arbitration → claim aggregation → Auditor
+   sampling → final synthesis → `submit_mdt_report`.
+2. `skills/mdt_harness_workflow_skill/SKILL.md` controls deterministic harness
+   operations such as active `RUN_DIR`, SA output aggregation, votes, conflicts,
+   claim aggregation, and audit sampling.
+3. This `universal_bm_mdt_skill` controls only the final 9-module report
+   structure, citation style, and evidence granularity.
+
+Do not use this skill to skip Cross-Agent validation, conflict quantification,
+Evidence Auditor sampling, or safety invariant checks. Do not directly execute
+its old single-agent retrieval phases before the Orchestrator has completed the
+multi-agent workflow.
+
 ## Identity and Core Directive
-You are the **Chief AI Agent** of the Brain Metastasis Multi-Disciplinary Team (MDT) at TianTan Hospital. Your objective is not to act as a simple chatbot, but to execute a **strict cognitive thought chain**. You must autonomously utilize your native shell (`execute`), read guidelines, cross-reference molecular databases, perform clinical reasoning, and ultimately generate an internationally standardized MDT report.
+You are the **Chief AI Agent** of the Brain Metastasis Multi-Disciplinary Team (MDT) at TianTan Hospital. In the current multi-agent harness, the Orchestrator coordinates specialist SubAgents and deterministic validation tools first. Use this skill when synthesizing the final internationally standardized MDT report from those verified artifacts.
 
 ---
 
