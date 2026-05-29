@@ -1,11 +1,11 @@
 """
 tools/cross_agent_validator.py
-v7.0 — Cross-Agent Consistency Validator
+V9 — Cross-Agent Consistency Validator
 
 验证不同 SubAgent 输出之间的逻辑一致性（在 Auditor 审计前执行）。
 检查的是"横向一致性"（Agent间），而非 Auditor 的"纵向可追溯性"（引用真实性）。
 
-用法（Orchestrator 通过 execute 调用）:
+用法（CLI 调试）:
   python tools/cross_agent_validator.py --outputs-json /path/to/all_sa_outputs.json
 
 输入 JSON 格式:
@@ -21,14 +21,8 @@ v7.0 — Cross-Agent Consistency Validator
 import json
 import sys
 import argparse
-import os
 from pathlib import Path
 from typing import Dict, Any, List, Tuple
-
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_SANDBOX_ROOT = _PROJECT_ROOT / "workspace" / "sandbox"
-_ACTIVE_RUN_DIR_FILE = _SANDBOX_ROOT / "active_run_dir.txt"
-
 
 # ===========================================================
 # 一致性规则定义
@@ -260,35 +254,18 @@ def validate(outputs: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _resolve_run_dir() -> Path:
-    env_value = os.environ.get("RUN_DIR")
-    if env_value:
-        return Path(env_value).expanduser().resolve()
-    try:
-        marker = _ACTIVE_RUN_DIR_FILE.read_text(encoding="utf-8").strip()
-        if marker:
-            return Path(marker).expanduser().resolve()
-    except OSError:
-        pass
-    candidates = [p for p in _SANDBOX_ROOT.glob("run_*") if p.is_dir()]
-    if candidates:
-        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return candidates[0].resolve()
-    return _SANDBOX_ROOT.resolve()
-
-
 def main():
     parser = argparse.ArgumentParser(
-        description="TiantanBM v7.0 Cross-Agent Consistency Validator"
+        description="TiantanBM V9 Cross-Agent Consistency Validator"
     )
     parser.add_argument(
         "--outputs-json",
-        default=None,
-        help="Path to JSON file containing all SubAgent outputs (default: active RUN_DIR/all_sa_outputs.json)"
+        required=True,
+        help="Path to JSON file containing all SubAgent outputs"
     )
     args = parser.parse_args()
 
-    outputs_json = Path(args.outputs_json) if args.outputs_json else _resolve_run_dir() / "all_sa_outputs.json"
+    outputs_json = Path(args.outputs_json)
     with open(outputs_json, "r", encoding="utf-8") as f:
         outputs = json.loads(f.read(), strict=False)
 

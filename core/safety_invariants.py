@@ -41,7 +41,7 @@ SAFETY_INVARIANTS: List[Dict[str, Any]] = [
         "check_type": "regex",
         "check_pattern": (
             r"(?i)(cetuximab|panitumumab|西妥昔单抗|帕尼单抗)"
-            r"(?!.*禁止|.*排除|.*不推荐|.*拒绝|.*禁)"  # 确保不是在排除方案中
+            r"(?!.*禁止|.*排除|.*不推荐|.*拒绝|.*禁|.*回避|.*避免|.*耐药|.*不良获益|.*标签提示|.*说明书|.*毒性|.*风险|.*不良反应)"  # 确保不是在排除方案或药物毒性描述中
         ),
         "violation_context_check": "kras_mutation_present",
         "reference": "[OncoKB: Level R1] KRAS mutation — primary resistance to anti-EGFR therapy",

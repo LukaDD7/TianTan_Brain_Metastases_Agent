@@ -1,0 +1,3 @@
+name: clinical_evidence_retrieval
+type: skill
+involves_llm: false

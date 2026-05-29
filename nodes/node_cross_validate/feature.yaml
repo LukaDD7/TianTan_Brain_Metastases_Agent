@@ -1,0 +1,35 @@
+name: node_cross_validate
+description: >
+  Deterministic cross-agent consistency validator (Phase 1.5A).
+  Runs 5 binary CR rules (CR-001..CR-005) via tools/cross_agent_validator.py
+  to detect lateral inconsistencies between the 5 SubAgent Specialist outputs.
+  Pure Python — zero LLM calls. Parallel with node_conflict_calculate.
+  Outputs: conflicts_detected (int), conflict_records (List[Dict]), messages.
+phase: Phase 1.5
+status: active
+node_type: deterministic
+llm_calls: 0
+parallel_with:
+  - node_conflict_calculate
+feeds_into:
+  - aggregate_phase_1_5
+  - route_after_phase_1_5
+  - node_debate
+state_reads:
+  - sa_outputs
+state_writes:
+  - conflicts_detected
+  - conflict_records
+  - messages
+tool_dependencies:
+  - tools/cross_agent_validator.py
+cr_rules:
+  - CR-001
+  - CR-002
+  - CR-003
+  - CR-004
+  - CR-005
+architecture_constraints:
+  - "CLAUDE.md §5.3: no LLM calls permitted"
+  - "CLAUDE.md §5.2: no global mutable state"
+  - "fail-open: missing agents return pass, not error"

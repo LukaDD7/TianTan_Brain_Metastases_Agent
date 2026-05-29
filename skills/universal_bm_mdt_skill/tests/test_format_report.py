@@ -1,0 +1,591 @@
+import json
+import pytest
+from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
+
+def test_generate_markdown_report():
+    report_dict = {
+        "overall_confidence": "High",
+        "mdt_consensus": "建议采用奥西替尼+SRS放疗方案",
+        "patient_summary": {
+            "patient_id": "612908",
+            "patient_visit_label": "V1",
+            "patient_source_file": "patient_input/Set-1/patient_612908_input.txt",
+            "patient_demographics": "54岁女性，既往肺癌脑转移开颅术后",
+            "primary_diagnosis": "NSCLC，肺腺癌",
+            "kps_score": 80
+        },
+        "imaging_assessment": {
+            "key_imaging_findings": "右侧桥小脑角可见不规则强化影",
+            "lesion_count": 1,
+            "max_diameter_cm": 2.5,
+            "mass_effect": "mild"
+        },
+        "primary_tumor_assessment": "肺部原发灶稳定，无系统性进展。",
+        "molecular_profile": "EGFR 19del 阳性，T790M 待检。",
+        "surgical_assessment": "患者目前无紧急手术减压指征，SRS优先。",
+        "radiation_plan": "推荐局部行 fSRT 27Gy/3fx 治疗。",
+        "systemic_therapy_recommendation": "继续奥西替尼 80mg QD 作为系统治疗。",
+        "follow_up_protocol": "建议每2-3个月复查头部MRI增强。",
+        "claim_citations": [
+            {
+                "source_agent": "radiation-oncology-specialist",
+                "citation": "PMID: 31586411",
+                "evidence_level": "Level 1",
+                "claim": "fSRT 27Gy/3fx has high local control.",
+                "verified": True
+            }
+        ]
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_12345",
+        gate_3_passed=True,
+        safety_audit={"minor_violations": []},
+        sa_outputs=[],
+        conflict_records=[],
+        kendall_w=0.85,
+        pairwise_kappa=0.62,
+        conflicts_detected=1
+    )
+
+    assert "# MDT 多学科综合诊疗报告" in markdown
+    assert "Module 0: 患者信息与病例摘要" in markdown
+    assert "612908" in markdown
+    assert "patient_input/Set-1/patient_612908_input.txt" in markdown
+    assert "fSRT 27Gy/3fx" in markdown
+    assert "分子检测与证据补全" in markdown
+    assert "分子重检计划（最高优先级）" not in markdown
+    # Check that citation is woven into radiation text
+    assert "[PubMed: PMID 31586411]" in report_dict["radiation_plan"]
+    print("✅ test_generate_markdown_report passed successfully!")
+
+
+def test_academic_formatter_collapses_adjacent_duplicate_citations():
+    report_dict = {
+        "overall_confidence": "High",
+        "mdt_consensus": "推荐 fSRT[NCCN CNS 2026 BMET-A][NCCN CNS 2026 BMET-A]。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "radiation-oncology-specialist",
+                "citation": "NCCN CNS 2026 BMET-A",
+                "evidence_level": "Category 2A",
+                "claim": "SRS/fSRT dose support.",
+                "verified": True,
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_duplicate_citations",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "[1][1]" not in markdown
+    assert "推荐 fSRT[1]。" in markdown
+
+
+def test_academic_formatter_removes_extra_bracket_after_numbered_citations():
+    report_dict = {
+        "overall_confidence": "High",
+        "mdt_consensus": "桥接治疗需监测骨髓抑制[openFDA drug label]][NCCN_CNS]。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_extra_bracket",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "骨髓抑制[1][2]。" in markdown
+    assert "[1]]" not in markdown
+
+
+def test_formatter_processes_overall_confidence_citations():
+    report_dict = {
+        "overall_confidence": "系统治疗依据不足[ESMO NSCLC][ESMO NSCLC]。",
+        "mdt_consensus": "建议补充分子检测。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "primary-oncology-specialist",
+                "citation": "ESMO NSCLC",
+                "evidence_level": "Category 1",
+                "claim": "ESMO supports molecular testing.",
+                "verified": True,
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_overall_confidence",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "系统治疗依据不足[1]。" in markdown
+    assert "[ESMO NSCLC][ESMO NSCLC]" not in markdown
+
+
+def test_formatter_omits_internal_evidence_gap_citations_from_sa_module():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "建议补充分子检测。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "molecular-pathology-specialist",
+            "output": {
+                "variant_details": [],
+                "further_testing_required": True,
+                "therapy_options": [],
+                "molecular_citations": [
+                    {
+                        "citation": "PubMed:（需在本会话进一步执行pubmed_search_skill以获得具体PMID；当前未调用工具检索，故此条为证据缺口占位，不应视为已验证）",
+                        "evidence_level": "Level 2",
+                    },
+                    {
+                        "citation": "ESMO NSCLC molecular testing section",
+                        "evidence_level": "Category 1",
+                    },
+                ],
+            },
+        }
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_gap_citations",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "证据缺口占位" not in markdown
+    assert "当前未调用工具检索" not in markdown
+    assert "ESMO NSCLC molecular testing section" in markdown
+
+
+def test_formatter_numbers_local_cns_penetration_citations_and_dedupes_sa_list():
+    report_dict = {
+        "overall_confidence": "若证实EGFR敏感突变，奥希替尼有CNS穿透依据[local_cns_penetration_db][local_cns_penetration_db]。",
+        "mdt_consensus": "建议补充分子检测。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "radiation-oncology-specialist",
+            "output": {
+                "radiation_citations": [
+                    {"citation": "NCCN_CNS", "evidence_level": "Category 2A"},
+                    {"citation": "NCCN_CNS", "evidence_level": "Category 2A"},
+                ],
+            },
+        }
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_local_cns",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "奥希替尼有CNS穿透依据[1]。" in markdown
+    assert "[local_cns_penetration_db]" not in markdown
+    assert markdown.count("*NCCN_CNS* (Category 2A)") == 1
+
+
+def test_formatter_renders_real_treatment_options_and_no_hardcoded_module4_rows():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "首选SRS，系统治疗待分子检测。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "treatment_options": [
+            {
+                "option_id": "local_srs",
+                "domain": "local_therapy",
+                "modality_or_action": "SRS 18 Gy/1次",
+                "rationale": "有限脑转移优先局部控制[NCCN_CNS]。",
+                "when_to_choose": "病灶数有限且无急诊手术指征。",
+                "risks_or_limitations": "需评估水肿和危及器官约束。",
+                "evidence_citation_ids": ["NCCN_CNS"],
+                "confidence": 0.76,
+            },
+            {
+                "option_id": "molecular_retest",
+                "domain": "molecular_testing",
+                "modality_or_action": "组织/血浆NGS复检",
+                "rationale": "明确EGFR耐药机制。",
+                "when_to_choose": "既往靶向治疗后进展。",
+                "risks_or_limitations": "取材失败会限制系统治疗排序。",
+                "evidence_citation_ids": [],
+                "confidence": 0.82,
+            },
+        ],
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "radiation-oncology-specialist",
+            "output": {
+                "kdp_votes": [
+                    {
+                        "kdp_id": "local_therapy_modality",
+                        "chosen_option": "SRS",
+                        "confidence": 0.76,
+                        "evidence_level": "Category 2A",
+                        "rationale_summary": "有限脑转移。",
+                    }
+                ]
+            },
+        }
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_treatment_options",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "Orchestrator 多方案综合路径" in markdown
+    assert "local_srs" in markdown
+    assert "SRS 18 Gy/1次" in markdown
+    assert "molecular_retest" in markdown
+    assert "专科 KDP 投票摘要" in markdown
+    assert "local_therapy_modality" in markdown
+    assert "结节约 1.2 cm" not in markdown
+    assert "**靶向治疗优先 (EGFR-TKI)**" not in markdown
+
+
+def test_formatter_does_not_render_hardcoded_prognostic_values():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "局部治疗以症状控制为目标。",
+        "patient_summary": {
+            "patient_id": "665548",
+            "patient_visit_label": "V1",
+            "patient_source_file": "patient_input/Set-1/patient_665548_input.txt",
+            "patient_demographics": "57岁男性，KPS 60分，多线治疗后。",
+            "primary_diagnosis": "胃/贲门腺癌，肺、肝及脑转移。",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {
+            "lesion_count": 2,
+            "max_diameter_cm": 3.4,
+            "mass_effect": "moderate",
+        },
+        "primary_tumor_assessment": "肺、肝转移，多线治疗后，系统控制状态unknown。",
+        "treatment_options": [
+            {
+                "option_id": "local_fsrt",
+                "domain": "local_therapy",
+                "modality_or_action": "fSRT用于局部控制/症状缓解",
+                "rationale": "大病灶分次照射。",
+                "when_to_choose": "不适合手术。",
+                "risks_or_limitations": "多线治疗背景，获益需谨慎。",
+                "confidence": 0.6,
+            }
+        ],
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_prognosis",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "Orchestrator 未提供结构化 prognostic_assessment" in markdown
+    assert "**年龄**: 57 岁" not in markdown
+    assert "**KPS 评分**: 60" not in markdown
+    assert "**脑转移病灶数**: 2 个" not in markdown
+    assert "治疗意图校准" not in markdown
+    assert "多线治疗及颅外转移背景" not in markdown
+    assert "54 岁" not in markdown
+    assert "假定 80" not in markdown
+    assert "单发 1 个" not in markdown
+    assert "12 - 18个月" not in markdown
+
+
+def test_formatter_renders_orchestrator_prognostic_assessment_only_when_supplied():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "prognostic_assessment": "Orchestrator 判断：因KPS未明且当前MRI病灶数不完整，暂不计算DS-GPA[NCCN_CNS]。",
+        "patient_summary": {
+            "patient_demographics": "57岁男性",
+            "primary_diagnosis": "胃癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "radiation-oncology-specialist",
+                "citation": "NCCN_CNS",
+                "evidence_level": "Category 2A",
+                "claim": "Brain metastasis guideline reference.",
+                "verified": True,
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_prognosis_supplied",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "Orchestrator 判断：因KPS未明且当前MRI病灶数不完整，暂不计算DS-GPA[1]。" in markdown
+    assert "Orchestrator 未提供结构化 prognostic_assessment" not in markdown
+
+
+def test_formatter_uses_module2_numbering_and_readable_specialist_fields():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "patient_summary": {
+            "patient_demographics": "57岁男性",
+            "primary_diagnosis": "胃癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "imaging-specialist",
+            "output": {
+                "lesion_count": 2,
+                "max_diameter_cm": 3.4,
+                "mass_effect_level": "moderate",
+                "reasoning": "左CPA和右顶枕病灶。",
+                "kdp_votes": [],
+            },
+        },
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "systemic_control_status": "unknown",
+                "treatment_line": None,
+                "treatment_line_certainty": "ambiguous",
+                "treatment_line_summary": "既往接受多种方案，缺少清晰疗效节点，不能可靠区分维持、再挑战与新线治疗。",
+                "kps_score": None,
+                "cns_penetrance_level": "none",
+                "recommended_systemic_drug": None,
+                "reasoning": "治疗史复杂，保留不确定性。",
+                "kdp_votes": [],
+            },
+        },
+        {
+            "agent": "molecular-pathology-specialist",
+            "output": {
+                "variant_details": ["HER2 IHC 1+；不能直接按HER2阳性处理。"],
+                "further_testing_required": True,
+                "testing_priority": ["HER2 ISH/FISH", "PD-L1", "CLDN18.2"],
+                "therapy_options": [],
+                "kdp_votes": [],
+            },
+        },
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_module2",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "### 2.1 影像专科" in markdown
+    assert "### 2.2 原发肿瘤专科" in markdown
+    assert "### 2.3 分子病理专科" in markdown
+    assert "### 3.1 影像专科" not in markdown
+    assert "治疗线数：未能精确判定（ambiguous）" in markdown
+    assert "治疗线摘要" in markdown
+    assert "分子结果与解释" in markdown
+    assert "HER2 IHC 1+" in markdown
+
+
+def test_formatter_hides_treatment_line_number_when_certainty_is_unknown():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "patient_summary": {
+            "patient_demographics": "57岁男性",
+            "primary_diagnosis": "胃癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "systemic_control_status": "unknown",
+                "treatment_line": 5,
+                "treatment_line_certainty": "unknown",
+                "kps_score": 60,
+                "cns_penetrance_level": "none",
+                "recommended_systemic_drug": None,
+                "reasoning": "治疗线数不能从复杂病史可靠计算。",
+                "kdp_votes": [],
+            },
+        }
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_ambiguous_line",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "治疗线数：未能精确判定（unknown）" in markdown
+    assert "治疗线数：5 线" not in markdown
+
+
+def test_formatter_displays_missing_kps_as_chinese_not_python_none():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": None,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_missing_kps",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "| **KPS 评分 (KPS Score)** | 未提供 |" in markdown
+    assert "| **KPS 评分 (KPS Score)** | None |" not in markdown
+
+
+def test_formatter_warns_when_agreement_metrics_are_low_without_conflict_records():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "神外与放疗路径需仲裁。",
+        "patient_summary": {
+            "patient_demographics": "57岁男性",
+            "primary_diagnosis": "胃癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_low_agreement",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        kendall_w=0.38,
+        pairwise_kappa=0.03,
+    )
+
+    assert "一致性统计偏低" in markdown
+    assert "一致性良好" not in markdown
+
+
+def test_formatter_does_not_render_static_unrelated_safety_rule_examples():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "胃癌脑转移。",
+        "patient_summary": {
+            "patient_demographics": "57岁男性",
+            "primary_diagnosis": "胃癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_safety_static",
+        gate_3_passed=True,
+        safety_audit={"critical_violations": []},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "肺癌 KRAS" not in markdown
+    assert "EGFR 一代耐药" not in markdown
+    assert "实际运行摘要" in markdown
+
+if __name__ == "__main__":
+    test_generate_markdown_report()

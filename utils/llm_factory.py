@@ -30,24 +30,30 @@ class RetryMonitorCallback(BaseCallbackHandler):
         self._lock = threading.Lock()
         self._retry_count_by_agent: dict[str, int] = {}
 
+    @staticmethod
+    def _agent_name_from_kwargs(kwargs) -> str:
+        metadata = kwargs.get("metadata") or {}
+        if isinstance(metadata, dict):
+            for key in ("agent_name", "langgraph_node", "run_name"):
+                value = metadata.get(key)
+                if value:
+                    return str(value)
+        return "unknown"
+
     def on_llm_error(self, error, **kwargs):
         try:
             msg = str(error)
             low = msg.lower()
             if not any(kw.lower() in low for kw in self._PARSE_KEYWORDS):
                 return
-            try:
-                from utils.subagent_full_logging import get_current_agent_name
-                agent = get_current_agent_name() or "unknown"
-            except Exception:
-                agent = "unknown"
+            agent = self._agent_name_from_kwargs(kwargs)
             with self._lock:
                 n = self._retry_count_by_agent.get(agent, 0) + 1
                 self._retry_count_by_agent[agent] = n
             if n >= 3:
                 print(
                     f"\n🚨 [{agent}] LLM 解析重试 {n} 次（疑似 JSON 死循环）；"
-                    f"完整错误已写入 run_dir/execution_log.jsonl，可 Ctrl+C 终止。",
+                    f"请查看 LangGraph trace/checkpointer 记录，可 Ctrl+C 终止。",
                     flush=True,
                 )
         except Exception:
@@ -55,8 +61,7 @@ class RetryMonitorCallback(BaseCallbackHandler):
 
     def on_llm_end(self, response, **kwargs):
         try:
-            from utils.subagent_full_logging import get_current_agent_name
-            agent = get_current_agent_name() or "unknown"
+            agent = self._agent_name_from_kwargs(kwargs)
             with self._lock:
                 self._retry_count_by_agent.pop(agent, None)
         except Exception:

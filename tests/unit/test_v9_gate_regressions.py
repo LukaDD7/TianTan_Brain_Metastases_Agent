@@ -1,0 +1,734 @@
+import json
+
+from langgraph.graph import END
+
+from core.v9_orchestrator_graph import (
+    _ensure_high_risk_inline_citations,
+    _extract_citations_from_sa_outputs,
+    _apply_patient_identity,
+    infer_patient_identity,
+    _merge_report_citations,
+    _restore_ref_citations_and_substitute,
+    _scan_sa_evidence_coverage,
+    node_gate_1,
+    node_inline_citation_audit,
+    route_after_failure_arbitration,
+    route_after_orchestrator_sa_preflight_review,
+    update_patient_session_index,
+)
+
+
+def test_infer_patient_identity_from_set2_repeated_visit_filename():
+    identity = infer_patient_identity(
+        patient_input="住院号 638114。年龄 57。",
+        source_file="patient_input/Set-2，0402/patient_638114_V2_input.txt",
+    )
+
+    assert identity["patient_id"] == "638114"
+    assert identity["patient_visit_label"] == "V2"
+    assert identity["patient_source_file"].endswith("patient_638114_V2_input.txt")
+
+
+def test_infer_patient_identity_from_record_text_when_no_file():
+    identity = infer_patient_identity(patient_input="住院号 605525。年龄 61。")
+
+    assert identity["patient_id"] == "605525"
+    assert identity["patient_visit_label"] == "unknown_visit"
+
+
+def test_apply_patient_identity_backfills_final_report_summary():
+    report = {"patient_summary": {"patient_demographics": "61岁男性"}}
+    _apply_patient_identity(
+        report,
+        {
+            "patient_input": "住院号 605525。年龄 61。",
+            "patient_id": "605525",
+            "patient_visit_label": "V1",
+            "patient_source_file": "patient_input/Set-1/patient_605525_input.txt",
+        },
+    )
+
+    assert report["patient_summary"]["patient_id"] == "605525"
+    assert report["patient_summary"]["patient_visit_label"] == "V1"
+    assert report["patient_summary"]["patient_source_file"].endswith("patient_605525_input.txt")
+
+
+def test_update_patient_session_index_groups_repeated_visits(tmp_path):
+    report_v1 = {
+        "patient_summary": {
+            "patient_id": "638114",
+            "patient_visit_label": "V1",
+            "patient_source_file": "patient_input/Set-1/patient_638114_input.txt",
+        }
+    }
+    report_v2 = {
+        "patient_summary": {
+            "patient_id": "638114",
+            "patient_visit_label": "V2",
+            "patient_source_file": "patient_input/Set-2，0402/patient_638114_V2_input.txt",
+        }
+    }
+
+    index_path = update_patient_session_index(tmp_path, "mdt_session_old", report_v1)
+    update_patient_session_index(tmp_path, "mdt_session_new", report_v2)
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+
+    assert list(index) == ["638114"]
+    assert [s["patient_visit_label"] for s in index["638114"]] == ["V1", "V2"]
+    assert index["638114"][1]["thread_id"] == "mdt_session_new"
+
+
+def test_gate_1_recomputes_scr_from_audit_findings_instead_of_trusting_reported_one():
+    out = node_gate_1({
+        "audit_result": {
+            "evidence_grounding_rate": 1.0,
+            "support_consistency_rate": 1.0,
+            "pass_threshold": True,
+            "detected_violations": [],
+            "audit_findings": [
+                {"support_consistency": True},
+                {"support_consistency": True},
+                {"support_consistency": False},
+                {"support_consistency": False},
+            ],
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_passed"] is False
+
+
+def test_gate_1_does_not_let_inconsistent_auditor_veto_override_passing_findings_without_violations():
+    out = node_gate_1({
+        "audit_result": {
+            "evidence_grounding_rate": 1.0,
+            "support_consistency_rate": 1.0,
+            "pass_threshold": False,
+            "detected_violations": [],
+            "audit_findings": [{"support_consistency": True} for _ in range(15)] + [
+                {"support_consistency": False},
+                {"support_consistency": False},
+            ],
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_passed"] is True
+
+
+def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass():
+    out = node_gate_1({
+        "audit_result": {
+            "evidence_grounding_rate": 1.0,
+            "support_consistency_rate": 1.0,
+            "pass_threshold": False,
+            "detected_violations": [{"rule_id": "SI-001", "severity": "critical"}],
+            "audit_findings": [{"support_consistency": True} for _ in range(10)],
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_passed"] is False
+
+
+def test_citation_merge_drops_unmatched_llm_fabricated_citation():
+    merged = _merge_report_citations(
+        llm_citations=[
+            {
+                "claim": "Unmatched claim",
+                "citation": "PMID:00000000",
+                "evidence_level": "Level 1",
+                "source_agent": "orchestrator",
+                "verified": True,
+                "tool_name": "pubmed_search_skill",
+                "tool_args_json": "{\"query\":\"fabricated\"}",
+            }
+        ],
+        source_citations=[],
+    )
+
+    assert merged == []
+
+
+def test_citation_merge_keeps_compatible_llm_rephrasing_and_restores_source_provenance():
+    source = {
+        "claim": "WBRT standard doses include 30 Gy in 10 fractions and 20 Gy in 5 fractions.",
+        "citation": "NCCN CNS 2026 BMET-A",
+        "evidence_level": "Category 2A",
+        "source_agent": "radiation-oncology-specialist",
+        "verified": True,
+        "tool_name": "fetch_evidence_passage",
+        "tool_args_json": "{\"corpus_id\":\"nccn_cns\",\"start_line\":1742,\"end_line\":1748}",
+        "source_core_summary": "WBRT STANDARD DOSES INCLUDE 30 GY IN 10 FRACTIONS AND 20 GY IN 5 FRACTIONS.",
+    }
+
+    merged = _merge_report_citations(
+        llm_citations=[
+            {
+                "claim": "WBRT standard dose schedules include 30 Gy/10 fractions or 20 Gy/5 fractions.",
+                "citation": "NCCN CNS 2026 BMET-A",
+                "evidence_level": "Category 2A",
+                "source_agent": "orchestrator",
+                "verified": False,
+            }
+        ],
+        source_citations=[source],
+    )
+
+    assert len(merged) == 1
+    assert merged[0]["source_agent"] == "radiation-oncology-specialist"
+    assert merged[0]["tool_name"] == "fetch_evidence_passage"
+    assert "WBRT STANDARD DOSES" in merged[0]["source_core_summary"]
+
+
+def test_inline_citation_audit_blocks_high_risk_recommendation_without_inline_citation():
+    report = {
+        "radiation_plan": "推荐WBRT 30 Gy/10次，并考虑后续SRS boost。",
+        "claim_citations": [],
+    }
+
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(report, ensure_ascii=False),
+        "messages": [],
+    })
+
+    assert out["inline_citation_audit_passed"] is False
+    assert "high-risk recommendation text has no inline citation" in out["inline_citation_audit_errors"][0]
+
+
+def test_inline_citation_audit_blocks_opaque_citation_aliases():
+    report = {
+        "radiation_plan": "可考虑分割SRS或WBRT，需结合既往照射剂量评估。[C14]",
+        "claim_citations": [
+            {
+                "claim": "Fractionated SRS may be considered when lesion size exceeds 2 cm or constraints are exceeded.",
+                "citation": "NCCN CNS 2026 BMET-A",
+                "evidence_level": "Category 2A",
+                "source_agent": "radiation-oncology-specialist",
+                "verified": True,
+                "tool_name": "fetch_evidence_passage",
+                "source_core_summary": "CONSIDER FRACTIONATED SRS FOR LESIONS >2 CM OR WHEN SINGLE-FRACTION CONSTRAINTS MAY BE EXCEEDED.",
+            }
+        ],
+    }
+
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(report, ensure_ascii=False),
+        "messages": [],
+    })
+
+    assert out["inline_citation_audit_passed"] is False
+    assert any("opaque inline citation id is not allowed: [C14]" in err for err in out["inline_citation_audit_errors"])
+
+
+def test_ref_postprocess_replaces_inline_refs_and_deep_copies_used_citations():
+    source_citations = [
+        {
+            "claim": "fSRT dose is 27 Gy in 3 fractions.",
+            "citation": "NCCN CNS 2026 BMET-A",
+            "evidence_level": "Category 2A",
+            "source_agent": "radiation-oncology-specialist",
+            "verified": True,
+            "tool_name": "fetch_evidence_passage",
+            "tool_args_json": "{\"corpus_id\":\"nccn_cns\",\"start_line\":10,\"end_line\":12}",
+            "source_core_summary": "27 Gy in 3 fractions",
+        },
+        {
+            "claim": "EGFR exon19 deletion has OncoKB Level 1 evidence.",
+            "citation": "OncoKB EGFR exon19del Level 1",
+            "evidence_level": "Level 1",
+            "source_agent": "molecular-pathology-specialist",
+            "verified": True,
+            "tool_name": "oncokb_query_skill",
+            "tool_args_json": "{\"gene\":\"EGFR\",\"alteration\":\"exon 19 deletion\",\"tumor_type\":\"Lung Adenocarcinoma\"}",
+            "source_core_summary": "highest_sensitive_level: 1",
+        },
+    ]
+    report = {
+        "radiation_plan": "推荐fSRT 27 Gy/3次。[REF-1]",
+        "treatment_options": [
+            {"evidence_citation_ids": ["REF-2"], "rationale": "分子证据支持。[REF-2]"}
+        ],
+        "claim_citations": [{"claim": "temporary", "citation": "REF-1", "evidence_level": "Category 2A"}],
+    }
+
+    processed, errors, ref_map = _restore_ref_citations_and_substitute(report, source_citations)
+
+    assert errors == []
+    assert "[NCCN CNS 2026 BMET-A]" in processed["radiation_plan"]
+    assert "[OncoKB EGFR exon19del Level 1]" in processed["treatment_options"][0]["rationale"]
+    assert processed["treatment_options"][0]["evidence_citation_ids"] == ["OncoKB EGFR exon19del Level 1"]
+    assert [c["citation"] for c in processed["claim_citations"]] == [
+        "NCCN CNS 2026 BMET-A",
+        "OncoKB EGFR exon19del Level 1",
+    ]
+    assert processed["claim_citations"][0]["tool_name"] == "fetch_evidence_passage"
+    assert ref_map["REF-1"]["source_core_summary"] == "27 Gy in 3 fractions"
+
+
+def test_ref_postprocess_reports_unknown_ref_with_exact_path_and_inline_audit_blocks_it():
+    report = {
+        "radiation_plan": "推荐fSRT，但误用了不存在的引用。[REF-3]",
+        "claim_citations": [{"claim": "temporary", "citation": "REF-3", "evidence_level": "Category 2A"}],
+    }
+    source_citations = [
+        {
+            "claim": "fSRT dose is 27 Gy in 3 fractions.",
+            "citation": "NCCN CNS 2026 BMET-A",
+            "evidence_level": "Category 2A",
+            "source_agent": "radiation-oncology-specialist",
+            "verified": True,
+        }
+    ]
+
+    processed, errors, _ = _restore_ref_citations_and_substitute(report, source_citations)
+
+    assert "claim_citations[0].citation: unknown citation reference [REF-3]" in errors[0]
+    assert "radiation_plan: unknown citation reference [REF-3]" in errors[1]
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(processed, ensure_ascii=False),
+        "citation_ref_postprocess_errors": errors,
+        "messages": [],
+    })
+    assert out["inline_citation_audit_passed"] is False
+    assert any("unknown citation reference [REF-3]" in err for err in out["inline_citation_audit_errors"])
+    assert any("unresolved [REF-3]" in err for err in out["inline_citation_audit_errors"])
+
+
+def test_inline_citation_audit_treats_evidence_gap_placeholder_as_no_valid_inline_citation():
+    report = {
+        "systemic_therapy_recommendation": (
+            "卡培他滨说明书提示DPD完全缺陷患者存在严重不良反应/死亡风险，"
+            "且与维生素K拮抗剂合用有出血风险，需要更频繁监测INR并调整剂量"
+            "[PubMed: 未检索到相关文献, 需临床医师评估]。"
+        ),
+        "claim_citations": [
+            {
+                "claim": "capecitabine label warns about DPD deficiency and vitamin K antagonist bleeding risk.",
+                "citation": "openFDA label: CAPECITABINE TABLET, FILM COATED",
+                "evidence_level": "Drug label",
+                "source_agent": "primary-oncology-specialist",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "source_core_summary": "DPD deficiency; vitamin K antagonist bleeding risk; monitor INR.",
+            }
+        ],
+    }
+
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(report, ensure_ascii=False),
+        "messages": [],
+    })
+
+    assert out["inline_citation_audit_passed"] is False
+    assert out["inline_citation_audit_errors"] == [
+        "systemic_therapy_recommendation: high-risk recommendation text has no inline citation"
+    ]
+
+
+def test_high_risk_inline_backfill_replaces_placeholder_gap_with_real_structured_citation():
+    report = {
+        "systemic_therapy_recommendation": (
+            "卡培他滨说明书提示DPD完全缺陷患者存在严重不良反应/死亡风险，"
+            "且与维生素K拮抗剂合用有出血风险，需要更频繁监测INR并调整剂量"
+            "[PubMed: 未检索到相关文献, 需临床医师评估]。"
+        ),
+        "claim_citations": [
+            {
+                "claim": "capecitabine label warns about DPD deficiency and vitamin K antagonist bleeding risk.",
+                "citation": "openFDA label: CAPECITABINE TABLET, FILM COATED",
+                "evidence_level": "Drug label",
+                "source_agent": "primary-oncology-specialist",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "source_core_summary": "DPD deficiency; vitamin K antagonist bleeding risk; monitor INR.",
+            }
+        ],
+    }
+
+    _ensure_high_risk_inline_citations(report)
+
+    assert "openFDA label: CAPECITABINE TABLET, FILM COATED" in report["systemic_therapy_recommendation"]
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(report, ensure_ascii=False),
+        "messages": [],
+    })
+    assert out["inline_citation_audit_passed"] is True
+
+
+def test_inline_citation_audit_accepts_postprocessed_drug_label_display_prefix():
+    report = {
+        "systemic_therapy_recommendation": (
+            "依沃西单抗需监测CBC、血小板、肝肾功能、QTc及电解质；"
+            "该引用仅支持安全监测，不支持疗效外推"
+            "[Drug label: TIBSOVO (ivosidenib) tablet label (openFDA/DailyMed)]。"
+        ),
+        "claim_citations": [
+            {
+                "claim": (
+                    "Ivosidenib label includes differentiation syndrome warning and "
+                    "monitoring for CBC/platelets, liver, renal, QTc/electrolytes."
+                ),
+                "citation": "TIBSOVO (ivosidenib) tablet label (openFDA/DailyMed)",
+                "evidence_level": "Drug label",
+                "source_agent": "primary-oncology-specialist",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "source_core_summary": (
+                    "Boxed warning: Differentiation Syndrome; monitor CBC/platelets, "
+                    "liver function, renal function, ECG/QTc and electrolytes."
+                ),
+            }
+        ],
+    }
+
+    out = node_inline_citation_audit({
+        "final_report": json.dumps(report, ensure_ascii=False),
+        "messages": [],
+    })
+
+    assert out["inline_citation_audit_passed"] is True
+
+
+def test_high_risk_inline_backfill_does_not_add_unrelated_citation_when_no_relevance():
+    report = {
+        "systemic_therapy_recommendation": "卡培他滨需要监测INR。",
+        "claim_citations": [
+            {
+                "claim": "WBRT dose is 30 Gy in 10 fractions.",
+                "citation": "NCCN CNS WBRT dose",
+                "evidence_level": "Category 2A",
+                "source_agent": "radiation-oncology-specialist",
+                "verified": True,
+                "tool_name": "search_evidence",
+                "source_core_summary": "WBRT dose",
+            }
+        ],
+    }
+
+    _ensure_high_risk_inline_citations(report)
+
+    assert report["systemic_therapy_recommendation"] == "卡培他滨需要监测INR。"
+
+
+def test_sa_evidence_density_passes_molecular_no_biomarker_when_testing_guideline_cited():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结直肠癌脑转移，未提供明确分子检测结果。",
+        "stage_1_agents": ["molecular-pathology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "molecular-pathology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "search_evidence", "args_summary": {"query": "molecular testing colorectal"}},
+                ],
+                "output": {
+                    "further_testing_required": True,
+                    "molecular_citations": [
+                        {
+                            "claim": "mCRC molecular testing should include RAS/BRAF/MMR/MSI.",
+                            "citation": "ESMO colorectal molecular testing section",
+                            "source_core_summary": "RAS BRAF MMR MSI testing",
+                            "evidence_level": "Level 4",
+                            "verified": True,
+                        }
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert signals == []
+
+
+def test_markdown_formatter_uses_actual_gate_1_audit_metrics():
+    from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
+
+    md = generate_markdown_report(
+        report_dict={
+            "patient_summary": {
+                "patient_demographics": "N/A",
+                "primary_diagnosis": "N/A",
+                "kps_score": "N/A",
+            },
+            "imaging_assessment": {},
+            "mdt_consensus": "证据质量不足，需复核。",
+            "overall_confidence": "低",
+            "claim_citations": [],
+        },
+        thread_id="test",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        audit_result={
+            "evidence_grounding_rate": 0.0666666667,
+            "support_consistency_rate": 0.0666666667,
+            "pass_threshold": False,
+        },
+        gate_1_passed=False,
+        egr_score=0.0666666667,
+    )
+
+    assert "**证据扎根率 (EGR)**: `0.067`" in md
+    assert "**支持一致率 (SCR)**: `0.067`" in md
+    assert "审计未完全通过" in md
+    assert "AUDIT PASSED" not in md
+
+
+def test_sa_evidence_density_warns_radiation_rejected_alternatives_without_citation_coverage():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "多发脑转移。",
+        "stage_1_agents": [],
+        "stage_2_agents": ["radiation-oncology-specialist"],
+        "sa_outputs": [
+            {
+                "agent": "radiation-oncology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "search_evidence", "args_summary": {"query": "fSRT"}},
+                    {"tool": "search_evidence", "args_summary": {"query": "WBRT"}},
+                ],
+                "output": {
+                    "radiation_citations": [
+                        {
+                            "claim": "fSRT dose",
+                            "citation": "NCCN CNS",
+                            "source_core_summary": "27 Gy in 3 fractions",
+                            "evidence_level": "Category 2A",
+                            "verified": True,
+                        }
+                    ],
+                    "local_rejected_alternatives": ["WBRT excluded", "single-fraction SRS excluded"],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("rejected alternatives" in err for err in signals)
+
+
+def test_orchestrator_sa_preflight_review_routes_approved_revision_to_sa():
+    route = route_after_orchestrator_sa_preflight_review({
+        "sa_revision_requests": [
+            {
+                "agent": "radiation-oncology-specialist",
+                "reason": "thin citations",
+                "severity": "orchestrator_review",
+            }
+        ],
+        "sa_revision_count": 0,
+    })
+
+    assert route == "node_prepare_sa_revisions"
+
+
+def test_orchestrator_sa_preflight_review_proceeds_after_revision_budget_exhausted():
+    route = route_after_orchestrator_sa_preflight_review({
+        "sa_evidence_density_warnings": ["radiation-oncology-specialist: thin citations"],
+        "sa_revision_requests": [
+            {
+                "agent": "radiation-oncology-specialist",
+                "reason": "thin citations",
+                "severity": "orchestrator_review",
+            }
+        ],
+        "sa_revision_count": 2,
+    })
+
+    assert route == ["node_cross_validate", "node_conflict_calculate"]
+
+
+def test_orchestrator_sa_preflight_review_false_positive_proceeds_without_revision():
+    route = route_after_orchestrator_sa_preflight_review({
+        "sa_evidence_density_warnings": ["neurosurgery-specialist: scanner false positive"],
+        "sa_revision_requests": [],
+        "sa_revision_count": 0,
+    })
+
+    assert route == ["node_cross_validate", "node_conflict_calculate"]
+
+
+def test_orchestrator_sa_preflight_review_can_stop_when_orchestrator_says_not_to_continue():
+    route = route_after_orchestrator_sa_preflight_review({
+        "sa_revision_requests": [],
+        "sa_revision_count": 0,
+        "sa_evidence_review_decision": {
+            "continue_pipeline": False,
+            "rationale": "No meaningful report can be synthesized.",
+            "revision_requests": [],
+        },
+    })
+
+    assert route == END
+
+
+def test_failure_arbitration_can_route_exhausted_gate_1_to_continue_with_warnings():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_count": 1,
+        "failure_arbitration_decision": {
+            "failure_stage": "gate_1",
+            "action": "continue_with_warnings",
+            "rationale": "Useful report remains possible.",
+            "revision_requests": [],
+        },
+    })
+
+    assert route == "node_gate_2"
+
+
+def test_failure_arbitration_can_spend_one_override_report_revision():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_count": 1,
+        "failure_arbitration_decision": {
+            "failure_stage": "inline_citation_audit",
+            "action": "revise_report",
+            "rationale": "Synthesis-only citation repair.",
+            "revision_requests": [],
+        },
+    })
+
+    assert route == "node_orchestrator_review"
+
+
+def test_failure_arbitration_blocks_override_loop_after_budget():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_count": 2,
+        "failure_arbitration_decision": {
+            "failure_stage": "gate_1",
+            "action": "revise_report",
+            "rationale": "Try again.",
+            "revision_requests": [],
+        },
+    })
+
+    assert route == END
+
+
+def test_sa_evidence_density_allows_neurosurgery_two_guideline_citations_for_two_rejected_alternatives():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "多发脑转移，最大径约2.2 cm。",
+        "stage_1_agents": [],
+        "stage_2_agents": ["neurosurgery-specialist"],
+        "sa_outputs": [
+            {
+                "agent": "neurosurgery-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "search_evidence", "args_summary": {"query": "surgical resection brain metastases"}},
+                    {"tool": "search_evidence", "args_summary": {"query": "palliative neurosurgery hydrocephalus"}},
+                    {"tool": "search_evidence", "args_summary": {"query": "perioperative holding"}},
+                    {"tool": "search_evidence", "args_summary": {"query": "anticoagulant craniotomy"}},
+                ],
+                "output": {
+                    "surgical_goal": "none",
+                    "surgical_rationale": [
+                        {
+                            "claim": "Surgical resection may be considered in select cases, including tumors >3 cm.",
+                            "citation": "NCCN CNS surgical resection select cases",
+                            "source_core_summary": "SURGICAL RESECTION MAY BE CONSIDERED IN SELECT CASES; TUMORS >3 CM.",
+                            "evidence_level": "Level 2",
+                            "verified": True,
+                        },
+                        {
+                            "claim": "Palliative neurosurgery may be considered for life-threatening mass effect, hemorrhage, or hydrocephalus.",
+                            "citation": "NCCN CNS palliative neurosurgery",
+                            "source_core_summary": "PALLIATIVE NEUROSURGERY MAY BE CONSIDERED IF LIFE-THREATENING MASS EFFECT, HEMORRHAGE, OR HYDROCEPHALUS.",
+                            "evidence_level": "Level 2",
+                            "verified": True,
+                        },
+                    ],
+                    "local_rejected_alternatives": [
+                        "再次开颅切除：最大径约2.2 cm，未达到>3 cm且可切除阈值。",
+                        "再次活检：缺少无其他易取材肿瘤可活检的证据。",
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert signals == []
+
+
+def test_extract_citations_includes_neurosurgery_surgical_rationale():
+    citations = _extract_citations_from_sa_outputs([
+        {
+            "agent": "neurosurgery-specialist",
+            "output": {
+                "surgical_rationale": [
+                    {
+                        "claim": "Surgery is reserved for selected brain metastasis cases with mass effect or >3 cm surgically accessible tumors.",
+                        "citation": "NCCN CNS surgical resection select cases",
+                        "source_core_summary": "SURGICAL RESECTION MAY BE CONSIDERED IN SELECT CASES.",
+                        "evidence_level": "Level 4",
+                        "tool_name": "search_evidence",
+                        "tool_args": {
+                            "query": "surgery brain metastases",
+                            "tumor_context": "cns_general",
+                            "intent": "recommendation",
+                        },
+                        "verified": True,
+                    }
+                ]
+            },
+        }
+    ])
+
+    assert len(citations) == 1
+    assert citations[0]["source_agent"] == "neurosurgery-specialist"
+    assert citations[0]["tool_name"] == "search_evidence"
+
+
+def test_sa_evidence_scan_warns_wbrt_regimen_without_wbrt_dose_citation():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "有限脑转移。",
+        "stage_1_agents": [],
+        "stage_2_agents": ["radiation-oncology-specialist"],
+        "sa_outputs": [
+            {
+                "agent": "radiation-oncology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "search_evidence", "args_summary": {"query": "SRS"}},
+                    {"tool": "search_evidence", "args_summary": {"query": "fSRT"}},
+                ],
+                "output": {
+                    "recommended_regimens": [
+                        {
+                            "modality": "WBRT",
+                            "total_dose_gy": 30,
+                            "fractions": 10,
+                            "intent": "alternative_considered",
+                        }
+                    ],
+                    "radiation_citations": [
+                        {
+                            "claim": "SRS is generally preferred over WBRT for limited brain metastases.",
+                            "citation": "NCCN CNS",
+                            "source_core_summary": "SRS is generally preferred over WBRT.",
+                            "evidence_level": "Category 2A",
+                            "verified": True,
+                        },
+                        {
+                            "claim": "Fractionated SRS may be considered.",
+                            "citation": "NCCN CNS",
+                            "source_core_summary": "27 Gy in 3 fractions.",
+                            "evidence_level": "Category 2A",
+                            "verified": True,
+                        },
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("WBRT 30 Gy/10 fractions" in signal for signal in signals)

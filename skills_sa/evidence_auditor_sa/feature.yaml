@@ -1,0 +1,3 @@
+name: evidence_auditor_sa
+type: skill
+involves_llm: true

@@ -1,10 +1,9 @@
 ---
 name: pubmed-search
-description: PubMed evidence retrieval. Use as a fallback when guidelines or curated databases are insufficient, or when recent CNS-specific trial/literature evidence is needed.
+description: "Deterministic PubMed search returning PMIDs and abstracts. MAY be called as fallback when NCCN + OncoKB have no answer, or to differentiate multiple guideline-recommended drugs with CNS-specific efficacy data. SA synthesizes conclusions from abstracts — not from training data."
 ---
 
-# PubMed Search
+Use focused Boolean queries. Cite only PMIDs returned by the actual search.
+Do not run the same query twice. Do not substitute training-data knowledge for retrieved abstracts.
 
-Use focused Boolean queries and cite only PMIDs returned by the search result.
-
-For command details, read `/skills/pubmed_search_skill/SKILL.md`.
+Full protocol: `/skills/pubmed_search_skill/SKILL.md`

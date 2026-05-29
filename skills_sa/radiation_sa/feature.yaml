@@ -1,0 +1,3 @@
+name: radiation_sa
+type: skill
+involves_llm: true

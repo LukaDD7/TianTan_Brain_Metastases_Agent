@@ -1,0 +1,3 @@
+name: triage_skill
+type: skill
+involves_llm: true

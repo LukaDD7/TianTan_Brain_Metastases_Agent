@@ -1,11 +1,37 @@
 ---
 name: oncokb-query
-description: OncoKB molecular evidence lookup. Use when explicit biomarkers, mutations, fusions, copy-number alterations, or resistance variants appear in the record and evidence level is needed.
+description: "Deterministic OncoKB database lookup returning oncogenicity, evidence level (1–4/R1–R2), approved drugs, and resistance profiles. MUST be called for every identified biomarker — never infer evidence level from training data."
 ---
 
-# OncoKB Query
+Query OncoKB for every explicit molecular finding (mutation, fusion, CNA) in the patient record.
+Do not infer evidence levels, drug approvals, or resistance profiles from training data.
 
-Query OncoKB for explicit molecular findings only. Treatment history may trigger
-verification but is not proof of a biomarker.
+Call pattern:
 
-For command details, read `/skills/oncokb_query_skill/SKILL.md`.
+`oncokb_query_skill(gene=<HUGO>, alteration=<patient-report wording>, tumor_type=<clinical diagnosis>)`
+
+Good tumor_type values:
+
+- `Lung Adenocarcinoma`
+- `Non-Small Cell Lung Cancer`
+- `Colorectal Cancer`
+- `Melanoma`
+- `Breast Cancer`
+
+Bad tumor_type values:
+
+- `nsclc_oncogene`
+- `cns_general`
+- local guideline corpus ids
+
+If the result is `status=success` but has no `therapy_options`,
+`highest_sensitive_level`, or `highest_resistance_level`, do not call it a
+positive OncoKB treatment result. Inspect `attempted_queries` and report the
+limitation.
+
+For post-TKI progression, resistance interpretation, endpoint family, or
+alteration naming questions, read:
+
+`/skills/oncokb_query_skill/reference/oncokb_api_query_reference.md`
+
+Full protocol: `/skills/oncokb_query_skill/SKILL.md`

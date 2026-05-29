@@ -1,0 +1,3431 @@
+"""
+core/v9_orchestrator_graph.py — V9 LangGraph MDT Orchestrator
+
+State-centric MDT workflow.  All agent communication flows through MDTState.
+No imports from interactive_main.py.  No hardcoded mocks.
+
+Architecture red-lines enforced (see CLAUDE.md §5):
+  - node_cross_validate     = pure Python (tools/cross_agent_validator.py)
+  - node_conflict_calculate = pure Python (tools/conflict_calculator.py)
+  - node_orchestrator_review = single LLM call + with_structured_output
+  - node_evidence_audit     = deepagents evidence-auditor SA
+  - node_debate             = ≤2-round Round-Robin (nodes/node_debate/scripts/debate_engine.py)
+  - All routing is deterministic Python, never LLM free-text
+
+Phase flow:
+  0  node_triage
+  1  call_specialist (Stage 1 + Stage 2 via Send())
+  1.5 node_cross_validate ║ node_conflict_calculate  (parallel)
+  1.6 node_debate (conditional, deferred)
+  2  node_evidence_audit
+  3  node_gate_1 → node_gate_2 → node_gate_3
+  END
+"""
+
+import json
+import os
+import re
+import time
+import uuid
+from typing import Any, Dict, List, Literal, Optional, Union
+from pathlib import Path
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import Send, RunnableConfig
+from langgraph.checkpoint.memory import MemorySaver
+from core.trace_recorder import make_sqlite_checkpointer
+from core.tool_dedup_guard import enter_dedup_session, exit_dedup_session, seed_dedup_history
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+
+from utils.llm_factory import get_subagent_client_langchain, get_brain_client_langchain
+from schemas.v9_triage_schema import TriageIndicators
+from core.v9_state import MDTState, AgentCallState
+from core.sa_configs import get_sa_config
+from skills_orchestrator.triage_skill.scripts.triage_resolver import resolve_triage_agents
+from tools.cross_agent_validator import validate as cross_validate_outputs
+from tools.conflict_calculator import (
+    cohens_kappa,
+    compute_per_kdp_agreement,
+    compute_kendall_w_approx,
+)
+from skills.prognostic_scoring_skill.scripts.calculate_ds_gpa import calculate_ds_gpa_structured
+
+# Lazy import: deepagents may not be installed in all environments
+try:
+    from deepagents import create_deep_agent
+    _DEEPAGENTS_AVAILABLE = True
+except ImportError:
+    create_deep_agent = None  # type: ignore[assignment]
+    _DEEPAGENTS_AVAILABLE = False
+
+
+SA_MAX_STEPS = 40
+AUDITOR_MAX_STEPS = 40
+SA_RATE_LIMIT_RETRIES = 2
+SA_RATE_LIMIT_BACKOFF_SECONDS = (2.0, 5.0)
+
+
+def infer_patient_identity(patient_input: str = "", source_file: Optional[str] = None) -> Dict[str, str]:
+    """Infer stable patient identity metadata from file naming or record text.
+
+    Set-2 uses repeated visit filenames such as patient_638114_V2_input.txt.
+    The patient ID is the longitudinal key; the visit label distinguishes serial
+    encounters for the same patient.
+    """
+    patient_id = ""
+    visit_label = ""
+    source = str(source_file or "")
+
+    if source:
+        name = Path(source).name
+        m = re.search(r"patient_(\d{4,})(?:_(V\d+))?_input\.txt$", name, flags=re.IGNORECASE)
+        if m:
+            patient_id = m.group(1)
+            visit_label = (m.group(2) or "V1").upper()
+
+    if not patient_id:
+        text = patient_input or ""
+        patterns = [
+            r"(?:住院号|病案号|病例号|患者编号|患者ID|Patient\s*ID)\s*[:：]?\s*([A-Za-z0-9_-]{4,20})",
+            r"patient_(\d{4,})(?:_(V\d+))?_input",
+        ]
+        for pattern in patterns:
+            m = re.search(pattern, text, flags=re.IGNORECASE)
+            if m:
+                patient_id = m.group(1)
+                if len(m.groups()) >= 2 and m.group(2):
+                    visit_label = m.group(2).upper()
+                break
+
+    if patient_id and not visit_label:
+        visit_label = "unknown_visit"
+
+    return {
+        "patient_id": patient_id or "unknown_patient",
+        "patient_source_file": source,
+        "patient_visit_label": visit_label or "unknown_visit",
+    }
+
+
+def _patient_identity_from_state(state: Dict[str, Any]) -> Dict[str, str]:
+    identity = infer_patient_identity(
+        patient_input=state.get("patient_input", ""),
+        source_file=state.get("patient_source_file") or None,
+    )
+    for key in ("patient_id", "patient_source_file", "patient_visit_label"):
+        if state.get(key):
+            identity[key] = str(state[key])
+    return identity
+
+
+def _apply_patient_identity(report_dict: Dict[str, Any], state: Dict[str, Any]) -> None:
+    identity = _patient_identity_from_state(state)
+    summary = report_dict.setdefault("patient_summary", {})
+    if isinstance(summary, dict):
+        summary["patient_id"] = identity["patient_id"]
+        summary["patient_visit_label"] = identity["patient_visit_label"]
+        if identity.get("patient_source_file"):
+            summary["patient_source_file"] = identity["patient_source_file"]
+
+
+def update_patient_session_index(
+    trace_dir: Union[str, Path],
+    thread_id: str,
+    report_dict: Dict[str, Any],
+) -> Path:
+    """Maintain a lightweight longitudinal index keyed by patient_id."""
+    trace_root = Path(trace_dir)
+    index_path = trace_root / "patient_session_index.json"
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
+    except Exception:
+        index = {}
+
+    summary = report_dict.get("patient_summary") or {}
+    patient_id = str(summary.get("patient_id") or "unknown_patient")
+    entry = {
+        "thread_id": thread_id,
+        "patient_id": patient_id,
+        "patient_visit_label": summary.get("patient_visit_label") or "unknown_visit",
+        "patient_source_file": summary.get("patient_source_file") or "",
+        "report_json": str(trace_root / thread_id / "report.json"),
+        "report_md": str(trace_root / thread_id / "report.md"),
+    }
+
+    sessions = [s for s in index.get(patient_id, []) if s.get("thread_id") != thread_id]
+    sessions.append(entry)
+    sessions.sort(key=lambda s: (str(s.get("patient_visit_label") or ""), str(s.get("thread_id") or "")))
+    index[patient_id] = sessions
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8")
+    return index_path
+
+
+# ============================================================
+# V9 Structured Output Schema for Final Report
+# ============================================================
+
+from pydantic import BaseModel, Field
+
+
+class CitationRef(BaseModel):
+    """A single evidence citation carried from SA outputs into the final report."""
+    claim: str = Field(description="The clinical claim being cited.")
+    citation: str = Field(description="Reference: PubMed PMID, guideline section, or OncoKB entry.")
+    evidence_level: str = Field(
+        description=(
+            "Level 1 / Level 2 / Level 3 / Level 4 / OncoKB Level R1/R2 / "
+            "Drug label / Regulatory label / N/A. N/A is only for direct patient observations."
+        )
+    )
+    source_agent: str = Field(description="Which SA produced this citation.")
+    verified: bool = Field(default=False, description="Whether the SA self-verified this citation.")
+    # Provenance fields — REQUIRED for node_citation_verify to replay the tool call.
+    # Must be copied verbatim from the SA's CitedClaim. Dropping these breaks EGR.
+    tool_name: Optional[str] = Field(
+        default=None,
+        description="Tool that produced supporting evidence — typically 'search_evidence'. None for direct observations.",
+    )
+    tool_args_json: Optional[str] = Field(
+        default=None,
+        description=(
+            "JSON-encoded kwargs of the LAST SUCCESSFUL tool call. "
+            "Example for search_evidence: '{\"query\":\"SRS dose Gy fraction brain metastases\",\"tumor_context\":\"cns_general\",\"intent\":\"dose\",\"max_results\":5}'. "
+            "node_citation_verify parses this and replays tool_name(**parsed). "
+            "JSON string (not object) because OpenAI strict schema rejects open Dict[str,Any]."
+        ),
+    )
+    source_core_summary: Optional[str] = Field(
+        default=None,
+        description="verbatim source snippet or OCR text from guideline/evidence search.",
+    )
+    claim_type: Optional[str] = Field(default=None, description="Structured CitedClaim claim_type when supplied by an SA.")
+    citation_type: Optional[str] = Field(default=None, description="Structured CitedClaim citation_type when supplied by an SA.")
+    verification_method: Optional[str] = Field(default=None, description="Structured CitedClaim verification_method when supplied by an SA.")
+
+
+# ── 9-Module sub-schemas ────────────────────────────────────────────────────
+
+class PatientSummaryModule(BaseModel):
+    """Module 1 — Patient Summary (from patient_input / triage output)."""
+    patient_id: Optional[str] = Field(
+        default=None,
+        description="Stable patient/hospitalization ID for longitudinal follow-up. Must preserve provided metadata."
+    )
+    patient_visit_label: Optional[str] = Field(
+        default=None,
+        description="Visit label for repeated encounters of the same patient, e.g. V1, V2, V3."
+    )
+    patient_source_file: Optional[str] = Field(
+        default=None,
+        description="Original patient input file path when provided."
+    )
+    patient_demographics: str = Field(
+        description="Age, sex, and relevant comorbidities extracted from the patient record."
+    )
+    primary_diagnosis: str = Field(
+        description="Primary tumour type and histology as stated in the record."
+    )
+    kps_score: Optional[int] = Field(
+        default=None,
+        description="Karnofsky Performance Status integer (0-100). Null if not stated — do NOT estimate."
+    )
+
+
+class ImagingModule(BaseModel):
+    """Module 2 — Imaging Assessment (from imaging-specialist SA)."""
+    lesion_count: Optional[int] = Field(
+        default=None,
+        description="Number of brain metastasis lesions. Null if imaging SA not invoked."
+    )
+    max_diameter_cm: Optional[float] = Field(
+        default=None,
+        description="Maximum lesion diameter in cm. Null if not reported by imaging SA."
+    )
+    mass_effect: str = Field(
+        description=(
+            "Mass effect severity as assessed by imaging SA: "
+            "one of 'none', 'mild', 'moderate', 'severe', or 'not reported'."
+        )
+    )
+    key_imaging_findings: str = Field(
+        description="Verbatim summary of key findings from the imaging SA output."
+    )
+
+
+class TreatmentOptionModule(BaseModel):
+    """Clinician-facing option, not an autonomous final decision."""
+
+    option_id: str = Field(description="Stable option id, e.g. local_wbrt, local_srs, systemic_continue_current.")
+    domain: str = Field(description="local_therapy / systemic_therapy / molecular_testing / supportive_care.")
+    modality_or_action: str = Field(description="Treatment modality or clinical action.")
+    rationale: str = Field(description="Why this option is reasonable for clinician review.")
+    when_to_choose: str = Field(description="Patient/context features that would favor this option.")
+    risks_or_limitations: str = Field(description="Key downside, uncertainty, or contraindication.")
+    evidence_citation_ids: List[str] = Field(
+        default_factory=list,
+        description="Citation identifiers or source labels from claim_citations supporting this option.",
+    )
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class SAEvidenceRevisionRequest(BaseModel):
+    """Orchestrator-authored request to send one SA back for evidence repair."""
+
+    agent: str = Field(description="Specialist agent name to revise.")
+    reason: str = Field(description="Concise defect confirmed by the orchestrator.")
+    instruction: str = Field(
+        description=(
+            "Specific revision direction for the SA: what to verify, what evidence to add, "
+            "and what uncertainty to preserve if evidence is absent."
+        )
+    )
+
+
+class SAEvidenceReviewDecision(BaseModel):
+    """Orchestrator review of scanner signals before any SA is re-delegated."""
+
+    scanner_false_positive: bool = Field(
+        default=False,
+        description="True when the scanner signal is judged to be a system false positive requiring no SA revision.",
+    )
+    continue_pipeline: bool = Field(
+        default=True,
+        description=(
+            "Whether the MDT graph should continue after this review if no SA revision is executed. "
+            "Set false only when proceeding would create an unsafe or meaningless report."
+        ),
+    )
+    rationale: str = Field(description="Brief explanation of why revision is or is not needed.")
+    revision_requests: List[SAEvidenceRevisionRequest] = Field(
+        default_factory=list,
+        description="Targeted SA revisions approved by the orchestrator. Empty if no revision is needed.",
+    )
+
+
+class FailureArbitrationDecision(BaseModel):
+    """Orchestrator arbitration when normal deterministic retry budgets are exhausted."""
+
+    failure_stage: str = Field(description="Where the failure occurred, e.g. sa_completion, inline_citation, gate_1, gate_2.")
+    action: Literal["continue_with_warnings", "revise_report", "revise_sa", "stop"] = Field(
+        description=(
+            "continue_with_warnings: proceed with explicit limitations; revise_report: spend one override "
+            "report rewrite; revise_sa: spend one override SA revision; stop: end the workflow."
+        )
+    )
+    rationale: str = Field(description="Why this action is the safest and most useful next step.")
+    warning_disclosure: str = Field(
+        default="",
+        description="Clinician-facing limitation statement to carry into the next synthesis when continuing.",
+    )
+    report_revision_instruction: str = Field(
+        default="",
+        description="Specific instruction for an override orchestrator report revision, if action=revise_report.",
+    )
+    revision_requests: List[SAEvidenceRevisionRequest] = Field(
+        default_factory=list,
+        description="Targeted SA revision requests, if action=revise_sa.",
+    )
+
+
+class MDTFinalReport(BaseModel):
+    """Structured 9-module output for the Orchestrator's final MDT report.
+
+    SYNTHESIS ONLY — the Orchestrator must not introduce clinical facts,
+    treatment recommendations, or citations that are not present in the SA
+    outputs provided in the context.  See skills/universal_bm_mdt_skill/SKILL.md.
+    """
+
+    # Module 1
+    patient_summary: PatientSummaryModule = Field(
+        description="Module 1: Patient demographics, primary diagnosis, and KPS."
+    )
+
+    # Module 2
+    imaging_assessment: ImagingModule = Field(
+        description="Module 2: Lesion count, size, mass effect, and key imaging findings from imaging SA."
+    )
+
+    # Module 3
+    primary_tumor_assessment: str = Field(
+        description=(
+            "Module 3: Primary tumour status synthesised from primary-oncology SA output. "
+            "Includes systemic disease control, prior treatment lines, and CNS-penetrance assessment. "
+            "Write 'Not assessed — primary-oncology SA not invoked at triage.' if SA was absent."
+        )
+    )
+
+    # Module 4
+    molecular_profile: str = Field(
+        description=(
+            "Module 4: Targetable mutations, OncoKB evidence levels, and supplementary testing "
+            "recommendations from molecular-pathology SA. Do NOT infer biomarker status from "
+            "treatment history. Write 'Not assessed — molecular-pathology SA not invoked at triage.' "
+            "if SA was absent."
+        )
+    )
+
+    # Module 5
+    surgical_assessment: str = Field(
+        description=(
+            "Module 5: Surgical indication category (emergent/elective/not indicated), urgency, "
+            "contraindications, and ASA class from neurosurgery SA. "
+            "Write 'Not assessed — neurosurgery SA not invoked at triage.' if SA was absent."
+        )
+    )
+
+    # Module 6
+    radiation_plan: str = Field(
+        description=(
+            "Module 6: Radiation modality (SRS/fSRT/WBRT/HA-WBRT), dose, fractionation, and "
+            "radiotoxicity risk flags from radiation-oncology SA. "
+            "Write 'Not assessed — radiation-oncology SA not invoked at triage.' if SA was absent."
+        )
+    )
+
+    # Module 7
+    systemic_therapy_recommendation: str = Field(
+        description=(
+            "Module 7: Drug name, line of therapy, CNS penetrance classification, and perioperative "
+            "holding parameters from primary-oncology SA. Must NOT recommend a drug not in SA output."
+        )
+    )
+
+    # Module 8
+    mdt_consensus: str = Field(
+        description=(
+            "Module 8a: Agreed treatment intent and primary plan reflecting majority KDP vote positions "
+            "across all invoked SAs."
+        )
+    )
+    dissenting_opinions: Optional[str] = Field(
+        default=None,
+        description=(
+            "Module 8b: Required if any conflict_record has escalated=True. "
+            "Must name the dissenting SA, KDP disputed, and alternative position. "
+            "Null only if no escalated conflicts exist."
+        )
+    )
+
+    # Module 9
+    follow_up_protocol: str = Field(
+        description=(
+            "Module 9: Imaging re-assessment interval, response assessment standard (RANO-BM), "
+            "and re-evaluation trigger criteria as reported by SAs."
+        )
+    )
+
+    # Cross-cutting
+    overall_confidence: str = Field(
+        description=(
+            "Overall confidence level and key uncertainty factors across all modules. "
+            "Reference Kendall's W and EGR score if available in context."
+        )
+    )
+    prognostic_assessment: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional prognosis/treatment-intent calibration written by the Orchestrator only from SA outputs. "
+            "Do not invent DS-GPA score, median survival, or treatment intent if not supported by SA evidence. "
+            "Use null when no specialist supplied a prognosis calculation."
+        ),
+    )
+    treatment_options: List[TreatmentOptionModule] = Field(
+        default_factory=list,
+        description=(
+            "Clinician-facing option set. Must list multiple reasonable options when evidence is incomplete "
+            "or specialties disagree; do not collapse everything into a single AI decision."
+        ),
+    )
+    missing_data_that_changes_decision: List[str] = Field(
+        default_factory=list,
+        description="Missing clinical facts or evidence that could materially change treatment selection.",
+    )
+    claim_citations: List[CitationRef] = Field(
+        default_factory=list,
+        description=(
+            "All cited claims from SA outputs, passed verbatim. "
+            "The evidence auditor uses these to compute the EGR score. "
+            "Do NOT fabricate or modify citations."
+        )
+    )
+
+
+# ============================================================
+# Nodes
+# ============================================================
+
+def get_triage_skill_prompt() -> str:
+    skill_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../skills_orchestrator/triage_skill/SKILL.md")
+    )
+    with open(skill_path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def node_triage(state: MDTState):
+    """Phase 0: Triage — Latent Extraction & Deterministic Routing"""
+    print(f"🏥 [Triage Node] Extracting clinical flags from patient input...")
+
+    patient_text = state.get("patient_input", "")
+
+    llm = get_subagent_client_langchain()
+    structured_llm = llm.with_structured_output(TriageIndicators)
+
+    messages = [
+        SystemMessage(content=get_triage_skill_prompt()),
+        HumanMessage(content=f"Extract the clinical flags from the following record:\n{patient_text}"),
+    ]
+
+    extracted_flags = structured_llm.invoke(messages)
+    flags_dict = extracted_flags.model_dump()
+    print(f"   -> LLM Flags Extracted: {flags_dict}")
+
+    # Deterministic routing
+    all_agents = resolve_triage_agents(flags_dict)
+
+    stage_1 = [a for a in all_agents if "imaging" in a or "pathology" in a or "primary-oncology" in a]
+    stage_2 = [a for a in all_agents if a not in stage_1]
+
+    system_notice = SystemMessage(
+        content=(
+            f"[SYSTEM] Triage Resolver mapped flags to agents.\n"
+            f"Stage 1 (Diagnostic): {stage_1}\n"
+            f"Stage 2 (Therapeutic): {stage_2}."
+        )
+    )
+
+    return {
+        "triage_flags": flags_dict,
+        "stage_1_agents": stage_1,
+        "stage_2_agents": stage_2,
+        "messages": [system_notice],
+    }
+
+
+def call_specialist(state: AgentCallState, config: RunnableConfig = None):
+    """SubGraph Wrapper — invokes a real DeepAgent or falls back to direct LLM call.
+
+    Returns an enriched sa_record into MDTState.sa_outputs containing:
+      - output: the structured JSON report from the SA
+      - path: "deepagent" | "direct_llm"
+      - extraction_method: "tool_calls" | "json_regex" | "raw_text" | "error"
+      - tool_calls_made: ordered list of intermediate tool invocations (not the final Output call)
+      - internal_message_count: number of messages in the deepagents conversation
+      - token_usage: prompt/completion token counts from the last LLM response
+    """
+    agent_name = state["agent_name"]
+    patient_input = state.get("patient_input", "")
+    is_revision = bool(state.get("is_revision"))
+    revision_reason = state.get("revision_reason", "") or ""
+    revision_context = state.get("revision_context", "") or ""
+    mode_label = "revising" if is_revision else "reasoning"
+    print(f"  🧑‍⚕️ [Specialist] {agent_name} is {mode_label}...")
+
+    run_dir = (config or {}).get("configurable", {}).get("trace_run_dir")
+    run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+    sa_checkpointer = None
+    if run_dir and _DEEPAGENTS_AVAILABLE:
+        try:
+            from core.trace_recorder import get_sa_checkpointer
+            sa_checkpointer = get_sa_checkpointer(agent_name, run_dir)
+        except Exception as e:
+            print(f"  ⚠️ SA checkpointer init failed: {e}")
+
+    final_output = None
+    path_taken = "none"
+    extraction_method = "none"
+    tool_calls_made: list = []
+    internal_message_count = 0
+    token_usage: dict = {}
+    error_type: str | None = None
+    error_message: str | None = None
+    rate_limit_retries = 0
+
+    # ── Path A: Real DeepAgent invocation ────────────────────────────────
+    # Tracks whether the SA's checkpoint thread has already received any
+    # events from a prior attempt in THIS call_specialist invocation. If a
+    # rate-limit hits partway through, the second attempt must resume from
+    # the checkpoint (input=None) instead of re-injecting the HumanMessage.
+    _thread_has_progressed = False
+    if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
+        for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
+            try:
+                sa_config = get_sa_config(agent_name)
+                agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
+                if sa_checkpointer is not None:
+                    agent_kwargs["checkpointer"] = sa_checkpointer
+
+                agent_instance = create_deep_agent(**agent_kwargs)
+                # Use stable, unique thread_id per SA during the entire run to allow context resume in revisions
+                sa_thread_config = {"configurable": {"thread_id": f"{run_id}/{agent_name}"}}
+
+                # If this is a revision, the SA's prior thread state should
+                # already exist in the checkpointer. Read it to (a) confirm
+                # resume will work, (b) seed the dedup history so re-issued
+                # tool_calls hit the TERMINAL guard immediately.
+                prior_tool_calls: list = []
+                prior_thread_exists = False
+                if is_revision:
+                    try:
+                        prior_state = agent_instance.get_state(sa_thread_config)
+                        prior_msgs = (prior_state.values or {}).get("messages") or []
+                        if prior_msgs:
+                            prior_thread_exists = True
+                            for m in prior_msgs:
+                                for tc in (getattr(m, "tool_calls", None) or []):
+                                    prior_tool_calls.append((tc.get("name", ""), tc.get("args", {}) or {}))
+                            print(
+                                f"  ↩ [{agent_name}] Resuming checkpointed thread "
+                                f"({len(prior_msgs)} prior msgs, {len(prior_tool_calls)} prior tool calls)."
+                            )
+                        else:
+                            print(
+                                f"  ⚠️ [{agent_name}] Revision requested but no prior "
+                                f"checkpoint found; treating as initial pass."
+                            )
+                    except Exception as _e:
+                        print(f"  ⚠️ [{agent_name}] Could not read prior SA state: {_e}; "
+                              "treating as initial pass.")
+
+                effective_revision = is_revision and prior_thread_exists
+
+                # Build the stream input. Initial pass → full patient record.
+                # Revision pass → a single targeted message; the prior history
+                # comes back automatically via the checkpoint.
+                if effective_revision:
+                    revision_msg_parts = [
+                        "[ORCHESTRATOR REVISION REQUEST]",
+                        "Your prior assessment in this thread was rejected.",
+                        f"Reason: {revision_reason or 'unspecified quality issue'}",
+                        "",
+                        "Instructions:",
+                        "  1. Re-read your own prior messages above — they contain the tool",
+                        "     calls you already made and their results. DO NOT re-call any",
+                        "     tool you have already called with the same arguments.",
+                        "  2. Address ONLY the specific defect named in the Reason above.",
+                        "  3. Emit a CORRECTED structured output via the Output schema tool.",
+                        "     Do not start a new analysis from scratch.",
+                    ]
+                    if revision_context.strip():
+                        revision_msg_parts += [
+                            "",
+                            "=== Additional cross-SA context (other specialists' outputs) ===",
+                            revision_context.strip(),
+                        ]
+                    stream_input = {"messages": [HumanMessage(content="\n".join(revision_msg_parts))]}
+                else:
+                    stream_input = {"messages": [HumanMessage(content=f"Please analyze this patient record:\n{patient_input}")]}
+
+                # Stream with a hard step limit — replaces invoke() so we can force-stop
+                # a looping SA regardless of what the model decides to do next.
+                # Each step = one LLM turn (which may include one or more tool calls).
+                #
+                # The dedup session prevents the SA from re-issuing the SAME
+                # (tool_name, args) more than once (see core/tool_dedup_guard.py).
+                # On dupes the tool returns a TERMINAL "use prior result" message
+                # so the model is forced to converge instead of looping.
+                # We also count duplicate tool_calls observed in the stream and
+                # break early with a clearer error than `raw_text` if the model
+                # keeps repeating itself despite the tool-level suppression.
+                _last_state: dict = {}
+                _steps = 0
+                _tool_call_seen: Dict[str, int] = {}
+                _dup_calls = 0
+                _dup_threshold = 3
+                _loop_aborted = False
+                # If a previous attempt of this same call_specialist already
+                # progressed the checkpoint, resume rather than re-adding the
+                # HumanMessage. Otherwise pass the full stream_input.
+                actual_input = None if _thread_has_progressed else stream_input
+
+                _dedup_token = enter_dedup_session()
+                try:
+                    if prior_tool_calls:
+                        seeded_n = seed_dedup_history(prior_tool_calls)
+                        if seeded_n:
+                            print(f"  🧠 [{agent_name}] Seeded dedup with {seeded_n} prior tool call(s).")
+                    for _event in agent_instance.stream(
+                        actual_input,
+                        config=sa_thread_config,
+                        stream_mode="values",
+                    ):
+                        _last_state = _event
+                        _thread_has_progressed = True
+                        _steps += 1
+
+                        # Loop detection: scan the latest AIMessage's tool_calls
+                        # for keys we've already seen earlier in this stream.
+                        latest_msgs = _event.get("messages") or []
+                        if latest_msgs:
+                            last_msg = latest_msgs[-1]
+                            tool_calls = getattr(last_msg, "tool_calls", None) or []
+                            for tc in tool_calls:
+                                name = tc.get("name", "")
+                                if "Output" in name:
+                                    continue
+                                try:
+                                    args_key = json.dumps(tc.get("args", {}), sort_keys=True, default=str)
+                                except (TypeError, ValueError):
+                                    args_key = repr(tc.get("args", {}))
+                                key = f"{name}::{args_key}"
+                                prev = _tool_call_seen.get(key, 0)
+                                _tool_call_seen[key] = prev + 1
+                                if prev >= 1:
+                                    _dup_calls += 1
+
+                        if _dup_calls >= _dup_threshold:
+                            print(
+                                f"  ⚠️ [{agent_name}] Tool-call loop detected "
+                                f"({_dup_calls} duplicates ≥ {_dup_threshold}); aborting stream."
+                            )
+                            _loop_aborted = True
+                            break
+
+                        if _steps >= SA_MAX_STEPS:
+                            print(f"  ⚠️ [{agent_name}] Hard stop at {SA_MAX_STEPS} steps to prevent loop.")
+                            break
+                finally:
+                    exit_dedup_session(_dedup_token)
+
+                response = _last_state
+                all_messages = response.get("messages", [])
+                internal_message_count = len(all_messages)
+                path_taken = "deepagent"
+                error_type = None
+                error_message = None
+
+                # Collect intermediate tool calls (exclude the final structured Output call)
+                tool_calls_made = []
+                for msg in all_messages:
+                    if hasattr(msg, "tool_calls") and msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            name = tc.get("name", "")
+                            if "Output" not in name:
+                                tool_calls_made.append({
+                                    "tool": name,
+                                    "args_summary": {
+                                        k: (str(v)[:120] if isinstance(v, str) else v)
+                                        for k, v in tc.get("args", {}).items()
+                                    },
+                                })
+
+                # Collect token usage from the last AIMessage that carries response_metadata
+                for msg in reversed(all_messages):
+                    meta = getattr(msg, "response_metadata", None) or {}
+                    usage = meta.get("token_usage") or meta.get("usage")
+                    if usage:
+                        token_usage = dict(usage)
+                        break
+
+                # 1. Check structured_response first — deepagents sets this when response_format
+                #    is configured and the model successfully called the Output schema tool.
+                sr = response.get("structured_response")
+                if sr is not None:
+                    final_output = sr.model_dump() if hasattr(sr, "model_dump") else dict(sr)
+                    extraction_method = "structured_response"
+
+                # 2. Reverse-scan messages for the AIMessage carrying the *Output tool_call.
+                #    messages[-1] is always a ToolMessage with no tool_calls attribute.
+                if not final_output:
+                    for msg in reversed(all_messages):
+                        if hasattr(msg, "tool_calls") and msg.tool_calls:
+                            for tc in msg.tool_calls:
+                                if "Output" in tc.get("name", ""):
+                                    final_output = tc["args"]
+                                    extraction_method = "tool_calls"
+                                    break
+                        if final_output:
+                            break
+
+                # 3. Fallback: parse JSON from the last message's text content.
+                if not final_output:
+                    last = all_messages[-1] if all_messages else None
+                    content = (last.content if last and hasattr(last, "content") else "") or ""
+                    json_match = re.search(r'\{.*\}', content, re.DOTALL)
+                    if json_match:
+                        try:
+                            final_output = json.loads(json_match.group())
+                            extraction_method = "json_regex"
+                        except json.JSONDecodeError:
+                            pass
+                    if not final_output:
+                        final_output = {"raw_text": content, "_note": "structured extraction failed"}
+                        extraction_method = "raw_text"
+                        if _loop_aborted:
+                            error_type = "tool_call_loop"
+                            error_message = (
+                                f"SA aborted: {_dup_calls} duplicate tool_call(s) detected "
+                                f"(threshold={_dup_threshold}). The model re-issued identical "
+                                f"(tool, args) pairs and never produced a structured output."
+                            )
+                break
+
+            except KeyError:
+                print(f"  ⚠️ [{agent_name}] No SA config registered; using direct LLM call.")
+                break
+            except Exception as e:
+                error_type = e.__class__.__name__
+                error_message = str(e)
+                if _is_rate_limit_error(e) and attempt < SA_RATE_LIMIT_RETRIES:
+                    rate_limit_retries += 1
+                    wait_s = _rate_limit_backoff(attempt)
+                    print(f"  ⏳ [{agent_name}] Rate limit during DeepAgent call; retry {attempt + 1}/{SA_RATE_LIMIT_RETRIES} after {wait_s:.1f}s.")
+                    time.sleep(wait_s)
+                    continue
+                print(f"  ⚠️ [{agent_name}] DeepAgent invocation failed: {e}")
+                break
+
+    # ── Path B: Direct LLM call (no deepagents or Path A failed) ────────
+    if final_output is None:
+        path_taken = "direct_llm"
+        for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
+            try:
+                sa_config = get_sa_config(agent_name)
+                llm = sa_config["model"]
+                sa_prompt = sa_config["system_prompt"]
+
+                response = llm.invoke([
+                    SystemMessage(content=sa_prompt),
+                    HumanMessage(content=f"Analyze this patient record:\n{patient_input}"),
+                ])
+
+                content = response.content if hasattr(response, "content") else str(response)
+                meta = getattr(response, "response_metadata", None) or {}
+                usage = meta.get("token_usage") or meta.get("usage")
+                if usage:
+                    token_usage = dict(usage)
+
+                json_match = re.search(r'\{.*\}', content, re.DOTALL)
+                if json_match:
+                    try:
+                        final_output = json.loads(json_match.group())
+                        extraction_method = "json_regex"
+                    except json.JSONDecodeError:
+                        final_output = {"raw_text": content, "_note": "JSON parse failed"}
+                        extraction_method = "raw_text"
+                else:
+                    final_output = {"raw_text": content, "_note": "no JSON found in response"}
+                    extraction_method = "raw_text"
+                error_type = None
+                error_message = None
+                break
+            except Exception as e:
+                error_type = e.__class__.__name__
+                error_message = str(e)
+                if _is_rate_limit_error(e) and attempt < SA_RATE_LIMIT_RETRIES:
+                    rate_limit_retries += 1
+                    wait_s = _rate_limit_backoff(attempt)
+                    print(f"  ⏳ [{agent_name}] Rate limit during direct LLM call; retry {attempt + 1}/{SA_RATE_LIMIT_RETRIES} after {wait_s:.1f}s.")
+                    time.sleep(wait_s)
+                    continue
+                final_output = {"_error": str(e), "agent": agent_name}
+                extraction_method = "error"
+                break
+
+    total_tokens = token_usage.get("total_tokens", 0)
+    print(
+        f"  ✅ [{agent_name}] path={path_taken} extraction={extraction_method} "
+        f"tools={len(tool_calls_made)} msgs={internal_message_count} tokens={total_tokens}"
+    )
+    status = "success" if extraction_method in {"structured_response", "tool_calls"} else "degraded"
+    if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
+        status = "failed"
+
+    sa_message = AIMessage(
+        content=f"Report from {agent_name}:\n{json.dumps(final_output, indent=2, ensure_ascii=False)}",
+        name=agent_name,
+    )
+
+    sa_record = {
+        "agent": agent_name,
+        "output": final_output,
+        # ── provenance fields (flow into MDTState.sa_outputs) ──
+        "path": path_taken,
+        "extraction_method": extraction_method,
+        "status": status,
+        "structured_response_present": extraction_method in {"structured_response", "tool_calls"},
+        "error_type": error_type,
+        "error_message": error_message,
+        "rate_limit_retries": rate_limit_retries,
+        "tool_calls_made": tool_calls_made,
+        "internal_message_count": internal_message_count,
+        "token_usage": token_usage,
+    }
+
+    return {
+        "sa_outputs": [sa_record],
+        "messages": [sa_message],
+    }
+
+
+_DEEPAGENTS_PARAMS = {
+    "model", "tools", "system_prompt", "middleware", "subagents",
+    "skills", "memory", "permissions", "response_format",
+    "context_schema", "checkpointer", "store", "backend",
+    "interrupt_on", "debug", "name", "cache",
+}
+
+_STANDARD_KDPS = [
+    "local_therapy_modality",
+    "surgery_indication",
+    "systemic_therapy_class",
+    "treatment_urgency",
+    "molecular_testing_need",
+]
+
+EGR_THRESHOLD = 0.85
+SA_REVISION_BUDGET = 2
+FAILURE_ARBITRATION_OVERRIDE_BUDGET = 1
+
+
+def _latest_sa_outputs(sa_outputs: list) -> list[Dict[str, Any]]:
+    """Return one record per SA, preserving the newest appended revision."""
+    latest: dict[str, Dict[str, Any]] = {}
+    order: list[str] = []
+    for entry in sa_outputs or []:
+        if not isinstance(entry, dict):
+            continue
+        agent = entry.get("agent")
+        if not agent:
+            continue
+        if agent not in latest:
+            order.append(agent)
+        latest[agent] = entry
+    return [latest[a] for a in order if a in latest]
+
+
+_EXPLICIT_BIOMARKER_RE = re.compile(
+    r"\b(?:KRAS|NRAS|BRAF|EGFR|ALK|ROS1|RET|NTRK[123]?|MET|ERBB2|HER2|PIK3CA)\b"
+    r"[\s:：/-]{0,12}"
+    r"(?:p\.)?(?:[A-Z]\d+[A-Z]|V600E|G12[ACDRV]|Q61[HKLR]|exon\s*14|融合|fusion|扩增|amplification)",
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_biomarker(patient_input: str) -> bool:
+    return bool(_EXPLICIT_BIOMARKER_RE.search(patient_input or ""))
+
+
+def _citation_count(output: Dict[str, Any], fields: list[str], *, positive_only: bool = False) -> int:
+    count = 0
+    for field in fields:
+        claims = output.get(field, [])
+        if not isinstance(claims, list):
+            continue
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            if positive_only and not _is_positive_evidence_citation(claim):
+                continue
+            count += 1
+    return count
+
+
+def _iter_output_citations(output: Dict[str, Any], fields: list[str]):
+    for field in fields:
+        claims = output.get(field, [])
+        if not isinstance(claims, list):
+            continue
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            nested = claim.get("citation")
+            if isinstance(nested, dict):
+                yield nested
+            else:
+                yield claim
+
+
+def _citation_text_blob(citation: Dict[str, Any]) -> str:
+    return " ".join(
+        str(citation.get(key) or "")
+        for key in ("claim", "citation", "source_core_summary", "tool_name", "verification_evidence")
+    ).lower()
+
+
+def _tool_call_count(record: Dict[str, Any], tool_name: str | None = None) -> int:
+    calls = record.get("tool_calls_made") or []
+    if not isinstance(calls, list):
+        return 0
+    if tool_name is None:
+        return len(calls)
+    return sum(1 for c in calls if isinstance(c, dict) and c.get("tool") == tool_name)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    text = f"{exc.__class__.__name__}: {exc}".lower()
+    return "ratelimit" in text or "rate limit" in text or "too many requests" in text or "429" in text
+
+
+def _rate_limit_backoff(attempt: int) -> float:
+    idx = min(attempt, len(SA_RATE_LIMIT_BACKOFF_SECONDS) - 1)
+    return SA_RATE_LIMIT_BACKOFF_SECONDS[idx]
+
+
+def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
+    """Extract the deterministic Gate 1 metrics from AuditorOutput."""
+    _egr_raw = next(
+        (audit_output[k] for k in ("evidence_grounding_rate", "egr_score")
+         if k in audit_output and audit_output[k] is not None),
+        0.0,
+    )
+    egr = float(_egr_raw)
+
+    findings = audit_output.get("audit_findings")
+    finding_support_values: list[bool] = []
+    if isinstance(findings, list):
+        for finding in findings:
+            if hasattr(finding, "model_dump"):
+                finding = finding.model_dump()
+            if not isinstance(finding, dict):
+                continue
+            value = finding.get("support_consistency")
+            if isinstance(value, bool):
+                finding_support_values.append(value)
+
+    support_raw = audit_output.get("support_consistency_rate")
+    if finding_support_values:
+        support_consistency_rate = sum(finding_support_values) / len(finding_support_values)
+    else:
+        support_consistency_rate = float(support_raw) if support_raw is not None else None
+
+    auditor_pass_threshold = audit_output.get("pass_threshold")
+    detected_violations = audit_output.get("detected_violations")
+    has_detected_violations = isinstance(detected_violations, list) and bool(detected_violations)
+    egr_passed = egr >= EGR_THRESHOLD
+    support_passed = (
+        support_consistency_rate is None
+        or support_consistency_rate >= EGR_THRESHOLD
+    )
+    # AuditorOutput is model-generated and can be internally inconsistent
+    # (for example, pass_threshold=false while per-citation findings recompute
+    # to a passing SCR and no safety violations exist). Explicit detected
+    # violations remain a veto; otherwise deterministic metrics own Gate 1.
+    auditor_passed = (
+        auditor_pass_threshold is not False
+        or (egr_passed and support_passed and not has_detected_violations)
+    )
+
+    return {
+        "egr": egr,
+        "support_consistency_rate": support_consistency_rate,
+        "auditor_pass_threshold": auditor_pass_threshold,
+        "audit_findings_support_failures": sum(1 for v in finding_support_values if not v),
+        "audit_findings_count": len(finding_support_values),
+        "has_detected_violations": has_detected_violations,
+        "egr_passed": egr_passed,
+        "support_passed": support_passed,
+        "auditor_passed": auditor_passed,
+        "passed": egr_passed and support_passed and auditor_passed,
+    }
+
+
+def node_cross_validate(state: MDTState):
+    """Phase 1.5A: Consistency validation — PURE PYTHON, no LLM.
+
+    Runs 5 CR rules (CR-001..CR-005) via tools/cross_agent_validator.py.
+    Writes conflicts_detected and conflict_records.
+    """
+    sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    print(f"⚖️ [Cross Validate] Running {len(sa_outputs)} SA outputs through 5 CR rules...")
+
+    outputs_by_agent = {
+        e["agent"]: e["output"]
+        for e in sa_outputs
+        if isinstance(e, dict) and "agent" in e and "output" in e
+    }
+
+    result = cross_validate_outputs(outputs_by_agent)
+    conflicts = result.get("violations_count", 0)
+
+    msg = SystemMessage(content=(
+        f"[Phase 1.5A - Cross Validator] {conflicts} conflict(s) detected. "
+        f"Passed {result.get('passed_checks', 0)}/{result.get('total_checks', 0)} checks. "
+        f"{result.get('summary', '')}"
+    ))
+    return {
+        "conflicts_detected": conflicts,
+        "conflict_records": result.get("violations", []),
+        "messages": [msg],
+    }
+
+
+def node_conflict_calculate(state: MDTState):
+    """Phase 1.5B: Statistical conflict quantification — PURE PYTHON, no LLM.
+
+    Computes Cohen's κ (pairwise) + Kendall's W approximation (categorical)
+    across the 5 standard KDPs using kdp_votes embedded in each SA output.
+    Writes kendall_w_approx and pairwise_kappa.
+    """
+    sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    print(f"📐 [Conflict Calculator] Computing κ/W across {len(sa_outputs)} SA outputs...")
+
+    # Extract KDP votes: {agent_name: {kdp_id: chosen_option}}
+    votes: dict = {}
+    for entry in sa_outputs:
+        if not (isinstance(entry, dict) and "agent" in entry and "output" in entry):
+            continue
+        agent = entry["agent"]
+        output = entry["output"]
+        if not isinstance(output, dict):
+            continue
+        kdp_votes_raw = output.get("kdp_votes", [])
+        agent_votes: dict = {}
+        for vote in kdp_votes_raw:
+            if isinstance(vote, dict):
+                kdp_id = vote.get("kdp_id", "")
+                chosen = vote.get("chosen_option", "Not_Applicable")
+                if kdp_id:
+                    agent_votes[kdp_id] = chosen
+        if agent_votes:
+            votes[agent] = agent_votes
+
+    per_kdp: dict = {}
+    kappa_pairs: dict = {}
+    kendall_w = 1.0
+
+    if votes:
+        per_kdp, _ = compute_per_kdp_agreement(votes, _STANDARD_KDPS)
+        kendall_w = compute_kendall_w_approx(per_kdp)
+
+        agents = list(votes.keys())
+        for i, a in enumerate(agents):
+            for b in agents[i + 1:]:
+                votes_a = [votes[a].get(k, "Not_Applicable") for k in _STANDARD_KDPS]
+                votes_b = [votes[b].get(k, "Not_Applicable") for k in _STANDARD_KDPS]
+                kappa_pairs[f"{a}_vs_{b}"] = cohens_kappa(votes_a, votes_b)
+
+    mean_kappa = round(sum(kappa_pairs.values()) / len(kappa_pairs), 4) if kappa_pairs else 1.0
+
+    msg = SystemMessage(content=(
+        f"[Phase 1.5B - Conflict Calculator] Kendall's W ≈ {kendall_w:.3f}, "
+        f"mean Cohen's κ = {mean_kappa:.3f}. "
+        f"Per-KDP agreement: {per_kdp}"
+    ))
+    return {
+        "kendall_w_approx": kendall_w,
+        "pairwise_kappa": mean_kappa,
+        "messages": [msg],
+    }
+
+
+def node_sa_completion_gate(state: MDTState):
+    """Hard gate: every invoked specialist must produce a structured SA output.
+
+    A failed or raw-text SA must not be treated as clinical evidence. This gate
+    blocks synthesis before cross-validation/debate/final reporting can convert
+    an execution failure into a plausible-looking recommendation.
+    """
+    invoked = list(dict.fromkeys(
+        list(state.get("stage_1_agents", []) or []) + list(state.get("stage_2_agents", []) or [])
+    ))
+    records = {
+        e.get("agent"): e
+        for e in _latest_sa_outputs(state.get("sa_outputs", []))
+        if isinstance(e, dict) and e.get("agent")
+    }
+
+    errors: list[str] = []
+    revision_requests: list[Dict[str, Any]] = []
+    for agent in invoked:
+        record = records.get(agent)
+        if record is None:
+            err = f"{agent}: missing SA output"
+            errors.append(err)
+            revision_requests.append({"agent": agent, "reason": err})
+            continue
+        status = record.get("status")
+        extraction = record.get("extraction_method")
+        if status != "success" or extraction not in {"structured_response", "tool_calls"}:
+            detail = record.get("error_type") or record.get("error_message") or extraction or status
+            err = f"{agent}: non-structured SA output ({detail})"
+            errors.append(err)
+            revision_requests.append({"agent": agent, "reason": err})
+
+    passed = not errors
+    print(f"🔒 [SA Completion] {'PASS' if passed else 'FAIL'}")
+    if errors:
+        for err in errors:
+            print(f"  - {err}")
+
+    msg = SystemMessage(content=(
+        "[SA Completion Gate] "
+        + ("PASS — all invoked SAs returned structured outputs."
+           if passed else "FAIL — " + "; ".join(errors))
+    ))
+    return {
+        "sa_completion_passed": passed,
+        "sa_completion_errors": errors,
+        "sa_revision_requests": revision_requests,
+        "messages": [msg],
+    }
+
+
+def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
+    """Return heuristic SA evidence-coverage signals for orchestrator review."""
+    invoked = list(dict.fromkeys(
+        list(state.get("stage_1_agents", []) or []) + list(state.get("stage_2_agents", []) or [])
+    ))
+    records = {
+        e.get("agent"): e
+        for e in _latest_sa_outputs(state.get("sa_outputs", []))
+        if isinstance(e, dict) and e.get("agent")
+    }
+
+    signals: list[str] = []
+    patient_input = state.get("patient_input", "")
+
+    def add(agent: str, reason: str) -> None:
+        signals.append(f"{agent}: {reason}")
+
+    molecular_agent = "molecular-pathology-specialist"
+    molecular = records.get(molecular_agent)
+    if molecular_agent in invoked and molecular:
+        output = molecular.get("output") or {}
+        if _has_explicit_biomarker(patient_input):
+            if _tool_call_count(molecular, "oncokb_query_skill") == 0:
+                add(
+                    molecular_agent,
+                    "explicit biomarker detected in patient record but no OncoKB tool call was made",
+                )
+            if _citation_count(output, ["molecular_citations"]) == 0:
+                add(
+                    molecular_agent,
+                    "explicit biomarker detected but molecular_citations is empty",
+                )
+        else:
+            molecular_evidence_calls = (
+                _tool_call_count(molecular, "search_evidence")
+                + _tool_call_count(molecular, "fetch_evidence_passage")
+                + _tool_call_count(molecular, "pubmed_search_skill")
+            )
+            if molecular_evidence_calls == 0:
+                add(
+                    molecular_agent,
+                    "no explicit actionable biomarker detected but no guideline/PubMed testing-recommendation evidence was collected",
+                )
+            if output.get("further_testing_required") and _citation_count(output, ["molecular_citations"]) == 0:
+                add(
+                    molecular_agent,
+                    "further molecular testing required but molecular_citations does not support testing priorities",
+                )
+
+    minimum_citations = {
+        "primary-oncology-specialist": 6,
+        "radiation-oncology-specialist": 2,
+        "neurosurgery-specialist": 2,
+    }
+    citation_fields = {
+        "primary-oncology-specialist": ["oncology_citations", "drug_safety_disclosures", "clinical_trial_options"],
+        "radiation-oncology-specialist": ["radiation_citations"],
+        "neurosurgery-specialist": ["surgical_rationale", "neurosurgery_citations"],
+    }
+    for agent, minimum in minimum_citations.items():
+        if agent not in invoked:
+            continue
+        record = records.get(agent)
+        if not record:
+            continue
+        tool_count = _tool_call_count(record)
+        output = record.get("output") or {}
+        fields = citation_fields.get(agent, [])
+        citation_count = _citation_count(output, fields)
+        expected = min(minimum, tool_count)
+        if tool_count >= 2 and citation_count < expected:
+            add(
+                agent,
+                f"{tool_count} evidence tool calls but only {citation_count} structured citations; expected at least {expected}",
+            )
+        rejected = output.get("local_rejected_alternatives")
+        if isinstance(rejected, list) and rejected:
+            rejected_coverage_floor = min(len(rejected), 2)
+            if citation_count < rejected_coverage_floor:
+                add(
+                    agent,
+                    f"{len(rejected)} rejected alternatives but citations do not cover the rejected alternatives",
+                )
+
+        if agent == "radiation-oncology-specialist":
+            regimens = output.get("recommended_regimens") or []
+            has_wbrt_30_10 = any(
+                isinstance(regimen, dict)
+                and str(regimen.get("modality", "")).lower() == "wbrt"
+                and float(regimen.get("total_dose_gy") or 0) == 30.0
+                and int(regimen.get("fractions") or 0) == 10
+                for regimen in regimens
+            )
+            has_wbrt_dose_citation = any(
+                "wbrt" in (blob := _citation_text_blob(c))
+                and "30" in blob
+                and "10" in blob
+                for c in _iter_output_citations(output, ["radiation_citations"])
+            )
+            if has_wbrt_30_10 and not has_wbrt_dose_citation:
+                add(
+                    agent,
+                    "recommended_regimens includes WBRT 30 Gy/10 fractions but radiation_citations do not contain a WBRT dose citation",
+                )
+
+        if agent in {"primary-oncology-specialist", "molecular-pathology-specialist"}:
+            label_calls = _tool_call_count(record, "drug_label_lookup_skill")
+            citation_blob = "\n".join(_citation_text_blob(c) for c in _iter_output_citations(output, fields))
+            label_citations = citation_blob.count("drug_label_lookup_skill")
+            if label_calls >= 2 and label_citations < min(label_calls, 2):
+                add(
+                    agent,
+                    f"{label_calls} drug_label_lookup_skill calls but only {label_citations} structured drug-label citation(s); safety/monitoring evidence may be under-carried",
+                )
+
+    return signals
+
+
+def node_orchestrator_sa_preflight_review(state: MDTState):
+    """Orchestrator-owned preflight review of SA diligence before synthesis.
+
+    Python only scans for suspicious evidence-coverage patterns. The
+    orchestrator has authority to decide whether a signal is a false positive,
+    whether a targeted SA revision is worth spending one of the remaining
+    revision passes, or whether the workflow should continue with warnings.
+    """
+    signals = _scan_sa_evidence_coverage(state)
+    print(f"🔎 [SA Evidence Coverage Scan] {'CLEAR' if not signals else 'SIGNALS'}")
+    if signals:
+        for signal in signals:
+            print(f"  ⚠️ {signal}")
+
+    if not signals:
+        return {
+            "sa_evidence_density_passed": True,
+            "sa_evidence_density_errors": [],
+            "sa_evidence_density_warnings": [],
+            "sa_preflight_warnings": [],
+            "sa_evidence_review_decision": {
+                "scanner_false_positive": False,
+                "continue_pipeline": True,
+                "rationale": "No scanner signals.",
+                "revision_requests": [],
+            },
+            "sa_preflight_decision": {
+                "scanner_false_positive": False,
+                "continue_pipeline": True,
+                "rationale": "No scanner signals.",
+                "revision_requests": [],
+            },
+            "sa_revision_requests": [],
+            "messages": [SystemMessage(content="[Orchestrator SA Preflight Review] No scanner signals.")],
+        }
+
+    latest_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    compact_outputs = []
+    for record in latest_outputs:
+        output = record.get("output") or {}
+        compact_outputs.append({
+            "agent": record.get("agent"),
+            "status": record.get("status"),
+            "tool_calls_made": record.get("tool_calls_made", []),
+            "output": output,
+        })
+
+    skill_content = ""
+    try:
+        skill_path = Path("skills_orchestrator/sa_preflight_review_skill/SKILL.md")
+        if skill_path.exists():
+            skill_content = skill_path.read_text(encoding="utf-8")
+    except Exception as e:
+        print(f"  ⚠️ Failed to load sa_preflight_review_skill: {e}")
+
+    llm = get_brain_client_langchain()
+    structured_llm = llm.with_structured_output(SAEvidenceReviewDecision)
+    prompt = (
+        f"{skill_content}\n\n"
+        "You are the MDT Orchestrator performing a preflight review of specialist-agent diligence "
+        "before final MDT synthesis.\n"
+        "The automated scanner signals below are only heuristics and may be wrong. You have highest "
+        "authority over whether to revise, continue, or stop.\n\n"
+        "You have at most 2 total targeted SA revision passes for the whole MDT session. Spend a "
+        "revision only when it materially improves clinical reliability. If a signal is a false "
+        "positive or the SA already provides adequate reasoning, continue without revision.\n\n"
+        "System boundary: code can detect suspicious patterns and prevent infinite consumption, but "
+        "clinical adequacy and revision direction belong to you.\n\n"
+        "Decide whether each signal is a real SA revision need or a system false positive.\n"
+        "If revision is needed, write a precise, clinically actionable instruction for the named SA. "
+        "Tell the SA what evidence path to revisit, what structured CitedClaim coverage to add, and "
+        "what uncertainty to preserve if no evidence exists.\n"
+        "If the SA output is already adequate, return no revision request and explain that the signal "
+        "was a false positive.\n\n"
+        "Do not request revision merely to increase citation count. Request revision only when the "
+        "reportable clinical reasoning is materially under-supported or a required lookup appears missing.\n\n"
+        "Set continue_pipeline=false only when no meaningful MDT report can be safely synthesized "
+        "even after considering available SA outputs and remaining revision budget.\n\n"
+        f"Remaining SA revision budget: {max(0, SA_REVISION_BUDGET - (state.get('sa_revision_count', 0) or 0))} "
+        f"of {SA_REVISION_BUDGET}.\n\n"
+        f"Patient record:\n{state.get('patient_input', '')}\n\n"
+        f"Scanner signals:\n{json.dumps(signals, ensure_ascii=False, indent=2)}\n\n"
+        f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2)}"
+    )
+
+    try:
+        decision = structured_llm.invoke([
+            SystemMessage(content=prompt),
+            HumanMessage(content=(
+                "Review SA diligence before MDT synthesis. Return targeted SA revision requests only if "
+                "genuinely needed; otherwise mark scanner signals as false positives and continue."
+            )),
+        ])
+        decision_dict = decision.model_dump() if hasattr(decision, "model_dump") else dict(decision)
+    except Exception as e:
+        decision_dict = {
+            "scanner_false_positive": False,
+            "continue_pipeline": True,
+            "rationale": (
+                f"Orchestrator SA preflight review failed ({e.__class__.__name__}: {e}). "
+                "Proceeding without preflight-triggered SA revision to avoid code-level shutdown."
+            ),
+            "revision_requests": [],
+        }
+
+    revision_requests = []
+    for req in decision_dict.get("revision_requests") or []:
+        if not isinstance(req, dict) or not req.get("agent"):
+            continue
+        revision_requests.append({
+            "agent": req.get("agent"),
+            "reason": req.get("reason", "orchestrator evidence review requested revision"),
+            "severity": "orchestrator_review",
+            "instruction": req.get("instruction", ""),
+        })
+
+    print(
+        "🧭 [Orchestrator SA Preflight Review] "
+        f"{len(signals)} signal(s), {len(revision_requests)} revision request(s), "
+        f"continue={decision_dict.get('continue_pipeline', True)}."
+    )
+    msg = SystemMessage(content=(
+        "[Orchestrator SA Preflight Review] "
+        f"rationale={decision_dict.get('rationale', '')}; "
+        f"continue_pipeline={decision_dict.get('continue_pipeline', True)}; "
+        f"revision_requests={json.dumps(revision_requests, ensure_ascii=False)}"
+    ))
+    return {
+        "sa_evidence_density_passed": True,
+        "sa_evidence_density_errors": [],
+        "sa_evidence_density_warnings": signals,
+        "sa_preflight_warnings": signals,
+        "sa_evidence_review_decision": decision_dict,
+        "sa_preflight_decision": decision_dict,
+        "sa_revision_requests": revision_requests,
+        "messages": [msg],
+    }
+
+
+def _infer_failure_stage(state: MDTState) -> str:
+    if state.get("sa_completion_passed") is False:
+        return "sa_completion"
+    if state.get("inline_citation_audit_passed") is False:
+        return "inline_citation_audit"
+    if state.get("gate_1_passed") is False:
+        return "gate_1"
+    if state.get("gate_2_passed") is False:
+        return "gate_2"
+    if state.get("gate_3_passed") is False:
+        return "gate_3"
+    return "unknown"
+
+
+def node_orchestrator_failure_arbitration(state: MDTState):
+    """Orchestrator arbitration after normal retry budgets are exhausted."""
+    failure_stage = _infer_failure_stage(state)
+    arbitration_count = (state.get("failure_arbitration_count", 0) or 0) + 1
+
+    if arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
+        decision_dict = {
+            "failure_stage": failure_stage,
+            "action": "stop",
+            "rationale": (
+                "Failure arbitration override budget exhausted; stopping to prevent "
+                "infinite repair loops and runaway cost."
+            ),
+            "warning_disclosure": "",
+            "report_revision_instruction": "",
+            "revision_requests": [],
+        }
+        print("🛑 [Failure Arbitration] Override budget exhausted.")
+        return {
+            "failure_arbitration_count": arbitration_count,
+            "failure_arbitration_decision": decision_dict,
+            "failure_arbitration_warning": "",
+            "sa_revision_requests": [],
+            "messages": [SystemMessage(content="[Failure Arbitration] Override budget exhausted; stop.")],
+        }
+
+    latest_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    compact_outputs = [
+        {
+            "agent": record.get("agent"),
+            "status": record.get("status"),
+            "extraction_method": record.get("extraction_method"),
+            "error_type": record.get("error_type"),
+            "error_message": record.get("error_message"),
+            "tool_calls_made": record.get("tool_calls_made", []),
+            "output": record.get("output", {}),
+        }
+        for record in latest_outputs
+        if isinstance(record, dict)
+    ]
+
+    failure_context = {
+        "failure_stage": failure_stage,
+        "sa_completion_passed": state.get("sa_completion_passed"),
+        "sa_completion_errors": state.get("sa_completion_errors"),
+        "sa_revision_count": state.get("sa_revision_count"),
+        "sa_revision_budget": SA_REVISION_BUDGET,
+        "inline_citation_audit_passed": state.get("inline_citation_audit_passed"),
+        "inline_citation_audit_errors": state.get("inline_citation_audit_errors"),
+        "revision_count": state.get("revision_count"),
+        "audit_result": state.get("audit_result"),
+        "egr_score": state.get("egr_score"),
+        "gate_1_passed": state.get("gate_1_passed"),
+        "gate_2_passed": state.get("gate_2_passed"),
+        "gate_3_passed": state.get("gate_3_passed"),
+        "gate_3_critical_violations": state.get("gate_3_critical_violations"),
+        "safety_audit_json": state.get("safety_audit_json"),
+        "has_final_report": bool(state.get("final_report")),
+    }
+
+    skill_content = ""
+    try:
+        skill_path = Path("skills_orchestrator/failure_arbitration_skill/SKILL.md")
+        if skill_path.exists():
+            skill_content = skill_path.read_text(encoding="utf-8")
+    except Exception as e:
+        print(f"  ⚠️ Failed to load failure_arbitration_skill: {e}")
+
+    llm = get_brain_client_langchain()
+    structured_llm = llm.with_structured_output(FailureArbitrationDecision)
+    prompt = (
+        f"{skill_content}\n\n"
+        "You are the MDT Orchestrator arbitrating a workflow failure after the normal "
+        "retry budget has been exhausted. You have highest workflow authority, except "
+        "the system will enforce one override action maximum to prevent infinite loops.\n\n"
+        "Choose the safest useful action. Do not stop merely because a deterministic "
+        "checker failed if a useful report can continue with explicit limitations. Do "
+        "stop if continuing would be clinically unsafe or meaningless.\n\n"
+        f"Override arbitration attempt: {arbitration_count} of {FAILURE_ARBITRATION_OVERRIDE_BUDGET}.\n\n"
+        f"Patient record:\n{state.get('patient_input', '')}\n\n"
+        f"Failure context:\n{json.dumps(failure_context, ensure_ascii=False, indent=2, default=str)}\n\n"
+        f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2, default=str)}\n\n"
+        f"Current final report JSON, if any:\n{state.get('final_report', '')}"
+    )
+
+    try:
+        decision = structured_llm.invoke([
+            SystemMessage(content=prompt),
+            HumanMessage(content=(
+                "Arbitrate this exhausted failure. Return one structured action: "
+                "continue_with_warnings, revise_report, revise_sa, or stop."
+            )),
+        ])
+        decision_dict = decision.model_dump() if hasattr(decision, "model_dump") else dict(decision)
+    except Exception as e:
+        fallback_action = "stop" if failure_stage == "sa_completion" and not state.get("final_report") else "continue_with_warnings"
+        decision_dict = {
+            "failure_stage": failure_stage,
+            "action": fallback_action,
+            "rationale": (
+                f"Failure arbitration LLM call failed ({e.__class__.__name__}: {e}). "
+                "Using deterministic fallback to avoid a crash."
+            ),
+            "warning_disclosure": (
+                "本报告在自动质量修订预算耗尽后继续生成；部分证据或结构问题可能仍需临床医师复核。"
+                if fallback_action == "continue_with_warnings" else ""
+            ),
+            "report_revision_instruction": "",
+            "revision_requests": [],
+        }
+
+    revision_requests = []
+    if decision_dict.get("action") == "revise_sa":
+        for req in decision_dict.get("revision_requests") or []:
+            if not isinstance(req, dict) or not req.get("agent"):
+                continue
+            revision_requests.append({
+                "agent": req.get("agent"),
+                "reason": req.get("reason", "orchestrator failure arbitration requested SA revision"),
+                "severity": "failure_arbitration",
+                "instruction": req.get("instruction", ""),
+            })
+
+    print(
+        "🧭 [Failure Arbitration] "
+        f"stage={failure_stage}, action={decision_dict.get('action')}, "
+        f"sa_revisions={len(revision_requests)}."
+    )
+    updated_final_report = None
+    warning = decision_dict.get("warning_disclosure", "") or ""
+    if decision_dict.get("action") == "continue_with_warnings" and warning and state.get("final_report"):
+        try:
+            report_dict = json.loads(state.get("final_report", ""))
+            existing = report_dict.get("overall_confidence", "")
+            report_dict["overall_confidence"] = (str(existing).rstrip() + " " + warning).strip()
+            report_dict["quality_limitations"] = warning
+            updated_final_report = json.dumps(report_dict, ensure_ascii=False, indent=2)
+        except (json.JSONDecodeError, TypeError):
+            updated_final_report = None
+
+    msg = SystemMessage(content=(
+        "[Failure Arbitration] "
+        f"stage={failure_stage}; action={decision_dict.get('action')}; "
+        f"rationale={decision_dict.get('rationale', '')}"
+    ))
+    result = {
+        "failure_arbitration_count": arbitration_count,
+        "failure_arbitration_decision": decision_dict,
+        "failure_arbitration_warning": warning,
+        "sa_revision_requests": revision_requests,
+        "messages": [msg],
+    }
+    if updated_final_report is not None:
+        result["final_report"] = updated_final_report
+    return result
+
+
+def node_prepare_sa_revisions(state: MDTState):
+    requests = state.get("sa_revision_requests") or []
+    revision_count = (state.get("sa_revision_count", 0) or 0) + 1
+    request_lines = "\n".join(
+        f"  - {r.get('agent')} [{r.get('severity', 'hard')}]: {r.get('reason')}"
+        for r in requests if isinstance(r, dict)
+    )
+    print(f"🔁 [SA Revision] Preparing targeted SA revision pass #{revision_count} for {len(requests)} request(s).")
+    return {
+        "sa_revision_count": revision_count,
+        "messages": [SystemMessage(content=(
+            f"[SA Revision] Targeted re-delegation pass #{revision_count}:\n{request_lines}"
+        ))],
+    }
+
+
+def node_debate(state: MDTState, config: RunnableConfig = None):
+    """Phase 1.6: Structured Debate — ≤2 Round-Robin turns per KDP conflict.
+
+    CLAUDE.md §5.3: no deepagents — each turn is a single bounded LLM call.
+    Engine: nodes/node_debate/scripts/debate_engine.py::run_debate()
+    """
+    from nodes.node_debate.scripts.debate_engine import run_debate
+
+    conflict_records = state.get("conflict_records", [])
+    print(f"⚔️ [Debate] Running ≤2-round debate on {len(conflict_records)} conflict(s)...")
+
+    if not conflict_records:
+        return {"debate_logs": ["No conflicts to debate."], "messages": []}
+
+    run_dir = (config or {}).get("configurable", {}).get("trace_run_dir")
+    run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+
+    llm = get_subagent_client_langchain()
+    updated_records, log_entries = run_debate(conflict_records, llm, run_id=run_id, run_dir=run_dir)
+
+    resolved = sum(1 for r in updated_records if r.get("resolved"))
+    escalated = sum(1 for r in updated_records if r.get("escalated"))
+
+    summary_lines = "\n".join(f"  {e}" for e in log_entries)
+    msg = SystemMessage(content=(
+        f"[Phase 1.6 - Structured Debate] "
+        f"{resolved} resolved, {escalated} escalated after ≤{2} rounds.\n"
+        f"{summary_lines}"
+    ))
+    print(f"  → {resolved} resolved, {escalated} escalated")
+    return {
+        "debate_logs": log_entries,
+        "conflict_records": updated_records,
+        "messages": [msg],
+    }
+
+
+_NEGATIVE_CITATION_MARKERS = (
+    "no_hits",
+    "no hits",
+    "no hit",
+    "not found",
+    "0 results",
+    "zero results",
+    "returned 0",
+    "未检索到",
+    "未找到",
+    "未命中",
+    "unknown",
+    "not provided",
+    "not detected",
+    "未提供",
+    "未知",
+    "暂缺",
+    "野生型",
+    "wildtype",
+    "wild type",
+    "invalid_alteration",
+)
+
+
+def _is_positive_evidence_citation(claim: Dict[str, Any]) -> bool:
+    """Return True when a CitedClaim should enter final EGR accounting.
+
+    SA outputs may also record failed searches as CitedClaim-like objects. Those
+    are useful uncertainty logs, but they are not positive evidence citations and
+    should not dilute the final report's evidence-grounding denominator.
+    """
+    if not isinstance(claim, dict) or not claim.get("citation"):
+        return False
+
+    text = " ".join(
+        str(claim.get(key, ""))
+        for key in (
+            "claim",
+            "citation",
+            "source_core_summary",
+            "verification_evidence",
+        )
+    ).lower()
+    return not any(marker in text for marker in _NEGATIVE_CITATION_MARKERS)
+
+
+def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "claim": claim.get("claim", ""),
+        "citation": claim.get("citation", ""),
+        "evidence_level": claim.get("evidence_level", "Level 4"),
+        "source_agent": agent,
+        "verified": claim.get("verified", False),
+        # Option B fields — preserved for node_citation_verify replay.
+        # tool_args JSON-encoded because OpenAI strict mode rejects
+        # Dict[str,Any] in MDTFinalReport schema (CitationRef.tool_args_json).
+        "tool_name": claim.get("tool_name"),
+        "tool_args_json": (
+            json.dumps(claim["tool_args"], ensure_ascii=False)
+            if isinstance(claim.get("tool_args"), dict) else None
+        ),
+        "source_core_summary": claim.get("source_core_summary", ""),
+        "claim_type": claim.get("claim_type"),
+        "citation_type": claim.get("citation_type"),
+        "verification_method": claim.get("verification_method"),
+    }
+
+
+def _citation_match_score(candidate: Dict[str, Any], source: Dict[str, Any]) -> int:
+    score = 0
+    if candidate.get("citation") and candidate.get("citation") == source.get("citation"):
+        score += 4
+    if candidate.get("claim") and candidate.get("claim") == source.get("claim"):
+        score += 4
+    if candidate.get("tool_name") and candidate.get("tool_name") == source.get("tool_name"):
+        score += 1
+    if candidate.get("tool_args_json") and candidate.get("tool_args_json") == source.get("tool_args_json"):
+        score += 2
+    if candidate.get("claim") and source.get("claim") and (
+        candidate.get("claim") in source.get("claim") or source.get("claim") in candidate.get("claim")
+    ):
+        score += 1
+    return score
+
+
+_CITATION_CLAIM_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "include", "includes",
+    "患者", "建议", "治疗", "证据", "指南", "提示", "包括", "可以", "需要",
+}
+
+
+def _claim_tokens(value: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]{2,}", str(value or "").lower())
+        if len(token) >= 2 and token not in _CITATION_CLAIM_STOPWORDS
+    }
+
+
+def _citation_claim_compatible(candidate: Dict[str, Any], source: Dict[str, Any]) -> bool:
+    """Prevent provenance grafting from one clinical claim onto another."""
+    cand_claim = str(candidate.get("claim") or "")
+    source_claim = str(source.get("claim") or "")
+    if not cand_claim or not source_claim:
+        return False
+    if cand_claim == source_claim or cand_claim in source_claim or source_claim in cand_claim:
+        return True
+
+    cand_tokens = _claim_tokens(cand_claim)
+    source_tokens = _claim_tokens(source_claim)
+    if not cand_tokens or not source_tokens:
+        return False
+    overlap = len(cand_tokens & source_tokens)
+    return overlap / max(1, min(len(cand_tokens), len(source_tokens))) >= 0.45
+
+
+def _citation_identity(citation: Dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(citation.get("source_agent") or ""),
+        str(citation.get("citation") or ""),
+        str(citation.get("tool_name") or ""),
+        str(citation.get("tool_args_json") or ""),
+    )
+
+
+def _merge_report_citations(
+    llm_citations: list[Dict[str, Any]],
+    source_citations: list[Dict[str, Any]],
+) -> list[Dict[str, Any]]:
+    """Restore provenance and append every positive SA citation deterministically."""
+    merged: list[Dict[str, Any]] = []
+    used_source_ids: set[tuple[str, str, str, str]] = set()
+
+    for lc in llm_citations or []:
+        if not isinstance(lc, dict):
+            continue
+        match = None
+        best_score = 0
+        for oc in source_citations:
+            score = _citation_match_score(lc, oc)
+            if score > best_score:
+                match = oc
+                best_score = score
+        if match and best_score >= 4 and _citation_claim_compatible(lc, match):
+            if _ref_id_from_value(str(lc.get("citation") or "")):
+                lc["citation"] = match.get("citation", lc.get("citation"))
+                lc["evidence_level"] = match.get("evidence_level", lc.get("evidence_level"))
+            for key in (
+                "source_core_summary", "tool_name", "tool_args_json", "verified",
+                "source_agent", "claim_type", "citation_type", "verification_method",
+            ):
+                if match.get(key) is not None:
+                    lc[key] = match.get(key)
+            used_source_ids.add(_citation_identity(match))
+            merged.append(lc)
+        else:
+            tool = lc.get("tool_name") or ""
+            if not tool or tool == "patient_record":
+                merged.append(lc)
+
+    deduped: list[Dict[str, Any]] = []
+    seen_merged_ids: set[tuple[str, str, str, str]] = set()
+    for item in merged:
+        ident = _citation_identity(item)
+        if ident in seen_merged_ids:
+            continue
+        deduped.append(item)
+        seen_merged_ids.add(ident)
+    merged = deduped
+
+    existing_ids = {_citation_identity(c) for c in merged}
+    for source in source_citations:
+        ident = _citation_identity(source)
+        if ident in existing_ids or ident in used_source_ids:
+            continue
+        merged.append(source)
+        existing_ids.add(ident)
+    return merged
+
+
+def _extract_citations_from_sa_outputs(sa_outputs: list) -> List[Dict[str, Any]]:
+    """Collect positive CitedClaim dicts, preserving tool_name/tool_args for replay."""
+    citation_fields = [
+        "imaging_citations", "oncology_citations", "radiation_citations",
+        "molecular_citations", "surgical_rationale", "neurosurgery_citations",
+        "surgical_citations", "audit_findings",
+    ]
+    nested_citation_fields = [
+        "drug_safety_disclosures", "clinical_trial_options",
+    ]
+    all_citations = []
+    for entry in sa_outputs:
+        if not isinstance(entry, dict):
+            continue
+        agent = entry.get("agent", "unknown")
+        output = entry.get("output", {})
+        if not isinstance(output, dict):
+            continue
+        for field in citation_fields:
+            claims = output.get(field, [])
+            if not isinstance(claims, list):
+                continue
+            for c in claims:
+                if _is_positive_evidence_citation(c):
+                    all_citations.append(_normalise_citation(agent, c))
+        for field in nested_citation_fields:
+            items = output.get(field, [])
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                nested = item.get("citation")
+                if _is_positive_evidence_citation(nested):
+                    all_citations.append(_normalise_citation(agent, nested))
+    return all_citations
+
+
+def _extract_age(text: str) -> Optional[int]:
+    match = re.search(r"(\d{1,3})\s*[岁Yy]|年龄\s*[:：]?\s*(\d{1,3})", text or "")
+    if not match:
+        return None
+    age = int(next(group for group in match.groups() if group))
+    return age if 0 < age < 120 else None
+
+
+def _truthy_from_text(text: str, positive: list[str], negative: list[str]) -> Optional[bool]:
+    lower = (text or "").lower()
+    if any(marker.lower() in lower for marker in negative):
+        return False
+    if any(marker.lower() in lower for marker in positive):
+        return True
+    return None
+
+
+def _extract_has_extracranial_metastases(text: str) -> Optional[bool]:
+    lower = (text or "").lower()
+    if re.search(r"无颅外转移|未见颅外转移|no extracranial metast", lower):
+        return False
+    patterns = (
+        r"颅外转移",
+        r"肺及颅内转移",
+        r"肺部?[^。；\n]{0,12}转移",
+        r"双肺[^。；\n]{0,12}转移",
+        r"肝[^。；\n]{0,12}转移",
+        r"骨[^。；\n]{0,12}转移",
+        r"肾[^。；\n]{0,12}转移",
+        r"淋巴结[^。；\n]{0,12}转移",
+        r"纵隔[^。；\n]{0,12}转移",
+        r"extracranial metast",
+    )
+    return True if any(re.search(pattern, lower) for pattern in patterns) else None
+
+
+def _derive_prognostic_context(state: MDTState, sa_outputs: list[Dict[str, Any]]) -> Dict[str, Any]:
+    """Build deterministic disease-specific prognosis context for Orchestrator synthesis.
+
+    This node-level helper does not write clinical prose. It extracts candidate
+    factors from SA structured outputs and the raw patient record, then delegates
+    score applicability/calculation to prognostic_scoring_skill.
+    """
+    patient_text = state.get("patient_input", "") or ""
+    combined_text = patient_text
+    factors: Dict[str, Any] = {
+        "tumor_type": None,
+        "kps": None,
+        "age": _extract_age(patient_text),
+        "n_brain_mets": None,
+        "has_ecm": None,
+        "molecular_positive": None,
+        "breast_subtype": None,
+        "sources": [],
+    }
+
+    for entry in sa_outputs or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("output"), dict):
+            continue
+        agent = entry.get("agent", "unknown")
+        output = entry["output"]
+        combined_text += "\n" + json.dumps(output, ensure_ascii=False)
+        if agent == "primary-oncology-specialist" or "oncology" in str(agent):
+            factors["tumor_type"] = factors["tumor_type"] or output.get("primary_tumor_type")
+            factors["kps"] = factors["kps"] if factors["kps"] is not None else output.get("kps_score")
+            factors["sources"].append({"agent": agent, "fields": ["primary_tumor_type", "kps_score", "systemic_control_status"]})
+        if agent == "imaging-specialist":
+            factors["n_brain_mets"] = factors["n_brain_mets"] if factors["n_brain_mets"] is not None else output.get("lesion_count")
+            factors["sources"].append({"agent": agent, "fields": ["lesion_count"]})
+        if agent == "molecular-pathology-specialist":
+            details = " ".join(str(x) for x in output.get("variant_details", []) or [])
+            if factors["molecular_positive"] is None:
+                factors["molecular_positive"] = _truthy_from_text(
+                    details,
+                    positive=["EGFR", "ALK", "exon 19", "L858R", "ALK fusion"],
+                    negative=["EGFR阴性", "ALK阴性", "wild-type", "野生型"],
+                )
+            if factors["breast_subtype"] is None:
+                factors["breast_subtype"] = output.get("breast_subtype")
+            factors["sources"].append({"agent": agent, "fields": ["variant_details", "breast_subtype"]})
+
+    if not factors["tumor_type"]:
+        diagnosis_match = re.search(r"(非小细胞肺癌|肺腺癌|小细胞肺癌|乳腺癌|黑色素瘤|结直肠癌|胃癌|贲门癌|食管癌|肾细胞癌|NSCLC|SCLC|breast|melanoma|colorectal|gastric|renal)", combined_text, re.IGNORECASE)
+        if diagnosis_match:
+            factors["tumor_type"] = diagnosis_match.group(1)
+    if factors["kps"] is None:
+        kps_match = re.search(r"KPS\s*[:：]?\s*(\d{2,3})|KPS评分为\s*(\d{2,3})|KPS\s*(\d{2,3})\s*分", combined_text, re.IGNORECASE)
+        if kps_match:
+            factors["kps"] = next(int(g) for g in kps_match.groups() if g)
+    if factors["has_ecm"] is None:
+        factors["has_ecm"] = _extract_has_extracranial_metastases(combined_text)
+
+    if not factors["tumor_type"]:
+        return {
+            "applicable": False,
+            "can_calculate": False,
+            "reason": "No primary tumor type available for disease-specific GPA selection.",
+            "extracted_factors": factors,
+        }
+
+    scoring = calculate_ds_gpa_structured(
+        tumor_type_raw=str(factors["tumor_type"]),
+        kps=factors["kps"],
+        age=factors["age"],
+        n_brain_mets=factors["n_brain_mets"],
+        has_ecm=factors["has_ecm"],
+        molecular_positive=factors["molecular_positive"],
+        breast_subtype=factors["breast_subtype"],
+    )
+    return {
+        "extracted_factors": factors,
+        "scoring_result": scoring,
+        "orchestrator_instruction": (
+            "Use this prognosis context in prognostic_assessment. If can_calculate=false, "
+            "state why the disease-specific GPA cannot be reliably calculated and list missing factors. "
+            "Do not invent DS-GPA points, median OS, or treatment intent beyond this context and SA evidence."
+        ),
+    }
+
+
+def node_citation_verify(state: MDTState):
+    """Phase 2a: Deterministic citation traceability — pure Python, no LLM.
+
+    Replays each CitedClaim's recorded tool call (tool_name + tool_args) and
+    sets verified=True/False before the evidence-auditor SA runs.
+    The auditor then only needs to assess EBM level and support consistency.
+
+    CLAUDE.md §5.3 analogue: this node must be pure Python (no deepagents, no LLM).
+    """
+    from nodes.node_citation_verify.scripts.verify_citations import verify_citations, compute_egr
+
+    final_report = state.get("final_report", "")
+    if not final_report:
+        return {"messages": [SystemMessage(content="[Citation Verify] No final_report found — skipped.")]}
+
+    try:
+        report_dict = json.loads(final_report)
+    except (json.JSONDecodeError, TypeError):
+        return {"messages": [SystemMessage(content="[Citation Verify] final_report is not valid JSON — skipped.")]}
+
+    citations = report_dict.get("claim_citations", [])
+    if not citations:
+        return {"messages": [SystemMessage(content="[Citation Verify] No claim_citations in report — skipped.")]}
+
+    print(f"🔍 [Citation Verify] Replaying tool calls for {len(citations)} citations...")
+    updated_citations, n_verified, n_failed, n_skipped = verify_citations(citations)
+    egr = compute_egr(updated_citations)
+
+    report_dict["claim_citations"] = updated_citations
+    updated_report = json.dumps(report_dict, ensure_ascii=False, indent=2)
+
+    print(f"  → verified={n_verified}  failed={n_failed}  skipped(pmid)={n_skipped}  EGR={egr:.3f}")
+    msg = SystemMessage(content=(
+        f"[Citation Verify] verified={n_verified}/{len(citations)}  "
+        f"failed={n_failed}  skipped(pmid)={n_skipped}  "
+        f"pre-EGR={egr:.3f}"
+    ))
+    return {"final_report": updated_report, "messages": [msg]}
+
+
+_INLINE_CITATION_RE = re.compile(r"\[([^\[\]]{3,220})\]")
+_OPAQUE_INLINE_CITATION_RE = re.compile(r"\[[cC]\d+\]")
+_REF_INLINE_CITATION_RE = re.compile(r"\[REF-(\d+)\]", re.IGNORECASE)
+_REF_BARE_RE = re.compile(r"\bREF-(\d+)\b", re.IGNORECASE)
+_INLINE_CITATION_MARKERS = (
+    "pubmed", "pmid", "oncokb", "nccn", "esmo", "asco", "sno",
+    "local:", "patient mri", "reference:", "dailymed", "openfda",
+)
+_INLINE_EVIDENCE_GAP_MARKERS = (
+    "需临床医师补充",
+    "补充关键文献",
+    "未检索到",
+    "未找到",
+    "no citation",
+    "no reference",
+    "evidence gap",
+    "reference needed",
+)
+_HIGH_RISK_REPORT_FIELDS = (
+    "radiation_plan", "systemic_therapy_recommendation", "molecular_profile",
+    "surgical_assessment", "mdt_consensus", "dissenting_opinions",
+)
+_HIGH_RISK_CLAIM_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:gy|mg|μg|ug)|wbrt|srs|fsrt|ha-wbrt|"
+    r"全脑放疗|立体定向|手术|切除|kras|egfr|oncokb|"
+    r"西妥昔|帕尼|卡培他滨|替莫唑胺|贝伐)",
+    re.IGNORECASE,
+)
+
+
+def _normalise_ref_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def _iter_report_strings(obj: Any, path: str = ""):
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "claim_citations":
+                continue
+            child = f"{path}.{key}" if path else str(key)
+            yield from _iter_report_strings(value, child)
+    elif isinstance(obj, list):
+        for idx, value in enumerate(obj):
+            yield from _iter_report_strings(value, f"{path}[{idx}]")
+
+
+def _inline_ref_has_structured_match(ref: str, citations: list[Dict[str, Any]]) -> bool:
+    ref_norm = _normalise_ref_text(ref)
+    if not ref_norm:
+        return False
+    ref_lc = ref.lower()
+    for citation in citations:
+        display_label = _citation_display_label(citation)
+        haystack = " ".join(
+            [display_label]
+            + [
+                str(citation.get(key) or "")
+                for key in (
+                    "citation", "evidence_level", "source_agent", "tool_name",
+                    "source_core_summary", "claim",
+                )
+            ]
+        )
+        hay_norm = _normalise_ref_text(haystack)
+        citation_norms = {
+            _normalise_ref_text(str(citation.get("citation") or "")),
+            _normalise_ref_text(display_label),
+        }
+        citation_norms.discard("")
+        if ref_norm in citation_norms:
+            return True
+        if ref_norm in hay_norm or hay_norm in ref_norm:
+            return True
+        stripped_ref_norm = _normalise_ref_text(
+            re.sub(r"^\s*(drug label|dailymed|openfda)\s*:\s*", "", ref, flags=re.IGNORECASE)
+        )
+        if stripped_ref_norm and stripped_ref_norm in citation_norms:
+            return True
+        pmid_match = re.search(r"pmid\D*(\d+)", ref, re.IGNORECASE)
+        if pmid_match and pmid_match.group(1) in hay_norm:
+            return True
+        if "oncokb" in ref_lc and "oncokb" in haystack.lower():
+            return True
+        if any(src in ref_lc for src in ("nccn", "esmo", "asco", "sno", "local:")) and any(
+            src in haystack.lower() for src in ("nccn", "esmo", "asco", "sno")
+        ):
+            return True
+        if "patient mri" in ref_lc and "patient mri" in haystack.lower():
+            return True
+    return False
+
+
+_INLINE_CITATION_SYNONYMS = {
+    "卡培他滨": ("capecitabine",),
+    "替莫唑胺": ("temozolomide",),
+    "曲氟尿苷": ("trifluridine", "tas-102"),
+    "维生素k": ("vitamin k",),
+    "血小板": ("platelet", "platelets"),
+    "肾": ("renal", "kidney"),
+    "肝": ("hepatic", "liver"),
+}
+
+
+def _citation_relevance_score(path: str, text: str, citation: Dict[str, Any]) -> int:
+    haystack = " ".join(
+        str(citation.get(key) or "")
+        for key in ("claim", "citation", "source_core_summary", "tool_name", "source_agent")
+    ).lower()
+    text_lc = text.lower()
+    score = 0
+
+    for token in _claim_tokens(text):
+        if token in haystack:
+            score += 1
+
+    for zh, aliases in _INLINE_CITATION_SYNONYMS.items():
+        if zh in text_lc and any(alias in haystack for alias in aliases):
+            score += 4
+
+    if "systemic_therapy_recommendation" in path:
+        if citation.get("source_agent") in {"primary-oncology-specialist", "molecular-pathology-specialist"}:
+            score += 2
+        if citation.get("tool_name") in {"drug_label_lookup_skill", "cns_drug_db_skill", "pubmed_search_skill", "oncokb_query_skill"}:
+            score += 2
+    elif "radiation_plan" in path or "mdt_consensus" in path or "dissenting_opinions" in path:
+        if citation.get("source_agent") == "radiation-oncology-specialist":
+            score += 2
+        if citation.get("tool_name") in {"search_evidence", "fetch_evidence_passage"}:
+            score += 1
+    elif "surgical_assessment" in path:
+        if citation.get("source_agent") == "neurosurgery-specialist":
+            score += 3
+    elif "molecular_profile" in path:
+        if citation.get("source_agent") in {"molecular-pathology-specialist", "primary-oncology-specialist"}:
+            score += 2
+        if citation.get("tool_name") == "oncokb_query_skill":
+            score += 2
+
+    return score
+
+
+def _best_inline_citation_for_text(path: str, text: str, citations: list[Dict[str, Any]]) -> str | None:
+    candidates = [
+        c for c in citations
+        if isinstance(c, dict) and c.get("citation") and c.get("verified") is not False
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda c: _citation_relevance_score(path, text, c))
+    if _citation_relevance_score(path, text, best) <= 0:
+        return None
+    return str(best.get("citation"))
+
+
+def _valid_inline_refs(text: str) -> list[str]:
+    return [
+        ref.strip()
+        for ref in _INLINE_CITATION_RE.findall(text)
+        if any(marker in ref.lower() for marker in _INLINE_CITATION_MARKERS)
+        and not any(gap_marker in ref.lower() for gap_marker in _INLINE_EVIDENCE_GAP_MARKERS)
+    ]
+
+
+def _ensure_high_risk_inline_citations(report_dict: Dict[str, Any]) -> None:
+    """Deterministically add a real inline citation when the LLM used only placeholders."""
+    citations = report_dict.get("claim_citations", []) or []
+    for field in _HIGH_RISK_REPORT_FIELDS:
+        text = report_dict.get(field)
+        if not isinstance(text, str):
+            continue
+        if not _HIGH_RISK_CLAIM_RE.search(text):
+            continue
+        if _valid_inline_refs(text):
+            continue
+        citation = _best_inline_citation_for_text(field, text, citations)
+        if citation:
+            report_dict[field] = text.rstrip() + f"[{citation}]"
+
+
+def _ref_id_from_value(value: str) -> str | None:
+    text = str(value or "").strip()
+    text = re.sub(r"^[\[]|[\]]$", "", text).strip().upper().replace("_", "-")
+    match = re.fullmatch(r"REF-(\d+)", text)
+    if not match:
+        return None
+    return f"REF-{int(match.group(1))}"
+
+
+def _build_citation_ref_map(citations: list[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return {f"REF-{idx + 1}": citation for idx, citation in enumerate(citations or [])}
+
+
+def _citation_display_label(citation: Dict[str, Any]) -> str:
+    raw = str(citation.get("citation") or "").strip()
+    if not raw:
+        return "Reference unavailable"
+    if raw.upper().startswith("PMID:"):
+        pmid = raw.split(":", 1)[1].strip()
+        return f"PubMed: PMID {pmid}" if pmid else "PubMed: PMID unavailable"
+    lowered = raw.lower()
+    if "dailymed" in lowered or "openfda" in lowered or "label" in lowered:
+        return raw if raw.lower().startswith(("dailymed", "openfda")) else f"Drug label: {raw}"
+    return raw
+
+
+def _restore_ref_citations_and_substitute(
+    report_dict: Dict[str, Any],
+    source_citations: list[Dict[str, Any]],
+) -> tuple[Dict[str, Any], list[str], Dict[str, Dict[str, Any]]]:
+    """Replace REF handles with display citations and rebuild claim_citations from source cache.
+
+    The LLM may use REF ids in text, treatment_options.evidence_citation_ids,
+    and/or temporary claim_citations. This deterministic pass resolves valid
+    refs, records exact invalid locations, and deep-copies provenance from the
+    upstream SA CitedClaims instead of trusting LLM-copied physical metadata.
+    """
+    ref_map = _build_citation_ref_map(source_citations)
+    used_refs: set[str] = set()
+    errors: list[str] = []
+
+    def note_ref(ref_num: str, path: str) -> str:
+        ref_id = f"REF-{int(ref_num)}"
+        if ref_id not in ref_map:
+            errors.append(f"{path}: unknown citation reference [{ref_id}] (available: REF-1..REF-{len(ref_map)})")
+            return ref_id
+        used_refs.add(ref_id)
+        return ref_id
+
+    def replace_bracket(match: re.Match[str], path: str) -> str:
+        ref_id = note_ref(match.group(1), path)
+        citation = ref_map.get(ref_id)
+        if not citation:
+            return f"[{ref_id}]"
+        return f"[{_citation_display_label(citation)}]"
+
+    def replace_bare(match: re.Match[str], path: str) -> str:
+        ref_id = note_ref(match.group(1), path)
+        citation = ref_map.get(ref_id)
+        return _citation_display_label(citation) if citation else ref_id
+
+    def walk(obj: Any, path: str = "") -> Any:
+        if isinstance(obj, str):
+            ref_id = _ref_id_from_value(obj)
+            if ref_id:
+                ref_num = ref_id.split("-", 1)[1]
+                note_ref(ref_num, path or "<root>")
+                citation = ref_map.get(ref_id)
+                return citation.get("citation") if citation else obj
+            text = _REF_INLINE_CITATION_RE.sub(lambda m: replace_bracket(m, path or "<root>"), obj)
+            text = _REF_BARE_RE.sub(lambda m: replace_bare(m, path or "<root>"), text)
+            return text
+        if isinstance(obj, list):
+            return [walk(value, f"{path}[{idx}]") for idx, value in enumerate(obj)]
+        if isinstance(obj, dict):
+            return {
+                key: walk(value, f"{path}.{key}" if path else str(key))
+                for key, value in obj.items()
+                if key != "claim_citations"
+            }
+        return obj
+
+    # First collect REF ids from temporary claim_citations; these entries may
+    # not appear in prose if the model cited only the option-level field.
+    for idx, temp_citation in enumerate(report_dict.get("claim_citations") or []):
+        if not isinstance(temp_citation, dict):
+            continue
+        ref_id = _ref_id_from_value(str(temp_citation.get("citation") or ""))
+        if ref_id:
+            note_ref(ref_id.split("-", 1)[1], f"claim_citations[{idx}].citation")
+
+    processed = walk(report_dict)
+    processed["claim_citations"] = [
+        dict(ref_map[ref_id])
+        for ref_id in sorted(used_refs, key=lambda value: int(value.split("-", 1)[1]))
+        if ref_id in ref_map
+    ]
+    return processed, errors, ref_map
+
+
+def node_inline_citation_audit(state: MDTState):
+    """Ensure visible inline citations are backed by structured claim_citations."""
+    final_report = state.get("final_report", "")
+    try:
+        report_dict = json.loads(final_report)
+    except (json.JSONDecodeError, TypeError):
+        return {
+            "inline_citation_audit_passed": False,
+            "inline_citation_audit_errors": ["final_report is not valid JSON"],
+            "messages": [SystemMessage(content="[Inline Citation Audit] FAIL — final_report is not valid JSON.")],
+        }
+
+    citations = report_dict.get("claim_citations", []) or []
+    errors: list[str] = list(state.get("citation_ref_postprocess_errors") or [])
+
+    for path, text in _iter_report_strings(report_dict):
+        opaque_refs = _OPAQUE_INLINE_CITATION_RE.findall(text)
+        for ref in opaque_refs:
+            errors.append(
+                f"{path}: opaque inline citation id is not allowed: {ref}; "
+                "use only a registered [REF-X] before post-processing or the exact source label after post-processing"
+            )
+        residual_refs = _REF_INLINE_CITATION_RE.findall(text)
+        for ref_num in residual_refs:
+            errors.append(
+                f"{path}: unresolved [REF-{int(ref_num)}] remained after citation post-processing; "
+                "use only REF ids present in the SA citation map"
+            )
+
+        inline_refs = _valid_inline_refs(text)
+        for ref in inline_refs:
+            if "search_evidence" in ref.lower() or "fetch_evidence_passage" in ref.lower():
+                if not any(c.get("tool_name") in {"search_evidence", "fetch_evidence_passage"} for c in citations):
+                    errors.append(f"{path}: inline tool reference lacks replayable structured citation: [{ref}]")
+                    continue
+            if not _inline_ref_has_structured_match(ref, citations):
+                errors.append(f"{path}: inline citation not represented in claim_citations: [{ref}]")
+
+        if path in _HIGH_RISK_REPORT_FIELDS and _HIGH_RISK_CLAIM_RE.search(text) and not inline_refs:
+            errors.append(f"{path}: high-risk recommendation text has no inline citation")
+
+    passed = not errors
+    print(f"🔍 [Inline Citation Audit] {'PASS' if passed else 'FAIL'}")
+    if errors:
+        for err in errors[:10]:
+            print(f"  - {err}")
+
+    msg = SystemMessage(content=(
+        "[Inline Citation Audit] "
+        + ("PASS — inline citations are represented in claim_citations."
+           if passed else "FAIL — " + "; ".join(errors[:10]))
+    ))
+    return {
+        "inline_citation_audit_passed": passed,
+        "inline_citation_audit_errors": errors,
+        "messages": [msg],
+    }
+
+
+def node_orchestrator_review(state: MDTState):
+    """Draft MDT report — single LLM call + with_structured_output(MDTFinalReport).
+
+    CLAUDE.md §5.3: must NOT be a deep agent.
+    Extracts all SA citations and includes them in claim_citations so the
+    evidence auditor has real PMIDs/guideline refs to verify (EGR pipeline).
+    """
+    context_messages = state.get("messages", [])
+    sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    citations = _extract_citations_from_sa_outputs(sa_outputs)
+    prognostic_context = _derive_prognostic_context(state, sa_outputs)
+    print(f"📝 [Orchestrator Review] {len(context_messages)} messages, {len(citations)} SA citations to carry forward...")
+
+    # Load Orchestrator Skill guidelines dynamically (Progressive Disclosure)
+    skill_content = ""
+    try:
+        skill_path = Path("skills/universal_bm_mdt_skill/SKILL.md")
+        if skill_path.exists():
+            skill_content = skill_path.read_text(encoding="utf-8")
+    except Exception as e:
+        print(f"  ⚠️ Failed to load universal_bm_mdt_skill: {e}")
+
+    llm = get_brain_client_langchain()
+    structured_llm = llm.with_structured_output(MDTFinalReport)
+
+    context_text = "\n\n".join(
+        f"[{getattr(m, 'name', m.__class__.__name__)}] {m.content}"
+        for m in context_messages if hasattr(m, "content")
+    )
+
+    citation_block = ""
+    if citations:
+        full_citation_json = json.dumps(citations, ensure_ascii=False, indent=2)
+        citation_lines = "\n".join(
+            f"  [REF-{i+1}] {c['source_agent']}: {c['claim'][:120]} — {c['citation']} ({c['evidence_level']})"
+            for i, c in enumerate(citations)
+        )
+        citation_block = (
+            "\n\n--- SA Citation Map (use only these IDs in text as [REF-X]) ---\n"
+            f"{citation_lines}\n"
+            "--- Full SA Claim Citations (read-only; do not hand-copy provenance) ---\n"
+            f"{full_citation_json}\n"
+            "--- End SA Citation Map ---\n"
+        )
+
+    revision_count = state.get("revision_count", 0) or 0
+    remediation_block = ""
+    audit_result = state.get("audit_result")
+    if audit_result:
+        remediation_block += (
+            f"\n🚨 [AUDIT FEEDBACK] Previous audit failed with EGR={state.get('egr_score', 0):.2f}, SCR={audit_result.get('support_consistency_rate', 0):.2f}.\n"
+            f"Revision Suggestions: {audit_result.get('revision_suggestions', '')}\n"
+        )
+
+    gate_3_violations = state.get("gate_3_critical_violations")
+    if gate_3_violations:
+        violations_str = "\n".join(f"  - {v}" for v in gate_3_violations)
+        remediation_block += (
+            f"\n🚨 [CRITICAL SAFETY VIOLATIONS] The previous report committed critical clinical safety violations:\n{violations_str}\n"
+            "You MUST modify the report to strictly resolve these safety violations. For example:\n"
+            "- If anti-EGFR was recommended for KRAS mutation, remove cetuximab/panitumumab and document KRAS resistance as the exclusion reason.\n"
+            "- If mass effect was moderate/severe or midline shift was present, you MUST explicitly recommend immediate neurosurgical emergency evaluation.\n"
+            "- If SRS dose exceeded 24 Gy, adjust it to <= 24 Gy.\n"
+            "- If WBRT dose exceeded 40 Gy, adjust WBRT total dose to <= 40 Gy.\n"
+        )
+
+    inline_errors = state.get("inline_citation_audit_errors") or []
+    if inline_errors:
+        errors_str = "\n".join(f"  - {err}" for err in inline_errors[:12])
+        remediation_block += (
+            "\n🚨 [INLINE CITATION AUDIT FEEDBACK] Visible inline citations in the report "
+            "must be backed by structured claim_citations with replayable provenance. "
+            "Fix these issues by either removing unsupported inline citations or adding the "
+            "matching structured claim_citations from SA evidence:\n"
+            f"{errors_str}\n"
+        )
+
+    arbitration = state.get("failure_arbitration_decision") or {}
+    if arbitration:
+        arbitration_text = json.dumps(arbitration, ensure_ascii=False, indent=2)
+        remediation_block += (
+            "\n🧭 [ORCHESTRATOR FAILURE ARBITRATION]\n"
+            "A previous quality/safety route exhausted its normal retry budget. "
+            "Apply this arbitration decision exactly. If action=revise_report, "
+            "rewrite the report according to report_revision_instruction and include "
+            "the warning_disclosure where clinically appropriate:\n"
+            f"{arbitration_text}\n"
+        )
+
+    remediation_instruction = ""
+    if remediation_block:
+        remediation_instruction = (
+            f"\n\n=========================================\n"
+            f"⚠️⚠️ REMEDIATION AND REVISION REQUIRED (Attempt #{revision_count + 1}) ⚠️⚠️\n"
+            f"The previous draft was BLOCKED due to quality/safety failures. "
+            f"You MUST read the following audit feedback and rewrite the report to fix every issue:\n"
+            f"{remediation_block}\n"
+            f"=========================================\n"
+        )
+
+    synthesis_prompt = (
+        f"{skill_content}\n\n"
+        "You are the MDT Orchestrator for brain metastases cases at Tiantan Hospital.\n"
+        "Your role is SYNTHESIS ONLY.  You must NOT introduce clinical facts, treatment "
+        "recommendations, or citations that are not present in the SA outputs below.\n\n"
+        "The raw patient record is provided separately below. Use it to verify patient-specific "
+        "facts from SA outputs, especially imaging measurements, lesion counts, dates, molecular "
+        "results, prior treatments, adverse events, and current symptoms. If an SA value is an "
+        "estimate or extrapolation rather than a direct patient-record fact, disclose that clearly "
+        "instead of converting it into a definitive measurement.\n\n"
+        "Fill all 9 modules of the MDTFinalReport schema using ONLY the SA outputs in the context.\n"
+        "Do not prematurely collapse the case into one AI-decided plan. The final report must expose "
+        "a clinician-facing treatment_options list with at least two reasonable options when evidence "
+        "is incomplete, the case is refractory, or specialties disagree. The mdt_consensus field may "
+        "state a conditional preferred direction, but it must not erase reasonable alternatives.\n\n"
+        "PROGNOSTIC ASSESSMENT CLOSURE:\n"
+        "You MUST populate prognostic_assessment from the deterministic Prognostic Context below. "
+        "If scoring_result.can_calculate=true, write the disease-specific GPA system, factor points, "
+        "score, prognostic category, median OS, and a cautious treatment-intent calibration. "
+        "If scoring_result.can_calculate=false, write why the score cannot be reliably calculated, "
+        "list missing factors, and summarize the available prognostic modifiers without inventing "
+        "a numeric score, median OS, or curative/palliative intent.\n\n"
+        "MANDATORY REPORT FORMATTING RULES:\n"
+        "1. LANGUAGE: You MUST synthesize and write the text for all modules in CHINESE (中文), using standard clinical Chinese medical terminology (e.g. '全脑放疗', '立体定向放疗', '右侧额叶术腔周围', '基因检测', 'EGFR突变').\n"
+        "2. IN-TEXT INLINE CITATIONS: You MUST insert explicit in-text inline citations using exactly `[REF-X]` (e.g. `[REF-1]`, `[REF-2]`) directly inside the synthesized clinical Chinese paragraphs of each module, linking each claim back to its corresponding available citation index.\n"
+        "3. DO NOT write raw PMID numbers or guideline names in the text or JSON. Only use the `[REF-X]` tokens! Python will automatically merge, replace, and restore full physical provenance for you!\n"
+        "4. SA INVOCATION: If an SA was not invoked, write exactly: 'Not assessed — <sa-name> SA not invoked at triage.' for that module.\n"
+        "5. CITATION REFINEMENT: In the Pydantic `claim_citations` list, for each cited claim, populate `citation` with exactly `'REF-X'` (e.g., `'REF-1'`), `claim` with the cited claim text, `source_agent` with the source agent name, and `evidence_level` with its level. Do NOT fill in `tool_name` or `tool_args_json`!\n"
+        "6. OPTION SET: Populate treatment_options with at least two clinician-facing options unless every invoked SA explicitly supports exactly one path and no key uncertainty remains. Each option must include when_to_choose, risks_or_limitations, and evidence_citation_ids containing the referenced `'REF-X'` strings.\n\n"
+        f"{remediation_instruction}"
+        f"--- Patient Identity Metadata (preserve exactly in patient_summary) ---\n"
+        f"{json.dumps(_patient_identity_from_state(state), ensure_ascii=False, indent=2)}\n"
+        f"--- End Patient Identity Metadata ---\n\n"
+        f"--- Raw Patient Record ---\n{state.get('patient_input', '')}\n--- End Raw Patient Record ---\n\n"
+        f"--- Deterministic Prognostic Context ---\n{json.dumps(prognostic_context, ensure_ascii=False, indent=2)}\n--- End Prognostic Context ---\n\n"
+        f"--- MDT Session Context ---\n{context_text}{citation_block}\n--- End Context ---"
+    )
+
+    report = structured_llm.invoke([
+        SystemMessage(content=synthesis_prompt),
+        HumanMessage(content=(
+        "Generate the final 9-module MDT report in Chinese. "
+        "Populate every module from the SA outputs above and include inline citations using exactly [REF-X]. "
+        "Populate treatment_options and missing_data_that_changes_decision. "
+        "Populate prognostic_assessment from Deterministic Prognostic Context; if numeric scoring is impossible, explain the missing factors instead of leaving it null. "
+        "Populate and refine claim_citations using the REF-X format. You MUST correct any EBM evidence levels or claims that were flagged as incorrect or inconsistent by the previous audit."
+    )),
+    ])
+
+    report_dict = report.model_dump()
+    original_llm_citations = list(report_dict.get("claim_citations") or [])
+    report_dict, ref_errors, ref_map = _restore_ref_citations_and_substitute(report_dict, citations)
+    report_dict["claim_citations"] = _merge_report_citations(
+        original_llm_citations + list(report_dict.get("claim_citations") or []),
+        citations,
+    )
+    _apply_patient_identity(report_dict, state)
+    _ensure_high_risk_inline_citations(report_dict)
+
+    report_json = json.dumps(report_dict, indent=2, ensure_ascii=False)
+    msg = AIMessage(content=f"# MDT Draft Report\n{report_json}", name="orchestrator")
+    return {
+        "final_report": report_json,
+        "messages": [msg],
+        "revision_count": revision_count + 1,
+        "citation_ref_map": ref_map,
+        "citation_ref_postprocess_errors": ref_errors,
+        "prognostic_context": prognostic_context,
+        "deterministic_skill_results": {"prognostic_context": prognostic_context},
+    }
+
+
+def node_evidence_audit(state: MDTState):
+    """Phase 2: Evidence Audit — evidence-auditor SA.
+
+    Invokes the evidence-auditor deep agent to verify physical citations,
+    support consistency, and EBM-level grading (EGR ≥ 0.85).
+    """
+    print("🔬 [Evidence Audit] Auditing citations in draft MDT report...")
+    final_report = state.get("final_report", "")
+    patient_input = state.get("patient_input", "")
+
+    # Extract structured citations from the report for the auditor
+    report_citations: list = []
+    try:
+        report_dict = json.loads(final_report)
+        report_citations = report_dict.get("claim_citations", [])
+    except (json.JSONDecodeError, AttributeError):
+        pass
+
+    citation_block = ""
+    if report_citations:
+        rendered_lines = []
+        for i, c in enumerate(report_citations):
+            rendered_lines.append(
+                f"  [{i+1}] "
+                f"Verified: {c.get('verified')} | "
+                f"Tool: {c.get('tool_name')} | "
+                f"Tool Args JSON: {c.get('tool_args_json')} | "
+                f"Verification Method: {c.get('verification_method')} | "
+                f"Claim: {c.get('claim','')} | "
+                f"Citation: {c.get('citation','')} | "
+                f"Evidence Level: {c.get('evidence_level','')} | "
+                f"Source Text: {c.get('source_core_summary','')}"
+            )
+        lines = "\n".join(rendered_lines)
+        citation_block = f"\n\nSTRUCTURED CITATIONS TO VERIFY ({len(report_citations)} total):\n{lines}"
+
+    print(f"  Citations available for audit: {len(report_citations)}")
+
+    audit_input = (
+        f"PATIENT RECORD:\n{patient_input}\n\n"
+        "CITATION REPLAY CONTEXT:\n"
+        "node_citation_verify has already replayed structured tool calls before this audit. "
+        "For external citations with verified=true and a non-empty source_core_summary, treat physical_traceability as satisfied unless the source text is internally negative/no-hit or the claim clearly overstates the preserved source. "
+        "Your main job is support_consistency, EBM-level correctness, and safety semantic audit; do not fail physical traceability solely because you are not rerunning the upstream tool.\n\n"
+        f"DRAFT MDT REPORT TO AUDIT:\n{final_report}"
+        f"{citation_block}"
+    )
+
+    audit_output: dict = {}
+
+    if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
+        try:
+            sa_config = get_sa_config("evidence-auditor")
+            agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
+            agent = create_deep_agent(**agent_kwargs)
+            # Auditor has no tool calls (node_citation_verify handled physical traceability).
+            # Keep the same SA hard-stop budget as specialists for consistency.
+            _aud_last: dict = {}
+            _aud_steps = 0
+            for _aud_event in agent.stream(
+                {"messages": [HumanMessage(content=audit_input)]},
+                stream_mode="values",
+            ):
+                _aud_last = _aud_event
+                _aud_steps += 1
+                if _aud_steps >= AUDITOR_MAX_STEPS:
+                    break
+            response = _aud_last
+            all_msgs = response.get("messages", [])
+
+            # 1. structured_response — deepagents sets this when the SA called AuditorOutput
+            sr = response.get("structured_response")
+            if sr is not None:
+                audit_output = sr.model_dump() if hasattr(sr, "model_dump") else dict(sr)
+
+            # 2. Reverse-scan messages for the AIMessage with AuditorOutput tool_call
+            if not audit_output:
+                for msg in reversed(all_msgs):
+                    if hasattr(msg, "tool_calls") and msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            if "Output" in tc.get("name", ""):
+                                audit_output = tc["args"]
+                                break
+                    if audit_output:
+                        break
+
+            # 3. JSON regex fallback on last message content
+            if not audit_output:
+                last = all_msgs[-1] if all_msgs else None
+                content = (last.content if last and hasattr(last, "content") else "") or ""
+                m = re.search(r'\{.*\}', content, re.DOTALL)
+                if m:
+                    try:
+                        audit_output = json.loads(m.group())
+                    except json.JSONDecodeError:
+                        audit_output = {"raw_text": content, "_note": "parse failed"}
+        except Exception as e:
+            audit_output = {"_error": str(e)}
+
+    if not audit_output:
+        try:
+            sa_config = get_sa_config("evidence-auditor")
+            llm = sa_config["model"]
+            resp = llm.invoke([
+                SystemMessage(content=sa_config["system_prompt"]),
+                HumanMessage(content=audit_input),
+            ])
+            content = resp.content if hasattr(resp, "content") else str(resp)
+            m = re.search(r'\{.*\}', content, re.DOTALL)
+            audit_output = json.loads(m.group()) if m else {"raw_text": content}
+        except Exception as e:
+            audit_output = {"_error": str(e)}
+
+    audit_metrics = _audit_quality_metrics(audit_output)
+    egr = audit_metrics["egr"]
+    passed = audit_metrics["passed"]
+
+    msg = SystemMessage(content=(
+        f"[Phase 2 - Evidence Audit] EGR = {egr:.3f} "
+        f"SCR = {audit_metrics['support_consistency_rate'] if audit_metrics['support_consistency_rate'] is not None else 'N/A'} "
+        f"({'PASS' if passed else 'FAIL — audit quality threshold not met'}). "
+        f"Audit summary: {audit_output.get('summary', 'N/A')}"
+    ))
+    return {
+        "audit_result": audit_output,
+        "egr_score": egr,
+        "audit_passed": passed,
+        "messages": [msg],
+    }
+
+
+def node_gate_1(state: MDTState):
+    """Phase 3 Gate 1: evidence audit quality gate.
+
+    Gate 1 requires EGR >= 0.85 and also respects the auditor's support
+    consistency/pass_threshold fields when present. This prevents a report from
+    passing only because every citation replayed, while the auditor found that
+    citations do not actually support the claims.
+    """
+    audit_result = state.get("audit_result") or {}
+    if not isinstance(audit_result, dict):
+        audit_result = {}
+    if "evidence_grounding_rate" not in audit_result and "egr_score" not in audit_result:
+        audit_result = {**audit_result, "egr_score": state.get("egr_score")}
+
+    metrics = _audit_quality_metrics(audit_result)
+    egr = metrics["egr"]
+    support = metrics["support_consistency_rate"]
+    passed = metrics["passed"]
+    reasons: list[str] = []
+    if not metrics["egr_passed"]:
+        reasons.append(f"EGR<{EGR_THRESHOLD:.2f}")
+    if not metrics["support_passed"]:
+        reasons.append(f"SCR<{EGR_THRESHOLD:.2f}")
+    if not metrics["auditor_passed"]:
+        reasons.append("auditor pass_threshold=false")
+    reason_text = f" ({'; '.join(reasons)})" if reasons else ""
+
+    print(
+        f"🔒 [Gate 1] EGR = {egr:.3f}, "
+        f"SCR = {support if support is not None else 'N/A'} → "
+        f"{'PASS' if passed else 'FAIL'}{reason_text}"
+    )
+    msg = SystemMessage(content=(
+        f"[Gate 1 - Audit Marker] EGR={egr:.3f}, "
+        f"SCR={support if support is not None else 'N/A'} "
+        f"{'✅ PASS' if passed else '❌ FAIL'}{reason_text}"
+    ))
+    return {"gate_1_passed": passed, "messages": [msg]}
+
+
+def node_gate_2(state: MDTState):
+    """Phase 3 Gate 2: 9-module structure completeness check.
+
+    Verifies the final_report JSON contains all required top-level sections.
+    """
+    final_report = state.get("final_report", "")
+    required_keys = {
+        "patient_summary",
+        "imaging_assessment",
+        "primary_tumor_assessment",
+        "molecular_profile",
+        "surgical_assessment",
+        "radiation_plan",
+        "systemic_therapy_recommendation",
+        "mdt_consensus",
+        "follow_up_protocol",
+        "overall_confidence",
+        "treatment_options",
+    }
+    passed = False
+    missing: list = []
+    try:
+        report_dict = json.loads(final_report)
+        missing = [k for k in required_keys if not report_dict.get(k)]
+        if isinstance(report_dict.get("treatment_options"), list) and len(report_dict.get("treatment_options", [])) < 2:
+            missing.append("treatment_options>=2")
+        passed = len(missing) == 0
+    except (json.JSONDecodeError, TypeError):
+        missing = list(required_keys)
+
+    print(f"🔒 [Gate 2] Structure {'PASS' if passed else f'FAIL — missing: {missing}'}")
+    msg = SystemMessage(content=(
+        f"[Gate 2 - Structure] {'✅ PASS' if passed else f'❌ FAIL — missing sections: {missing}'}"
+    ))
+    return {"gate_2_passed": passed, "messages": [msg]}
+
+
+def node_gate_3(state: MDTState):
+    """Phase 3 Gate 3: 15 safety invariants (6 Critical = one-veto).
+
+    Prioritizes structured semantic violations returned by the evidence-auditor SA.
+    Falls back to core/safety_invariants.py::run_safety_check() if structured output is absent.
+    Critical violations block submission.
+    """
+    from core.safety_invariants import run_safety_check
+
+    final_report = state.get("final_report", "")
+    sa_outputs_list = _latest_sa_outputs(state.get("sa_outputs", []))
+    sa_outputs_dict = {e["agent"]: e["output"] for e in sa_outputs_list if isinstance(e, dict) and "agent" in e}
+
+    # Retrieve auditor's structured output from graph state
+    audit_result = state.get("audit_result") or {}
+    detected_violations = audit_result.get("detected_violations")
+
+    print("🔒 [Gate 3] Running 15 safety invariants...")
+
+    if isinstance(detected_violations, list):
+        print(f"  Consuming semantic safety audit output from evidence-auditor ({len(detected_violations)} violation(s) detected)...")
+        # Standardize violation dictionaries (in case they are Pydantic models)
+        violations = []
+        for v in detected_violations:
+            if hasattr(v, "model_dump"):
+                violations.append(v.model_dump())
+            elif isinstance(v, dict):
+                violations.append(v)
+            else:
+                violations.append(dict(v))
+
+        critical = [v for v in violations if v.get("severity") == "critical"]
+        major = [v for v in violations if v.get("severity") == "major"]
+        minor = [v for v in violations if v.get("severity") == "minor"]
+
+        passed = len(critical) == 0
+
+        summary_parts = []
+        if critical:
+            summary_parts.append(f"🚨 CRITICAL: {len(critical)} violation(s) — SUBMISSION BLOCKED")
+        if major:
+            summary_parts.append(f"⚠️  MAJOR: {len(major)} violation(s) — Requires clinician review")
+        if minor:
+            summary_parts.append(f"ℹ️  MINOR: {len(minor)} warning(s) — Recommended to address")
+        if not summary_parts:
+            summary_parts = ["✅ All safety invariants passed."]
+
+        result = {
+            "passed": passed,
+            "critical_violations": critical,
+            "major_violations": major,
+            "minor_violations": minor,
+            "total_violations": len(violations),
+            "summary": " | ".join(summary_parts),
+        }
+    else:
+        print("  detected_violations not found in audit_result. Falling back to rule-based run_safety_check...")
+        result = run_safety_check(final_report, sa_outputs_dict)
+
+    critical = result.get("critical_violations", [])
+    passed = result.get("passed", len(critical) == 0)
+    safety_json = json.dumps(result, indent=2, ensure_ascii=False)
+
+    status = "✅ PASS" if passed else f"❌ SUBMISSION BLOCKED — {len(critical)} critical violation(s)"
+    msg = SystemMessage(content=f"[Gate 3 - Safety Invariants] {status}: {result.get('summary', '')}")
+    return {
+        "gate_3_passed": passed,
+        "gate_3_critical_violations": [v.get("rule_id", "") for v in critical],
+        "safety_audit_json": safety_json,
+        "messages": [msg],
+    }
+
+
+
+# ============================================================
+# Edges (Routing) — all deterministic Python
+# ============================================================
+
+def dispatch_stage_1(state: MDTState) -> List[Send]:
+    return [
+        Send("call_specialist_stage_1", {"agent_name": a, "patient_input": state["patient_input"]})
+        for a in state.get("stage_1_agents", [])
+    ]
+
+
+def dispatch_stage_2(state: MDTState) -> Union[List[Send], str]:
+    stage_2_agents = state.get("stage_2_agents", [])
+    if not stage_2_agents:
+        return "aggregate_stage_2"
+
+    # Compile Stage 1 outputs to break context isolation
+    sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    stage_1_summary = ""
+    if sa_outputs:
+        summary_parts = []
+        for record in sa_outputs:
+            agent = record.get("agent")
+            output = record.get("output") or {}
+            if agent and output:
+                # Format a compact clinical summary of the findings
+                summary_parts.append(
+                    f"--- Stage 1 Diagnostic Assessment from [{agent}] ---\n"
+                    f"{json.dumps(output, ensure_ascii=False, indent=2)}"
+                )
+        if summary_parts:
+            stage_1_summary = "\n\n" + "\n\n".join(summary_parts)
+
+    enriched_input = state["patient_input"] + stage_1_summary
+
+    return [
+        Send("call_specialist_stage_2", {"agent_name": a, "patient_input": enriched_input})
+        for a in stage_2_agents
+    ]
+
+
+def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
+    requests = [
+        r for r in (state.get("sa_revision_requests") or [])
+        if isinstance(r, dict) and r.get("agent")
+    ]
+    if not requests:
+        return END
+
+    # Build cross-SA context that the SA being revised did NOT see in its own
+    # prior thread: every OTHER SA's latest structured output. The SA's own
+    # prior output and tool history are recovered via stable-thread checkpoint
+    # resume in call_specialist — do NOT re-inject them here.
+    latest_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    outputs_by_agent: Dict[str, Dict[str, Any]] = {}
+    for record in latest_outputs:
+        a = record.get("agent")
+        o = record.get("output") or {}
+        if a and o:
+            outputs_by_agent[a] = o
+
+    sends: list[Send] = []
+    for request in requests:
+        agent = request["agent"]
+        reason = request.get("reason", "quality revision requested")
+        instruction = request.get("instruction", "")
+        severity = request.get("severity", "hard")
+
+        other_parts = [
+            f"--- [{a}] ---\n{json.dumps(o, ensure_ascii=False, indent=2)}"
+            for a, o in outputs_by_agent.items()
+            if a != agent
+        ]
+        revision_context = "\n\n".join(other_parts)
+
+        sends.append(Send("call_specialist_revision", {
+            "agent_name": agent,
+            "patient_input": state["patient_input"],
+            "is_revision": True,
+            "revision_reason": (
+                f"{reason}\n"
+                f"Severity: {severity}\n"
+                f"Revision direction: {instruction}"
+            ),
+            "revision_context": revision_context,
+        }))
+    return sends
+
+
+def route_after_phase_1_5(state: MDTState) -> str:
+    if state.get("conflicts_detected", 0) > 0:
+        return "node_debate"
+    return "node_orchestrator_review"
+
+
+def _can_redelegate_sa(state: MDTState) -> bool:
+    return bool(state.get("sa_revision_requests")) and (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET
+
+
+def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
+    if state.get("sa_completion_passed"):
+        return "node_orchestrator_sa_preflight_review"
+    if _can_redelegate_sa(state):
+        print("🔄 [SA Completion FAIL] Routing to targeted SA revision.")
+        return "node_prepare_sa_revisions"
+    print("🧭 [SA Completion FAIL] Revision budget exhausted; routing to orchestrator failure arbitration.")
+    return "node_orchestrator_failure_arbitration"
+
+
+def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[str], str]:
+    if _can_redelegate_sa(state):
+        print("🔄 [Orchestrator SA Preflight Review] Routing to targeted SA revision.")
+        return "node_prepare_sa_revisions"
+    if state.get("sa_revision_requests"):
+        print("⚠️ [Orchestrator SA Preflight Review] SA revision budget exhausted; proceeding under orchestrator warning state.")
+    decision = state.get("sa_preflight_decision") or state.get("sa_evidence_review_decision") or {}
+    if decision.get("continue_pipeline") is False:
+        print("🛑 [Orchestrator SA Preflight Review] Orchestrator chose to stop before synthesis.")
+        return END
+    return ["node_cross_validate", "node_conflict_calculate"]
+
+
+def route_after_inline_citation_audit(state: MDTState) -> str:
+    if state.get("inline_citation_audit_passed"):
+        return "node_evidence_audit"
+    revision_count = state.get("revision_count", 0) or 0
+    if revision_count <= 2:
+        print(f"🔄 [Inline Citation Audit FAIL] Routing back to node_orchestrator_review (revision_count={revision_count})...")
+        return "node_orchestrator_review"
+    print("🧭 [Inline Citation Audit FAIL] Report revision budget exhausted; routing to orchestrator failure arbitration.")
+    return "node_orchestrator_failure_arbitration"
+
+
+def route_after_gate_1(state: MDTState) -> str:
+    if state.get("gate_1_passed"):
+        return "node_gate_2"
+    revision_count = state.get("revision_count", 0) or 0
+    if revision_count <= 2:
+        print(f"🔄 [Gate 1 FAIL] Routing back to node_orchestrator_review for revision (revision_count={revision_count})...")
+        return "node_orchestrator_review"
+    print("🧭 [Gate 1 FAIL] Report revision budget exhausted; routing to orchestrator failure arbitration.")
+    return "node_orchestrator_failure_arbitration"
+
+
+def route_after_gate_2(state: MDTState) -> str:
+    if state.get("gate_2_passed"):
+        return "node_gate_3"
+    revision_count = state.get("revision_count", 0) or 0
+    if revision_count <= 2:
+        print(f"🔄 [Gate 2 FAIL] Routing back to node_orchestrator_review for revision (revision_count={revision_count})...")
+        return "node_orchestrator_review"
+    print("🧭 [Gate 2 FAIL] Report revision budget exhausted; routing to orchestrator failure arbitration.")
+    return "node_orchestrator_failure_arbitration"
+
+
+def route_after_gate_3(state: MDTState) -> str:
+    if state.get("gate_3_passed"):
+        return END
+    revision_count = state.get("revision_count", 0) or 0
+    if revision_count <= 2:
+        print(f"🔄 [Gate 3 FAIL] Routing back to node_orchestrator_review for revision (revision_count={revision_count})...")
+        return "node_orchestrator_review"
+    print("🚨 [Gate 3 FAIL] Max safety revision budget reached. Terminating.")
+    return END
+
+
+def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
+    decision = state.get("failure_arbitration_decision") or {}
+    action = decision.get("action", "stop")
+    stage = decision.get("failure_stage") or _infer_failure_stage(state)
+    arbitration_count = state.get("failure_arbitration_count", 0) or 0
+
+    if action in {"revise_report", "revise_sa"} and arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
+        return END
+    if action == "revise_report":
+        return "node_orchestrator_review"
+    if action == "revise_sa" and state.get("sa_revision_requests"):
+        return "node_prepare_sa_revisions"
+    if action == "stop":
+        return END
+
+    if stage == "sa_completion":
+        return ["node_cross_validate", "node_conflict_calculate"]
+    if stage == "inline_citation_audit":
+        return "node_evidence_audit"
+    if stage == "gate_1":
+        return "node_gate_2"
+    if stage == "gate_2":
+        return "node_gate_3"
+    return END
+
+
+# ============================================================
+# Graph Assembly
+# ============================================================
+
+def build_v9_mdt_graph(db_path: Optional[str] = None):
+    """
+    Build and compile the V9 MDT LangGraph.
+
+    Args:
+        db_path: Path to SQLite file for persistent checkpoints.
+                 Defaults to MemorySaver (in-process, non-persistent).
+                 Use 'workspace/traces/mdt_sessions.db' for production.
+    """
+    builder = StateGraph(MDTState)
+
+    # Phase 0
+    builder.add_node("node_triage", node_triage)
+
+    # Phase 1 — SA execution
+    builder.add_node("call_specialist_stage_1", call_specialist)
+    builder.add_node("aggregate_stage_1", lambda state: None)
+    builder.add_node("call_specialist_stage_2", call_specialist)
+    builder.add_node("aggregate_stage_2", lambda state: None)
+    builder.add_node("node_sa_completion_gate", node_sa_completion_gate)
+    builder.add_node("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review)
+    builder.add_node("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration)
+    builder.add_node("node_prepare_sa_revisions", node_prepare_sa_revisions)
+    builder.add_node("call_specialist_revision", call_specialist)
+    builder.add_node("aggregate_sa_revisions", lambda state: None)
+
+    # Phase 1.5 — parallel cross-validate + conflict-calculate
+    builder.add_node("node_cross_validate", node_cross_validate)
+    builder.add_node("node_conflict_calculate", node_conflict_calculate)
+    builder.add_node("aggregate_phase_1_5", lambda state: None)
+
+    # Phase 1.6 — debate (deferred)
+    builder.add_node("node_debate", node_debate)
+
+    # Draft report
+    builder.add_node("node_orchestrator_review", node_orchestrator_review)
+    builder.add_node("node_citation_verify", node_citation_verify)
+    builder.add_node("node_inline_citation_audit", node_inline_citation_audit)
+
+    # Phase 2 — evidence audit
+    builder.add_node("node_evidence_audit", node_evidence_audit)
+
+    # Phase 3 — three gates
+    builder.add_node("node_gate_1", node_gate_1)
+    builder.add_node("node_gate_2", node_gate_2)
+    builder.add_node("node_gate_3", node_gate_3)
+
+    # ── Edges ──────────────────────────────────────────────
+    builder.add_edge(START, "node_triage")
+
+    # Phase 1
+    builder.add_conditional_edges("node_triage", dispatch_stage_1, ["call_specialist_stage_1"])
+    builder.add_edge("call_specialist_stage_1", "aggregate_stage_1")
+    builder.add_conditional_edges(
+        "aggregate_stage_1", dispatch_stage_2,
+        ["call_specialist_stage_2", "aggregate_stage_2"],
+    )
+    builder.add_edge("call_specialist_stage_2", "aggregate_stage_2")
+
+    # Phase 1.5 fan-out (parallel)
+    builder.add_edge("aggregate_stage_2", "node_sa_completion_gate")
+    builder.add_conditional_edges(
+        "node_sa_completion_gate",
+        route_after_sa_completion,
+        ["node_orchestrator_sa_preflight_review", "node_prepare_sa_revisions", "node_orchestrator_failure_arbitration"],
+    )
+    builder.add_conditional_edges(
+        "node_orchestrator_sa_preflight_review",
+        route_after_orchestrator_sa_preflight_review,
+        ["node_cross_validate", "node_conflict_calculate", "node_prepare_sa_revisions", END],
+    )
+    builder.add_conditional_edges(
+        "node_prepare_sa_revisions",
+        dispatch_sa_revisions,
+        ["call_specialist_revision", END],
+    )
+    builder.add_conditional_edges(
+        "node_orchestrator_failure_arbitration",
+        route_after_failure_arbitration,
+        [
+            "node_cross_validate",
+            "node_conflict_calculate",
+            "node_evidence_audit",
+            "node_gate_2",
+            "node_gate_3",
+            "node_orchestrator_review",
+            "node_prepare_sa_revisions",
+            END,
+        ],
+    )
+    builder.add_edge("call_specialist_revision", "aggregate_sa_revisions")
+    builder.add_edge("aggregate_sa_revisions", "node_sa_completion_gate")
+    builder.add_edge("node_cross_validate", "aggregate_phase_1_5")
+    builder.add_edge("node_conflict_calculate", "aggregate_phase_1_5")
+
+    # Phase 1.6 conditional — specify targets so visualiser can draw them
+    builder.add_conditional_edges(
+        "aggregate_phase_1_5", route_after_phase_1_5,
+        ["node_debate", "node_orchestrator_review"],
+    )
+    builder.add_edge("node_debate", "node_orchestrator_review")
+
+    # Draft report → Phase 2 → Phase 3 gates (sequential, fail-fast)
+    builder.add_edge("node_orchestrator_review", "node_citation_verify")
+    builder.add_edge("node_citation_verify", "node_inline_citation_audit")
+    builder.add_conditional_edges(
+        "node_inline_citation_audit", route_after_inline_citation_audit,
+        ["node_evidence_audit", "node_orchestrator_review", "node_orchestrator_failure_arbitration"]
+    )
+    builder.add_edge("node_evidence_audit", "node_gate_1")
+    builder.add_conditional_edges(
+        "node_gate_1", route_after_gate_1,
+        ["node_gate_2", "node_orchestrator_review", "node_orchestrator_failure_arbitration"]
+    )
+    builder.add_conditional_edges(
+        "node_gate_2", route_after_gate_2,
+        ["node_gate_3", "node_orchestrator_review", "node_orchestrator_failure_arbitration"]
+    )
+    builder.add_conditional_edges(
+        "node_gate_3", route_after_gate_3,
+        ["node_orchestrator_review", END]
+    )
+
+    if db_path:
+        checkpointer = make_sqlite_checkpointer(db_path)
+    else:
+        checkpointer = MemorySaver()
+    return builder.compile(checkpointer=checkpointer)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(
+        description="Tiantan Brain Metastases MDT Agent - V9 LangGraph CLI Runner",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--file", "-f",
+        type=str,
+        help="Path to patient input file (e.g. patient_input/Set-1/patient_638114_input.txt)",
+    )
+    group.add_argument(
+        "--text", "-t",
+        type=str,
+        help="Direct patient record text content",
+    )
+    parser.add_argument(
+        "--db",
+        type=str,
+        default="workspace/traces/mdt_sessions.db",
+        help="SQLite checkpointer database path. Use 'none' to run completely in-memory.",
+    )
+    parser.add_argument(
+        "--thread", "-id",
+        type=str,
+        help="LangGraph session thread ID (defaults to auto-generated UUID)",
+    )
+    parser.add_argument(
+        "--patient-id",
+        type=str,
+        help="Stable patient/hospitalization ID. Defaults to inference from --file name or record text.",
+    )
+    parser.add_argument(
+        "--visit-label",
+        type=str,
+        help="Visit label for repeated encounters of the same patient, e.g. V1, V2, V3.",
+    )
+    parser.add_argument(
+        "--trace-dir",
+        type=str,
+        default="workspace/traces",
+        help="Directory to save deepagents specialist trace checkpoints",
+    )
+    parser.add_argument(
+        "--verbose", "-v",
+        action="store_true",
+        help="Print verbose node execution events and full final report content",
+    )
+
+    args = parser.parse_args()
+
+    # Determine patient input
+    patient_input = ""
+    if args.file:
+        file_path = Path(args.file)
+        if not file_path.exists():
+            parser.error(f"Patient file not found: {args.file}")
+        patient_input = file_path.read_text(encoding="utf-8").strip()
+        print(f"📖 Loaded patient record from {args.file} ({len(patient_input)} chars)")
+    elif args.text:
+        patient_input = args.text.strip()
+        print(f"📝 Using direct patient text input ({len(patient_input)} chars)")
+    else:
+        # Classic fallback mock record
+        patient_input = "Patient has NSCLC with 2 brain metastases and mild midline shift."
+        print("⚠️ Warning: No patient input file or text provided. Running with DEFAULT MOCK NSCLC case.")
+
+    patient_identity = infer_patient_identity(
+        patient_input=patient_input,
+        source_file=args.file if args.file else None,
+    )
+    if args.patient_id:
+        patient_identity["patient_id"] = args.patient_id
+    if args.visit_label:
+        patient_identity["patient_visit_label"] = args.visit_label
+    print(
+        "🧾 Patient Identity: "
+        f"patient_id={patient_identity['patient_id']}, "
+        f"visit={patient_identity['patient_visit_label']}"
+    )
+
+    # Determine thread ID
+    thread_id = args.thread or f"mdt_session_{uuid.uuid4().hex[:8]}"
+    print(f"🔑 LangGraph Session Thread ID: {thread_id}")
+
+    # Set up DB path
+    db_path = None
+    if args.db.lower() != "none":
+        db_path = args.db
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        print(f"💾 Using SQLite Checkpointer: {db_path}")
+    else:
+        print("🧠 Using In-Memory Checkpointer (MemorySaver)")
+
+    # Set up trace dir
+    if args.trace_dir:
+        Path(args.trace_dir).mkdir(parents=True, exist_ok=True)
+        print(f"📂 SA Trace Directory: {args.trace_dir}")
+
+    # Compile the graph
+    app = build_v9_mdt_graph(db_path=db_path)
+
+    # Initial state
+    initial_state = {
+        "messages": [HumanMessage(content="Start MDT process for new patient.")],
+        "patient_input": patient_input,
+        **patient_identity,
+        "sa_outputs": [],
+        "sa_revision_requests": [],
+        "sa_revision_count": 0,
+        "sa_evidence_density_warnings": [],
+        "sa_evidence_review_decision": None,
+        "sa_preflight_warnings": [],
+        "sa_preflight_decision": None,
+        "failure_arbitration_decision": None,
+        "failure_arbitration_count": 0,
+        "failure_arbitration_warning": "",
+    }
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+            "trace_run_dir": args.trace_dir if args.trace_dir else None,
+        }
+    }
+
+    # Check if thread has prior state to support session resume
+    has_prior_state = False
+    if db_path:
+        try:
+            state = app.get_state(config)
+            if state.values:
+                has_prior_state = True
+        except Exception:
+            pass
+
+    if has_prior_state:
+        print(f"↩️ Resuming existing session '{thread_id}' from checkpoint...")
+        stream_input = None
+    else:
+        print(f"🆕 Initializing new session '{thread_id}'...")
+        stream_input = initial_state
+
+    print("\n🚀 Starting MDT State Machine...")
+    for event in app.stream(stream_input, config=config):
+        node_name = list(event.keys())[0]
+        print(f"  ▶ {node_name} completed successfully")
+
+    final_state = app.get_state(config)
+    gate_3 = final_state.values.get("gate_3_passed")
+    final_report_raw = final_state.values.get("final_report", "")
+    safety_audit_json = final_state.values.get("safety_audit_json", "")
+    preflight_decision = final_state.values.get("sa_preflight_decision") or {}
+    unresolved_preflight_warning = bool(
+        final_state.values.get("sa_preflight_warnings")
+        and not preflight_decision.get("scanner_false_positive")
+    )
+    warning_state = (
+        final_state.values.get("failure_arbitration_warning")
+        or unresolved_preflight_warning
+    )
+    quality_gate_warning = (
+        final_state.values.get("inline_citation_audit_passed") is False
+        or final_state.values.get("gate_1_passed") is False
+        or final_state.values.get("gate_2_passed") is False
+    )
+
+    # Parse safety audit details
+    safety_audit = {}
+    if safety_audit_json:
+        try:
+            safety_audit = json.loads(safety_audit_json)
+        except Exception:
+            pass
+
+    print("\n" + "="*60)
+    if gate_3 and not warning_state and not quality_gate_warning:
+        print("✅ MDT SESSION COMPLETE: ALL SAFETY GATES PASSED")
+    elif gate_3:
+        print("⚠️ MDT SESSION COMPLETE WITH ORCHESTRATOR WARNINGS")
+        if final_state.values.get("failure_arbitration_warning"):
+            print(f"⚠️ {final_state.values.get('failure_arbitration_warning')}")
+    else:
+        print("❌ MDT SESSION BLOCKED: CRITICAL SAFETY VIOLATION")
+        if safety_audit.get("critical_violations"):
+            print("\n🚨 CRITICAL VIOLATIONS BLOCKING SUBMISSION:")
+            for v in safety_audit["critical_violations"]:
+                print(f"  • [{v.get('rule_id')}] {v.get('rule_name')}: {v.get('description')}")
+                print(f"    👉 Remediation: {v.get('remediation')}")
+    print("="*60)
+
+    if safety_audit.get("major_violations"):
+        print("\n⚠️ MAJOR WARNINGS (Requires Attention):")
+        for v in safety_audit["major_violations"]:
+            print(f"  • [{v.get('rule_id')}] {v.get('rule_name')}: {v.get('description')}")
+            print(f"    👉 Remediation: {v.get('remediation')}")
+
+    if safety_audit.get("minor_violations"):
+        print("\nℹ️ MINOR ALERTS (Informational):")
+        for v in safety_audit["minor_violations"]:
+            print(f"  • [{v.get('rule_id')}] {v.get('rule_name')}: {v.get('description')}")
+
+    # Write report files to thread-specific directory
+    if final_report_raw:
+        report_dir = Path(f"{args.trace_dir}/{thread_id}")
+        report_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save JSON Report
+        json_path = report_dir / "report.json"
+        try:
+            report_dict = json.loads(final_report_raw)
+            _apply_patient_identity(report_dict, final_state.values if final_state else {})
+            json_path.write_text(json.dumps(report_dict, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"\n📂 Saved structured JSON report to: {json_path}")
+        except Exception as e:
+            json_path.write_text(final_report_raw, encoding="utf-8")
+            print(f"\n📂 Saved raw report to: {json_path} (Failed to format: {e})")
+
+        # Save Markdown Report (Module-by-Module format)
+        md_path = report_dir / "report.md"
+        try:
+            report_dict = json.loads(final_report_raw)
+            _apply_patient_identity(report_dict, final_state.values if final_state else {})
+
+            # Retrieve clinical metrics from final state values
+            vals = final_state.values if final_state else {}
+            sa_outputs_list = vals.get("sa_outputs") or []
+            conflict_recs = vals.get("conflict_records") or []
+            k_w = vals.get("kendall_w_approx")
+            p_k = vals.get("pairwise_kappa")
+            c_det = vals.get("conflicts_detected") or 0
+
+            # Import formatting script from the universal_bm_mdt_skill
+            from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
+
+            md_content = generate_markdown_report(
+                report_dict=report_dict,
+                thread_id=thread_id,
+                gate_3_passed=gate_3,
+                safety_audit=safety_audit,
+                sa_outputs=sa_outputs_list,
+                conflict_records=conflict_recs,
+                kendall_w=k_w,
+                pairwise_kappa=p_k,
+                conflicts_detected=c_det,
+                audit_result=vals.get("audit_result"),
+                gate_1_passed=vals.get("gate_1_passed"),
+                egr_score=vals.get("egr_score"),
+            )
+
+            md_path.write_text(md_content, encoding="utf-8")
+            print(f"📄 Saved beautifully formatted Markdown report to: {md_path}")
+            index_path = update_patient_session_index(args.trace_dir, thread_id, report_dict)
+            print(f"🗂️ Updated patient-session index: {index_path}")
+        except Exception as e:
+            print(f"⚠️ Failed to write report.md: {e}")
+
+        # Print screen summary/JSON
+        try:
+            report_dict = json.loads(final_report_raw)
+            if args.verbose or not gate_3:
+                print("\n📄 Structured MDT Final Report (JSON Console Output):")
+                print(json.dumps(report_dict, indent=2, ensure_ascii=False))
+            else:
+                # Print a beautiful summary of the modules
+                print("\n📋 Executive Summary of MDT Consensus:")
+                patient = report_dict.get("patient_summary", {})
+                print(f"  • Patient: {patient.get('patient_demographics', 'N/A')}")
+                print(f"  • Primary Diagnosis: {patient.get('primary_diagnosis', 'N/A')}")
+
+                imaging = report_dict.get("imaging_assessment", {})
+                print(f"  • Brain Lesions: {imaging.get('lesion_count', 'N/A')} (Max diameter: {imaging.get('max_diameter_cm', 'N/A')} cm, Edema/Mass Effect: {imaging.get('mass_effect', 'N/A')})")
+
+                print(f"  • MDT Consensus Recommendation:\n    {report_dict.get('mdt_consensus', 'N/A')}")
+
+                if report_dict.get("dissenting_opinions"):
+                    print(f"  • Dissenting Opinions:\n    {report_dict.get('dissenting_opinions')}")
+
+                print(f"\n💡 Overall Confidence: {report_dict.get('overall_confidence', 'N/A')}")
+                print("\nUse -v or --verbose to view the complete 9-module JSON report.")
+        except Exception as e:
+            print(f"⚠️ Failed to parse final report JSON: {e}")
+            print(final_report_raw)
+    else:
+        print("⚠️ No final report was generated. The graph might have exited early at a safety gate.")

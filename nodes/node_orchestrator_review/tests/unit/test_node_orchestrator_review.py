@@ -1,0 +1,477 @@
+"""Unit tests for node_orchestrator_review.
+
+No real LLM calls are made — get_brain_client_langchain is mocked throughout.
+
+Run:
+    PYTHONPATH=. python -m pytest nodes/node_orchestrator_review/tests/unit/ -v
+"""
+
+import json
+import sys
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+# Ensure project root is on path
+_project_root = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+)
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_sa_outputs_with_citations() -> list:
+    return [
+        {
+            "agent": "imaging-specialist",
+            "output": {
+                "imaging_citations": [
+                    {
+                        "claim": "SRS for 1-4 BM ≤3 cm.",
+                        "citation": "PMID:29145322",
+                        "evidence_level": "Level 1",
+                        "verified": True,
+                    },
+                    {
+                        "claim": "PubMed search returned 0 results for RANO-BM follow-up.",
+                        "citation": "PubMed search no_hits for RANO-BM follow-up",
+                        "evidence_level": "Level 2",
+                        "verified": False,
+                    },
+                ],
+                "oncology_citations": [],
+                "radiation_citations": [],
+                "molecular_citations": [],
+                "audit_findings": [],
+            },
+        },
+        {
+            "agent": "primary-oncology",
+            "output": {
+                "imaging_citations": [],
+                "oncology_citations": [
+                    {
+                        "claim": "Osimertinib CNS penetrance supports intracranial control.",
+                        "citation": "PMID:31566091",
+                        "evidence_level": "Level 2",
+                        "verified": True,
+                    }
+                ],
+                "radiation_citations": [],
+                "molecular_citations": [],
+                "audit_findings": [],
+            },
+        },
+    ]
+
+
+def _make_minimal_state(sa_outputs=None, conflict_records=None, messages=None) -> dict:
+    return {
+        "messages": messages or [
+            HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2. KPS 80.")
+        ],
+        "sa_outputs": sa_outputs if sa_outputs is not None else _make_sa_outputs_with_citations(),
+        "conflict_records": conflict_records or [],
+    }
+
+
+def _mock_mdt_final_report(claim_citations=None) -> MagicMock:
+    """Build a MagicMock that mimics MDTFinalReport.model_dump()."""
+    report_data = {
+        "patient_summary": {
+            "patient_demographics": "58F, NSCLC",
+            "primary_diagnosis": "NSCLC adenocarcinoma EGFR+",
+            "kps_score": 80,
+        },
+        "imaging_assessment": {
+            "lesion_count": 2,
+            "max_diameter_cm": 2.3,
+            "mass_effect": "mild",
+            "key_imaging_findings": "Two supratentorial BM.",
+        },
+        "primary_tumor_assessment": "Partial response on osimertinib.",
+        "molecular_profile": "EGFR exon 19 del. OncoKB Level 1.",
+        "surgical_assessment": "Not assessed — neurosurgery SA not invoked at triage.",
+        "radiation_plan": "SRS 20 Gy in 1 fraction.",
+        "systemic_therapy_recommendation": "Continue osimertinib.",
+        "prognostic_assessment": "Lung-molGPA context was reviewed.",
+        "mdt_consensus": "SRS + osimertinib continuation.",
+        "dissenting_opinions": None,
+        "follow_up_protocol": "MRI at 6 weeks per RANO-BM.",
+        "overall_confidence": "High. Kendall's W > 0.8.",
+        "claim_citations": claim_citations if claim_citations is not None else [],
+    }
+    mock_report = MagicMock()
+    mock_report.model_dump.return_value = report_data
+    return mock_report
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+class TestCitationExtractionFromSaOutputs(unittest.TestCase):
+    """Gate 7a: _extract_citations_from_sa_outputs collects citations from all SA fields."""
+
+    def test_citation_extraction_from_sa_outputs(self):
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = _make_sa_outputs_with_citations()
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+
+        # Should collect 2 positive citations; failed/no-hit search logs are not
+        # claim_citations and should not enter the final EGR denominator.
+        self.assertEqual(len(citations), 2)
+
+        pmids = [c["citation"] for c in citations]
+        self.assertIn("PMID:29145322", pmids)
+        self.assertNotIn("PubMed search no_hits for RANO-BM follow-up", pmids)
+        self.assertIn("PMID:31566091", pmids)
+
+    def test_citation_extraction_source_agent_tagged(self):
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = _make_sa_outputs_with_citations()
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+
+        source_agents = {c["source_agent"] for c in citations}
+        self.assertIn("imaging-specialist", source_agents)
+        self.assertIn("primary-oncology", source_agents)
+
+    def test_citation_extraction_empty_sa_outputs(self):
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        citations = _extract_citations_from_sa_outputs([])
+        self.assertEqual(citations, [])
+
+    def test_citation_extraction_skips_entries_without_citation_key(self):
+        """Items without a 'citation' key must be silently skipped."""
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = [
+            {
+                "agent": "imaging-specialist",
+                "output": {
+                    "imaging_citations": [
+                        {"claim": "No citation here"},  # missing 'citation' key
+                        {"claim": "Valid claim", "citation": "PMID:12345678", "evidence_level": "Level 3"},
+                    ],
+                },
+            }
+        ]
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+        self.assertEqual(len(citations), 1)
+        self.assertEqual(citations[0]["citation"], "PMID:12345678")
+
+    def test_citation_extraction_non_dict_output_skipped(self):
+        """SA entry with non-dict output must not raise."""
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = [
+            {"agent": "imaging-specialist", "output": "some string output"},
+        ]
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+        self.assertEqual(citations, [])
+
+    def test_citation_extraction_includes_nested_molecular_citations(self):
+        """Drug safety and trial option nested citations are positive evidence."""
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = [
+            {
+                "agent": "molecular-pathology-specialist",
+                "output": {
+                    "drug_safety_disclosures": [
+                        {
+                            "drug_name": "Dabrafenib",
+                            "citation": {
+                                "claim": "Dabrafenib label requires liver function monitoring.",
+                                "citation": "DailyMed/openFDA Dabrafenib label",
+                                "evidence_level": "Level 4",
+                                "verified": True,
+                                "tool_name": "drug_label_lookup_skill",
+                                "tool_args": {"drug_name": "Dabrafenib"},
+                            },
+                        }
+                    ],
+                    "clinical_trial_options": [
+                        {
+                            "trial_id": "NCT00000000",
+                            "citation": {
+                                "claim": "ClinicalTrials.gov returned a recruiting melanoma trial.",
+                                "citation": "ClinicalTrials.gov NCT00000000",
+                                "evidence_level": "Level 4",
+                                "verified": True,
+                                "tool_name": "clinical_trials_search_skill",
+                                "tool_args": {"condition": "melanoma", "biomarker": "BRAF V600E"},
+                            },
+                        }
+                    ],
+                },
+            }
+        ]
+
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+        self.assertEqual(len(citations), 2)
+        self.assertEqual(citations[0]["source_agent"], "molecular-pathology-specialist")
+        self.assertEqual(citations[0]["tool_name"], "drug_label_lookup_skill")
+        self.assertIn('"drug_name": "Dabrafenib"', citations[0]["tool_args_json"])
+
+    def test_merge_report_citations_resolves_temporary_ref_entries(self):
+        from core.v9_orchestrator_graph import _merge_report_citations
+
+        source = [{
+            "claim": "最大脑转移灶最大径约22mm。",
+            "citation": "Patient MRI observation (for direct imaging measurements with no external reference)",
+            "evidence_level": "N/A",
+            "source_agent": "imaging-specialist",
+            "verified": True,
+            "tool_name": None,
+            "tool_args_json": None,
+        }]
+        llm = [{
+            "claim": "最大脑转移灶最大径约22mm。",
+            "citation": "REF-1",
+            "evidence_level": "N/A",
+            "source_agent": "imaging-specialist",
+            "verified": False,
+        }]
+
+        merged = _merge_report_citations(llm, source)
+
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["citation"], source[0]["citation"])
+        self.assertTrue(merged[0]["verified"])
+
+    def test_prognostic_context_extracts_age_and_extracranial_mets_from_record_text(self):
+        from core.v9_orchestrator_graph import _derive_prognostic_context
+
+        context = _derive_prognostic_context(
+            {
+                "patient_input": (
+                    "住院号 605525。年龄 61。主诉 结肠癌术后6年，肺及颅内转移。"
+                    "胸部CT 报告诊断:\"双肺多发转移\"。"
+                )
+            },
+            [
+                {
+                    "agent": "primary-oncology-specialist",
+                    "output": {"primary_tumor_type": "Colorectal Cancer", "kps_score": None},
+                },
+                {"agent": "imaging-specialist", "output": {"lesion_count": 4}},
+            ],
+        )
+
+        factors = context["extracted_factors"]
+        self.assertEqual(factors["age"], 61)
+        self.assertTrue(factors["has_ecm"])
+        self.assertEqual(context["scoring_result"]["missing_factors"], ["kps"])
+
+
+class TestCitationReinjectWhenLlmDrops(unittest.TestCase):
+    """Gate 7b: deterministic citation reinsertion when LLM returns empty claim_citations."""
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_citation_reinject_when_llm_drops(self, mock_llm_factory):
+        """If structured_output returns empty claim_citations but SA citations exist,
+        they must be reinjected into report_dict before serialisation."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        # LLM returns a report with empty claim_citations
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state()
+        result = node_orchestrator_review(state)
+
+        final_report_parsed = json.loads(result["final_report"])
+        # SA had 2 positive citations; no-hit search logs are not EGR citations.
+        self.assertGreater(len(final_report_parsed["claim_citations"]), 0)
+        self.assertEqual(len(final_report_parsed["claim_citations"]), 2)
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_citation_not_overwritten_when_llm_provides_them(self, mock_llm_factory):
+        """If the LLM already populated claim_citations, they must be kept as-is."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        llm_citations = [
+            {
+                "claim": "LLM-populated citation",
+                "citation": "PMID:99999999",
+                "evidence_level": "Level 1",
+                "source_agent": "imaging-specialist",
+                "verified": True,
+            }
+        ]
+        mock_report = _mock_mdt_final_report(claim_citations=llm_citations)
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state()
+        result = node_orchestrator_review(state)
+
+        final_report_parsed = json.loads(result["final_report"])
+        # In V9, the reinjection guard preserves the 1 LLM citation AND appends the 2 missing positive SA citations, making it 3.
+        self.assertEqual(len(final_report_parsed["claim_citations"]), 3)
+        # Verify the LLM-populated one is kept intact
+        llm_c = [c for c in final_report_parsed["claim_citations"] if c["citation"] == "PMID:99999999"]
+        self.assertEqual(len(llm_c), 1)
+        self.assertEqual(llm_c[0]["claim"], "LLM-populated citation")
+
+
+class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
+    """Gate 7c: even with empty SA outputs, the node produces valid output structure."""
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_empty_sa_outputs_produces_valid_report_structure(self, mock_llm_factory):
+        """With empty sa_outputs, node must return final_report (str) and messages (list)."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        # LLM returns a minimal valid report
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state(sa_outputs=[])
+        result = node_orchestrator_review(state)
+
+        # Must have final_report as a string
+        self.assertIn("final_report", result)
+        self.assertIsInstance(result["final_report"], str)
+
+        # Must be valid JSON
+        parsed = json.loads(result["final_report"])
+        self.assertIsInstance(parsed, dict)
+
+        # Must have messages list
+        self.assertIn("messages", result)
+        self.assertIsInstance(result["messages"], list)
+        self.assertEqual(len(result["messages"]), 1)
+
+        # Message must be AIMessage with name="orchestrator"
+        msg = result["messages"][0]
+        self.assertEqual(getattr(msg, "name", None), "orchestrator")
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_all_nine_modules_present_in_output(self, mock_llm_factory):
+        """Output JSON must contain all 9 required module keys."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state()
+        result = node_orchestrator_review(state)
+        parsed = json.loads(result["final_report"])
+
+        required_modules = [
+            "patient_summary",
+            "imaging_assessment",
+            "primary_tumor_assessment",
+            "molecular_profile",
+            "surgical_assessment",
+            "radiation_plan",
+            "systemic_therapy_recommendation",
+            "mdt_consensus",
+            "follow_up_protocol",
+        ]
+        for module in required_modules:
+            self.assertIn(module, parsed, f"Module '{module}' missing from report")
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_exactly_one_llm_call_made(self, mock_llm_factory):
+        """CLAUDE.md §5.3: node must invoke the LLM exactly once."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state()
+        node_orchestrator_review(state)
+
+        self.assertEqual(mock_structured_llm.invoke.call_count, 1)
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_final_report_is_valid_json(self, mock_llm_factory):
+        """final_report must always be parseable as JSON."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state()
+        result = node_orchestrator_review(state)
+
+        try:
+            json.loads(result["final_report"])
+        except json.JSONDecodeError as exc:
+            self.fail(f"final_report is not valid JSON: {exc}")
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_prognostic_context_is_injected_into_orchestrator_prompt(self, mock_llm_factory):
+        """Module 7 closure: Orchestrator receives deterministic prognosis context."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state(
+            sa_outputs=[
+                {
+                    "agent": "primary-oncology-specialist",
+                    "output": {
+                        "primary_tumor_type": "胃/贲门腺癌",
+                        "kps_score": 60,
+                        "systemic_control_status": "unknown",
+                    },
+                },
+                {
+                    "agent": "imaging-specialist",
+                    "output": {"lesion_count": 2},
+                },
+            ],
+            messages=[HumanMessage(content="57岁男性，胃/贲门腺癌，肺、肝及脑转移。")],
+        )
+        result = node_orchestrator_review(state)
+
+        prompt = mock_structured_llm.invoke.call_args.args[0][0].content
+        assert "Deterministic Prognostic Context" in prompt
+        assert "GI-GPA" in prompt
+        assert "Populate prognostic_assessment" in mock_structured_llm.invoke.call_args.args[0][1].content
+        assert result["prognostic_context"]["scoring_result"]["normalized_tumor_type"] == "GI"
+
+
+if __name__ == "__main__":
+    unittest.main()

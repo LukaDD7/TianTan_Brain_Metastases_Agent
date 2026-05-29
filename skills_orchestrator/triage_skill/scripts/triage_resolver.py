@@ -17,16 +17,21 @@ def resolve_triage_agents(flags: dict) -> List[str]:
     if flags.get("has_cns_metastases", False) or flags.get("suspected_cns_metastases", False):
          agents.add("radiation-oncology-specialist")
          
-    # 3. 如果有占位效应、中线移位或重度脑积水等急症风险，必须叫神外
-    if flags.get("has_mass_effect_or_hydrocephalus", False):
+    # 3. 如果有占位效应、中线移位或重度脑积水等急症风险，或者既往开颅术后有可疑术野复发，必须叫神外评估二次切除可行性
+    if flags.get("has_mass_effect_or_hydrocephalus", False) or flags.get("is_postoperative_recurrence", False):
         agents.add("neurosurgery-specialist")
         
     # 4. 如果原发肿瘤明确，叫原发内科专家评估全身治疗和入脑药物
     if flags.get("primary_tumor_known", False):
         agents.add("primary-oncology-specialist")
         
-    # 5. 如果需要分子病理检测（例如指导靶向治疗）
-    if flags.get("needs_molecular_testing", False):
+    # 5. 分子病理 SA 有两类触发：
+    #    a) 需要补检/复检/耐药机制检测；
+    #    b) 病历已有可靶向 biomarker，需要解释靶点、药物证据与检测路径。
+    if (
+        flags.get("needs_molecular_testing", False)
+        or flags.get("has_known_actionable_biomarker", False)
+    ):
         agents.add("molecular-pathology-specialist")
 
     # 排序以保证输出的确定性

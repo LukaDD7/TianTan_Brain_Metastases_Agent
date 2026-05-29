@@ -1,11 +1,8 @@
 ---
 name: perioperative-safety
-description: Perioperative drug holding windows. Use when surgery or SRS is being considered and the patient is on targeted therapy, anti-VEGF therapy, anticoagulants, antiplatelets, steroids, or AEDs.
+description: "Deterministic local database lookup returning holding_days_before and restart_days_after surgery for each medication. MUST be called for every drug a patient is on when surgery or SRS is being considered — never infer washout windows from training data."
 ---
 
-# Perioperative Safety
+Query once per medication on the patient's list when surgery is planned. Do not guess holding or restart intervals.
 
-Use the deterministic holding-window database. Do not guess surgical washout or
-restart intervals from memory.
-
-For command details, read `/skills/perioperative_safety_skill/SKILL.md`.
+Full protocol: `/skills/perioperative_safety_skill/SKILL.md`

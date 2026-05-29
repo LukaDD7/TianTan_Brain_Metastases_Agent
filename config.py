@@ -22,7 +22,7 @@ _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument(
     "--brain-model",
     type=str,
-    default=os.getenv("BRAIN_MODEL_NAME", "azure/gpt-5.4-mini"),
+    default=os.getenv("BRAIN_MODEL_NAME", "azure/gpt-5.4"),
     help="格式: provider/model_name",
 )
 _parser.add_argument(
