@@ -91,14 +91,89 @@ Exit code 0 is required for merge.
   - 若足够时，给出可审计分值与来源。
 - Orchestrator 必须根据上下文写明：可计算、不可计算、或只可作定性预后判断。关键变量缺失时，应明确缺失 KPS/ECOG、年龄、脑转移数、颅外转移、分子亚型等，而不是编造分值或中位 OS。
 
-## 5. 开发红线
+## 5. 当前待解决问题与已知不足
 
-### 5.1 分支与测试
+本节是 V9 当前 backlog。后续 Agent 不应把下面的问题误判为“已完全解决”；除非有测试、case run 和代码 diff 证明，否则这些问题都应继续跟踪。
+
+### 5.1 报告质量与临床综合深度
+
+- **参考文献密度仍需批量验证**: 最新样本中引用数量有所改善，但仍未证明在全部 Set-1/Set-2 病例中都能达到医生可用报告的证据密度。尤其要观察 PubMed、指南、OncoKB、drug label、ClinicalTrials 是否被按问题需要调用，而不是只依赖 NCCN/OncoKB 少量引用。
+- **PubMed 使用不足**: 多个报告中 Orchestrator 最终正文很少采纳 PubMed 信息。需要区分三种情况：
+  1. SA 没有充分调用 PubMed；
+  2. SA 调用了但没有结构化进入 `claim_citations`；
+  3. Orchestrator 看到了但没有纳入正文或 `treatment_options`。
+  排查时优先用 `scripts/query_session_state.py` 和 `scripts/dump_sa_trace.py` 看 SA tool calls、structured_response 和 Orchestrator prompt。
+- **多方案结构仍需检验**: `treatment_options` 已作为结构存在，但医生版报告是否真正呈现 A/B/C 或首选/备选/应急路径，需要批量 case review。不能让“综合治疗推荐”变成单一拍板结论；应体现适应证、禁忌、监测、失败后路径和患者状态条件。
+- **Module 8 优先级可能过度偏向“分子重检”**: 已移除 formatter 硬编码“分子重检计划（最高优先级）”，但 Orchestrator 仍可能因为 prompt 或证据分布而把分子补检放在首位。需要观察是否合理：若当前急性 CNS 局部控制是主问题，报告应体现局部治疗优先级；分子补检应作为系统治疗决策支持，而不是替代当前治疗路径。
+- **报告结论可能过早收敛**: 当前目标是给医生足够多样且可审计的选择，不是让 Agent 替医生拍板。若输出只给一个方案，应检查 SA skill 是否仍有“找到即停止”“max search calls”一类早停倾向，以及 Orchestrator 是否被提示为“秘书式总结”而不是 MDT 主席综合。
+
+### 5.2 Citation 与证据结构问题
+
+- **正文实际引用 vs SA 完整证据池尚未分层**: 目前最终 `claim_citations` 可能携带所有正向 SA evidence，而不只正文实际使用的 citation。这有利于审计完整性，但会让 Markdown 底部引用表出现正文没有用到的药品标签或文献。后续应考虑结构上拆分：
+  - `used_claim_citations`: 正文实际 inline 引用；
+  - `evidence_pool`: SA 收集但未被最终正文采用的证据。
+- **REF-X 映射仍需批量压力测试**: 已修复 REF-only citation 合并和去重，但还需要覆盖更多坏输入：
+  - Orchestrator 写 `[REF-1][REF-1]`；
+  - 正文写可读 label，但 `claim_citations` 写 REF；
+  - `treatment_options.evidence_citation_ids` 写 `REF-1`，正文没写；
+  - LLM 写不存在的 `REF-999`；
+  - LLM 混用 `[REF-1]` 与 `[PubMed: PMID ...]`。
+  对不存在 REF 的情况，应给 Orchestrator 具体返修信息，而不是直接把流程卡死。
+- **Inline citation audit 仍可能误判显示层 label**: 已处理 `Drug label:` 等前缀，但 citation label 规范仍在演化。若未来出现 `FDA label`、`DailyMed`、`Local guideline`、`NCCN CNS` 等同义显示，audit 应标准化匹配，不能因展示文字变化误判为无 provenance。
+- **EGR/SCR 双 1.0 仍可能被 auditor veto**: 之前出现过 EGR=1.0、SCR=1.0 但 `pass_threshold=false` 的情况。当前已有 failure arbitration，但仍需要保留回归测试：数值阈值通过时，如果 auditor 额外 veto，Gate 1 必须显示具体 veto reason，并交 Orchestrator 仲裁，而不是只打印 “FAIL”。
+
+### 5.3 OncoKB 与外部 API 问题
+
+- **OncoKB 命中质量未完全证明**: 已加入官方 API reference、参数说明和 fallback 参数，但仍需批量验证真实病例中 `hugoSymbol`、`alteration`、`tumorType`、OncoTree code/name 的组合是否正确。不能只依赖 Python fallback 猜测 tumor type；SA 必须能根据官方文档调整请求。
+- **OncoKB 空返回解释风险**: `success=true` 但无 `therapy_options` 或 level，不等于“没有治疗证据”。可能是 tumorType 命名、alteration 格式、endpoint family、reference genome 或 API coverage 问题。SA 必须写明查询尝试与限制，必要时补查指南/PubMed/CIViC/药品标签。
+- **drug label 引用映射易产生噪音**: 药品标签适合支持禁忌、剂量、监测，但如果正文没有使用，最终引用表不应让医生误以为该药被正式推荐。该问题与 `used_claim_citations/evidence_pool` 分层相关。
+- **live API rate limit 和网络失败需要明确状态**: 外部工具失败时应把 `rate_limited`、`auth_missing`、`network_error`、`empty_result` 区分开，不能统一写成 “N/A” 或“未查询到”。这些状态应进入 `source_core_summary` 或工具返回结构，便于 Orchestrator 判断证据强度。
+
+### 5.4 预后评估与序贯决策缺口
+
+- **Module 7 新闭环需要重新跑病例验证**: 旧报告 rerender 不能证明预后评估已修复，因为 Orchestrator 原始 JSON 可能仍缺 `prognostic_assessment`。必须用新代码重新跑病例，检查 Module 7 是否由 Orchestrator 输出，且没有 formatter 硬编码 OS/DS-GPA。
+- **Disease-specific GPA 仍是有限实现**: 当前 deterministic context 支持常见 DS-GPA 类别，但仍需持续校准：
+  - 不同癌种 GPA required factors 是否完整；
+  - 分子因素是否按最新模型纳入；
+  - GI-GPA、breast-GPA、melanoma-GPA 等来源和分层是否足够精确；
+  - 原发灶未知或罕见肿瘤时是否正确退回定性预后。
+- **患者身份索引只是第一步**: 当前已记录 `patient_id`、`patient_visit_label` 和 `patient_session_index.json`，但还没有完整的“读取同一患者历史报告、未解决问题、上次治疗建议、治疗后反应并注入本次 Orchestrator context”的节点。序贯决策仍需新增 explicit longitudinal context retrieval。
+- **病历事实抽取仍可能漏关键变量**: 年龄、KPS/ECOG、脑转移数、最大径、颅外转移、治疗线数、当前是否进展等仍依赖文本表达和 SA 输出。代码层只能提供保守抽取；不确定时必须保持 unknown，不能让 regex 或 prompt 默认补全。
+
+### 5.5 Gate、Arbitration 与稳定性问题
+
+- **普通质量问题不应硬停机**: 证据少、引用密度不足、局部字段缺 citation、SA 覆盖不足等应优先进入 Orchestrator preflight/failure arbitration，生成可执行返修指令。只有结构崩溃、无限循环兜底、严重安全不变量违规才应 hard block。
+- **Orchestrator arbitration budget 需要继续校准**: 当前预算避免无限消耗，但可能在可修复 citation 问题上过早耗尽。后续应记录每次 arbitration 的 stage、reason、action、remaining budget，并在 report warning 中展示。
+- **SA 二次委派能力仍需观察**: 已支持 specialist revision path，但需要验证 Orchestrator 是否能针对具体 SA 给出足够明确的返修指令，例如“radiation SA 补查 fSRT vs WBRT 剂量约束”“primary oncology SA 补查三线以后药物选择及禁忌”。
+- **checkpointer/trace 不能成为隐藏黑盒**: SQLite trace 与 SA trace 已可导出，但需要确保每次运行都能恢复完整 state、messages、tool calls、tool results、structured_response。若某个 Agent 的内部推理或工具调用没有落盘，应优先修 trace recorder，而不是只看最终 report。
+
+### 5.6 代码层已知不足
+
+- **V9 runtime 仍是大文件主编排**: `core/v9_orchestrator_graph.py` 仍承担太多职责，包括 graph node、routing、citation post-processing、report IO、patient index、prognostic extraction。后续应逐步下沉到 `nodes/*/scripts` 和专门 helper，但不能在稳定性未验证前做大规模重构。
+- **schema 兼容层仍有历史包袱**: `schemas/v6_expert_schemas.py` 仍是 V9 共享 schema 核心，名字来自旧版本。不要仅因命名删除；但新增字段必须同时更新 schema、formatter、node tests、SA skill。
+- **formatter 与 citation post-processing 边界仍需收紧**: formatter 可以编号、去重、展示，但不能补 clinical content。若发现 formatter 根据字段缺失自行生成医学解释，应立即移回 Orchestrator/schema。
+- **测试覆盖不等于 E2E 临床稳定**: 当前 unit surface 可通过，但 live LLM、live OncoKB、PubMed、drug label、复杂中文病历输入仍可能失败。每次改动都要区分 mock/unit 通过和真实病例通过。
+- **`.gitignore` 与测试目录冲突**: 一些新增 tests 曾被 `.gitignore` 泛规则覆盖，需要 `git add -f`。后续应检查 `.gitignore`，避免重要回归测试默认不入库。
+- **worktree 仍有大量未提交 legacy 删除/归档噪音**: 当前提交没有纳入大量旧文件删除和 scratch/output/traces。后续做 legacy cleanup 时应单独提交，避免和 runtime bugfix 混在一起。
+- **CHANGELOG 曾被大幅替换**: 当前 V9 分支的 `CHANGELOG.md` 已转为 V9 视角，历史 v8 changelog 内容不再完整保留在根文件。若需要保留完整历史，应明确迁移到 archive 文档，避免文档历史丢失。
+
+### 5.7 下一轮建议验证清单
+
+1. 用最新代码重新跑 Set-1 至少 3 个代表病例：NSCLC、GI、CRC/其他实体瘤。
+2. 对每个 session 导出 `session_state.md` 和关键 SA trace，核查 PubMed/OncoKB/drug label 调用是否进入 `claim_citations`。
+3. 检查最终 JSON 是否包含 `patient_id`、`patient_visit_label`、`prognostic_assessment`、多方案 `treatment_options`。
+4. 检查最终 Markdown 正文是否无 `[REF-X]`、无 `[4][4]`、无 Python `None`、无 formatter 硬编码 Module 7。
+5. 检查 citation table 是否区分正文实际引用和证据池；在正式实现分层前，至少人工标注该噪音风险。
+6. 对失败 case 优先看 arbitration decision 和 revision requests，而不是只看最后 Gate FAIL。
+
+## 6. 开发红线
+
+### 6.1 分支与测试
 - **禁止修改 main 分支**: 所有 V9 重构必须在 `v9-langgraph-refactor` 分支（worktree）中进行。
 - **测试先行**: 修改路由或 Skill 后，必须运行对应的 `tests/test_v9_triage_e2e.py` 等。
 - **状态追踪**: 所有的系统干预必须通过 `messages` 数组注入，严禁使用全局变量。
 
-### 5.2 V8.5 Legacy 解耦红线（HARD BLOCK）
+### 6.2 V8.5 Legacy 解耦红线（HARD BLOCK）
 
 以下行为**一律禁止**，任何 Agent 读到此文档后不得绕过：
 
@@ -110,14 +185,14 @@ Exit code 0 is required for merge.
 | 硬编码数值 mock（`kendall_w=0.85`、`"Mock report from {agent_name}"` 等） | 掩盖真实错误，违反 Tripwire B | 接入真实实现或在 `problem.md` Anti-goals 中声明延期 |
 | LLM 输出自由文本用于路由判断 | 不确定性引入决策路径 | 路由必须经过确定性 Python（`triage_resolver.py` 模式） |
 
-### 5.3 Orchestrator 架构红线
+### 6.3 Orchestrator 架构红线
 
 - `node_orchestrator_review`（MDT 报告）= **单次 LLM 调用** + `with_structured_output(MDTFinalReport)`，禁止封装为 deep agent。
 - `node_cross_validate` = **纯 Python**，禁止调用 LLM，必须调用 `tools/cross_agent_validator.py`。
 - 每个 orchestrator 行为（triage、validate、debate、review）必须是独立 LangGraph 节点，不允许合并为单一 deep agent 节点。
 - Formatter、gate、audit、post-processing 可以修正结构、引用和展示，但不得新增临床判断。任何治疗方案、预后判断、优先级排序、警示放行都必须来自 Orchestrator 或 SA 的结构化输出。
 
-## 6. 推荐验证命令
+## 7. 推荐验证命令
 
 核心图或 schema 变更后至少运行：
 
