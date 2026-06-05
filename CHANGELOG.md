@@ -4,6 +4,33 @@
 
 ---
 
+## [v9.0.0-beta.4] - 2026-06-03
+
+### Agent-Evidence Interface 与输入治理
+
+#### 1. Clinical Evidence Retrieval 改为 corpus-first
+- `list_evidence_corpora()` 改为 Agent-facing 受控 `ls`：返回当前可见指南/review corpus，Agent 自行按临床问题选择 `corpus_id`。
+- `search_evidence` 改为 `search_evidence(query, corpus_id, max_results)`，对应受控 `grep`；旧 `search_evidence(query, tumor_context, intent, max_results)` 只保留为 citation replay/兼容入口。
+- `fetch_evidence_passage(corpus_id,start_line,end_line)` 对应受控 `sed -n`，行范围上限从 80 调整为 100 行，便于 SA 像医生查指南一样扩展上下文。
+- 删除旧 `intent=pk_data/trial_efficacy/gene_variant` 自动 STOP route；指南工具不再阻止 Agent 在指南中查基因、用药、trial、PK 或安全相关内容。
+- SA guideline scope 放宽为可见全 corpus，避免按本地 `tumor_context` 过早拦截跨指南检索。
+
+#### 2. SWE-agent ACI 风格检索护栏
+- 参考 SWE-agent 的 summarized search 和 100-line viewer 思路：`search_evidence` 超过 50 个唯一候选窗口时返回 `stop.reason="too_many_hits"`，提示 Agent 缩窄 query，而不是返回长列表。
+- 搜索窗口先做确定性词法匹配，再优先保留 exact phrase / all-token 高置信窗口，降低长句被部分词命中误判为过宽的风险。
+- 新增回归测试覆盖 `too_many_hits`、100 行 fetch cap、真实 sandbox 中泛词 refinement 与具体临床短语命中。
+
+#### 3. Corpus catalog 自动发现
+- `corpus_catalog.py` 支持自动发现 `workspace/sandbox/Guidelines/**/*.md` 下未手工登记的 Markdown 文件，作为 review-tier `auto_*` corpus 暴露给 Agent。
+- 避免指南更新后必须同步修改工具代码；人工 metadata 仍用于核心 practice guidelines 的优先级和范围标注。
+
+#### 4. 输入数据预处理方向
+- 当前评估默认使用 leakage-controlled independent-case field packets：
+  `patient_input/demo_set_a_field_packets/` 与 `patient_input/demo_set_b_field_packets/`。
+- 旧 `patient_input/demo_set_a/` 与 `patient_input/demo_set_b，0402/` 仅作历史对照；不得把重复住院号解释为 V1/V2/V3 序贯访问。
+- Agent 输入不得暴露 `入院诊断`、`出院诊断`、`诊疗经过`、`出院时间`、`病理诊断` 等决策/结局字段。
+- 新增 `scripts/run_field_packet_batch.py`，默认 dry-run，显式 `--execute` 后按 field-packet 输入串行运行 V9 graph，并将日志写入 `workspace/traces/batch_runs/`。
+
 ## [v9.0.0-beta.3] - 2026-05-29
 
 ### 报告稳定性、预后评估与引用闭环修复

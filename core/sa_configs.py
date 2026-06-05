@@ -48,45 +48,32 @@ from skills.molecular_evidence_tools import (
     clinical_trials_search_skill,
     cns_drug_db_skill,
     drug_label_lookup_skill,
+    normalize_drug_name_skill,
     oncokb_query_skill,
     pubmed_search_skill,
 )
 from skills.perioperative_safety_skill import perioperative_safety_skill
 from skills.drug_interaction_skill import drug_interaction_skill
 
-# Per-SA scope bindings — closed over at registration time so the LLM-facing
-# tool signature stays (query, tumor_context, intent, max_results) regardless
-# of which SA called it. Scope enforcement is DETERMINISTIC: if an SA passes
-# a tumor_context outside its bound scope, the tool returns an out_of_scope
-# StopSignal without touching the corpus. This replaces the prior split of
-# _NCCN_TOOLS / _TUMOR_GUIDELINE_TOOLS / _AUDITOR_TOOLS — all three collapse
-# into a single tool with per-SA scope.
+# Guideline retrieval scope bindings — closed over at registration time.
 #
-# Design rule (from user, 2026-05-15):
-#   - primary-oncology MUST NOT query NCCN_CNS (cns_general). Its lane is
-#     primary-tumor systemic therapy via ESMO tumour-specific guidelines.
-#   - radiation/neurosurgery MUST NOT query primary-tumor ESMO guidelines.
-#     Their lane is CNS-scoped (NCCN_CNS, EANO-ESMO BM, ASCO/SNO BM, etc.).
-#   - auditor sees everything for citation replay/log-inspection.
-_PRIMARY_ONCOLOGY_SCOPE: Dict[str, bool] = {
-    "nsclc_oncogene": True, "nsclc_non_og": True,
-    "melanoma": True, "breast": True, "colorectal": True,
-    "ovarian": True, "gastric": True,
-    # cns_general intentionally OMITTED — primary-oncology must not stray into
-    # NCCN_CNS / EANO-ESMO BM territory. Those belong to radiation/neurosurgery.
-}
-_MOLECULAR_SCOPE: Dict[str, bool] = dict(_PRIMARY_ONCOLOGY_SCOPE)
-_RADIATION_SCOPE:    Dict[str, bool] = {"cns_general": True}
-_NEUROSURGERY_SCOPE: Dict[str, bool] = {"cns_general": True}
-_AUDITOR_SCOPE:      Dict[str, bool] = {
-    "nsclc_oncogene": True, "nsclc_non_og": True,
-    "melanoma": True, "breast": True, "colorectal": True,
-    "ovarian": True, "gastric": True, "cns_general": True,
-}
+# Earlier V9 builds hard-filtered corpora by tumour_context per SA. That was
+# too brittle: new guideline files required code edits, and the tool was making
+# clinical relevance decisions that should be left to the specialist prompt.
+# The current evidence ACI exposes all catalogued/auto-discovered local
+# guideline corpora to clinical SAs. Skill SOPs still define each SA's lane, but
+# Python no longer blocks a clinically reasonable cross-guideline lookup.
+_ALL_GUIDELINE_SCOPE: Dict[str, bool] = {"*": True}
+_PRIMARY_ONCOLOGY_SCOPE: Dict[str, bool] = dict(_ALL_GUIDELINE_SCOPE)
+_MOLECULAR_SCOPE: Dict[str, bool] = dict(_ALL_GUIDELINE_SCOPE)
+_RADIATION_SCOPE: Dict[str, bool] = dict(_ALL_GUIDELINE_SCOPE)
+_NEUROSURGERY_SCOPE: Dict[str, bool] = dict(_ALL_GUIDELINE_SCOPE)
+_AUDITOR_SCOPE: Dict[str, bool] = dict(_ALL_GUIDELINE_SCOPE)
 
-# Pre-built bound tools, one set per SA. The factories close over scope,
-# so the LLM never sees the scope argument. These are narrow, audit-friendly
-# equivalents of `ls`, `grep`, and `sed -n` over the guideline corpus.
+# Pre-built bound tools, one set per SA. The factories close over visibility,
+# so the LLM never sees a filesystem path argument. These are narrow,
+# audit-friendly equivalents of `ls`, `grep`, and `sed -n` over the guideline
+# corpus.
 def _make_evidence_tools(scope: Dict[str, bool], sa_name: str) -> List[Any]:
     return [
         lc_tool(dedup(make_list_evidence_corpora_tool(scope, sa_name=sa_name))),
@@ -101,6 +88,9 @@ _MOLECULAR_GUIDELINE_TOOLS = _make_evidence_tools(
     _MOLECULAR_SCOPE, "molecular-pathology-specialist")
 _RADIATION_TOOLS = _make_evidence_tools(
     _RADIATION_SCOPE, "radiation-oncology-specialist")
+_RADIATION_PUBMED_TOOLS = [
+    lc_tool(dedup(pubmed_search_skill)),
+]
 _NEUROSURGERY_TOOLS = _make_evidence_tools(
     _NEUROSURGERY_SCOPE, "neurosurgery-specialist")
 _NEUROSURGERY_SAFETY_TOOLS = [
@@ -111,6 +101,7 @@ _AUDITOR_TOOLS = _make_evidence_tools(
     _AUDITOR_SCOPE, "evidence-auditor")
 _MOLECULAR_EVIDENCE_TOOLS = [
     *_MOLECULAR_GUIDELINE_TOOLS,
+    lc_tool(dedup(normalize_drug_name_skill)),
     lc_tool(dedup(oncokb_query_skill)),
     lc_tool(dedup(drug_label_lookup_skill)),
     lc_tool(dedup(clinical_trials_search_skill)),
@@ -118,6 +109,7 @@ _MOLECULAR_EVIDENCE_TOOLS = [
 ]
 _SYSTEMIC_ONCOLOGY_TOOLS = [
     *_PRIMARY_ONCOLOGY_TOOLS,
+    lc_tool(dedup(normalize_drug_name_skill)),
     lc_tool(dedup(oncokb_query_skill)),
     lc_tool(dedup(cns_drug_db_skill)),
     lc_tool(dedup(drug_label_lookup_skill)),
@@ -189,16 +181,16 @@ def _build_sa_config(
     }
 
     # Unified retrieval skill: one tool, per-SA scope. SA model generates a
-    # tool_call(query, tumor_context, intent, max_results); the bound tool
-    # rejects out-of-scope tumor_context deterministically without an LLM
-    # round-trip. The five legacy guideline tools (search_nccn,
+    # tool_call(query, corpus_id, max_results); the bound tool gives the agent
+    # an LM-friendly list/search/fetch interface with deterministic line-range
+    # provenance. The five legacy guideline tools (search_nccn,
     # extract_nccn_section, list_nccn_sections, search_guideline,
     # list_guidelines) are retired.
     if needs_nccn:
         if name == "primary-oncology-specialist":
             config["tools"] = _SYSTEMIC_ONCOLOGY_TOOLS
         elif name == "radiation-oncology-specialist":
-            config["tools"] = _RADIATION_TOOLS
+            config["tools"] = [*_RADIATION_TOOLS, *_RADIATION_PUBMED_TOOLS]
         elif name == "neurosurgery-specialist":
             config["tools"] = [*_NEUROSURGERY_TOOLS, *_NEUROSURGERY_SAFETY_TOOLS]
         else:
@@ -248,43 +240,45 @@ def _register_all() -> None:
             "primary-oncology-specialist",
             (
                 "Primary oncology specialist. Assesses primary tumor status, histology, "
-                "and CNS drug penetrance. MUST call search_evidence(query, tumor_context, "
-                "intent) — bound to primary-tumor ESMO guidelines only; cns_general is "
-                "out-of-scope by design. MUST output PrimaryOncologyOutput JSON."
+                "and CNS drug penetrance. MUST call list_evidence_corpora(), choose "
+                "the relevant guideline corpus_id, then call search_evidence(query, "
+                "corpus_id, max_results). MUST output PrimaryOncologyOutput JSON."
             ),
             _load_skill_md_prompt("primary_oncology_sa"),
             PrimaryOncologyOutput,
             "primary-oncology",
-            True,    # bound search_evidence — tumor-specific ESMO scope only
+            True,    # bound guideline ACI tools
             False,   # Python guideline tools only — FilesystemBackend would expose edit_file
         ),
         (
             "neurosurgery-specialist",
             (
                 "Neurosurgery specialist. Evaluates surgical indication and risk. "
-                "MUST call search_evidence(query, tumor_context='cns_general', "
-                "intent='recommendation') for surgical indication thresholds. "
+                "MUST call list_evidence_corpora(), choose a CNS guideline/review "
+                "corpus_id, then call search_evidence(query, corpus_id, max_results) "
+                "for surgical indication thresholds. "
                 "MUST call perioperative_safety_skill for every medication. "
                 "MUST output NeurosurgeryOutput JSON."
             ),
             _load_skill_md_prompt("neurosurgery_sa"),
             NeurosurgeryOutput,
             "neurosurgery",
-            True,    # bound search_evidence — cns_general scope
+            True,    # bound guideline ACI tools
             False,   # Python NCCN tools only
         ),
         (
             "radiation-oncology-specialist",
             (
                 "Radiation oncology specialist. SRS vs WBRT decision maker. "
-                "MUST call search_evidence(query, tumor_context='cns_general', "
-                "intent='dose') before specifying any Gy value. "
+                "MUST call list_evidence_corpora(), choose a CNS guideline/review "
+                "corpus_id, then call search_evidence(query, corpus_id, max_results) "
+                "before specifying any Gy value. "
                 "MUST output RadiationOutput JSON."
             ),
             _load_skill_md_prompt("radiation_sa"),
             RadiationOutput,
             "radiation-oncology",
-            True,    # bound search_evidence — cns_general scope for dose tables
+            True,    # bound guideline ACI tools for dose tables
             False,   # Python NCCN tools only
         ),
         (

@@ -7,7 +7,9 @@ from skills.molecular_evidence_tools import (
     clinical_trials_search_skill,
     cns_drug_db_skill,
     drug_label_lookup_skill,
+    normalize_drug_name_skill,
     oncokb_query_skill,
+    pubmed_search_skill,
 )
 from skills.molecular_evidence_tools.scripts import api_tools
 
@@ -16,6 +18,8 @@ def test_oncokb_missing_key_returns_typed_error(monkeypatch):
     monkeypatch.delenv("ONCOKB_API_KEY", raising=False)
     result = json.loads(oncokb_query_skill("EGFR", "L858R", "NSCLC"))
     assert result["status"] == "error"
+    assert result["api_status"] == "not_called"
+    assert result["annotation_status"] == "not_evaluated"
     assert result["reason"] == "missing_api_key"
     assert "query" in result
 
@@ -61,12 +65,97 @@ def test_oncokb_egfr_del19_alias_fallback(monkeypatch):
     result = json.loads(oncokb_query_skill("EGFR", "exon 19 deletion", "NSCLC"))
 
     assert result["status"] == "success"
+    assert result["api_status"] == "success"
+    assert result["annotation_status"] == "therapeutic_annotation"
     assert result["alias_applied"] is True
     assert result["normalization_applied"] is True
     assert result["matched_alteration"] == "E746_A750del"
     assert result["highest_sensitive_level"] == "LEVEL_1"
     assert result["therapy_options"][0]["drug"] == "Osimertinib"
     assert calls[:2] == ["exon 19 deletion", "E746_A750del"]
+
+
+def test_oncokb_query_keeps_retrying_after_biological_annotation_only(monkeypatch):
+    monkeypatch.setenv("ONCOKB_API_KEY", "test-key")
+    calls = []
+
+    def fake_get(url, *, headers=None, params=None):
+        calls.append((params["tumorType"], params.get("alteration")))
+        if params["tumorType"] == "Lung Adenocarcinoma" and params.get("alteration") == "T790M":
+            return {
+                "ok": True,
+                "data": {
+                    "oncogenic": "Oncogenic",
+                    "mutationEffect": {"knownEffect": "Gain-of-function"},
+                    "highestSensitiveLevel": "LEVEL_1",
+                    "highestResistanceLevel": None,
+                    "treatments": [{"drugs": [{"drugName": "Osimertinib"}], "level": "LEVEL_1"}],
+                },
+                "url": url,
+            }
+        return {
+            "ok": True,
+            "data": {
+                "oncogenic": "Oncogenic",
+                "mutationEffect": {"knownEffect": "Gain-of-function"},
+                "highestSensitiveLevel": None,
+                "highestResistanceLevel": None,
+                "treatments": [],
+            },
+            "url": url,
+        }
+
+    monkeypatch.setattr(api_tools, "_safe_get", fake_get)
+    result = json.loads(oncokb_query_skill("EGFR", "T790M", "nsclc_oncogene"))
+
+    assert result["status"] == "success"
+    assert result["result_class"] == "therapeutic_annotation"
+    assert result["query"]["tumorType"] == "Lung Adenocarcinoma"
+    assert result["highest_sensitive_level"] == "LEVEL_1"
+    assert ("nsclc_oncogene", "T790M") in calls
+    assert ("Lung Adenocarcinoma", "T790M") in calls
+
+
+def test_oncokb_empty_payload_returns_no_hits_with_reason(monkeypatch):
+    monkeypatch.setenv("ONCOKB_API_KEY", "test-key")
+
+    def fake_get(url, *, headers=None, params=None):
+        return {
+            "ok": True,
+            "data": {
+                "oncogenic": "Unknown",
+                "mutationEffect": {"knownEffect": "Unknown"},
+                "highestSensitiveLevel": None,
+                "highestResistanceLevel": None,
+                "treatments": [],
+            },
+            "url": url,
+        }
+
+    monkeypatch.setattr(api_tools, "_safe_get", fake_get)
+    result = json.loads(oncokb_query_skill("SMARCA4", "c.356-2A>T", "Non-Small Cell Lung Cancer"))
+
+    assert result["status"] == "no_hits"
+    assert result["api_status"] == "success"
+    assert result["annotation_status"] == "no_oncokb_annotation"
+    assert result["result_class"] == "no_oncokb_annotation"
+    assert result["empty_result_reason"]
+    assert result["therapy_options"] == []
+
+
+def test_oncokb_rejects_ihc_only_inputs_before_api_call(monkeypatch):
+    monkeypatch.setenv("ONCOKB_API_KEY", "test-key")
+
+    def fail_if_called(url, *, headers=None, params=None):
+        raise AssertionError("IHC-only biomarker should not call OncoKB API")
+
+    monkeypatch.setattr(api_tools, "_safe_get", fail_if_called)
+    result = json.loads(oncokb_query_skill("ERBB2", "HER-2(3+)", "Breast Cancer"))
+
+    assert result["status"] == "error"
+    assert result["api_status"] == "not_called"
+    assert result["annotation_status"] == "not_evaluated"
+    assert result["reason"] == "invalid_alteration"
 
 
 def test_oncokb_query_retries_internal_nsclc_context_as_oncokb_tumor_type(monkeypatch):
@@ -223,11 +312,10 @@ def test_oncokb_request_plan_respects_explicit_cna_deletion():
 
 def test_oncokb_query_uses_hgvsg_endpoint(monkeypatch):
     monkeypatch.setenv("ONCOKB_API_KEY", "test-key")
-    captured = {}
+    calls = []
 
     def fake_get(url, *, headers=None, params=None):
-        captured["url"] = url
-        captured["params"] = params
+        calls.append((url, params))
         return {
             "ok": True,
             "data": {
@@ -244,8 +332,9 @@ def test_oncokb_query_uses_hgvsg_endpoint(monkeypatch):
     result = json.loads(oncokb_query_skill("EGFR", "7:g.55242465G>A", "NSCLC", alteration_type="hgvsg"))
 
     assert result["status"] == "success"
-    assert captured["url"].endswith("/annotate/mutations/byHGVSg")
-    assert captured["params"] == {"hgvsg": "7:g.55242465G>A", "tumorType": "NSCLC"}
+    assert calls[0][0].endswith("/annotate/mutations/byHGVSg")
+    assert calls[0][1] == {"hgvsg": "7:g.55242465G>A", "tumorType": "NSCLC"}
+    assert result["result_class"] == "biological_annotation_only"
 
 
 def test_oncokb_query_retries_nonprotein_tumor_type_candidates(monkeypatch):
@@ -342,6 +431,26 @@ def test_cns_drug_db_returns_curated_entry():
         assert result["drug_name"]
 
 
+def test_normalize_drug_name_disambiguates_ivonescimab_from_ivosidenib():
+    result = json.loads(normalize_drug_name_skill("依沃西单抗"))
+
+    assert result["status"] == "success"
+    assert result["canonical_drug_name"] == "ivonescimab"
+    assert "AK112" in result["aliases_tried"]
+    assert "SMT112" in result["aliases_tried"]
+    assert any("ivosidenib" in warning for warning in result["drug_name_confusion_warnings"])
+    assert "ivosidenib" not in result["aliases_tried"]
+
+
+def test_cns_drug_db_normalizes_chinese_drug_without_confused_hit():
+    result = json.loads(cns_drug_db_skill("依沃西单抗"))
+
+    assert result["canonical_drug_name"] == "ivonescimab"
+    assert result["input_drug_name"] == "依沃西单抗"
+    assert "ivosidenib" not in result["aliases_tried"]
+    assert result["status"] in {"success", "no_hits"}
+
+
 def test_drug_label_openfda_fallback(monkeypatch):
     def fake_get(url, *, headers=None, params=None):
         if "dailymed" in url:
@@ -365,6 +474,172 @@ def test_drug_label_openfda_fallback(monkeypatch):
     assert result["source"] == "openFDA drug label"
     assert "ECG/QTc and electrolytes" in result["monitoring_labs"]
     assert "pulmonary symptoms/ILD assessment" in result["monitoring_labs"]
+
+
+def test_drug_label_lookup_uses_normalized_aliases_not_lookalike(monkeypatch):
+    calls = []
+
+    def fake_get(url, *, headers=None, params=None):
+        calls.append((url, params.copy() if params else {}))
+        if "dailymed" in url:
+            return {"ok": True, "data": {"data": []}, "url": url}
+        return {"ok": True, "data": {"results": []}, "url": url}
+
+    monkeypatch.setattr(api_tools, "_safe_get", fake_get)
+    result = json.loads(drug_label_lookup_skill("依沃西单抗"))
+    serialized_calls = json.dumps(calls, ensure_ascii=False)
+
+    assert result["canonical_drug_name"] == "ivonescimab"
+    assert "ivonescimab" in serialized_calls
+    assert "AK112" in serialized_calls
+    assert "ivosidenib" not in serialized_calls
+    assert "TIBSOVO" not in serialized_calls
+
+
+def test_pubmed_search_uses_ncbi_api_key_for_esearch_and_efetch(monkeypatch):
+    monkeypatch.setenv("NCBI_API_KEY", "test-ncbi-key")
+    monkeypatch.setenv("NCBI_EMAIL", "unit@example.org")
+    calls = []
+
+    def fake_safe_get(url, *, headers=None, params=None):
+        calls.append(("esearch", params.copy()))
+        return {
+            "ok": True,
+            "data": {
+                "esearchresult": {
+                    "count": "1",
+                    "idlist": ["12345"],
+                    "querytranslation": '"ivonescimab"[All Fields]',
+                }
+            },
+            "url": url,
+        }
+
+    class FakeResponse:
+        text = """
+        <PubmedArticleSet>
+          <PubmedArticle>
+            <MedlineCitation>
+              <PMID>12345</PMID>
+              <Article>
+                <ArticleTitle>Ivonescimab study</ArticleTitle>
+                <Journal><Title>Journal</Title></Journal>
+                <Abstract><AbstractText>Abstract text.</AbstractText></Abstract>
+              </Article>
+            </MedlineCitation>
+          </PubmedArticle>
+        </PubmedArticleSet>
+        """
+
+        def raise_for_status(self):
+            return None
+
+    def fake_requests_get(url, *, params=None, timeout=None):
+        calls.append(("efetch", params.copy()))
+        return FakeResponse()
+
+    monkeypatch.setattr(api_tools, "_safe_get", fake_safe_get)
+    monkeypatch.setattr(api_tools.requests, "get", fake_requests_get)
+
+    result = json.loads(pubmed_search_skill(queries=["ivonescimab"], max_results_per_query=3))
+
+    assert result["status"] == "success"
+    assert result["api_key_used"] is True
+    assert result["per_query_results"][0]["query_translation"] == '"ivonescimab"[All Fields]'
+    assert result["per_query_results"][0]["pmid_ranked_list"] == ["12345"]
+    assert result["deduped_pmid_list"] == ["12345"]
+    assert result["articles"][0]["pmid"] == "12345"
+    assert result["articles"][0]["pubmed_rank"] == 1
+    assert result["articles"][0]["deterministic_relevance_score"] > 0
+    assert result["articles"][0]["match_reasons"]
+    assert calls[0][1]["api_key"] == "test-ncbi-key"
+    assert calls[1][1]["api_key"] == "test-ncbi-key"
+    assert "test-ncbi-key" not in json.dumps(result)
+
+
+def test_pubmed_search_redacts_api_key_from_error(monkeypatch):
+    monkeypatch.setenv("NCBI_API_KEY", "secret-ncbi-key")
+
+    def fake_safe_get(url, *, headers=None, params=None):
+        return {
+            "ok": False,
+            "error": f"https://eutils.ncbi.nlm.nih.gov?api_key={params['api_key']}&term=x",
+            "url": url,
+        }
+
+    monkeypatch.setattr(api_tools, "_safe_get", fake_safe_get)
+
+    result = json.loads(pubmed_search_skill(queries=["ivonescimab"]))
+
+    assert result["status"] == "error"
+    assert result["api_key_used"] is True
+    assert "secret-ncbi-key" not in result["per_query_results"][0]["error"]
+    assert "api_key=<redacted>" in result["per_query_results"][0]["error"]
+
+
+def test_pubmed_search_fanout_deduplicates_and_preserves_query_hits(monkeypatch):
+    def fake_pubmed_search_single(query, max_results=5):
+        if query == "ivonescimab colorectal cancer":
+            return json.dumps({
+                "status": "success",
+                "source": "PubMed",
+                "query": query,
+                "query_translation": query,
+                "total_count": 2,
+                "pmid_ranked_list": ["1", "2"],
+                "api_key_used": True,
+                "articles": [
+                    {
+                        "pmid": "1",
+                        "title": "Ivonescimab colorectal cancer study",
+                        "abstract_snippet": "clinical trial",
+                        "pubmed_rank": 1,
+                        "deterministic_relevance_score": 8.0,
+                        "match_reasons": ["title_match:ivonescimab"],
+                    },
+                    {
+                        "pmid": "2",
+                        "title": "Other study",
+                        "abstract_snippet": "",
+                        "pubmed_rank": 2,
+                        "deterministic_relevance_score": 2.0,
+                        "match_reasons": [],
+                    },
+                ],
+            })
+        return json.dumps({
+            "status": "success",
+            "source": "PubMed",
+            "query": query,
+            "query_translation": query,
+            "total_count": 1,
+            "pmid_ranked_list": ["1"],
+            "api_key_used": True,
+            "articles": [
+                {
+                    "pmid": "1",
+                    "title": "Ivonescimab colorectal cancer study",
+                    "abstract_snippet": "clinical trial",
+                    "pubmed_rank": 1,
+                    "deterministic_relevance_score": 5.0,
+                    "match_reasons": ["abstract_match:AK112"],
+                },
+            ],
+        })
+
+    monkeypatch.setattr(api_tools, "_pubmed_search_single", fake_pubmed_search_single)
+
+    result = json.loads(pubmed_search_skill(
+        queries=["ivonescimab colorectal cancer", "AK112 colorectal cancer"],
+        max_results_per_query=3,
+    ))
+
+    assert result["status"] == "success"
+    assert result["api_key_used"] is True
+    assert result["deduped_pmid_list"] == ["1", "2"]
+    assert result["articles"][0]["pmid"] == "1"
+    assert result["articles"][0]["query_variant_count"] == 2
+    assert len(result["articles"][0]["query_hits"]) == 2
 
 
 def test_clinical_trials_compacts_v2_response(monkeypatch):

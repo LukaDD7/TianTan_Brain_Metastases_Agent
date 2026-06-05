@@ -1,0 +1,59 @@
+{
+  "version": "2026-06-04",
+  "entries": [
+    {
+      "canonical_name": "ivonescimab",
+      "display_name": "Ivonescimab (AK112/SMT112, 依沃西单抗)",
+      "aliases": [
+        "依沃西单抗",
+        "ivonescimab",
+        "AK112",
+        "SMT112"
+      ],
+      "must_not_confuse_with": [
+        "ivosidenib",
+        "TIBSOVO",
+        "艾伏尼布"
+      ],
+      "notes": "PD-1/VEGF-A bispecific antibody; not the IDH1 inhibitor ivosidenib."
+    },
+    {
+      "canonical_name": "ivosidenib",
+      "display_name": "Ivosidenib (TIBSOVO, 艾伏尼布)",
+      "aliases": [
+        "ivosidenib",
+        "TIBSOVO",
+        "艾伏尼布"
+      ],
+      "must_not_confuse_with": [
+        "ivonescimab",
+        "AK112",
+        "SMT112",
+        "依沃西单抗"
+      ],
+      "notes": "IDH1 inhibitor; not the PD-1/VEGF-A bispecific antibody ivonescimab."
+    },
+    {
+      "canonical_name": "temozolomide",
+      "display_name": "Temozolomide (替莫唑胺)",
+      "aliases": [
+        "替莫唑胺",
+        "temozolomide",
+        "TMZ"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "Alkylating chemotherapy."
+    },
+    {
+      "canonical_name": "capecitabine",
+      "display_name": "Capecitabine (卡培他滨)",
+      "aliases": [
+        "卡培他滨",
+        "capecitabine",
+        "Xeloda"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "Oral fluoropyrimidine prodrug."
+    }
+  ]
+}

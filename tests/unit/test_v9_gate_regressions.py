@@ -7,7 +7,9 @@ from core.v9_orchestrator_graph import (
     _extract_citations_from_sa_outputs,
     _apply_patient_identity,
     infer_patient_identity,
+    _is_positive_evidence_citation,
     _merge_report_citations,
+    _normalise_citation,
     _restore_ref_citations_and_substitute,
     _scan_sa_evidence_coverage,
     node_gate_1,
@@ -18,22 +20,32 @@ from core.v9_orchestrator_graph import (
 )
 
 
-def test_infer_patient_identity_from_set2_repeated_visit_filename():
+def test_infer_patient_identity_from_field_packet_filename():
     identity = infer_patient_identity(
-        patient_input="住院号 638114。年龄 57。",
-        source_file="patient_input/Set-2，0402/patient_638114_V2_input.txt",
+        patient_input="住院号 DEMO_PATIENT_003。年龄 57。",
+        source_file="patient_input/demo_set_b_field_packets/case_Case39_patient_demo_003_input.txt",
     )
 
-    assert identity["patient_id"] == "638114"
-    assert identity["patient_visit_label"] == "V2"
-    assert identity["patient_source_file"].endswith("patient_638114_V2_input.txt")
+    assert identity["patient_id"] == "DEMO_PATIENT_003"
+    assert identity["patient_visit_label"] == "independent_case"
+    assert identity["patient_source_file"].endswith("case_Case39_patient_demo_003_input.txt")
+
+
+def test_infer_patient_identity_does_not_treat_legacy_v2_filename_as_sequential_by_default():
+    identity = infer_patient_identity(
+        patient_input="住院号 DEMO_PATIENT_003。年龄 57。",
+        source_file="patient_input/demo_set_b，0402/patient_demo_003_V2_input.txt",
+    )
+
+    assert identity["patient_id"] == "DEMO_PATIENT_003"
+    assert identity["patient_visit_label"] == "independent_case"
 
 
 def test_infer_patient_identity_from_record_text_when_no_file():
-    identity = infer_patient_identity(patient_input="住院号 605525。年龄 61。")
+    identity = infer_patient_identity(patient_input="住院号 DEMO_PATIENT_001。年龄 61。")
 
-    assert identity["patient_id"] == "605525"
-    assert identity["patient_visit_label"] == "unknown_visit"
+    assert identity["patient_id"] == "DEMO_PATIENT_001"
+    assert identity["patient_visit_label"] == "independent_case"
 
 
 def test_apply_patient_identity_backfills_final_report_summary():
@@ -41,31 +53,31 @@ def test_apply_patient_identity_backfills_final_report_summary():
     _apply_patient_identity(
         report,
         {
-            "patient_input": "住院号 605525。年龄 61。",
-            "patient_id": "605525",
-            "patient_visit_label": "V1",
-            "patient_source_file": "patient_input/Set-1/patient_605525_input.txt",
+            "patient_input": "住院号 DEMO_PATIENT_001。年龄 61。",
+            "patient_id": "DEMO_PATIENT_001",
+            "patient_visit_label": "independent_case",
+            "patient_source_file": "patient_input/demo_set_a_field_packets/case_Case8_patient_demo_001_input.txt",
         },
     )
 
-    assert report["patient_summary"]["patient_id"] == "605525"
-    assert report["patient_summary"]["patient_visit_label"] == "V1"
-    assert report["patient_summary"]["patient_source_file"].endswith("patient_605525_input.txt")
+    assert report["patient_summary"]["patient_id"] == "DEMO_PATIENT_001"
+    assert report["patient_summary"]["patient_visit_label"] == "independent_case"
+    assert report["patient_summary"]["patient_source_file"].endswith("case_Case8_patient_demo_001_input.txt")
 
 
-def test_update_patient_session_index_groups_repeated_visits(tmp_path):
+def test_update_patient_session_index_is_legacy_opt_in_helper(tmp_path):
     report_v1 = {
         "patient_summary": {
-            "patient_id": "638114",
-            "patient_visit_label": "V1",
-            "patient_source_file": "patient_input/Set-1/patient_638114_input.txt",
+            "patient_id": "DEMO_PATIENT_003",
+            "patient_visit_label": "independent_case",
+            "patient_source_file": "patient_input/demo_set_a_field_packets/case_Case6_patient_demo_003_input.txt",
         }
     }
     report_v2 = {
         "patient_summary": {
-            "patient_id": "638114",
-            "patient_visit_label": "V2",
-            "patient_source_file": "patient_input/Set-2，0402/patient_638114_V2_input.txt",
+            "patient_id": "DEMO_PATIENT_003",
+            "patient_visit_label": "independent_case",
+            "patient_source_file": "patient_input/demo_set_b_field_packets/case_Case39_patient_demo_003_input.txt",
         }
     }
 
@@ -73,9 +85,9 @@ def test_update_patient_session_index_groups_repeated_visits(tmp_path):
     update_patient_session_index(tmp_path, "mdt_session_new", report_v2)
     index = json.loads(index_path.read_text(encoding="utf-8"))
 
-    assert list(index) == ["638114"]
-    assert [s["patient_visit_label"] for s in index["638114"]] == ["V1", "V2"]
-    assert index["638114"][1]["thread_id"] == "mdt_session_new"
+    assert list(index) == ["DEMO_PATIENT_003"]
+    assert [s["patient_visit_label"] for s in index["DEMO_PATIENT_003"]] == ["independent_case", "independent_case"]
+    assert {s["thread_id"] for s in index["DEMO_PATIENT_003"]} == {"mdt_session_old", "mdt_session_new"}
 
 
 def test_gate_1_recomputes_scr_from_audit_findings_instead_of_trusting_reported_one():
@@ -148,6 +160,44 @@ def test_citation_merge_drops_unmatched_llm_fabricated_citation():
     )
 
     assert merged == []
+
+
+def test_evidence_gap_citations_are_not_positive_or_merged_from_llm_output():
+    gap_claim = {
+        "claim": "本会话未获得依沃西单抗 CNS 穿透证据。",
+        "citation": "Evidence gap (no successful CNS penetrance/guideline hits for 依沃西单抗 regimen in this session)",
+        "evidence_level": "N/A",
+        "source_agent": "orchestrator",
+        "verified": False,
+    }
+
+    assert _is_positive_evidence_citation(gap_claim) is False
+    assert _merge_report_citations([gap_claim], []) == []
+
+
+def test_chinese_failed_search_citations_are_not_positive_evidence():
+    failed_claim = {
+        "claim": "EANO-ESMO 检索未返回可审计段落。",
+        "citation": "EANOeESMO_BM search 未返回结果",
+        "source_core_summary": "未返回支持该方案的指南原文。",
+        "evidence_level": "N/A",
+    }
+
+    assert _is_positive_evidence_citation(failed_claim) is False
+
+
+def test_normalise_citation_converts_string_null_tool_name_to_none():
+    normalised = _normalise_citation(
+        "neurosurgery-specialist",
+        {
+            "claim": "最大病灶约2.2cm。",
+            "citation": "Patient MRI observation",
+            "tool_name": "null",
+            "verified": True,
+        },
+    )
+
+    assert normalised["tool_name"] is None
 
 
 def test_citation_merge_keeps_compatible_llm_rephrasing_and_restores_source_provenance():

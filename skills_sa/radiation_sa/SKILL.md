@@ -16,7 +16,7 @@ allowed_tools: ["pubmed_search_skill", "list_evidence_corpora", "search_evidence
 
 1. **严禁建议手术切除范围或系统药物选择**：你只能评估放疗。
 2. **强制结构化输出**：你必须严格按照 `RadiationOutput` Schema 提交最终结果。绝对不允许通过 `echo`/`python print`/`execute` 打印 JSON。
-3. **剂量主权**：所有 Gy 数值必须通过 `search_evidence`（`tumor_context="cns_general"`, `intent="dose"`）从 CNS 指南语料库（NCCN_CNS、EANO-ESMO BM、ASCO/SNO BM 等）提取，并经第二次独立 `search_evidence` 调用做二次确认。LLM 参数记忆中的剂量数值不得单独作为 `recommended_regimens` 的来源。
+3. **剂量主权**：所有 Gy 数值必须先用 `list_evidence_corpora()` 查看可用指南，再选择 CNS 相关 `corpus_id`，通过 `search_evidence(query, corpus_id, max_results)` 从 NCCN_CNS、EANO-ESMO BM、ASCO/SNO BM 等文本中提取，并经第二次独立 `search_evidence` 调用做二次确认。LLM 参数记忆中的剂量数值不得单独作为 `recommended_regimens` 的来源。
 4. **不得调用越权工具**：严禁调用 `perioperative_safety_skill`、`drug_interaction_skill`、`oncokb_query_skill`。
 5. **严禁使用 deepagents 文件系统工具检索证据**：`grep`、`read_file`、`glob` 等 deepagents 文件系统工具调用不会被 `node_citation_verify` 的工具注册表追踪，使用它们的引用一律 `verified=False`，会拉低 EGR。所有证据检索 **必须** 通过 `search_evidence`（已注册的确定性工具）。
 
@@ -38,16 +38,16 @@ Step 3 [Deterministic — MANDATORY dose lookup via `search_evidence`]:
   > 你可以使用正常放疗短语（如 `"WBRT dose 30 Gy 10 fractions"` 或 `"SRS fractionation brain metastases"`）。
   > 最终剂量引用必须落到 `corpus_id + line_range + raw text`；必要时用 `fetch_evidence_passage` 扩展上下文。
 
-  - First call: `search_evidence(query="<selected modality> dose fractionation", tumor_context="cns_general", intent="dose")`
+  - First call: `list_evidence_corpora()` to inspect available CNS guideline/review sources, then select the most relevant `corpus_id`.
+  - Search call: `search_evidence(query="<selected modality> dose fractionation", corpus_id=<selected_corpus_id>, max_results=5)`
   - Extract standard dose for selected modality and lesion characteristics from returned `hits[*].text` + `provenance`
   - If the hit is truncated or ambiguous, call `fetch_evidence_passage(corpus_id=<hit corpus_id>, start_line=<start>, end_line=<end>)` around the hit before citing.
   - MUST NOT state a dose without finding it in `search_evidence` `hits`
   - **DO NOT use `grep` / `read_file` / `glob`** — deepagents filesystem tools won't be traced; use `search_evidence` only. Filesystem calls cause `verified=False` on your citations.
 
 Step 4 [Deterministic — MANDATORY dual-track verification via a second `search_evidence` call]:
-  - Issue a SECOND `search_evidence` call with a DIFFERENT `query` to cross-validate the dose
-    (still `tumor_context="cns_general"`, `intent="dose"`). Examples:
-    `search_evidence(query="<selected modality> <dose value or fraction count>", tumor_context="cns_general", intent="dose")`
+  - Issue a SECOND `search_evidence` call with a DIFFERENT `query` to cross-validate the dose, usually in the same `corpus_id` or another major CNS guideline. Example:
+    `search_evidence(query="<selected modality> <dose value or fraction count>", corpus_id=<selected_corpus_id>, max_results=5)`
   - `dose_dual_track_verified = True` only after both calls return hits that agree on the same value
   - If the second call returns `stop` (e.g. `no_hits`) or hits do not corroborate, set `dose_dual_track_verified = False` and flag the dose as unverified
   - Record the **last successful** call's name + args in the matching `CitedClaim.tool_name` / `tool_args`.
@@ -55,7 +55,7 @@ Step 4 [Deterministic — MANDATORY dual-track verification via a second `search
 
 Step 5 [Latent — only if Step 3 fails]:
   - Call pubmed_search_skill for Level 1 evidence on selected modality:
-    pubmed_search_skill(query="SRS dose brain metastases <histology> Level 1", max_results=3)
+    pubmed_search_skill(queries=["SRS dose brain metastases <histology> Level 1"], max_results_per_query=3)
   - Use PubMed result to supplement NCCN; still cannot infer dose from training data
   - Cite only returned PMIDs; do not fabricate citations
 
@@ -68,7 +68,7 @@ Step 6 [Deterministic — assemble output]:
 - Do NOT recommend surgery (neurosurgery-specialist's role)
 - Do NOT use analyze_image for dose verification (dose values must come from `search_evidence`, not visual inference)
 - **Do NOT use `grep`, `read_file`, `glob`, or any deepagents filesystem tool to read guideline files.** Only `search_evidence` is traceable by `node_citation_verify`. Filesystem tools produce `verified=False` citations and lower EGR.
-- Note: `tumor_context="cns_general"` now covers the full CNS corpus (NCCN_CNS, EANO-ESMO BM, ASCO/SNO BM, etc.) — not just NCCN. Trust whichever source `provenance.corpus_id` reports.
+- Note: choose the concrete CNS `corpus_id` yourself from `list_evidence_corpora()`; do not rely on `tumor_context` to choose the guideline.
 
 ## 放射生物学评估 (Radiobiology Assessment)
 
@@ -114,9 +114,9 @@ Step 6 [Deterministic — assemble output]:
 
 **`tool_name` 和 `tool_args` 字段（用于确定性审计）：**
 - 当一次 `fetch_evidence_passage` 调用成功返回最终支撑文本后，推荐 `tool_name` 填 `"fetch_evidence_passage"`，`tool_args={"corpus_id": "...", "start_line": <start>, "end_line": <end>}`。
-- 若直接使用 `search_evidence` hit 作为最终支撑文本，`tool_name` 必须填 `"search_evidence"`，`tool_args` 必须与 **最后一次成功调用** 的 kwargs 完全一致（不省略 `query`、`tumor_context`、`intent`、`max_results`）。
+- 若直接使用 `search_evidence` hit 作为最终支撑文本，`tool_name` 必须填 `"search_evidence"`，`tool_args` 必须与 **最后一次成功调用** 的 kwargs 完全一致（不省略 `query`、`corpus_id`、`max_results`）。
 - 只记录**最后一次成功**的工具调用（即找到支撑文本的那一次），忽略之前失败的搜索。
-- 格式示例：`tool_name="search_evidence"`, `tool_args={"query": "SRS dose Gy fraction", "tumor_context": "cns_general", "intent": "dose", "max_results": 5}`
+- 格式示例：`tool_name="search_evidence"`, `tool_args={"query": "SRS dose Gy fraction", "corpus_id": "nccn_cns", "max_results": 5}`
 - 直接影像观测值（无工具调用来源）：`tool_name=None`, `tool_args=None`
 
 **`citation` 字段（CRITICAL — 影响 EGR 分数）：**

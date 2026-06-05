@@ -1,13 +1,14 @@
 # Tool / API Surface: evidence_auditor_sa
 
-LLM-facing tools must use SCALAR arguments only (no nested dicts or lists as arguments).
+Use registered V9 clinical evidence retrieval tools only.
 
 ## Primary Tools
 
 | Tool | Signature | Purpose |
 |---|---|---|
-| `pubmed_search_skill` | `pubmed_search_skill(pmid: str) -> PubMedResult` | PRIMARY: PMID existence verification and abstract retrieval. Pass a single PMID string. Returns abstract text and existence flag. Used in Step 1 (physical traceability) and Step 2 (support consistency). |
-| `pdf-inspector` | `pdf_inspector(query: str, source: str) -> InspectorResult` | Physical evidence lookup in local NCCN/ESMO guideline MD files and PDF sources. Use to verify local guideline citations. `source` = file path or guideline identifier. |
+| `list_evidence_corpora` | `list_evidence_corpora()` | List visible local guideline/review corpora. |
+| `search_evidence` | `search_evidence(query: str, corpus_id: str, max_results: int)` | Physical evidence lookup in one selected local guideline/review corpus. |
+| `fetch_evidence_passage` | `fetch_evidence_passage(corpus_id: str, start_line: int, end_line: int)` | Fetch exact source lines for local citation support. |
 
 ## EGR Formula
 

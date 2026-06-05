@@ -39,6 +39,39 @@ def test_sa_completion_gate_blocks_failed_required_sa():
     assert out["sa_revision_requests"][0]["agent"] == "radiation-oncology-specialist"
 
 
+def test_sa_completion_gate_turns_tool_loop_into_targeted_revision_request():
+    state = {
+        "stage_1_agents": [],
+        "stage_2_agents": ["primary-oncology-specialist"],
+        "sa_outputs": [
+            {
+                "agent": "primary-oncology-specialist",
+                "status": "degraded",
+                "extraction_method": "raw_text",
+                "error_type": "tool_call_loop",
+                "error_message": "SA aborted: duplicate tool_call(s) detected",
+                "loop_diagnostics": {
+                    "duplicate_tool_calls": [
+                        "drug_label_lookup_skill({'drug_name': 'osimertinib'})",
+                        "cns_drug_db_skill({'drug_name': 'osimertinib'})",
+                    ]
+                },
+                "output": {"raw_text": ""},
+            }
+        ],
+        "messages": [],
+    }
+
+    out = node_sa_completion_gate(state)
+
+    assert out["sa_completion_passed"] is False
+    request = out["sa_revision_requests"][0]
+    assert request["agent"] == "primary-oncology-specialist"
+    assert request["severity"] == "hard"
+    assert "Do NOT repeat the same tool calls" in request["instruction"]
+    assert "drug_label_lookup_skill" in request["instruction"]
+
+
 def test_audit_quality_metrics_recomputes_scr_from_findings_and_overrides_inconsistent_veto():
     audit = {
         "evidence_grounding_rate": 1.0,

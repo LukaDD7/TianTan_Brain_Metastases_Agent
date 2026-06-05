@@ -1,26 +1,34 @@
 # clinical_evidence_retrieval — usage and test evidence
 
 ## Overview
-A deterministic, scope-aware retrieval skill that replaces five legacy
-guideline tools. One LLM-facing function: `search_evidence(query,
-tumor_context, intent, max_results)`.
+A deterministic retrieval skill that replaces five legacy guideline tools with
+an Agent-Evidence Interface: `list_evidence_corpora()`,
+`search_evidence(query, corpus_id, max_results)`, and
+`fetch_evidence_passage(corpus_id, start_line, end_line)`.
 
 ## Usage example
 
 ```python
-from clinical_evidence_retrieval import make_search_evidence_tool
+from clinical_evidence_retrieval import (
+    make_list_evidence_corpora_tool,
+    make_search_evidence_tool,
+)
 
 # Per-SA registration (called from core/sa_configs.py).
+list_corpora = make_list_evidence_corpora_tool(
+    allowed_scopes={"*": True},
+    sa_name="sa_radonc",
+)
 search_evidence_radonc = make_search_evidence_tool(
-    allowed_scopes={"cns_general": True},
+    allowed_scopes={"*": True},
     sa_name="sa_radonc",
 )
 
 # The bound callable has the LLM-facing signature only.
+catalog_json = list_corpora()
 result_json = search_evidence_radonc(
     query="stereotactic radiosurgery",
-    tumor_context="cns_general",
-    intent="recommendation",
+    corpus_id="nccn_cns",
     max_results=5,
 )
 ```
@@ -46,13 +54,13 @@ result_json = search_evidence_radonc(
 }
 ```
 
-When `stop.route_to` is set, the caller MUST hand off to the named
-sibling skill (`pubmed_search_skill` or `oncokb_query_skill`) rather
-than retrying with a rephrased query.
+When `stop.reason="no_hits"`, the caller may choose another corpus, refine the
+query, or use a sibling source such as PubMed/OncoKB/drug labels. A no-hit is a
+retrieval limitation, not proof that the guideline lacks the concept.
 
 ## Determinism guarantee
-Pure function of `(query, tumor_context, intent, max_results,
-allowed_scopes)` plus the on-disk bytes. Auditors verify cited
+Pure function of `(query, corpus_id, max_results, allowed_scopes)` plus the
+on-disk bytes. Auditors verify cited
 provenance by **log-inspection** (re-read the byte range), not by
 replay.
 

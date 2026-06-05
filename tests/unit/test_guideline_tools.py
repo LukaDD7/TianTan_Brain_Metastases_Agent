@@ -52,9 +52,9 @@ class TestSearchEvidence:
     def test_finds_cns_guideline_hit_with_provenance(self):
         result = _load_result(
             search_evidence(
-                query="brain metastases",
+                query="wbrt standard doses include 30 gy",
                 tumor_context="cns_general",
-                intent="recommendation",
+                intent="dose",
                 max_results=1,
             )
         )
@@ -79,7 +79,7 @@ class TestSearchEvidence:
         assert result["hits"] == []
         assert result["stop"]["reason"] == "no_hits"
 
-    def test_pk_intent_routes_to_pubmed(self):
+    def test_pk_intent_does_not_block_guideline_search(self):
         result = _load_result(
             search_evidence(
                 query="osimertinib CSF plasma ratio",
@@ -88,26 +88,37 @@ class TestSearchEvidence:
                 max_results=1,
             )
         )
-        assert result["hits"] == []
-        assert result["stop"]["reason"] == "route_to_pubmed"
-        assert result["stop"]["route_to"] == "pubmed_search_skill"
+        assert "hits" in result
+        assert not (result.get("stop") or {}).get("route_to")
 
-    def test_gene_variant_intent_routes_to_oncokb(self):
+    def test_gene_variant_intent_does_not_block_guideline_search(self):
         result = _load_result(
             search_evidence(
-                query="EGFR T790M",
+                query="patients with egfr exon 20 insertions",
                 tumor_context="nsclc_oncogene",
                 intent="gene_variant",
                 max_results=1,
             )
         )
+        assert result["hits"]
+        assert result.get("stop") is None
+
+    def test_broad_guideline_query_requests_refinement(self):
+        result = _load_result(
+            search_evidence(
+                query="brain metastases",
+                tumor_context="cns_general",
+                intent="recommendation",
+                max_results=1,
+            )
+        )
         assert result["hits"] == []
-        assert result["stop"]["reason"] == "route_to_oncokb"
-        assert result["stop"]["route_to"] == "oncokb_query_skill"
+        assert result["stop"]["reason"] == "too_many_hits"
+        assert "more specific" in result["stop"]["message"]
 
 
 class TestScopedSearchEvidenceTool:
-    def test_out_of_scope_query_is_blocked(self):
+    def test_out_of_scope_corpus_is_blocked_when_visibility_is_narrow(self):
         radiation_tool = make_search_evidence_tool(
             {"cns_general": True},
             sa_name="radiation-oncology-specialist",
@@ -115,24 +126,22 @@ class TestScopedSearchEvidenceTool:
         result = _load_result(
             radiation_tool(
                 query="EGFR targeted therapy",
-                tumor_context="nsclc_oncogene",
-                intent="recommendation",
+                corpus_id="esmo_nsclc_oncogene",
                 max_results=1,
             )
         )
         assert result["hits"] == []
         assert result["stop"]["reason"] == "out_of_scope"
 
-    def test_in_scope_query_can_return_hits(self):
+    def test_in_scope_corpus_can_return_hits(self):
         radiation_tool = make_search_evidence_tool(
             {"cns_general": True},
             sa_name="radiation-oncology-specialist",
         )
         result = _load_result(
             radiation_tool(
-                query="brain metastases",
-                tumor_context="cns_general",
-                intent="recommendation",
+                query="wbrt standard doses include 30 gy",
+                corpus_id="nccn_cns",
                 max_results=1,
             )
         )
@@ -147,7 +156,6 @@ class TestScopedSearchEvidenceTool:
         assert "allowed_scopes" not in signature.parameters
         assert set(signature.parameters) == {
             "query",
-            "tumor_context",
-            "intent",
+            "corpus_id",
             "max_results",
         }

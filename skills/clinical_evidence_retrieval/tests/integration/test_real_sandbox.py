@@ -34,18 +34,18 @@ def test_corpus_resolves_to_existing_paths():
 
 
 def test_nccn_dose_query_returns_hit():
-    """A radiation-dose token must appear in the practice tier for cns_general."""
+    """A specific radiation-dose phrase must resolve in the practice tier."""
     out = json.loads(
-        search_evidence("Gy", "cns_general", "dose", 3)
+        search_evidence("wbrt standard doses include 30 gy", "cns_general", "dose", 3)
     )
     assert out.get("stop") is None, out.get("stop")
-    assert out["hits"], "expected at least one hit for 'Gy' in cns_general practice tier"
+    assert out["hits"], "expected at least one specific dose hit in cns_general practice tier"
     assert out["hits"][0]["provenance"]["tier_hit"] == "practice"
 
 
 def test_egfr_query_against_nsclc_oncogene_esmo():
     out = json.loads(
-        search_evidence("EGFR", "nsclc_oncogene", "recommendation", 3)
+        search_evidence("patients with egfr exon 20 insertions", "nsclc_oncogene", "recommendation", 3)
     )
     assert out.get("stop") is None
     assert out["hits"]
@@ -56,9 +56,9 @@ def test_egfr_query_against_nsclc_oncogene_esmo():
 
 def test_melanoma_srs_query_routes_through_cns_general():
     """A melanoma-BM SRS question is asked under cns_general scope and
-    must surface evidence from EANO-ESMO BM."""
+        must surface evidence from EANO-ESMO BM."""
     out = json.loads(
-        search_evidence("stereotactic radiosurgery", "cns_general", "recommendation", 5)
+        search_evidence("single brain metastasis stereotactic radiosurgery", "cns_general", "recommendation", 5)
     )
     assert out.get("stop") is None
     assert out["hits"]
@@ -67,20 +67,20 @@ def test_melanoma_srs_query_routes_through_cns_general():
     assert corpus_ids & {"eano_esmo_bm", "nccn_cns", "asco_sno_astro_bm", "nccn_cns_full"}
 
 
-def test_real_file_pk_data_still_routes_to_pubmed():
+def test_real_file_pk_data_intent_does_not_block_guideline_search():
     out = json.loads(
         search_evidence("AUC 5", "ovarian", "pk_data", 3)
     )
-    assert out["stop"]["route_to"] == "pubmed_search_skill"
+    assert "hits" in out
+    assert not (out.get("stop") or {}).get("route_to")
 
 
 def test_real_file_no_hits_emits_stop():
     out = json.loads(
         search_evidence(
-            "qzvbnm-totally-not-in-any-guideline-xyz",
-            "breast",
-            "recommendation",
-            3,
+            "qzvbnmtotallynotinanyguidelinexyz",
+            corpus_id="esmo_breast",
+            max_results=3,
         )
     )
     assert out["stop"]["reason"] == "no_hits"

@@ -84,47 +84,37 @@ def test_invalid_tumor_context_returns_stop():
     out = json.loads(
         search_evidence("x", "not_a_real_scope", "recommendation", 3)
     )
-    assert out["stop"]["reason"] == "empty_query"  # validation-error bucket
+    assert out["stop"]["reason"] == "no_hits"
 
 
-def test_invalid_intent_returns_stop():
-    out = json.loads(
-        search_evidence("x", "cns_general", "made_up", 3)
-    )
-    assert out["stop"]["reason"] == "empty_query"
-
-
-# --- STOP routing ---------------------------------------------------------
-
-def test_pk_data_routes_to_pubmed(fake_corpus):
+def test_pk_data_intent_does_not_block_guideline_search(fake_corpus):
     out = json.loads(
         search_evidence("AUC", "cns_general", "pk_data", 3)
     )
-    assert out["stop"]["route_to"] == "pubmed_search_skill"
-    assert out["stop"]["reason"] == "route_to_pubmed"
-    assert out["hits"] == []
+    assert out["stop"]["reason"] == "no_hits"
 
 
-def test_trial_efficacy_routes_to_pubmed(fake_corpus):
+def test_trial_efficacy_intent_does_not_block_guideline_search(fake_corpus):
     out = json.loads(
-        search_evidence("HR", "cns_general", "trial_efficacy", 3)
+        search_evidence("whole brain", "cns_general", "trial_efficacy", 3)
     )
-    assert out["stop"]["route_to"] == "pubmed_search_skill"
+    assert out.get("stop") is None
+    assert out["hits"]
 
 
-def test_gene_variant_routes_to_oncokb(fake_corpus):
+def test_gene_variant_intent_does_not_block_guideline_search(fake_corpus):
     out = json.loads(
         search_evidence("BRAF V600", "melanoma", "gene_variant", 3)
     )
-    assert out["stop"]["route_to"] == "oncokb_query_skill"
-    assert out["stop"]["reason"] == "route_to_oncokb"
+    assert out.get("stop") is None
+    assert out["hits"]
 
 
 # --- Scope enforcement ----------------------------------------------------
 
 def test_out_of_scope_blocked(fake_corpus):
     bound = make_search_evidence_tool({"melanoma": True}, sa_name="sa_test")
-    out = json.loads(bound("stereotactic", "cns_general", "recommendation", 3))
+    out = json.loads(bound("stereotactic", "nccn_cns", 3))
     assert out["stop"]["reason"] == "out_of_scope"
     assert out["hits"] == []
 
@@ -133,7 +123,7 @@ def test_in_scope_allowed(fake_corpus):
     bound = make_search_evidence_tool(
         {"cns_general": True}, sa_name="sa_test"
     )
-    out = json.loads(bound("stereotactic", "cns_general", "recommendation", 3))
+    out = json.loads(bound("stereotactic", "nccn_cns", 3))
     assert out.get("stop") is None
     assert len(out["hits"]) >= 1
 
@@ -204,6 +194,21 @@ def test_max_results_caps_hits(fake_corpus):
     assert len(out["hits"]) == 3
 
 
+def test_too_many_hits_returns_refinement_stop(fake_corpus):
+    nccn = fake_corpus["nccn_cns"]
+    nccn.write_text(
+        "\n".join(["needle here"] * 60),
+        encoding="utf-8",
+    )
+    out = json.loads(
+        search_evidence(query="needle", corpus_id="nccn_cns", max_results=5)
+    )
+    assert out["hits"] == []
+    assert out["stop"]["reason"] == "too_many_hits"
+    assert "more specific" in out["stop"]["message"]
+    assert out["corpora_searched"] == ["nccn_cns"]
+
+
 def test_provenance_fields_present(fake_corpus):
     out = json.loads(
         search_evidence("stereotactic", "cns_general", "recommendation", 1)
@@ -258,6 +263,18 @@ def test_fetch_evidence_passage_returns_physical_lines(fake_corpus):
     assert out["hits"][0]["provenance"]["line_range"] == [2, 2]
 
 
+def test_fetch_evidence_passage_caps_long_ranges_at_100_lines(fake_corpus):
+    nccn = fake_corpus["nccn_cns"]
+    nccn.write_text(
+        "\n".join(f"line {idx}" for idx in range(1, 151)),
+        encoding="utf-8",
+    )
+    out = json.loads(fetch_evidence_passage("nccn_cns", 1, 150))
+    assert out.get("stop") is None
+    assert out["hits"][0]["provenance"]["line_range"] == [1, 100]
+    assert len(out["hits"][0]["text"].splitlines()) == 100
+
+
 def test_fetch_evidence_passage_scope_blocked(fake_corpus):
     bound = make_fetch_evidence_passage_tool({"melanoma": True})
     out = json.loads(bound("nccn_cns", 1, 2))
@@ -277,10 +294,10 @@ def test_factory_signature_is_llm_facing(fake_corpus):
     bound = make_search_evidence_tool({"cns_general": True})
     sig = inspect.signature(bound)
     assert "allowed_scopes" not in sig.parameters
-    assert set(sig.parameters) == {"query", "tumor_context", "intent", "max_results"}
+    assert set(sig.parameters) == {"query", "corpus_id", "max_results"}
 
     list_bound = make_list_evidence_corpora_tool({"cns_general": True})
-    assert set(inspect.signature(list_bound).parameters) == {"tumor_context"}
+    assert set(inspect.signature(list_bound).parameters) == set()
 
     fetch_bound = make_fetch_evidence_passage_tool({"cns_general": True})
     assert set(inspect.signature(fetch_bound).parameters) == {
@@ -290,11 +307,11 @@ def test_factory_signature_is_llm_facing(fake_corpus):
     }
 
 
-def test_scope_only_filters_does_not_route_pk(fake_corpus):
-    """PK intent must still STOP-route even when scope permits."""
+def test_bound_tool_searches_selected_corpus_without_intent_routing(fake_corpus):
     bound = make_search_evidence_tool({"cns_general": True})
-    out = json.loads(bound("x", "cns_general", "pk_data", 1))
-    assert out["stop"]["route_to"] == "pubmed_search_skill"
+    out = json.loads(bound("stereotactic", "nccn_cns", 1))
+    assert out.get("stop") is None
+    assert out["hits"]
 
 
 def test_review_only_hit_does_not_search_more_practice(fake_corpus):

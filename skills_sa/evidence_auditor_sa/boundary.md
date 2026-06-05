@@ -3,7 +3,7 @@
 | Sub-step | Latent (LLM) | Deterministic (Python / Tool) | Justification |
 |---|---|---|---|
 | Citation extraction from report text | YES — LLM identifies claim–citation pairs from unstructured MDT report prose | No | Claim extraction is a natural language understanding task with semantic ambiguity. |
-| PMID existence verification | No | YES — `pubmed_search_skill(pmid=<str>)` tool call; pass/fail is binary | PMID lookup is a deterministic API query; result is factual. |
+| PMID citation handling | No | YES — gate-level citation replay / preserved upstream PubMed provenance | Evidence auditor SA does not directly own PubMed search in current V9 runtime; PubMed claims must carry upstream replayable `pubmed_search_skill` provenance. |
 | Guideline / PDF text verification | No | YES — `pdf-inspector` tool call; grep on local NCCN/ESMO MD files | File content lookup is deterministic; result either matches or does not. |
 | EBM level assessment | YES — LLM classifies study design (RCT vs. cohort vs. case-control vs. consensus) from abstract content | No | Study design classification requires reading comprehension and medical methodology knowledge. |
 | Support consistency judgment | YES — LLM compares abstract content to agent claim and judges semantic alignment | No | Meaning-level comparison is a latent reasoning task; requires clinical knowledge. |

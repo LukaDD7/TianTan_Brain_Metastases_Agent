@@ -134,8 +134,8 @@ Your Pydantic `MDTFinalReport` output must contain the following fields. The cli
     *   *SOP*: Integer KPS value. If not in the record, set to `null` (do not guess).
 
 ### 5.2 imaging_assessment (`ImagingModule`)
-*   **lesion_count**: Precise active brain lesion integer.
-*   **max_diameter_cm**: Maximum lesion diameter in **centimeters (cm)**. If the specialist reports `25mm`, convert it to `2.5`.
+*   **lesion_count**: Precise active brain lesion integer when the current imaging report supports a count; otherwise `null`. Do not invent `1` or another placeholder when the report only says “多发”, “不规则强化影”, or cannot separate recurrence from treatment effect.
+*   **max_diameter_cm**: Maximum lesion diameter in **centimeters (cm)** when the current imaging report supports a measurement; otherwise `null`. If the specialist reports `25mm`, convert it to `2.5`. Do not invent `0.1`, `1.0`, or other placeholder values.
 *   **mass_effect**: One of `'none'`, `'mild'`, `'moderate'`, `'severe'`, or `'not reported'`.
 *   **key_imaging_findings**:
     *   *SOP*: Detailed neuro-imaging findings. Describe lesion count, sizes, distribution (e.g., cerebellum, frontal lobe), peritumoral edema grade (瘤周水肿), midline shift (中线移位), ventricular compression (脑室受压), and whether eloquent brain areas (功能区) are involved. Weave in `[REF-X]` citations.

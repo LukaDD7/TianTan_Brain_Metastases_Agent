@@ -43,8 +43,9 @@ Step 4 [Deterministic — CNS guideline threshold check via `search_evidence`]:
   > 你可以使用正常神外短语（如 `"surgical resection brain metastases mass effect"`）。
   > 最终引用必须落到 `corpus_id + line_range + raw text`；必要时用 `fetch_evidence_passage` 扩展上下文。
 
-  - One call: `search_evidence(query="surgical resection brain metastases", tumor_context="cns_general", intent="recommendation")`
-  - Use the returned `hits[*].text` + `provenance` to reference the guideline threshold (e.g., single lesion >3cm, accessible location). `tumor_context="cns_general"` covers NCCN_CNS, EANO-ESMO BM, ASCO/SNO BM.
+  - First call `list_evidence_corpora()` to inspect available CNS guideline/review sources.
+  - Choose the most relevant `corpus_id`, then call `search_evidence(query="surgical resection brain metastases", corpus_id=<selected_corpus_id>, max_results=5)`.
+  - Use the returned `hits[*].text` + `provenance` to reference the guideline threshold (e.g., single lesion >3cm, accessible location).
   - If the returned context is ambiguous, call `fetch_evidence_passage(corpus_id=<hit corpus_id>, start_line=<start>, end_line=<end>)` around the best hit before citing.
   - **DO NOT** use filesystem `grep`, `read_file`, `glob` to read guideline files — deepagents filesystem tools are not traced by `node_citation_verify` and will cause `verified=False`. Use registered evidence tools only.
 
@@ -93,7 +94,7 @@ Step 6 [Deterministic — assemble output]:
 - `source_agent`: `"neurosurgery-specialist"`
 
 **`tool_name` / `tool_args`（确定性审计字段）：**
-- 成功的 Step 4 调用：优先记录 `tool_name="fetch_evidence_passage"`, `tool_args={"corpus_id": "<corpus_id>", "start_line": <start>, "end_line": <end>}`；若未扩展上下文，则记录 `tool_name="search_evidence"`, `tool_args={"query": "<query_used>", "tumor_context": "cns_general", "intent": "recommendation", "max_results": 5}`（dose-related 时 `intent="dose"`，但神外极少）。
+- 成功的 Step 4 调用：优先记录 `tool_name="fetch_evidence_passage"`, `tool_args={"corpus_id": "<corpus_id>", "start_line": <start>, "end_line": <end>}`；若未扩展上下文，则记录 `tool_name="search_evidence"`, `tool_args={"query": "<query_used>", "corpus_id": "<corpus_id>", "max_results": 5}`。
 - 必须与最后一次成功支撑文本工具调用的 kwargs 完全一致。
 - 若未找到任何 hit：`tool_name=None`, `tool_args=None`, `verified=false`。
 

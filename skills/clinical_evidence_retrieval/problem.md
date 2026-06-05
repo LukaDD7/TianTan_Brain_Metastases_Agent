@@ -3,22 +3,21 @@
 ## Goal
 Replace the five fragmented guideline tools (`search_nccn`,
 `extract_nccn_section`, `list_nccn_sections`, `search_guideline`,
-`list_guidelines`) with a single, deterministic, scope-aware retrieval
-function `search_evidence(query, tumor_context, intent, max_results)`
-that walks a declarative corpus catalog, prefers practice-tier guidelines
-(NCCN, ESMO, ASCO/SNO), falls back to review-tier corpora only when the
-practice tier is empty, and emits typed STOP signals that route queries
-out of guideline territory (PK data, trial efficacy, gene/variant) to
-the correct downstream skill (`pubmed_search_skill` or
-`oncokb_query_skill`).
-Add narrow companion tools `list_evidence_corpora(tumor_context)` and
-`fetch_evidence_passage(corpus_id,start_line,end_line)` so agents can
-simulate human guideline reading without unregistered filesystem access.
+`list_guidelines`) with a small deterministic Agent-Evidence Interface:
+`list_evidence_corpora()`, `search_evidence(query, corpus_id, max_results)`,
+and `fetch_evidence_passage(corpus_id,start_line,end_line)`.
+
+Agents should inspect the available local guideline/review corpus list, choose
+a concrete `corpus_id`, run bounded lexical search, and expand physical line
+ranges when needed. Python provides bounded file access and provenance; it does
+not decide that guideline text is irrelevant merely because the query concerns
+PK, trial efficacy, or gene/variant context.
 
 ## Anti-goals
-- Do NOT replace `pubmed_search_skill` or `oncokb_query_skill`. When the
-  caller's intent is `pk_data` or `trial_efficacy`, the tool returns a
-  STOP signal pointing at PubMed; for `gene_variant`, at OncoKB.
+- Do NOT replace `pubmed_search_skill` or `oncokb_query_skill`. Guideline
+  retrieval may still inspect guideline text for genes/drugs/trials/PK
+  context, while PubMed and OncoKB remain the appropriate sibling sources for
+  primary literature and molecular annotation.
 - Do NOT implement semantic / vector ranking. This skill is a
   deterministic lexical matcher over .md text. Embeddings, LLM reranking,
   and synonym expansion are out of scope.
@@ -37,8 +36,8 @@ simulate human guideline reading without unregistered filesystem access.
   Each SA's bundle is constructed with `make_search_evidence_tool(
   allowed_scopes=...)` so the scope is closed-over at registration time
   and is not part of the LLM-facing signature.
-- Subagent LLM (Opus/Sonnet) — selects `query`, `tumor_context`, and
-  `intent` and calls the bound tool.
+- Subagent LLM (Opus/Sonnet) — reads the corpus list, selects `corpus_id`,
+  chooses `query`, and calls the bound tool.
 
 ## Downstream
 - File system: read-only access to `workspace/sandbox/NCCN_CNS.md` and
@@ -47,8 +46,9 @@ simulate human guideline reading without unregistered filesystem access.
   (`corpus_id`, `path`, `line_range`, `tier_hit`) and verifies by
   log-inspection (the call is pure → same args → same bytes), not by
   replay.
-- Routing siblings: `pubmed_search_skill`, `oncokb_query_skill` —
-  receive control via the STOP-signal contract.
+- Sibling tools: `pubmed_search_skill`, `oncokb_query_skill`,
+  `drug_label_lookup_skill` — used by the calling SA when guideline text is
+  insufficient for the evidence class.
 
 ## Context Resolutions
 - `Brain_metastasis/` review corpus has no tumour-specific scope in its

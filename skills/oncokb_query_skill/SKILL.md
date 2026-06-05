@@ -71,6 +71,12 @@ Example:
   `CD74-ROS1 fusion`, `MET amplification`.
 - `tumor_type`: clinical tumor diagnosis or OncoTree-style type, not an
   internal guideline corpus id.
+- IHC-only receptor/protein-expression findings are not OncoKB molecular
+  alterations. Do not query ER/PR positivity, MMR protein staining, MSS, or
+  HER2 IHC-only results as OncoKB variants. If HER2 is clinically important,
+  use disease guidelines/pathology criteria and query OncoKB only when
+  FISH/ISH/NGS supports `ERBB2 amplification`, `ERBB2 mutation`, or another
+  explicit molecular alteration.
 
 Preferred tumor_type examples:
 
@@ -114,6 +120,7 @@ and `alias_applied`.
 - `oncokb_query_skill(gene="KRAS", alteration="G12V", tumor_type="Colorectal Cancer")`
 - `oncokb_query_skill(gene="BRAF", alteration="BRAF: p.(V600E)", tumor_type="Melanoma")`
 - `oncokb_query_skill(gene="ROS1", alteration="CD74-ROS1 fusion", tumor_type="Lung Adenocarcinoma")`
+- `oncokb_query_skill(gene="ERBB2", alteration="amplification", tumor_type="Breast Cancer", alteration_type="cna")`
 - `oncokb_query_skill(gene="CDKN2A", alteration="deletion", tumor_type="Glioma", alteration_type="cna")`
 
 ## CitedClaim Provenance

@@ -249,13 +249,78 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         self.assertEqual(merged[0]["citation"], source[0]["citation"])
         self.assertTrue(merged[0]["verified"])
 
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_orchestrator_review_does_not_reinject_bare_ref_citations(self, mock_llm_factory):
+        """Regression for DEMO_PATIENT_003: restored citations must not be polluted by raw REF-X entries."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[
+            {
+                "claim": "SRS for 1-4 BM ≤3 cm.",
+                "citation": "REF-1",
+                "evidence_level": "Level 1",
+                "source_agent": "imaging-specialist",
+                "verified": False,
+            },
+            {
+                "claim": "Osimertinib CNS penetrance supports intracranial control.",
+                "citation": "REF-2",
+                "evidence_level": "Level 2",
+                "source_agent": "primary-oncology",
+                "verified": False,
+            },
+        ])
+        report_data = mock_report.model_dump.return_value
+        report_data["radiation_plan"] = "推荐SRS局部治疗[REF-1]。"
+        report_data["systemic_therapy_recommendation"] = "继续奥希替尼[REF-2]。"
+        report_data["treatment_options"] = [
+            {
+                "option_id": "a",
+                "domain": "local_therapy",
+                "modality_or_action": "SRS",
+                "rationale": "SRS evidence[REF-1]",
+                "when_to_choose": "limited brain metastases",
+                "risks_or_limitations": "requires planning",
+                "evidence_citation_ids": ["REF-1"],
+                "confidence": 0.8,
+            },
+            {
+                "option_id": "b",
+                "domain": "systemic_therapy",
+                "modality_or_action": "osimertinib",
+                "rationale": "CNS-active TKI[REF-2]",
+                "when_to_choose": "EGFR-positive disease",
+                "risks_or_limitations": "monitor toxicity",
+                "evidence_citation_ids": ["REF-2"],
+                "confidence": 0.7,
+            },
+        ]
+
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = mock_report
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        result = node_orchestrator_review(_make_minimal_state())
+        final_report = json.loads(result["final_report"])
+        final_citations = final_report["claim_citations"]
+
+        self.assertGreaterEqual(len(final_citations), 2)
+        self.assertFalse(any(
+            str(c.get("citation", "")).startswith("REF-")
+            for c in final_citations
+        ))
+        self.assertIn("PMID:29145322", {c["citation"] for c in final_citations})
+        self.assertIn("PMID:31566091", {c["citation"] for c in final_citations})
+
     def test_prognostic_context_extracts_age_and_extracranial_mets_from_record_text(self):
         from core.v9_orchestrator_graph import _derive_prognostic_context
 
         context = _derive_prognostic_context(
             {
                 "patient_input": (
-                    "住院号 605525。年龄 61。主诉 结肠癌术后6年，肺及颅内转移。"
+                    "住院号 DEMO_PATIENT_001。年龄 61。主诉 结肠癌术后6年，肺及颅内转移。"
                     "胸部CT 报告诊断:\"双肺多发转移\"。"
                 )
             },
@@ -300,8 +365,8 @@ class TestCitationReinjectWhenLlmDrops(unittest.TestCase):
         self.assertEqual(len(final_report_parsed["claim_citations"]), 2)
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
-    def test_citation_not_overwritten_when_llm_provides_them(self, mock_llm_factory):
-        """If the LLM already populated claim_citations, they must be kept as-is."""
+    def test_llm_only_citations_are_not_preserved_without_sa_provenance(self, mock_llm_factory):
+        """The orchestrator cannot introduce new citations outside upstream SA evidence."""
         from core.v9_orchestrator_graph import node_orchestrator_review
 
         llm_citations = [
@@ -324,12 +389,11 @@ class TestCitationReinjectWhenLlmDrops(unittest.TestCase):
         result = node_orchestrator_review(state)
 
         final_report_parsed = json.loads(result["final_report"])
-        # In V9, the reinjection guard preserves the 1 LLM citation AND appends the 2 missing positive SA citations, making it 3.
-        self.assertEqual(len(final_report_parsed["claim_citations"]), 3)
-        # Verify the LLM-populated one is kept intact
-        llm_c = [c for c in final_report_parsed["claim_citations"] if c["citation"] == "PMID:99999999"]
-        self.assertEqual(len(llm_c), 1)
-        self.assertEqual(llm_c[0]["claim"], "LLM-populated citation")
+        self.assertEqual(len(final_report_parsed["claim_citations"]), 2)
+        self.assertNotIn(
+            "PMID:99999999",
+            {c["citation"] for c in final_report_parsed["claim_citations"]},
+        )
 
 
 class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):

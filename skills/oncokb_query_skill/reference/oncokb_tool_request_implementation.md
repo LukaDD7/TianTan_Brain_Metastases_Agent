@@ -93,3 +93,36 @@ Useful overrides:
 
 The tool records every physical request in `attempted_queries`. A claim should
 cite the matched query, not the originally guessed query.
+
+## Result Classes
+
+`api_status` reports whether the live OncoKB API was actually called and
+returned a parseable payload:
+
+- `success`: API returned a payload; now inspect annotation fields.
+- `not_called`: local validation rejected the input before API access.
+- `error`: network/auth/API failure; do not infer OncoKB evidence.
+
+`status` is kept for compatibility with the evidence replay layer, but it is
+not enough for clinical interpretation. Interpret the more specific
+`annotation_status` / `result_class` before writing a clinical claim:
+
+- `therapeutic_annotation`: OncoKB returned a sensitive/resistance level or
+  therapy options. This can support a treatment-level OncoKB claim.
+- `biological_annotation_only`: OncoKB returned oncogenicity or mutation-effect
+  information, but no therapy level/options. This can support biology claims
+  such as oncogenic gain-of-function, but not a drug recommendation.
+- `no_oncokb_annotation`: OncoKB returned no therapy level/options and no
+  non-unknown oncogenicity/effect annotation for the attempted queries. This is
+  a query limitation, not proof that no clinical treatment exists.
+
+Related fields:
+
+- `therapeutic_implications_available`
+- `biological_annotation_available`
+- `empty_result_reason`
+- `attempted_queries`
+
+The wrapper continues trying tumor-type and alteration aliases until it finds a
+therapeutic annotation. A biological-only first hit does not stop retry, because
+the next alias may still map to a therapy-level annotation.

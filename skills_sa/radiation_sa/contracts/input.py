@@ -28,7 +28,7 @@ class RadiationInput(BaseModel):
         default=None,
         description=(
             "JSON-serialised summary from imaging-specialist Stage 1 output. "
-            "Must include: lesion_count (int), max_lesion_diameter_cm (float), "
+            "Must include: lesion_count (int|null), max_lesion_diameter_cm (float|null), "
             "midline_shift (bool), lesion_locations (list of str)."
         ),
     )
@@ -40,10 +40,10 @@ class RadiationInput(BaseModel):
             "egfr_alk_status (str), braf_status (str if melanoma)."
         ),
     )
-    nccn_cns_path: Optional[str] = Field(
-        default="workspace/sandbox/NCCN_CNS.md",
+    guideline_corpus: Optional[str] = Field(
+        default=None,
         description=(
-            "Path to the pre-parsed NCCN CNS guideline file for grep-based "
-            "dose lookup. Defaults to the standard sandbox location."
+            "Optional preferred corpus_id from list_evidence_corpora(). If not "
+            "provided, the SA must discover and choose the relevant corpus."
         ),
     )

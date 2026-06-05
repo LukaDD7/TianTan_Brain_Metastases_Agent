@@ -19,14 +19,14 @@ Input:
   patient_input: str              # Raw patient record (authoritative)
   imaging_summary: str | None     # JSON from imaging-specialist (lesion_count, diameter, midline_shift)
   histology_summary: str | None   # JSON from primary-oncology-specialist (cancer_type, radioresistance)
-  nccn_cns_path: str              # Path to NCCN CNS grep file (default: workspace/sandbox/NCCN_CNS.md)
+  guideline_corpus: str | None    # Selected corpus_id from list_evidence_corpora()
 
 Output:
   RadiationOutput (schemas/v6_expert_schemas.py lines 320–365)
     is_radioresistant_histology: bool
     radiation_modality: "SRS" | "fSRT" | "WBRT" | "Hippocampal-sparing WBRT" | "none"
     dose_fractionation: str                  # e.g. "24Gy/1f", "30Gy/10f"
-    dose_dual_track_verified: bool           # True only after NCCN grep + VLM page render
+    dose_dual_track_verified: bool           # True only after independent traceable evidence confirms dose
     radionecrosis_risk_score: float          # 0.0–1.0
     radiation_citations: List[CitedClaim]    # NCCN-grounded, self-verified
     recommended_regimens: List[RecommendedRegimen]   # Structured dose records for guardrail
@@ -54,25 +54,28 @@ result = llm.invoke([
 
 print(result.radiation_modality)         # "SRS"
 print(result.dose_fractionation)         # "24Gy/1f"
-print(result.dose_dual_track_verified)   # True (if NCCN grep + VLM both confirmed)
+print(result.dose_dual_track_verified)   # True only if independent traceable evidence confirmed dose
 ```
 
-## Dual-Track Dose Verification Protocol
+## Dose Evidence Protocol
 
-1. **Track 1 (Grep)**: `grep -i "SRS\|Gy" workspace/sandbox/NCCN_CNS.md`
-   → returns matching lines with page references.
-2. **Track 2 (VLM)**: `pdf-inspector` renders the specific dose-table page (section `brain-c`)
-   → VLM reads back Gy value from image.
-3. Both tracks must return the same Gy value for `dose_dual_track_verified = true`.
+1. Call `list_evidence_corpora()` and choose a CNS guideline/review corpus.
+2. Call `search_evidence(query, corpus_id, max_results)` for modality, dose,
+   fractionation, or size-threshold evidence.
+3. Call `fetch_evidence_passage(corpus_id, start_line, end_line)` for final
+   source context. Fetches are capped at 100 physical lines.
+4. Use `pubmed_search_skill(queries=[...], max_results_per_query=...)` only to
+   supplement or fill gaps when guideline evidence is insufficient.
 
-If only Track 1 is available (PDF render fails), set `dose_dual_track_verified = false`
-and add `[需专家复核]` to the relevant `radiation_citations` entry.
+Set `dose_dual_track_verified = true` only when independent traceable evidence
+confirms the same dose/fractionation. If verification is incomplete, set it to
+false and disclose the gap.
 
 ## Known Limits
 
-- NCCN CNS pre-parsed file (`workspace/sandbox/NCCN_CNS.md`) must exist and be current.
-  If file is absent, the SA falls back to `pubmed_search_skill` and marks
-  `dose_dual_track_verified = false`.
+- The local guideline corpus must be current. If no guideline passage supports
+  the selected dose, use PubMed only as supplement/fallback and mark
+  `dose_dual_track_verified = false` unless independent traceable support is found.
 - Maximum 35 tool calls — complex multi-lesion cases with multiple alternative regimens
   may exhaust the budget before all alternatives are verified. The SA will verify the
   primary recommendation and skip secondary alternatives.

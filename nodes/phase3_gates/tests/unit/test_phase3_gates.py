@@ -13,7 +13,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 import pytest
-from core.v9_orchestrator_graph import node_gate_1, node_gate_2, node_gate_3
+from core.v9_orchestrator_graph import node_gate_1, node_gate_2, node_gate_3, route_after_gate_3
 
 
 # ===========================================================================
@@ -349,3 +349,10 @@ class TestGate3:
         assert parsed["passed"] is True
         assert len(parsed["major_violations"]) == 1
         assert len(parsed["minor_violations"]) == 1
+
+    def test_gate3_budget_exhaustion_routes_to_failure_arbitration(self):
+        route = route_after_gate_3({
+            "gate_3_passed": False,
+            "revision_count": 3,
+        })
+        assert route == "node_orchestrator_failure_arbitration"

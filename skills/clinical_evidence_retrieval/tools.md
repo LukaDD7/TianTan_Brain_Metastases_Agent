@@ -9,22 +9,18 @@ registered, and replayable equivalents of `ls`, `grep`, and `sed -n`.
 
 ```python
 def list_evidence_corpora(
-    tumor_context: str,
 ) -> str
 ```
 
-Returns guideline corpus ids available for the bound SA scope.
+Returns visible guideline corpus ids, tiers, scopes, and paths. This is the
+Agent-facing equivalent of `ls` over the local evidence corpus.
 
 ### `search_evidence`
 
 ```python
 def search_evidence(
     query: str,
-    tumor_context: str,   # "nsclc_oncogene" | "nsclc_non_og" | "melanoma"
-                          # | "breast" | "colorectal" | "ovarian"
-                          # | "gastric" | "cns_general"
-    intent: str,          # "recommendation" | "dose" | "diagnostic"
-                          # | "pk_data" | "trial_efficacy" | "gene_variant"
+    corpus_id: str,       # choose from list_evidence_corpora()
     max_results: int = 5,
 ) -> str
 ```
@@ -33,9 +29,14 @@ All arguments are scalar (`str`, `int`) per develop-skill Rule 2. The
 return value is a JSON-encoded `SearchEvidenceResult` string so the
 LLM sees a stable, schema-versioned payload.
 
-`search_evidence` performs deterministic fixed-window passage retrieval.
-It accepts normal clinical phrases; callers no longer need to compress
-queries to one token to avoid physical-line misses.
+`search_evidence` performs deterministic fixed-window passage retrieval inside
+one selected corpus. It accepts normal clinical phrases; callers no longer need
+to compress queries to one token to avoid physical-line misses.
+
+If a query matches more than 50 unique windows in the selected corpus, the tool
+returns `stop.reason="too_many_hits"` with no hits and asks the caller to
+refine the query. This follows the SWE-agent summarized-search pattern: broad
+queries should not force the agent to inspect a long result list.
 
 ### `fetch_evidence_passage`
 
@@ -49,7 +50,8 @@ def fetch_evidence_passage(
 
 Fetches a physical line range from a catalogued guideline corpus. Use it
 to expand context around a promising `search_evidence` hit and to create
-auditable citations.
+auditable citations. Requests longer than 100 physical lines are clipped to
+the first 100 lines of the requested range.
 
 ## Python-internal (non-LLM-facing)
 
@@ -62,13 +64,16 @@ immutable, and captured in a `ScopeBinding` for the auditor.
 
 ### `CORPUS: dict[str, CorpusEntry]`
 
-Declarative catalog of all corpora. Each entry carries `path`,
-`tier` (`"practice" | "review"`), and `tumor_scope: list[str]`. Not
-LLM-facing.
+Catalog of all corpora. Manually curated practice guidelines carry explicit
+metadata; additional Markdown files under the guideline directory are
+auto-discovered as review-tier `auto_*` corpora. Each entry carries `path`,
+`tier` (`"practice" | "review"`), and `tumor_scope: list[str]`.
 
 ## Return-value semantics
 
 - `hits: []` and `stop: StopSignal` — hand off to `stop.route_to` if set.
+- `stop.reason="too_many_hits"` — query is too broad; refine it or choose a
+  narrower corpus.
 - `hits: [...]` — usable evidence; provenance is verbatim and
   auditable.
 - `tier_searched` records which tiers were actually consulted (proves

@@ -1,7 +1,7 @@
 # TianTan Brain Metastases MDT Agent — V9 LangGraph Refactor Branch
 
 > **版本**: v9.0.0-beta (LangGraph Branch)
-> **更新**: 2026-05-29
+> **更新**: 2026-06-03
 > **宣言**: *"Separating Latent Judgment from Deterministic Logic."*
 
 本项目正在进行从 v8.5 (Native Python Loops) 到 **v9.0 (LangGraph State Machine)** 的深度重构。核心目标是实现 "Thin Harness, Fat Skills" 架构：runtime 只负责状态机、工具注册、物理审计和安全兜底；临床工作流、工具使用策略、API 参数规范、查询失败后的修复路径必须写入 Skill，让 Agent 能像专科医生一样逐步查阅、核对和修订。
@@ -21,7 +21,7 @@
 - **治疗线数不确定性**: 原发肿瘤 SA 可以把 `treatment_line` 设为 `null`，并用 `treatment_line_certainty` 标记 `exact/approximate/ambiguous/unknown`。不得因为患者来 MDT 或已有多线治疗就默认“进展”或默认某一线数。
 - **引用映射闭环**: Orchestrator 可以使用 `[REF-X]` 轻量引用；Python 后处理必须把 `[REF-X]` 解析回上游 SA 的完整物理 provenance，并在最终 `claim_citations` 中去除临时 REF-only 条目。最终 `report.md` 正文不应残留 `[REF-X]`。
 - **Inline Citation Audit**: 正文中的可见引用必须能映射到最终 `claim_citations`；显示层前缀（如 `Drug label:`、`PubMed:`、`Local:`）可以被标准化匹配，但不能凭空制造 citation。
-- **患者序贯索引**: 运行时应记录 `patient_id`、`patient_visit_label`、`patient_source_file`，并维护 `workspace/traces/patient_session_index.json`，为同一患者多次来访的序贯决策提供入口。
+- **独立病例评估输入**: 当前评估不采用 V1/V2/V3 序贯访问设定。每个 Excel `id` 作为一次独立访问；默认输入目录为 `patient_input/demo_set_a_field_packets/` 与 `patient_input/demo_set_b_field_packets/`。运行时记录 `patient_id`、`patient_source_file` 和兼容字段 `patient_visit_label=independent_case`，但不默认写入或使用 longitudinal context。
 
 ## 2. 交互与命令规范
 - **运行环境**: 必须在 `tiantan_mac` conda 环境下运行。
@@ -72,7 +72,16 @@ Exit code 0 is required for merge.
 - `nsclc_oncogene`、`cns_general`、`colorectal` 等是本地 `search_evidence` 的 `tumor_context`，不是 OncoKB `tumorType`。
 - 若 OncoKB 返回 success 但无 `therapy_options` / level，Agent 应查看 `attempted_queries`，必要时用 `endpoint_hint`、`alteration_candidates`、`tumor_type_candidates`、`reference_genome` 做一次更清晰的修复查询。
 
-### 4.3 Citation Map 与报告渲染
+### 4.3 Clinical Evidence Retrieval 查询约定
+
+- Agent-facing guideline access 是三件套：`list_evidence_corpora()`、`search_evidence(query, corpus_id, max_results)`、`fetch_evidence_passage(corpus_id,start_line,end_line)`。
+- 这三个工具分别对应受控 `ls`、受控 `grep`、受控 `sed -n`。它们避免 raw bash/JSON 转义问题，同时保留医生式“先找资料、再翻上下文”的工作流。
+- `search_evidence` 不再按 `intent` 拦截 `pk_data/trial_efficacy/gene_variant`。指南可以包含基因、疗效、PK、药物安全或 trial 背景；PubMed/OncoKB/drug label 是补充证据源，不是由 guideline tool 硬路由决定。
+- Agent 必须先从 `list_evidence_corpora()` 选择具体 `corpus_id`，不要让 Python 通过 `tumor_context` 替 Agent 决定该看哪本指南。旧 `tumor_context` 调用只为 citation replay/兼容测试保留。
+- `fetch_evidence_passage` 每次最多 100 行；这是 SWE-agent ACI 中 file viewer window 的同类约束。
+- `search_evidence` 若超过 50 个唯一窗口，会返回 `stop.reason="too_many_hits"`，要求 Agent 改写为更具体的临床短语。不要把这种 refinement stop 当作 gate failure。
+
+### 4.4 Citation Map 与报告渲染
 
 - Orchestrator synthesis 前，Python 会把上游 SA `claim_citations` 映射为 `[REF-X]`，供 LLM 在正文和 `treatment_options.evidence_citation_ids` 中轻量引用。
 - Orchestrator 只负责写 `[REF-X]`；Python 后处理会把 REF 映射回完整物理 provenance，并把正文中的 `[REF-X]` 替换为可读 citation label。
@@ -81,7 +90,7 @@ Exit code 0 is required for merge.
 - Markdown formatter 还会把可读 citation label 编号为 `[1]...[n]`，因此最终 `report.md` 正文不应再出现 `[REF-X]`。底部 “完整物理可审计引用清单” 的 `REF-X` 是审计表编号，不是正文显示编号。
 - 如果同一 citation 被连续重复引用，formatter 应折叠相邻重复编号，例如 `[5][5]` 渲染为 `[5]`。
 
-### 4.4 预后评估与 Module 7
+### 4.5 预后评估与 Module 7
 
 - Module 7 是 Orchestrator 的临床综合输出，不是 formatter 的模板输出。
 - Deterministic prognostic context 只提供：
@@ -97,7 +106,7 @@ Exit code 0 is required for merge.
 
 ### 5.1 报告质量与临床综合深度
 
-- **参考文献密度仍需批量验证**: 最新样本中引用数量有所改善，但仍未证明在全部 Set-1/Set-2 病例中都能达到医生可用报告的证据密度。尤其要观察 PubMed、指南、OncoKB、drug label、ClinicalTrials 是否被按问题需要调用，而不是只依赖 NCCN/OncoKB 少量引用。
+- **参考文献密度仍需批量验证**: 最新样本中引用数量有所改善，但仍未证明在全部 demo_set_a/demo_set_b 病例中都能达到医生可用报告的证据密度。尤其要观察 PubMed、指南、OncoKB、drug label、ClinicalTrials 是否被按问题需要调用，而不是只依赖 NCCN/OncoKB 少量引用。
 - **PubMed 使用不足**: 多个报告中 Orchestrator 最终正文很少采纳 PubMed 信息。需要区分三种情况：
   1. SA 没有充分调用 PubMed；
   2. SA 调用了但没有结构化进入 `claim_citations`；
@@ -124,12 +133,12 @@ Exit code 0 is required for merge.
 
 ### 5.3 OncoKB 与外部 API 问题
 
-- **OncoKB 命中质量未完全证明**: 已加入官方 API reference、参数说明和 fallback 参数，但仍需批量验证真实病例中 `hugoSymbol`、`alteration`、`tumorType`、OncoTree code/name 的组合是否正确。不能只依赖 Python fallback 猜测 tumor type；SA 必须能根据官方文档调整请求。
+- **OncoKB 命中质量未完全证明**: 已加入官方 API reference、参数说明和 fallback 参数，但仍需批量验证synthetic/de-identified demo cases中 `hugoSymbol`、`alteration`、`tumorType`、OncoTree code/name 的组合是否正确。不能只依赖 Python fallback 猜测 tumor type；SA 必须能根据官方文档调整请求。
 - **OncoKB 空返回解释风险**: `success=true` 但无 `therapy_options` 或 level，不等于“没有治疗证据”。可能是 tumorType 命名、alteration 格式、endpoint family、reference genome 或 API coverage 问题。SA 必须写明查询尝试与限制，必要时补查指南/PubMed/CIViC/药品标签。
 - **drug label 引用映射易产生噪音**: 药品标签适合支持禁忌、剂量、监测，但如果正文没有使用，最终引用表不应让医生误以为该药被正式推荐。该问题与 `used_claim_citations/evidence_pool` 分层相关。
 - **live API rate limit 和网络失败需要明确状态**: 外部工具失败时应把 `rate_limited`、`auth_missing`、`network_error`、`empty_result` 区分开，不能统一写成 “N/A” 或“未查询到”。这些状态应进入 `source_core_summary` 或工具返回结构，便于 Orchestrator 判断证据强度。
 
-### 5.4 预后评估与序贯决策缺口
+### 5.4 预后评估与独立评估输入缺口
 
 - **Module 7 新闭环需要重新跑病例验证**: 旧报告 rerender 不能证明预后评估已修复，因为 Orchestrator 原始 JSON 可能仍缺 `prognostic_assessment`。必须用新代码重新跑病例，检查 Module 7 是否由 Orchestrator 输出，且没有 formatter 硬编码 OS/DS-GPA。
 - **Disease-specific GPA 仍是有限实现**: 当前 deterministic context 支持常见 DS-GPA 类别，但仍需持续校准：
@@ -137,7 +146,9 @@ Exit code 0 is required for merge.
   - 分子因素是否按最新模型纳入；
   - GI-GPA、breast-GPA、melanoma-GPA 等来源和分层是否足够精确；
   - 原发灶未知或罕见肿瘤时是否正确退回定性预后。
-- **患者身份索引只是第一步**: 当前已记录 `patient_id`、`patient_visit_label` 和 `patient_session_index.json`，但还没有完整的“读取同一患者历史报告、未解决问题、上次治疗建议、治疗后反应并注入本次 Orchestrator context”的节点。序贯决策仍需新增 explicit longitudinal context retrieval。
+- **独立病例输入已成为当前评估前提**: 新输入由 `tools/patient_data_processor/scripts/build_source_packets.py` 生成，默认目录为 `patient_input/demo_set_a_field_packets/` 和 `patient_input/demo_set_b_field_packets/`。旧 `patient_input/demo_set_a/`、`patient_input/demo_set_b，0402/` 仅作历史对照，不能作为新评估默认输入。
+- **序贯决策暂不启用**: `patient_session_index.json` 只保留为显式 opt-in 的 legacy 审计索引。当前评估不得把重复住院号解释为 V1/V2/V3，也不得自动读取同一患者历史报告注入本次 Orchestrator context。
+- **输入字段泄漏控制仍需守住**: Agent 输入不得暴露 `入院诊断`、`出院诊断`、`诊疗经过`、`出院时间`、`病理诊断` 的字段名或内容；这些字段属于决策/结局信息。病理或分子线索若出现在 `现病史` 等允许原文字段中，则保留原文，由 SA 自行阅读判断。
 - **病历事实抽取仍可能漏关键变量**: 年龄、KPS/ECOG、脑转移数、最大径、颅外转移、治疗线数、当前是否进展等仍依赖文本表达和 SA 输出。代码层只能提供保守抽取；不确定时必须保持 unknown，不能让 regex 或 prompt 默认补全。
 
 ### 5.5 Gate、Arbitration 与稳定性问题
@@ -152,16 +163,16 @@ Exit code 0 is required for merge.
 - **V9 runtime 仍是大文件主编排**: `core/v9_orchestrator_graph.py` 仍承担太多职责，包括 graph node、routing、citation post-processing、report IO、patient index、prognostic extraction。后续应逐步下沉到 `nodes/*/scripts` 和专门 helper，但不能在稳定性未验证前做大规模重构。
 - **schema 兼容层仍有历史包袱**: `schemas/v6_expert_schemas.py` 仍是 V9 共享 schema 核心，名字来自旧版本。不要仅因命名删除；但新增字段必须同时更新 schema、formatter、node tests、SA skill。
 - **formatter 与 citation post-processing 边界仍需收紧**: formatter 可以编号、去重、展示，但不能补 clinical content。若发现 formatter 根据字段缺失自行生成医学解释，应立即移回 Orchestrator/schema。
-- **测试覆盖不等于 E2E 临床稳定**: 当前 unit surface 可通过，但 live LLM、live OncoKB、PubMed、drug label、复杂中文病历输入仍可能失败。每次改动都要区分 mock/unit 通过和真实病例通过。
+- **测试覆盖不等于 E2E 临床稳定**: 当前 unit surface 可通过，但 live LLM、live OncoKB、PubMed、drug label、复杂中文病历输入仍可能失败。每次改动都要区分 mock/unit 通过和synthetic/de-identified demo cases通过。
 - **`.gitignore` 与测试目录冲突**: 一些新增 tests 曾被 `.gitignore` 泛规则覆盖，需要 `git add -f`。后续应检查 `.gitignore`，避免重要回归测试默认不入库。
 - **worktree 仍有大量未提交 legacy 删除/归档噪音**: 当前提交没有纳入大量旧文件删除和 scratch/output/traces。后续做 legacy cleanup 时应单独提交，避免和 runtime bugfix 混在一起。
 - **CHANGELOG 曾被大幅替换**: 当前 V9 分支的 `CHANGELOG.md` 已转为 V9 视角，历史 v8 changelog 内容不再完整保留在根文件。若需要保留完整历史，应明确迁移到 archive 文档，避免文档历史丢失。
 
 ### 5.7 下一轮建议验证清单
 
-1. 用最新代码重新跑 Set-1 至少 3 个代表病例：NSCLC、GI、CRC/其他实体瘤。
+1. 用最新代码重新跑 demo_set_a 至少 3 个代表病例：NSCLC、GI、CRC/其他实体瘤。
 2. 对每个 session 导出 `session_state.md` 和关键 SA trace，核查 PubMed/OncoKB/drug label 调用是否进入 `claim_citations`。
-3. 检查最终 JSON 是否包含 `patient_id`、`patient_visit_label`、`prognostic_assessment`、多方案 `treatment_options`。
+3. 检查最终 JSON 是否包含 `patient_id`、`patient_visit_label=independent_case`、`patient_source_file`、`prognostic_assessment`、多方案 `treatment_options`。
 4. 检查最终 Markdown 正文是否无 `[REF-X]`、无 `[4][4]`、无 Python `None`、无 formatter 硬编码 Module 7。
 5. 检查 citation table 是否区分正文实际引用和证据池；在正式实现分层前，至少人工标注该噪音风险。
 6. 对失败 case 优先看 arbitration decision 和 revision requests，而不是只看最后 Gate FAIL。
@@ -205,3 +216,15 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q \
 ```
 
 如果修改 OncoKB、PubMed、drug label 等 live 工具，优先跑 mock/unit；只有在明确需要验证外部接口时再开启 live 测试标志。
+
+当前病例端到端验证顺序：
+
+```bash
+# 先确认会跑哪些 leakage-controlled independent cases
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_a_field_packets
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_b_field_packets
+
+# 确认列表后再执行；日志写入 workspace/traces/batch_runs/
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_a_field_packets --execute
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_b_field_packets --execute
+```

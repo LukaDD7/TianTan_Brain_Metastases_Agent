@@ -28,8 +28,8 @@ class NeurosurgeryInput(BaseModel):
         default=None,
         description=(
             "JSON-serialised summary of the imaging-specialist Stage 1 output. "
-            "Includes at minimum: midline_shift (bool), max_lesion_diameter_cm (float), "
-            "lesion_count (int), and lesion_locations (list of str)."
+            "Includes at minimum: midline_shift (bool), max_lesion_diameter_cm (float|null), "
+            "lesion_count (int|null), and lesion_locations (list of str)."
         ),
     )
     current_medications: Optional[str] = Field(

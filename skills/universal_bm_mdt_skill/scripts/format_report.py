@@ -1,6 +1,7 @@
 import json
 import re
 import copy
+from datetime import date
 from typing import Dict, Any, List, Optional
 
 
@@ -11,16 +12,41 @@ def _is_evidence_gap_citation(text: str) -> bool:
         "pmid 0",
         "no_hits",
         "returned 0 results",
+        "0 results",
+        "evidence gap",
+        "no successful",
+        "insufficient evidence",
+        "insufficiently supported",
+        "reference needed",
+        "no citation",
         "需在本会话进一步执行",
         "当前未调用工具检索",
         "证据缺口占位",
+        "证据缺口",
+        "证据不足",
+        "未返回",
+        "未获得",
+        "无可审计",
+        "未能",
         "不应视为已验证",
         "需临床医师补充",
         "补充关键文献",
-        "no citation",
-        "reference needed",
     )
     return any(marker in text_lc for marker in markers)
+
+
+def _display_tool_name(citation: Dict[str, Any]) -> str:
+    raw_tool = citation.get("tool_name")
+    tool = str(raw_tool or "").strip()
+    if tool.lower() in {"", "none", "null"}:
+        combined = " ".join(
+            str(citation.get(key) or "")
+            for key in ("citation", "claim", "source_core_summary")
+        )
+        if _is_evidence_gap_citation(combined) or citation.get("verified") is False:
+            return "evidence_gap"
+        return "patient_record"
+    return tool
 
 
 def academic_format_report(report_dict: Dict[str, Any]) -> tuple[Dict[str, Any], List[str]]:
@@ -89,6 +115,8 @@ def academic_format_report(report_dict: Dict[str, Any]) -> tuple[Dict[str, Any],
 
     def replace_citation_match(match):
         cit_text = match.group(1).strip()
+        if _is_evidence_gap_citation(cit_text):
+            return "（证据缺口：本会话未检索到可审计物理证据）"
         if not is_citation_text(cit_text):
             # Not a clinical citation, return matched brackets unchanged
             return match.group(0)
@@ -236,6 +264,11 @@ def _fmt_value(value: Any, default: str = "N/A") -> str:
     return str(value)
 
 
+def _fmt_measure(value: Any, unit: str, default: str = "未提供") -> str:
+    text = _fmt_value(value, default)
+    return text if text == default else f"{text} {unit}"
+
+
 def _render_regimen_summary(regimens: List[Dict[str, Any]]) -> str:
     rendered = []
     for regimen in regimens or []:
@@ -260,7 +293,7 @@ def _render_specialist_core(agent: str, output: Dict[str, Any]) -> List[str]:
             or "未提供结构化影像总结"
         )
         return [
-            f"  - 病灶数量：{_fmt_value(output.get('lesion_count'))} 个；最大径：{_fmt_value(output.get('max_diameter_cm'))} cm；占位效应：{_fmt_value(mass_effect)}。",
+            f"  - 病灶数量：{_fmt_measure(output.get('lesion_count'), '个')}；最大径：{_fmt_measure(output.get('max_diameter_cm'), 'cm')}；占位效应：{_fmt_value(mass_effect)}。",
             f"  - 关键影像判断：{_shorten_table_cell(finding, 520)}",
         ]
 
@@ -499,6 +532,7 @@ def generate_markdown_report(
         if audit_status_passed
         else "本次多学科决议存在证据质量审计警报，已由 Orchestrator 仲裁后带警示放行："
     )
+    generated_date = date.today().isoformat()
 
     # 3. Build Markdown Lines in the CLASSIC V8 9-MODULE STRUCTURE (Module 0 to Module 8)
     md_lines = []
@@ -508,7 +542,7 @@ def generate_markdown_report(
         f"# MDT 多学科综合诊疗报告",
         f"",
         f"**报告编号**: MDT-{thread_id}  ",
-        f"**生成时间**: 2026-05-24  ",
+        f"**生成时间**: {generated_date}  ",
         f"**会诊状态**: {'✅ 通过 (PASSED)' if gate_3_passed else '❌ 阻断 (Safety Violation)'}  ",
         f"**总体决策置信度**: {processed_dict.get('overall_confidence', 'High')}  ",
         f"",
@@ -534,8 +568,8 @@ def generate_markdown_report(
         f"### 1.1 神经影像评估特征",
         f"| 项目 | 影像学测量值 / 表现 |",
         f"| :--- | :--- |",
-        f"| **活动性病灶数量 (Lesions)** | {processed_dict.get('imaging_assessment', {}).get('lesion_count', 'N/A')} 个 |",
-        f"| **最大径 (Max Diameter)** | {processed_dict.get('imaging_assessment', {}).get('max_diameter_cm', 'N/A')} cm |",
+        f"| **活动性病灶数量 (Lesions)** | {_fmt_measure(processed_dict.get('imaging_assessment', {}).get('lesion_count'), '个')} |",
+        f"| **最大径 (Max Diameter)** | {_fmt_measure(processed_dict.get('imaging_assessment', {}).get('max_diameter_cm'), 'cm')} |",
         f"| **占位效应 (Mass Effect)** | {processed_dict.get('imaging_assessment', {}).get('mass_effect', 'N/A')} |",
         f"| **影像科关键表现 (Findings)** | {processed_dict.get('imaging_assessment', {}).get('key_imaging_findings', 'N/A')} |",
         f"",
@@ -740,7 +774,7 @@ def generate_markdown_report(
             if len(claim) > 90:
                 claim = claim[:87] + "..."
             citation = str(c.get("citation", "")).replace("\n", " ")
-            tool_name = c.get("tool_name") or "patient_record"
+            tool_name = _display_tool_name(c)
             md_lines.append(
                 f"| REF-{idx} | {c.get('source_agent', 'unknown')} | {citation} | "
                 f"{c.get('evidence_level', 'N/A')} | `{tool_name}` | {claim} |"
@@ -749,7 +783,7 @@ def generate_markdown_report(
     md_lines.extend([
         f"",
         f"---",
-        f"*报告自动生成时间: 2026-05-24*",
+        f"*报告自动生成时间: {generated_date}*",
         f"*MDT Orchestrator v9.0-beta (LangGraph - V8 Academic Layout)*"
     ])
 

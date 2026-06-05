@@ -64,19 +64,19 @@ Step 2 [Deterministic — MUST call pdf-inspector if PDF path is available]:
   - If `pdf-inspector` is called, record the exact extracted text in `imaging_citations` with `verification_method: "local_grep"` and `verification_evidence` quoting the source text
 
 Step 3 [Deterministic — Python validation]:
-  - `max_diameter_cm`: must be a positive float. If the extracted value is in mm, you MUST divide it by 10 yourself to convert it to cm (e.g., 28mm must be reported as 2.8). The validation layer does NOT perform this division automatically.
-  - `lesion_count`: must be a positive integer. "多发" → give the best specific estimate from context; if truly indeterminate, use a conservative estimate and explain in `reasoning`
+  - `max_diameter_cm`: positive float in cm ONLY when the current imaging text gives an auditable maximum diameter. If the extracted value is in mm, you MUST divide it by 10 yourself to convert it to cm (e.g., 28mm must be reported as 2.8). If current imaging text has no reliable measurement, set `max_diameter_cm: null`. Do NOT use `0.1`, `1.0`, or any other placeholder.
+  - `lesion_count`: positive integer ONLY when current imaging text clearly permits counting active intracranial metastases. If the report says only "多发", describes postoperative enhancement without discrete count, or cannot separate recurrence from treatment effect, set `lesion_count: null`. Do NOT make a conservative estimate.
   - `midline_shift`: True only if the text explicitly states "中线移位" or "中线偏移" with a positive measurement or directional qualifier; "中线结构居中" → False
 
 Step 4 [Latent — judgment only, based on Steps 1–3 data]:
-  - Classify `mass_effect_level` (none / mild / moderate / severe) based on confirmed midline shift magnitude and lesion size from Steps 1–3
+  - Classify `mass_effect_level` (none / mild / moderate / severe) based on confirmed midline shift magnitude, hydrocephalus wording, edema wording, and lesion size from Steps 1–3. If diameter/count are null, explicitly state that limitation in `reasoning`.
   - Classify `is_eloquent_area` based on location descriptors from the confirmed imaging text
   - Determine `hydrocephalus` from explicit text mentions
   - Determine `edema_index` (水肿直径 / 病灶直径) from text; fill `1.0` with explanation if not extractable
   - Determine `hemorrhage_present` from signal descriptions
   - Cast KDP votes:
-    - `local_therapy_modality`: based on confirmed `lesion_count` and `max_diameter_cm`
-    - `surgery_indication`: based on confirmed `mass_effect_level` and `max_diameter_cm`
+    - `local_therapy_modality`: based on confirmed `lesion_count` and `max_diameter_cm`; if either is null, do not overstate SRS/WBRT suitability and mark confidence low
+    - `surgery_indication`: based on confirmed `mass_effect_level` and `max_diameter_cm`; if diameter is null, do not infer a size-based surgical indication
     - `treatment_urgency`: based on confirmed `midline_shift`, `hydrocephalus`, `mass_effect_level`
 
 Step 5 [Deterministic — assemble output]:
@@ -87,6 +87,7 @@ Step 5 [Deterministic — assemble output]:
 ## MUST NOT
 
 - Do NOT infer numeric values from qualitative descriptions alone (e.g., "较大" → no diameter) without tool verification
+- Do NOT fill required-looking numeric fields with placeholders. Unknown measurements must be `null`, not guessed.
 - Do NOT output mm values directly into max_diameter_cm without converting to cm (i.e. do NOT skip the mm-to-cm division by 10)
 - Do NOT call `analyze_image` unless text extraction failed or values are contradictory across sections of the same report
 - Do NOT recommend treatment (不得提及"建议手术"、"建议放疗"或任何药物名称)

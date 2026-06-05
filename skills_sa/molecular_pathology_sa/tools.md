@@ -1,6 +1,7 @@
 # Tool / API Surface: molecular_pathology_sa
 
-LLM-facing tools must use scalar arguments only.
+Use registered V9 Python tools only. PubMed accepts a bounded list of query
+variants for alias-aware fanout.
 
 ## LLM-Facing Tools
 
@@ -9,7 +10,7 @@ LLM-facing tools must use scalar arguments only.
 | `oncokb_query_skill` | **MANDATORY** per biomarker | `oncokb_query_skill(gene, alteration, tumor_type, alteration_type="auto") -> JSON` | Query OncoKB for evidence level, oncogenicity, sensitivity/resistance levels, and all matched drug/regimen options. Endpoint routing and naming normalization are deterministic. |
 | `drug_label_lookup_skill` | **MANDATORY** per candidate drug | `drug_label_lookup_skill(drug_name) -> JSON` | Retrieve DailyMed/openFDA label safety information, adverse reactions, warnings, and monitoring needs. |
 | `clinical_trials_search_skill` | **REFERENCE** for actionable biomarkers | `clinical_trials_search_skill(condition, biomarker=None, drug=None, recruiting_only=True, max_results=5) -> JSON` | Retrieve recruiting/not-yet-recruiting investigational options from ClinicalTrials.gov. |
-| `pubmed_search_skill` | **FALLBACK only** | `pubmed_search_skill(query, max_results=5) -> JSON` | Retrieve PMIDs for evidence gaps, recent literature, or failed structured lookups. |
+| `pubmed_search_skill` | Evidence-gap / recent literature fallback | `pubmed_search_skill(queries: list[str], max_results_per_query=5) -> JSON` | Retrieve PMIDs for evidence gaps, recent literature, aliases/research codes, or failed structured lookups. |
 
 ## Call Ordering Rule
 

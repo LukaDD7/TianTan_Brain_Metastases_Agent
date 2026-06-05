@@ -90,10 +90,14 @@ def _is_json_tool_success(result_str: str, tool_name: str = "") -> bool:
     if tool_name == "clinical_trials_search_skill":
         return bool(result.get("trials") or result.get("studies"))
     if tool_name == "oncokb_query_skill":
+        result_class = str(result.get("result_class") or "").lower()
+        if result_class == "no_oncokb_annotation":
+            return False
         return bool(
             result.get("therapy_options")
             or result.get("highest_sensitive_level")
             or result.get("highest_resistance_level")
+            or result_class == "biological_annotation_only"
             or str(result.get("oncogenic", "")).lower() not in {"", "unknown", "none", "null"}
         )
     if tool_name == "drug_label_lookup_skill":
@@ -103,6 +107,27 @@ def _is_json_tool_success(result_str: str, tool_name: str = "") -> bool:
     if tool_name in {"perioperative_safety_skill", "drug_interaction_skill"}:
         return status == "success"
     return bool(result)
+
+
+def _normalize_replay_tool_args(tool_name: str, tool_args: Any) -> Any:
+    """Migrate legacy citation tool args before deterministic replay.
+
+    Keep backward compatibility at the verifier boundary rather than widening
+    the Agent-facing tool signatures. This lets old traces replay while current
+    SAs see one canonical PubMed API.
+    """
+    if tool_name != "pubmed_search_skill" or not isinstance(tool_args, dict):
+        return tool_args
+    if "queries" in tool_args:
+        return tool_args
+    if "query" in tool_args:
+        migrated = {"queries": [tool_args["query"]]}
+        if "max_results_per_query" in tool_args:
+            migrated["max_results_per_query"] = tool_args["max_results_per_query"]
+        elif "max_results" in tool_args:
+            migrated["max_results_per_query"] = tool_args["max_results"]
+        return migrated
+    return tool_args
 
 _OBSERVATION_MARKERS = (
     "patient mri observation",
@@ -271,6 +296,7 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
             continue
 
         try:
+            tool_args = _normalize_replay_tool_args(tool_name, tool_args)
             result: str = fn(**tool_args)
             if tool_name in {"search_evidence", "fetch_evidence_passage", "list_evidence_corpora"}:
                 found = _is_search_evidence_hit(result)

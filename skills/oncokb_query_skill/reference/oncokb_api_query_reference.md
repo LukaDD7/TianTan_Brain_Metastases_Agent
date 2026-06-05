@@ -34,6 +34,9 @@ endpoint. Extract:
      coordinates.
 3. Whether the finding is positive, negative, equivocal, or merely a control
    statement. Query only explicit positive/non-negative tumor findings.
+4. Whether the finding is a molecular alteration versus an IHC/receptor status.
+   IHC-only ER/PR/HER2/MMR/MSI descriptions are clinical pathology findings,
+   not OncoKB mutation/CNA endpoint inputs.
 
 ## Official API Input Concepts
 
@@ -114,6 +117,9 @@ Do not use `alteration_type` to force a desired answer.
 
 Trust positive fields only when they are present:
 
+- `api_status`
+- `annotation_status`
+- `result_class`
 - `highest_sensitive_level`
 - `highest_resistance_level`
 - `therapy_options`
@@ -121,11 +127,26 @@ Trust positive fields only when they are present:
 - `mutation_effect`
 - `matched_alteration`
 
-If `status=success` but levels and `therapy_options` are empty, treat it as a
-negative/limited tool result, not as proof that no therapy exists. Check
-`attempted_queries` for tumor type and alteration normalization. Consider a
-more clinically precise tumor type or current molecular retesting if the case
-context is post-progression.
+Interpret `api_status` first, then `annotation_status`/`result_class`:
+
+- `api_status=success`: OncoKB returned a parseable payload.
+- `api_status=not_called`: the tool rejected the input before API call, usually
+  because the alteration was missing, invalid, or IHC/receptor-only.
+- `api_status=error`: API/network/auth failure. Do not infer OncoKB evidence.
+
+Interpret `annotation_status` / `result_class`:
+
+- `therapeutic_annotation`: may support OncoKB treatment-level claims.
+- `biological_annotation_only`: may support oncogenicity/mutation-effect claims,
+  but not drug-level claims.
+- `no_oncokb_annotation`: query limitation/no mapped OncoKB annotation. This is
+  not proof that no treatment exists.
+
+If levels and `therapy_options` are empty, treat it as a negative/limited tool
+result, not as proof that no therapy exists. Check `attempted_queries` for tumor
+type and alteration normalization. Consider a more clinically precise tumor
+type, a corrected endpoint/alteration, disease guidelines, or current molecular
+retesting if the case context is post-progression.
 
 If a retry used a different `matched_alteration` or tumor type, cite the actual
 matched query and disclose that normalization/alias fallback occurred when it
@@ -146,7 +167,11 @@ matters clinically.
   Call: `oncokb_query_skill(gene="ROS1", alteration="CD74-ROS1 fusion", tumor_type="Lung Adenocarcinoma")`.
 
 - Report: `HER2 IHC 3+` in breast cancer.
-  Call: `oncokb_query_skill(gene="ERBB2", alteration="HER-2(3+)", tumor_type="Breast Cancer")`.
+  Do not query OncoKB with the IHC-only phrase. Use breast cancer guideline/
+  pathology criteria for HER2-positive disease, and query OncoKB only if
+  FISH/ISH/NGS reports `ERBB2 amplification` or an explicit ERBB2 mutation.
+  If amplification is confirmed, call:
+  `oncokb_query_skill(gene="ERBB2", alteration="amplification", tumor_type="Breast Cancer", alteration_type="cna")`.
 
 - Report: `HER2 1+` or `HER2-low`.
   Do not query as actionable ERBB2 amplification unless FISH/ISH/NGS says

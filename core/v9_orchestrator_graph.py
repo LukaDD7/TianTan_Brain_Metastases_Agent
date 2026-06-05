@@ -68,20 +68,23 @@ SA_RATE_LIMIT_BACKOFF_SECONDS = (2.0, 5.0)
 def infer_patient_identity(patient_input: str = "", source_file: Optional[str] = None) -> Dict[str, str]:
     """Infer stable patient identity metadata from file naming or record text.
 
-    Set-2 uses repeated visit filenames such as patient_638114_V2_input.txt.
-    The patient ID is the longitudinal key; the visit label distinguishes serial
-    encounters for the same patient.
+    Current evaluation mode treats every source case as an independent one-time
+    encounter.  Repeated patient IDs are not interpreted as longitudinal visits
+    unless a caller explicitly supplies a label.
     """
     patient_id = ""
-    visit_label = ""
+    visit_label = "independent_case"
     source = str(source_file or "")
 
     if source:
         name = Path(source).name
-        m = re.search(r"patient_(\d{4,})(?:_(V\d+))?_input\.txt$", name, flags=re.IGNORECASE)
+        m = re.search(r"case_[^/\\]+?_patient_([A-Za-z0-9_-]{4,})_input\.txt$", name, flags=re.IGNORECASE)
         if m:
             patient_id = m.group(1)
-            visit_label = (m.group(2) or "V1").upper()
+        else:
+            m = re.search(r"patient_(\d{4,})(?:_(V\d+))?_input\.txt$", name, flags=re.IGNORECASE)
+            if m:
+                patient_id = m.group(1)
 
     if not patient_id:
         text = patient_input or ""
@@ -93,17 +96,12 @@ def infer_patient_identity(patient_input: str = "", source_file: Optional[str] =
             m = re.search(pattern, text, flags=re.IGNORECASE)
             if m:
                 patient_id = m.group(1)
-                if len(m.groups()) >= 2 and m.group(2):
-                    visit_label = m.group(2).upper()
                 break
-
-    if patient_id and not visit_label:
-        visit_label = "unknown_visit"
 
     return {
         "patient_id": patient_id or "unknown_patient",
         "patient_source_file": source,
-        "patient_visit_label": visit_label or "unknown_visit",
+        "patient_visit_label": visit_label,
     }
 
 
@@ -133,7 +131,11 @@ def update_patient_session_index(
     thread_id: str,
     report_dict: Dict[str, Any],
 ) -> Path:
-    """Maintain a lightweight longitudinal index keyed by patient_id."""
+    """Maintain a lightweight legacy session index keyed by patient_id.
+
+    This helper is opt-in only. Current evaluation runs treat each source case as
+    independent and do not use this index for longitudinal context retrieval.
+    """
     trace_root = Path(trace_dir)
     index_path = trace_root / "patient_session_index.json"
     try:
@@ -190,7 +192,7 @@ class CitationRef(BaseModel):
         default=None,
         description=(
             "JSON-encoded kwargs of the LAST SUCCESSFUL tool call. "
-            "Example for search_evidence: '{\"query\":\"SRS dose Gy fraction brain metastases\",\"tumor_context\":\"cns_general\",\"intent\":\"dose\",\"max_results\":5}'. "
+            "Example for search_evidence: '{\"query\":\"SRS dose Gy fraction brain metastases\",\"corpus_id\":\"nccn_cns\",\"max_results\":5}'. "
             "node_citation_verify parses this and replays tool_name(**parsed). "
             "JSON string (not object) because OpenAI strict schema rejects open Dict[str,Any]."
         ),
@@ -210,11 +212,11 @@ class PatientSummaryModule(BaseModel):
     """Module 1 — Patient Summary (from patient_input / triage output)."""
     patient_id: Optional[str] = Field(
         default=None,
-        description="Stable patient/hospitalization ID for longitudinal follow-up. Must preserve provided metadata."
+        description="Stable patient/hospitalization ID inferred from source metadata or record text."
     )
     patient_visit_label: Optional[str] = Field(
         default=None,
-        description="Visit label for repeated encounters of the same patient, e.g. V1, V2, V3."
+        description="Evaluation case label. Defaults to independent_case; do not infer V1/V2 sequencing from repeated patient IDs."
     )
     patient_source_file: Optional[str] = Field(
         default=None,
@@ -631,6 +633,8 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 _last_state: dict = {}
                 _steps = 0
                 _tool_call_seen: Dict[str, int] = {}
+                _tool_call_preview: Dict[str, str] = {}
+                _duplicate_tool_previews: list[str] = []
                 _dup_calls = 0
                 _dup_threshold = 3
                 _loop_aborted = False
@@ -669,10 +673,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                 except (TypeError, ValueError):
                                     args_key = repr(tc.get("args", {}))
                                 key = f"{name}::{args_key}"
+                                preview = f"{name}({str(tc.get('args', {}))[:240]})"
+                                _tool_call_preview.setdefault(key, preview)
                                 prev = _tool_call_seen.get(key, 0)
                                 _tool_call_seen[key] = prev + 1
                                 if prev >= 1:
                                     _dup_calls += 1
+                                    if preview not in _duplicate_tool_previews:
+                                        _duplicate_tool_previews.append(preview)
 
                         if _dup_calls >= _dup_threshold:
                             print(
@@ -759,6 +767,11 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                 f"(threshold={_dup_threshold}). The model re-issued identical "
                                 f"(tool, args) pairs and never produced a structured output."
                             )
+                            final_output["_loop_diagnostics"] = {
+                                "duplicate_tool_call_count": _dup_calls,
+                                "duplicate_threshold": _dup_threshold,
+                                "duplicate_tool_calls": _duplicate_tool_previews[:5],
+                            }
                 break
 
             except KeyError:
@@ -847,6 +860,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         "structured_response_present": extraction_method in {"structured_response", "tool_calls"},
         "error_type": error_type,
         "error_message": error_message,
+        "loop_diagnostics": (
+            final_output.get("_loop_diagnostics")
+            if isinstance(final_output, dict) else None
+        ),
         "rate_limit_retries": rate_limit_retries,
         "tool_calls_made": tool_calls_made,
         "internal_message_count": internal_message_count,
@@ -1141,7 +1158,21 @@ def node_sa_completion_gate(state: MDTState):
             detail = record.get("error_type") or record.get("error_message") or extraction or status
             err = f"{agent}: non-structured SA output ({detail})"
             errors.append(err)
-            revision_requests.append({"agent": agent, "reason": err})
+            request: Dict[str, Any] = {"agent": agent, "reason": err, "severity": "hard"}
+            if record.get("error_type") == "tool_call_loop":
+                diag = record.get("loop_diagnostics") or {}
+                repeated = diag.get("duplicate_tool_calls") or []
+                repeated_text = "; ".join(str(x) for x in repeated[:5]) or "see prior tool calls in your thread"
+                request["instruction"] = (
+                    "Your prior run was stopped by the duplicate tool-call loop guard. "
+                    "Do NOT repeat the same tool calls. Reuse the tool results already present "
+                    "in your checkpointed conversation, stop querying once the source has been "
+                    "retrieved, and emit the required structured Output schema tool. "
+                    f"Repeated calls detected: {repeated_text}. "
+                    "If a queried source returned empty or insufficient content, state that limitation "
+                    "inside the structured output instead of querying the same arguments again."
+                )
+            revision_requests.append(request)
 
     passed = not errors
     print(f"🔒 [SA Completion] {'PASS' if passed else 'FAIL'}")
@@ -1651,9 +1682,21 @@ _NEGATIVE_CITATION_MARKERS = (
     "0 results",
     "zero results",
     "returned 0",
+    "evidence gap",
+    "no successful",
+    "insufficient evidence",
+    "insufficiently supported",
+    "reference needed",
+    "no citation",
     "未检索到",
     "未找到",
     "未命中",
+    "未返回",
+    "未获得",
+    "未能",
+    "无可审计",
+    "证据缺口",
+    "证据不足",
     "unknown",
     "not provided",
     "not detected",
@@ -1689,6 +1732,11 @@ def _is_positive_evidence_citation(claim: Dict[str, Any]) -> bool:
     return not any(marker in text for marker in _NEGATIVE_CITATION_MARKERS)
 
 
+def _normalise_tool_name(value: Any) -> Optional[str]:
+    text = str(value or "").strip()
+    return None if text.lower() in {"", "none", "null"} else text
+
+
 def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "claim": claim.get("claim", ""),
@@ -1699,7 +1747,7 @@ def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
         # Option B fields — preserved for node_citation_verify replay.
         # tool_args JSON-encoded because OpenAI strict mode rejects
         # Dict[str,Any] in MDTFinalReport schema (CitationRef.tool_args_json).
-        "tool_name": claim.get("tool_name"),
+        "tool_name": _normalise_tool_name(claim.get("tool_name")),
         "tool_args_json": (
             json.dumps(claim["tool_args"], ensure_ascii=False)
             if isinstance(claim.get("tool_args"), dict) else None
@@ -1775,9 +1823,20 @@ def _merge_report_citations(
     """Restore provenance and append every positive SA citation deterministically."""
     merged: list[Dict[str, Any]] = []
     used_source_ids: set[tuple[str, str, str, str]] = set()
+    source_ref_map = _build_citation_ref_map(source_citations)
 
     for lc in llm_citations or []:
         if not isinstance(lc, dict):
+            continue
+        if not _is_positive_evidence_citation(lc):
+            continue
+        ref_id = _ref_id_from_value(str(lc.get("citation") or ""))
+        if ref_id:
+            source = source_ref_map.get(ref_id)
+            if source:
+                merged.append(dict(source))
+                used_source_ids.add(_citation_identity(source))
+            # Never allow unresolved REF-X placeholders into final citations.
             continue
         match = None
         best_score = 0
@@ -2034,9 +2093,17 @@ _INLINE_EVIDENCE_GAP_MARKERS = (
     "补充关键文献",
     "未检索到",
     "未找到",
+    "未返回",
+    "未获得",
+    "无可审计",
+    "证据缺口",
+    "证据不足",
     "no citation",
     "no reference",
     "evidence gap",
+    "no successful",
+    "insufficient evidence",
+    "insufficiently supported",
     "reference needed",
 )
 _HIGH_RISK_REPORT_FIELDS = (
@@ -2511,10 +2578,9 @@ def node_orchestrator_review(state: MDTState):
     ])
 
     report_dict = report.model_dump()
-    original_llm_citations = list(report_dict.get("claim_citations") or [])
     report_dict, ref_errors, ref_map = _restore_ref_citations_and_substitute(report_dict, citations)
     report_dict["claim_citations"] = _merge_report_citations(
-        original_llm_citations + list(report_dict.get("claim_citations") or []),
+        list(report_dict.get("claim_citations") or []),
         citations,
     )
     _apply_patient_identity(report_dict, state)
@@ -2977,8 +3043,8 @@ def route_after_gate_3(state: MDTState) -> str:
     if revision_count <= 2:
         print(f"🔄 [Gate 3 FAIL] Routing back to node_orchestrator_review for revision (revision_count={revision_count})...")
         return "node_orchestrator_review"
-    print("🚨 [Gate 3 FAIL] Max safety revision budget reached. Terminating.")
-    return END
+    print("🧭 [Gate 3 FAIL] Report revision budget exhausted; routing to orchestrator failure arbitration.")
+    return "node_orchestrator_failure_arbitration"
 
 
 def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
@@ -3131,7 +3197,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     )
     builder.add_conditional_edges(
         "node_gate_3", route_after_gate_3,
-        ["node_orchestrator_review", END]
+        ["node_orchestrator_review", "node_orchestrator_failure_arbitration", END]
     )
 
     if db_path:
@@ -3153,7 +3219,7 @@ if __name__ == "__main__":
     group.add_argument(
         "--file", "-f",
         type=str,
-        help="Path to patient input file (e.g. patient_input/Set-1/patient_638114_input.txt)",
+        help="Path to patient input file (e.g. patient_input/demo_set_a_field_packets/case_Case6_patient_demo_003_input.txt)",
     )
     group.add_argument(
         "--text", "-t",
@@ -3179,7 +3245,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--visit-label",
         type=str,
-        help="Visit label for repeated encounters of the same patient, e.g. V1, V2, V3.",
+        help="Optional case label override. Default evaluation mode uses 'independent_case', not V1/V2 sequencing.",
+    )
+    parser.add_argument(
+        "--write-patient-session-index",
+        action="store_true",
+        help="Opt-in legacy session index writer. Disabled by default because evaluation treats every case independently.",
     )
     parser.add_argument(
         "--trace-dir",
@@ -3396,8 +3467,9 @@ if __name__ == "__main__":
 
             md_path.write_text(md_content, encoding="utf-8")
             print(f"📄 Saved beautifully formatted Markdown report to: {md_path}")
-            index_path = update_patient_session_index(args.trace_dir, thread_id, report_dict)
-            print(f"🗂️ Updated patient-session index: {index_path}")
+            if args.write_patient_session_index:
+                index_path = update_patient_session_index(args.trace_dir, thread_id, report_dict)
+                print(f"🗂️ Updated patient-session index: {index_path}")
         except Exception as e:
             print(f"⚠️ Failed to write report.md: {e}")
 

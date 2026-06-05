@@ -118,6 +118,22 @@ class TestImagingOutputSchema(unittest.TestCase):
         self.assertFalse(output.midline_shift)
         self.assertEqual(output.mass_effect_level, "none")
 
+    def test_unknown_count_and_diameter_are_allowed_as_null(self):
+        """Current MRI text may omit count/diameter; schema must allow null instead of placeholder values."""
+        data = _make_imaging_output(
+            lesion_count=None,
+            max_diameter_cm=None,
+            midline_shift=False,
+            mass_effect_level="none",
+            edema_index=1.0,
+        )
+
+        output = ImagingOutput(**data)
+
+        self.assertIsNone(output.lesion_count)
+        self.assertIsNone(output.max_diameter_cm)
+        self.assertFalse(output.midline_shift)
+
     def test_decision_confidence_bounds(self):
         """decision_confidence must be within [0.0, 1.0]."""
         # Valid boundary values

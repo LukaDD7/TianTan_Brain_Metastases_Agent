@@ -1,4 +1,5 @@
 import json
+from datetime import date
 import pytest
 from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
 
@@ -7,9 +8,9 @@ def test_generate_markdown_report():
         "overall_confidence": "High",
         "mdt_consensus": "建议采用奥西替尼+SRS放疗方案",
         "patient_summary": {
-            "patient_id": "612908",
+            "patient_id": "DEMO_PATIENT_002",
             "patient_visit_label": "V1",
-            "patient_source_file": "patient_input/Set-1/patient_612908_input.txt",
+            "patient_source_file": "patient_input/demo_set_a/patient_demo_002_input.txt",
             "patient_demographics": "54岁女性，既往肺癌脑转移开颅术后",
             "primary_diagnosis": "NSCLC，肺腺癌",
             "kps_score": 80
@@ -51,8 +52,8 @@ def test_generate_markdown_report():
 
     assert "# MDT 多学科综合诊疗报告" in markdown
     assert "Module 0: 患者信息与病例摘要" in markdown
-    assert "612908" in markdown
-    assert "patient_input/Set-1/patient_612908_input.txt" in markdown
+    assert "DEMO_PATIENT_002" in markdown
+    assert "patient_input/demo_set_a/patient_demo_002_input.txt" in markdown
     assert "fSRT 27Gy/3fx" in markdown
     assert "分子检测与证据补全" in markdown
     assert "分子重检计划（最高优先级）" not in markdown
@@ -93,6 +94,40 @@ def test_academic_formatter_collapses_adjacent_duplicate_citations():
 
     assert "[1][1]" not in markdown
     assert "推荐 fSRT[1]。" in markdown
+
+
+def test_formatter_renders_unknown_imaging_measurements_without_none_units():
+    report_dict = {
+        "overall_confidence": "低",
+        "mdt_consensus": "需补充薄层增强MRI后再定局部方案。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": None,
+        },
+        "imaging_assessment": {
+            "lesion_count": None,
+            "max_diameter_cm": None,
+            "mass_effect": "none",
+            "key_imaging_findings": "MRI未提供可审计病灶数和最大径。",
+        },
+        "primary_tumor_assessment": "N/A",
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_unknown_imaging",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "None 个" not in markdown
+    assert "None cm" not in markdown
+    assert "| **活动性病灶数量 (Lesions)** | 未提供 |" in markdown
+    assert "| **最大径 (Max Diameter)** | 未提供 |" in markdown
 
 
 def test_academic_formatter_removes_extra_bracket_after_numbered_citations():
@@ -200,6 +235,84 @@ def test_formatter_omits_internal_evidence_gap_citations_from_sa_module():
     assert "证据缺口占位" not in markdown
     assert "当前未调用工具检索" not in markdown
     assert "ESMO NSCLC molecular testing section" in markdown
+
+
+def test_formatter_converts_inline_evidence_gap_placeholder_to_clinical_note_not_reference():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": (
+            "依沃西单抗 CNS 穿透证据不足"
+            "[Evidence gap (no successful CNS penetrance/guideline hits for 依沃西单抗 regimen in this session)]。"
+        ),
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "orchestrator",
+                "citation": "Evidence gap (no successful CNS penetrance/guideline hits for 依沃西单抗 regimen in this session)",
+                "evidence_level": "N/A",
+                "claim": "本会话未获得依沃西单抗 CNS 证据。",
+                "verified": False,
+                "tool_name": None,
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_evidence_gap_inline",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "[Evidence gap" not in markdown
+    assert "证据缺口：本会话未检索到可审计物理证据" in markdown
+    assert "`evidence_gap`" in markdown
+
+
+def test_formatter_uses_current_date_and_normalises_null_tool_name():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "影像事实来自患者记录[Patient MRI observation]。",
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "neurosurgery-specialist",
+                "citation": "Patient MRI observation",
+                "evidence_level": "N/A",
+                "claim": "最大病灶约2.2cm。",
+                "verified": True,
+                "tool_name": "null",
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_date_null_tool",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    today = date.today().isoformat()
+    assert f"**生成时间**: {today}" in markdown
+    assert f"*报告自动生成时间: {today}*" in markdown
+    assert "2026-05-24" not in markdown
+    assert "`patient_record`" in markdown
+    assert "`null`" not in markdown
 
 
 def test_formatter_numbers_local_cns_penetration_citations_and_dedupes_sa_list():
@@ -315,9 +428,9 @@ def test_formatter_does_not_render_hardcoded_prognostic_values():
         "overall_confidence": "中等",
         "mdt_consensus": "局部治疗以症状控制为目标。",
         "patient_summary": {
-            "patient_id": "665548",
+            "patient_id": "DEMO_PATIENT_006",
             "patient_visit_label": "V1",
-            "patient_source_file": "patient_input/Set-1/patient_665548_input.txt",
+            "patient_source_file": "patient_input/demo_set_a/patient_demo_006_input.txt",
             "patient_demographics": "57岁男性，KPS 60分，多线治疗后。",
             "primary_diagnosis": "胃/贲门腺癌，肺、肝及脑转移。",
             "kps_score": 60,

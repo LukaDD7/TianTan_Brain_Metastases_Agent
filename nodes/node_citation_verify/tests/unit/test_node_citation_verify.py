@@ -198,11 +198,15 @@ def test_pubmed_citation_with_tool_replays_instead_of_skipping():
         tool_name="pubmed_search_skill",
         tool_args={"query": "lazertinib CNS penetration", "max_results": 5},
     )]
-    with patch.dict(CITATION_TOOL_REGISTRY, {
-        "pubmed_search_skill": lambda **kw: json.dumps({
+    def fake_pubmed(**kw):
+        assert kw == {"queries": ["lazertinib CNS penetration"], "max_results_per_query": 5}
+        return json.dumps({
             "status": "success",
             "articles": [{"pmid": "40919674", "title": "Lazertinib CNS penetration"}],
         })
+
+    with patch.dict(CITATION_TOOL_REGISTRY, {
+        "pubmed_search_skill": fake_pubmed
     }):
         updated, n_v, n_f, n_s = verify_citations(cites)
     assert updated[0]["verified"] is True
@@ -215,11 +219,15 @@ def test_legacy_search_pubmed_tool_name_is_canonicalized():
         tool_name="search_pubmed.py",
         tool_args={"query": "capecitabine CNS", "max_results": 5},
     )]
-    with patch.dict(CITATION_TOOL_REGISTRY, {
-        "pubmed_search_skill": lambda **kw: json.dumps({
+    def fake_pubmed(**kw):
+        assert kw == {"queries": ["capecitabine CNS"], "max_results_per_query": 5}
+        return json.dumps({
             "status": "success",
             "articles": [{"pmid": "36454580", "title": "capecitabine CNS"}],
         })
+
+    with patch.dict(CITATION_TOOL_REGISTRY, {
+        "pubmed_search_skill": fake_pubmed
     }):
         updated, n_v, n_f, n_s = verify_citations(cites)
     assert updated[0]["tool_name"] == "pubmed_search_skill"
@@ -233,8 +241,12 @@ def test_pubmed_success_with_empty_articles_fails():
         tool_name="pubmed_search_skill",
         tool_args={"query": "missing", "max_results": 5},
     )]
+    def fake_pubmed(**kw):
+        assert kw == {"queries": ["missing"], "max_results_per_query": 5}
+        return json.dumps({"status": "success", "articles": []})
+
     with patch.dict(CITATION_TOOL_REGISTRY, {
-        "pubmed_search_skill": lambda **kw: json.dumps({"status": "success", "articles": []})
+        "pubmed_search_skill": fake_pubmed
     }):
         updated, n_v, n_f, _ = verify_citations(cites)
     assert updated[0]["verified"] is False
@@ -259,6 +271,49 @@ def test_oncokb_success_without_actionable_content_fails():
         updated, n_v, n_f, _ = verify_citations(cites)
     assert updated[0]["verified"] is False
     assert n_v == 0 and n_f == 1
+
+
+def test_oncokb_no_annotation_result_class_fails():
+    cites = [_cite(
+        "OncoKB SMARCA4 splice variant no annotation",
+        tool_name="oncokb_query_skill",
+        tool_args={"gene": "SMARCA4", "alteration": "c.356-2A>T", "tumor_type": "NSCLC"},
+    )]
+    with patch.dict(CITATION_TOOL_REGISTRY, {
+        "oncokb_query_skill": lambda **kw: json.dumps({
+            "status": "no_hits",
+            "result_class": "no_oncokb_annotation",
+            "highest_sensitive_level": None,
+            "highest_resistance_level": None,
+            "oncogenic": "Unknown",
+            "therapy_options": [],
+        })
+    }):
+        updated, n_v, n_f, _ = verify_citations(cites)
+    assert updated[0]["verified"] is False
+    assert n_v == 0 and n_f == 1
+
+
+def test_oncokb_biological_annotation_only_can_verify_biology_claim():
+    cites = [_cite(
+        "OncoKB KRAS G12V oncogenic gain-of-function",
+        tool_name="oncokb_query_skill",
+        tool_args={"gene": "KRAS", "alteration": "G12V", "tumor_type": "Colorectal Cancer"},
+    )]
+    with patch.dict(CITATION_TOOL_REGISTRY, {
+        "oncokb_query_skill": lambda **kw: json.dumps({
+            "status": "success",
+            "result_class": "biological_annotation_only",
+            "highest_sensitive_level": None,
+            "highest_resistance_level": None,
+            "oncogenic": "Oncogenic",
+            "mutation_effect": "Gain-of-function",
+            "therapy_options": [],
+        })
+    }):
+        updated, n_v, n_f, _ = verify_citations(cites)
+    assert updated[0]["verified"] is True
+    assert n_v == 1 and n_f == 0
 
 
 def test_clinical_trials_tool_uses_trials_field_for_success():

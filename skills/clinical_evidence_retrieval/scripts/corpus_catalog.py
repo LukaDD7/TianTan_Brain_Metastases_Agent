@@ -1,14 +1,14 @@
-"""Declarative corpus catalog.
+"""Guideline corpus catalog.
 
-Each entry is built once at import time from a manual tier + scope
-tagging, then resolved against the on-disk sandbox. The catalog is
-deliberately static — adding a new corpus is a code change, not a
-runtime discovery, so that retrieval remains fully deterministic.
+Known practice guidelines carry explicit metadata. Additional Markdown files
+under the guideline directory are auto-discovered as review-tier corpora so
+new local sources are visible to agents without a code change.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Literal
 
 Tier = Literal["practice", "review"]
@@ -229,16 +229,46 @@ _RAW_CATALOG: tuple[CorpusEntry, ...] = (
 )
 
 
-# Final catalog as dict keyed by corpus_id, filtered to entries whose
-# .md file actually exists on disk. Missing files at import time are
-# logged-out via the `MISSING` list rather than silently dropped.
+# Final catalog as dict keyed by corpus_id, filtered to entries whose .md file
+# actually exists on disk. Missing manually-declared files are logged out via
+# the `MISSING` list.
 CORPUS: dict[str, CorpusEntry] = {}
 MISSING: list[CorpusEntry] = []
+_CATALOGUED_PATHS: set[Path] = set()
 for _entry in _RAW_CATALOG:
     if _entry.path.is_file():
         CORPUS[_entry.corpus_id] = _entry
+        _CATALOGUED_PATHS.add(_entry.path.resolve())
     else:
         MISSING.append(_entry)
+
+
+def _slugify_corpus_id(path: Path) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", path.stem.lower()).strip("_")
+    return f"auto_{stem[:80]}" or "auto_guideline"
+
+
+def _unique_corpus_id(base: str) -> str:
+    if base not in CORPUS:
+        return base
+    idx = 2
+    while f"{base}_{idx}" in CORPUS:
+        idx += 1
+    return f"{base}_{idx}"
+
+
+if _GUIDELINES.exists():
+    for _path in sorted(_GUIDELINES.rglob("*.md")):
+        resolved = _path.resolve()
+        if resolved in _CATALOGUED_PATHS:
+            continue
+        _corpus_id = _unique_corpus_id(_slugify_corpus_id(_path))
+        CORPUS[_corpus_id] = CorpusEntry(
+            corpus_id=_corpus_id,
+            path=_path,
+            tier="review",
+            tumor_scope=("auto_discovered",),
+        )
 
 
 def by_scope(tumor_context: str) -> list[CorpusEntry]:

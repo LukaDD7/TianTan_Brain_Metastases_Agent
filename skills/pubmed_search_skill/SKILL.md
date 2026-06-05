@@ -1,103 +1,148 @@
 ---
 name: pubmed-search
-description: "Deterministic NCBI PubMed literature search that returns PMIDs and abstracts. MAY be called as fallback when NCCN guidelines and OncoKB have no answer, or when CNS-specific efficacy data is needed to differentiate between multiple guideline-recommended drugs. The SA synthesizes conclusions from returned abstracts — conclusions must NOT be inferred from training data."
-allowed_tools: ["pubmed_search_skill"]
+description: "Fat Skill for deterministic NCBI PubMed literature search. Use when clinical claims need PMID-grounded evidence, query fanout, CNS/PK evidence, emerging therapy data, safety context, or fallback support after guideline/OncoKB/label evidence is insufficient."
+allowed_tools: ["pubmed_search_skill", "normalize_drug_name_skill"]
 ---
 
-## Deterministic Query Tool — NOT Latent Reasoning
+# PubMed Search Skill
 
-This skill performs a deterministic API query to NCBI PubMed. The tool returns PMIDs and abstracts.
-The SA agent reads those abstracts and synthesizes conclusions using Latent reasoning. The SA must NOT substitute training-data knowledge for the actual search results.
+This skill retrieves auditable PubMed evidence. The agent chooses the clinical
+question and interprets abstracts; deterministic Python handles API calls,
+credential loading, batched PMID fetch, parsing, ranking metadata, redaction, and
+provenance.
 
----
+## Progressive Disclosure
 
-## MUST CALL WHEN
+Read these files only when needed:
 
-- NCCN guidelines AND OncoKB both lack a specific answer (e.g., rare mutation, atypical tumor type).
-- Multiple drugs are guideline-recommended and you need recent head-to-head or CNS-specific efficacy data to differentiate them (e.g., "Drug A vs. Drug B for iORR in brain metastases").
-- A drug's CNS penetration or intracranial response rate is not present in the CNS drug database.
-- Emerging therapies (ADCs, bispecifics, novel combinations) are being considered for a refractory patient.
-- The most recent evidence (last 2–3 years) is needed for a drug whose guidelines may be outdated.
+- `references/api_reference.md`: NCBI E-Utilities endpoints, authentication, rate limits, and batch semantics.
+- `references/query_examples.md`: good/bad/borderline query variants for brain-metastasis MDT use.
+- `references/response_interpretation.md`: returned fields, ranking semantics, evidence gaps, and citation rules.
 
----
+## Role And Lane
 
-## MUST NOT infer from training data
+Use PubMed to support claims that require primary literature or recent reviews:
 
-- Clinical trial outcomes, response rates, or PFS data for specific drugs — retrieve and cite from actual PMIDs.
-- Whether a drug has demonstrated CNS activity — look it up.
-- Whether a query has already been run in this session — check conversation context before re-running.
-- Clinical conclusions from abstracts — do not shortcut: read the returned abstract, then synthesize.
+- CNS penetration, intracranial response, PK/CSF/BBB evidence.
+- Trial efficacy or safety evidence not sufficiently covered by local guidelines.
+- Emerging drugs, antibody-drug conjugates, bispecific antibodies, novel combinations, resistance mechanisms, or rare tumor contexts.
+- Evidence gaps where OncoKB, drug labels, local CNS DB, or local guidelines are empty or insufficient.
 
----
+Do not use PubMed to replace authoritative sources when the claim is a regulatory
+label statement, OncoKB level, or local guideline recommendation. Use it as an
+additional source or fallback.
 
-## Query Protocol
+## Mental Representation Before Searching
 
-Call the registered Python tool directly. Do not use shell, `execute`, or the legacy script path in V9.
+Before calling PubMed, extract:
+
+- Raw patient-record drug name and normalized drug name.
+- Primary tumor type and histology.
+- Brain-metastasis context: active CNS disease, leptomeningeal disease, prior SRS/WBRT, post-progression state, or unknown.
+- Intent: `pk_cns`, `intracranial_efficacy`, `trial_efficacy`, `resistance`, `safety`, `testing`, `rare_case`, or `review_context`.
+- Whether the claim needs a trial, review, case report, PK study, or safety label supplement.
+
+For Chinese, brand, or research-code drug names, first call:
 
 ```python
-pubmed_search_skill(query="{FOCUSED_QUERY}", max_results=5)
+normalize_drug_name_skill(drug_name="<raw drug name>")
 ```
 
-### Query Construction Rules
+Use `canonical_drug_name` and `aliases_tried` in queries. Preserve the raw name
+in reasoning. Important example: `依沃西单抗` is `ivonescimab` / `AK112` /
+`SMT112`; it is not `ivosidenib`, `TIBSOVO`, or `艾伏尼布`.
 
-Always apply MeSH terms and publication type filters to reduce noise:
+## Tool Protocol
 
-| Objective | Query Template |
-|---|---|
-| Compare drug efficacy in CNS | `"Drug A" AND "Drug B" AND "Brain Metastases"[Mesh] AND "Clinical Trial"[ptyp]` |
-| CNS penetration / BBB data | `"Drug Name" AND ("Blood-Brain Barrier"[Mesh] OR "Cerebrospinal Fluid"[Title/Abstract])` |
-| Resistance to a drug | `"{Mutation}" AND "{Drug}" AND "Resistance" AND "2023"[Date - Publication] : "3000"[Date - Publication]` |
-| Rare tumor type or VUS | `"{Rare Primary}" AND "Brain Metastases" AND "Case Reports"[ptyp]` |
-| Emerging therapy | `"Brain Metastases"[Mesh] AND ("Antibody-Drug Conjugates"[Mesh] OR "{Novel Drug}")` |
+### Single focused query
 
-### Fallback Hierarchy (query discipline)
-
-1. Run the primary focused query.
-2. If zero results: simplify by removing MeSH specificity or date filters and re-run once.
-3. If still zero results: do not run further permutations — state "No PubMed evidence found" and proceed.
-4. Never run the same query twice in a session.
-5. When a first query fails because it is too strict, change one meaningful variable only: drug synonym, disease term, CNS/brain-metastasis wording, date filter, or publication type.
-
----
-
-## Output Format
-
-The script returns a list of objects, each containing:
-
-| Field | Content |
-|---|---|
-| `pmid` | PubMed ID |
-| `title` | Article title |
-| `abstract` | Full abstract text |
-| `pub_date` | Publication year |
-| `pub_type` | Study type (RCT, Case Report, Meta-Analysis, etc.) |
-
-**Evidence weight for MDT synthesis:**
-
-| Study Type | Weight | Use |
-|---|---|---|
-| Meta-Analysis / Phase III RCT | Primary | Backbone of recommendation |
-| Phase II Trial | Strong | Alternative for refractory cases |
-| Retrospective Cohort / RWE | Moderate | Supporting real-world evidence |
-| Case Report / Case Series | Low | Last resort for VUS or rare tumors |
-
-Evidence older than 10 years should be explicitly flagged as potentially outdated.
-
-**Citation format for every PubMed-derived recommendation:**
-```
-[PubMed: PMID {NUMBER}] ({Study Type}) — {Key Metric, e.g., "mPFS 12.5 months in CNS"}
+```python
+pubmed_search_skill(queries=["<focused PubMed query>"], max_results_per_query=5)
 ```
 
-Do not output raw JSON or XML. Synthesize the clinical significance from the abstract.
+Use when one clinical expression is enough.
 
-## CitedClaim Provenance
+### Bounded query fanout
 
-For every PubMed-derived claim, preserve replayable provenance:
+```python
+pubmed_search_skill(
+  queries=[
+    "<canonical drug> <tumor> brain metastases",
+    "<drug alias or research code> <tumor>",
+    "<canonical drug> CNS"
+  ],
+  max_results_per_query=5
+)
+```
 
-- `citation`: `PMID:<number>` for a returned article.
+Use batch fanout when the first query could fail because of naming variation,
+research codes, CNS wording, tumor synonyms, or intent-specific terms. Keep it
+bounded: normally 2-4 query variants, maximum 5. Do not repeat equivalent
+queries.
+
+## Query Strategy
+
+Start with clinically simple terms. PubMed automatic term mapping can often
+expand common disease names better than over-constrained handcrafted Boolean
+queries.
+
+Good sequence:
+
+1. Canonical drug + disease: `ivonescimab colorectal cancer`.
+2. Alias/code + disease: `AK112 colorectal cancer`.
+3. CNS intent: `ivonescimab brain metastases` or `ivonescimab CNS`.
+4. Mechanism/class only if drug has few hits: `PD-1 VEGF bispecific colorectal cancer`.
+5. Safety intent: `<drug> adverse events platelet renal hepatic`.
+
+Change one meaningful variable at a time: drug synonym, tumor synonym, CNS
+wording, evidence type, or date/study filter.
+
+## Stop Conditions
+
+Do not stop just because one PMID exists. Stop when:
+
+- The preferred claim and major alternative/rejected option are supported or explicitly marked as evidence gaps.
+- CNS/PK/safety claims have either a returned PMID or a disclosed no-hit.
+- Additional query variants would duplicate the same source family.
+- The budget is exhausted and remaining gaps are recorded.
+
+If PubMed returns no hits, it means no hit for that query and top-N settings. It
+does not prove absence of evidence.
+
+## Ranking And Interpretation
+
+The tool preserves PubMed's original `sort=relevance` PMID order in
+`pmid_ranked_list`. It also adds deterministic local fields to each article:
+
+- `pubmed_rank`: NCBI rank within that query.
+- `deterministic_relevance_score`: local transparent score based on title/abstract term matches, CNS context, study markers, recency, and PubMed rank bonus.
+- `match_reasons`: why the article scored.
+- `exclusion_reasons`: missing CNS context, old article, or similar cautions.
+- In fanout mode: `query_hits`, `query_variant_count`, and `batch_relevance_score`.
+
+Use `match_reasons` to decide which abstract is most relevant, but cite the PMID
+and the supporting abstract sentence, not the score.
+
+## Citation Contract
+
+For every PubMed-derived `CitedClaim`:
+
+- `citation`: `PMID:<number>` or `[PubMed: PMID <number>]`.
 - `tool_name`: `pubmed_search_skill`.
-- `tool_args`: exactly the query and max_results used, e.g. `{"query": "osimertinib CNS", "max_results": 5}`.
-- `source_core_summary`: one sentence copied from the returned title/abstract that directly supports the claim.
+- `tool_args`: exact query/queries and max result setting used.
+- `source_core_summary`: one title/abstract sentence directly supporting the claim.
 - `verification_method`: `pubmed_pmid_check` or `pubmed_abstract_match`.
+- `verified`: true only if the PMID was returned by the tool in this session or carried forward from an upstream verified citation.
 
-Do not cite a PMID from memory or from a guideline/reference list unless it was returned by the tool in this session or carried forward from an upstream verified CitedClaim.
+Do not cite PMIDs from memory, guideline reference lists, or model knowledge
+unless they were returned by the tool or provided as verified upstream evidence.
+
+## Completion Criteria
+
+The PubMed portion is complete when the agent can state:
+
+- What exact query variants were tried.
+- Which PMIDs were returned and why the selected ones are relevant.
+- Which claims are supported, weakly supported, or still evidence gaps.
+- What PubMed did not establish.
+- How the citation can be replayed.

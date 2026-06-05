@@ -3,24 +3,24 @@
 ## Latent (LLM judgment)
 | Step | Who | What |
 |---|---|---|
+| Pick candidate corpus | Caller SA | Read `list_evidence_corpora()` output and choose the guideline/review source that is clinically relevant. |
 | Pick `query` | Caller SA | Decide what clinical fact is being asked. |
-| Pick `tumor_context` | Caller SA | Map patient/case to one of the 8 fixed scope keys. |
-| Pick `intent` | Caller SA | One of `recommendation`, `dose`, `diagnostic`, `pk_data`, `trial_efficacy`, `gene_variant`. |
-| Interpret STOP signal | Caller SA | If STOP is returned, hand off to the named sibling skill. |
+| Expand context | Caller SA | Decide whether a `search_evidence` hit needs `fetch_evidence_passage`. |
+| Use sibling evidence tools | Caller SA | Decide when guideline text is insufficient and OncoKB/PubMed/drug labels are needed. |
 
 ## Deterministic (Python code)
 | Step | What |
 |---|---|
-| Scope filter | Intersect `allowed_scopes` (from registration) with `tumor_context` against `CORPUS[*].tumor_scope`. |
-| Tier order | Sort eligible corpora practice-first, then review. |
-| STOP routing | If `intent in {pk_data, trial_efficacy}` → STOP→pubmed; if `intent == gene_variant` → STOP→oncokb. |
+| Corpus discovery | Combine manually curated practice/review corpora with auto-discovered Markdown files under the guideline directory. |
+| Visibility filter | Apply any registered visibility scope, usually all local guideline corpora for clinical SAs. |
+| Tier order | Practice-first ordering only in legacy context/all-corpus compatibility mode. Concrete `corpus_id` searches inspect only that source. |
 | Passage match | Case-insensitive fixed-window lexical scoring over .md text. |
 | Provenance | `corpus_id`, `path`, `line_range`, `tier_hit`. |
-| Fallback | Review-tier searched only when ALL practice-tier corpora return zero hits. |
+| Bounded reading | `search_evidence` returns compact windows; `fetch_evidence_passage` clips at 100 physical lines. |
 
 ## Determinism property
-Every call is a pure function of `(query, tumor_context, intent,
-max_results, allowed_scopes)` plus the bytes-on-disk of the .md files.
+Every call is a pure function of `(query, corpus_id, max_results,
+allowed_scopes)` plus the bytes-on-disk of the .md files.
 Same args → same bytes → same result. There is no randomness, no
 network, no clock, no LLM in the hot path. This is the reason the
 auditor strategy below is log-inspection rather than replay.

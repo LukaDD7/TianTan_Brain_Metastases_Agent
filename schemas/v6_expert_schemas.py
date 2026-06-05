@@ -83,7 +83,7 @@ class CitedClaim(BaseModel):
         description=(
             "The exact keyword arguments passed to tool_name that returned supporting evidence. "
             "Must be complete and exact — node_citation_verify will call tool_name(**tool_args) to replay. "
-            "Example for search_evidence: {'query': 'osimertinib CNS', 'tumor_context': 'nsclc_oncogene', 'intent': 'recommendation', 'max_results': 5}. "
+            "Example for search_evidence: {'query': 'osimertinib CNS', 'corpus_id': 'esmo_nsclc_oncogene', 'max_results': 5}. "
             "Example for fetch_evidence_passage: {'corpus_id': 'nccn_cns', 'start_line': 1742, 'end_line': 1748}. "
             "Leave None for direct patient observations."
         )
@@ -206,15 +206,24 @@ class  KDPVote(BaseModel):
 class ImagingOutput(BaseModel):
     """神经影像专家输出 (v7.0)"""
     reasoning: str = Field(description="得出结论前的详细临床推导过程与图像解读（必须先输出）")
-    max_diameter_cm: float = Field(
+    max_diameter_cm: Optional[float] = Field(
+        default=None,
         description=(
-            "最大脑转移病灶的最大径线（单位：厘米 cm）。"
+            "最大脑转移病灶的最大径线（单位：厘米 cm）；仅在当前影像报告或可审计图像文本明确给出时填写。"
+            "若当前资料未提供可审计测量值，必须填 null，禁止用 0.1、1.0 或保守估计占位。"
             "【强制量纲换算规则】：如果原始病历中给出的是毫米（mm），你必须主动将其除以 10，"
             "换算为厘米填入（例如：病历中记为 28mm，必须换算填入 2.8 ；记为 15mm，填入 1.5）。"
             "系统无自动换算层，填错会导致脑部巨瘤的致命临床违规！"
         )
     )
-    lesion_count: int
+    lesion_count: Optional[int] = Field(
+        default=None,
+        description=(
+            "当前活动性脑转移病灶数量；仅在当前影像报告可明确计数时填写整数。"
+            "若只写“多发”“不规则强化影”或未能区分术后改变/复发灶，必须填 null，"
+            "禁止为满足 schema 猜测为 1 或其他保守估计。"
+        ),
+    )
     midline_shift: bool
     mass_effect_level: Literal["none", "mild", "moderate", "severe"]
     hydrocephalus: bool

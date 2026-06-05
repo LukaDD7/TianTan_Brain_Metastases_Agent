@@ -21,6 +21,13 @@ That reference summarizes the official OncoKB API input contract and the
 clinician workflow for translating a pathology report into OncoKB query
 arguments.
 
+If PubMed evidence is needed, query names are ambiguous, a drug has research
+codes, or search results appear too broad/too narrow, read:
+
+`../pubmed_search_skill/SKILL.md`
+`../pubmed_search_skill/references/query_examples.md`
+`../pubmed_search_skill/references/response_interpretation.md`
+
 ## Boundary
 
 - LLM may extract biomarkers, select which candidate drugs require lookup, and synthesize handoff language.
@@ -34,7 +41,8 @@ arguments.
 2. `drug_label_lookup_skill` for every drug surfaced by OncoKB or considered as a molecularly matched option.
 3. `cns_drug_db_skill` when medical oncology needs CNS penetration data for a candidate systemic drug.
 4. `clinical_trials_search_skill` for investigational options when standard options exist or are insufficient.
-5. `pubmed_search_skill` only for evidence gaps, new conference/trial signals, PK data, or failed structured lookups.
+5. `normalize_drug_name_skill` before PubMed/label/CNS lookups for Chinese, brand, research-code, or ambiguous drug names.
+6. `pubmed_search_skill(queries=[...], max_results_per_query=...)` for evidence gaps, new trial signals, PK/CNS data, safety context, or failed structured lookups.
 
 ## Output Discipline
 
@@ -89,3 +97,16 @@ Do not build URLs, JSON strings, query dicts, encoded parameters, or alternate O
 - `oncokb_query_skill(gene="ERBB2", alteration="HER-2(3+)", tumor_type="Breast Cancer")`
 - Do not call OncoKB for `HER2(1+)` or `HER2 low expression` unless another result explicitly reports ERBB2 amplification/mutation.
 - `oncokb_query_skill(gene="CDKN2A", alteration="deletion", tumor_type="Glioma", alteration_type="cna")` only when the report clearly means copy-number deletion.
+
+### Drug Name Normalization Examples
+
+- `normalize_drug_name_skill(drug_name="依沃西单抗")` returns canonical `ivonescimab` and aliases `AK112` / `SMT112`.
+- `依沃西单抗` must not be searched as `ivosidenib`, `TIBSOVO`, or `艾伏尼布`.
+- Use the returned `aliases_tried` for bounded PubMed fanout when drug-specific evidence may be indexed under a research code.
+
+### PubMed Search Examples
+
+- Single query: `pubmed_search_skill(queries=["ivonescimab colorectal cancer"], max_results_per_query=5)`.
+- Bounded fanout:
+  `pubmed_search_skill(queries=["ivonescimab colorectal cancer", "AK112 colorectal cancer", "ivonescimab brain metastases"], max_results_per_query=5)`.
+- The tool preserves PubMed's original `pmid_ranked_list` and adds deterministic local fields (`deterministic_relevance_score`, `match_reasons`) for transparent triage.

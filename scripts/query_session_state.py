@@ -37,12 +37,14 @@ def _find_matching_patient_file(patient_input: str) -> str:
     text = (patient_input or "").strip()
     if not text:
         return ""
-    for path in (_PROJECT_ROOT / "patient_input").glob("**/patient_*_input.txt"):
-        try:
-            if path.read_text(encoding="utf-8").strip() == text:
-                return str(path.relative_to(_PROJECT_ROOT))
-        except Exception:
-            continue
+    patterns = ("**/case_*_patient_*_input.txt", "**/patient_*_input.txt")
+    for pattern in patterns:
+        for path in (_PROJECT_ROOT / "patient_input").glob(pattern):
+            try:
+                if path.read_text(encoding="utf-8").strip() == text:
+                    return str(path.relative_to(_PROJECT_ROOT))
+            except Exception:
+                continue
     return ""
 
 
@@ -85,7 +87,7 @@ def query_and_print_session(session_id: str, db_path: str):
     source_file = vals.get("patient_source_file") or inferred_identity.get("patient_source_file")
     print(format_separator("0. PATIENT IDENTITY", "#"))
     print(f"🧾 Patient ID       : {patient_id or 'N/A'}")
-    print(f"🔁 Visit Label      : {visit_label or 'N/A'}")
+    print(f"🏷️  Case Label       : {visit_label or 'N/A'}")
     print(f"📄 Source File      : {source_file or 'N/A'}")
     if not vals.get("patient_id") and patient_id:
         print("ℹ️  Identity was inferred from the persisted patient_input; older sessions may not store it as a state key.")

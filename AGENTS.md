@@ -1,7 +1,7 @@
 # TianTan Brain Metastases MDT Agent — V9 LangGraph 协作协议
 
 > **版本**: v9.0.0-beta.3
-> **更新**: 2026-05-29
+> **更新**: 2026-06-03
 > **宣言**: *"Separating Latent Judgment from Deterministic Logic."*
 
 本 worktree 是 `v9-langgraph-refactor` 分支。当前目标是把脑转移 MDT Agent 稳定迁移到 **LangGraph 状态机**：临床判断由 SA 与 Orchestrator 完成，证据回放、结构校验、引用回填、状态合并和安全兜底由确定性 Python 完成。
@@ -23,6 +23,7 @@
 - **旧入口**: `interactive_main.py` 已归档到 `archive/v8_legacy/runtime/interactive_main.py`，不得作为 V9 runtime 使用。
 - **旧文档/脚本**: v5-v8 文档在 `docs/archive/v8_legacy/`，旧维护脚本在 `archive/v8_legacy/scripts/`。
 - **GitHub CLI**: `gh` 不是 runtime 前提。需要创建 PR 时才依赖 `gh`；普通 push 可使用 git CLI。
+- **当前评估输入**: 默认使用 `patient_input/demo_set_a_field_packets/` 与 `patient_input/demo_set_b_field_packets/`。旧 `patient_input/demo_set_a/` 和 `patient_input/demo_set_b，0402/` 仅作历史对照，不应作为新评估默认输入。
 
 ## 2. 核心原则
 
@@ -78,11 +79,12 @@
 - **范围**: 支持 NSCLC、SCLC、breast、melanoma、GI、RCC 等脑转移疾病特异 GPA 思路。不能把所有患者套入 Lung DS-GPA。
 - **缺失处理**: 缺 KPS/ECOG、年龄、脑转移数、颅外转移、分子亚型等关键变量时，应明确“无法可靠计算”，不得编造分值或中位生存期。
 
-### 3.7 Patient Identity 与序贯决策
+### 3.7 Patient Identity 与独立病例评估
 
-- **机制**: 运行时应从 `--file` 和病历文本推断 `patient_id`、`patient_visit_label`、`patient_source_file`。
-- **输出**: 患者身份元数据应写入最终 JSON/Markdown，并维护 `workspace/traces/patient_session_index.json`。
-- **目的**: 同一患者多次来访时，后续 Agent 可以检索上一次报告、治疗建议、未解决问题和证据缺口，支撑序贯决策。
+- **当前模式**: 评估集中每个 Excel `id` 都是独立一次访问。不要按 `住院号` 合并，不要根据重复住院号推断 V1/V2/V3 序贯关系。
+- **机制**: 运行时从 `--file` 和病历文本推断 `patient_id`、`patient_source_file`；`patient_visit_label` 默认是 `independent_case`，只是兼容字段名，不代表序贯 visit。
+- **输出**: 患者身份元数据应写入最终 JSON/Markdown，便于医生核验病例来源。
+- **索引**: `patient_session_index.json` 是遗留 opt-in 审计索引，默认不写入，也不得用于当前评估的 longitudinal context 注入。
 
 ## 4. 关键文件索引
 
@@ -128,6 +130,15 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 - `nsclc_oncogene`、`cns_general`、`colorectal` 等是本地 `search_evidence` 的 `tumor_context`，不是 OncoKB `tumorType`。
 - 如果返回 success 但无 level/therapy options，Agent 必须查看 `attempted_queries`，必要时用 `endpoint_hint`、`alteration_candidates`、`tumor_type_candidates`、`reference_genome` 修复查询。
 
+### 5.4 Clinical Evidence Retrieval 使用约定
+
+- 本地指南检索使用 `list_evidence_corpora()`、`search_evidence(query, corpus_id, max_results)`、`fetch_evidence_passage(corpus_id,start_line,end_line)` 三个 Agent-facing 工具。
+- `list_evidence_corpora()` 是受控 `ls`；Agent 先看可用指南和 review corpus，再按临床问题选择 `corpus_id`。
+- `search_evidence` 是受控 `grep`，不再按 `intent=pk_data/trial_efficacy/gene_variant` 拦截到 PubMed/OncoKB；指南里可以查基因、用药、PK、trial 或安全相关文字。
+- `fetch_evidence_passage` 是受控 `sed -n`，每次最多返回 100 行物理文本，用于扩展上下文和生成可审计引用。
+- 按 SWE-agent ACI 思路，`search_evidence` 如果命中超过 50 个唯一窗口，会返回 `stop.reason="too_many_hits"`；这不是失败，Agent 应缩窄 query 或换更具体的 corpus。
+- 不要恢复按 `tumor_context` 自动推断 corpus 的新逻辑；旧调用形态只为 citation replay 和兼容测试保留。
+
 ## 6. Legacy 边界
 
 - `agents/` 已归档到 `archive/v8_legacy/agents/`。
@@ -160,8 +171,17 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q \
 修改 runtime 入口或完整流程后，再跑目标病例：
 
 ```bash
-PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python core/v9_orchestrator_graph.py -f patient_input/Set-1/<patient_input>.txt
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python core/v9_orchestrator_graph.py -f patient_input/demo_set_a_field_packets/case_Case8_patient_demo_001_input.txt
 ```
+
+批量跑当前 leakage-controlled field packets 时先 dry-run：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_a_field_packets
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_b_field_packets
+```
+
+确认列表后再加 `--execute`。运行日志写入 `workspace/traces/batch_runs/`。
 
 需要核查完整 state：
 

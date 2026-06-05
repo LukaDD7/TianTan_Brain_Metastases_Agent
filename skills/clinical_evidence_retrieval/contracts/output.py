@@ -8,9 +8,8 @@ from pydantic import BaseModel, Field
 Tier = Literal["practice", "review"]
 StopReason = Literal[
     "out_of_scope",
-    "route_to_pubmed",
-    "route_to_oncokb",
     "no_hits",
+    "too_many_hits",
     "empty_query",
 ]
 
@@ -35,7 +34,7 @@ class EvidenceHit(BaseModel):
 
 
 class StopSignal(BaseModel):
-    """Typed STOP — caller must hand off, not retry."""
+    """Typed retrieval stop: refine query, choose another source, or hand off."""
 
     reason: StopReason
     message: str

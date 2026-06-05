@@ -104,8 +104,9 @@ skills/_agent_sources/primary-oncology/
                           returns: {"evidence_level": str, "therapeutic_implications": str}
     pubmed-search/
         SKILL.md       →  pubmed_search_skill
-                          fallback search: pubmed_search_skill(query: str, max_results: int)
-                          returns: {"pmids": List[str], "abstracts": List[str]}
+                          fallback/fanout search:
+                          pubmed_search_skill(queries: list[str], max_results_per_query: int)
+                          returns deduped PMIDs, abstracts, rank metadata
 ```
 
 ---

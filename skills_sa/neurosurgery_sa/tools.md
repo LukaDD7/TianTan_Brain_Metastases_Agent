@@ -1,6 +1,7 @@
 # Tool / API Surface: neurosurgery_sa
 
-LLM-facing tools must use SCALAR arguments only.
+Use registered V9 Python tools only. Guideline lookup uses clinical evidence
+ACI rather than shell.
 
 ## LLM-Facing Tools
 
@@ -8,14 +9,9 @@ LLM-facing tools must use SCALAR arguments only.
 |---|---|---|---|
 | `perioperative_safety_skill` | **MANDATORY** | `perioperative_safety_skill(drug_name: str, procedure_type: str) -> dict` | Look up the pre-operative holding window (days) and post-operative restart window (days) for a specific drug and procedure. Returns `{drug, hold_days_pre_op, restart_days_post_op, source_guideline, notes}`. Must be called once per identified medication. Never guess hold/restart intervals from LLM memory. |
 | `drug_interaction_skill` | **MANDATORY when ≥2 drugs** | `drug_interaction_skill(drug_a: str, drug_b: str) -> dict` | Check the interaction severity between two drugs via RxNav API. Returns `{drug_a, drug_b, severity, description, source}`. Call once per drug pair; do not call more than 10 pairs in a single case. |
-
-Both tools use only scalar (string) arguments — no nested JSON objects.
-
-## Internal Deterministic Surface (Python, not LLM-facing)
-
-| Function / Command | Status | Signature | Purpose |
-|---|---|---|---|
-| NCCN grep | **MANDATORY** | `grep -i "surgical\|resection\|biopsy\|midline shift" workspace/sandbox/NCCN_CNS.md` | Extract guideline lines supporting or contraindicating surgery. Must be executed before stating any NCCN threshold. |
+| `list_evidence_corpora` | Guideline discovery | `list_evidence_corpora()` | List visible local guidelines/reviews. |
+| `search_evidence` | Surgical guideline lookup | `search_evidence(query: str, corpus_id: str, max_results: int)` | Search one selected corpus for surgery/resection/biopsy/mass-effect support. |
+| `fetch_evidence_passage` | Physical context expansion | `fetch_evidence_passage(corpus_id: str, start_line: int, end_line: int)` | Fetch source lines, capped at 100 lines. |
 | `NeurosurgeryOutput` schema | **MANDATORY** | `with_structured_output(NeurosurgeryOutput)` | Pydantic model forces valid surgical_urgency, surgical_goal, anesthesia_risk_asa, kdp_votes, etc. |
 
 ## Call Ordering Rule
@@ -23,7 +19,7 @@ Both tools use only scalar (string) arguments — no nested JSON objects.
 ```
 Step 2: perioperative_safety_skill × N   (once per drug — MANDATORY)
 Step 3: drug_interaction_skill × M pairs (MANDATORY if ≥2 drugs)
-Step 4: NCCN grep                        (MANDATORY before finalising indication)
+Step 4: list_evidence_corpora → search_evidence → fetch_evidence_passage
 Step 5: NeurosurgeryOutput               (final and only exit)
 ```
 

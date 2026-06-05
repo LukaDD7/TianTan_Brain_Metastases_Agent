@@ -56,19 +56,13 @@ triggers the MDT's biopsy / Cancer of Unknown Primary (CUP) pathway.
 The SA follows a strict three-tier evidence hierarchy, as defined in
 `skills_sa/primary_oncology_sa/SKILL.md`:
 
-### Tier 1: NCCN Guideline (mandatory first step)
+### Tier 1: Local guideline ACI (mandatory first step)
 
-Query the pre-parsed NCCN CNS guideline file at
-`workspace/sandbox/NCCN_CNS.md` with a single targeted grep:
-
-```bash
-grep -i "nsclc\|lung" workspace/sandbox/NCCN_CNS.md \
-  | grep -i "systemic\|therapy\|preferred\|regimen" \
-  | head -20
-```
-
-The section marker `brain-mets-a` identifies the "Systemic Therapy for Brain
-Metastases" chapter.  One grep call per query — no broad multi-pass scans.
+Call `list_evidence_corpora()`, choose the relevant `corpus_id`, then call
+`search_evidence(query, corpus_id, max_results)`. If the hit is short or
+ambiguous, call `fetch_evidence_passage(corpus_id, start_line, end_line)` before
+writing a citation. The final citation must preserve the selected corpus and
+physical line range.
 
 ### Tier 2: Curated Databases (deterministic tool calls)
 
@@ -81,12 +75,11 @@ Once the NCCN framework is established:
 
 ### Tier 3: PubMed (fallback only)
 
-`pubmed_search_skill(query, max_results)` is called only when NCCN has no
-specific recommendation.  Follow the cascade:
-1. Precise Boolean query first.
-2. Simplified query if 0 results.
-3. Mark `verified: false` and continue if both return 0 results.
-Never retry an identical query.
+`pubmed_search_skill(queries=[...], max_results_per_query=5)` is called when
+guideline/OncoKB/CNS DB evidence is insufficient for a claim. Use one focused
+query or 2-4 distinct variants for aliases, research codes, tumor synonyms, or
+CNS wording. Never retry an equivalent query; disclose the evidence gap if the
+bounded fanout returns no relevant PMID.
 
 ---
 
@@ -138,11 +131,10 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python core/v9_orchestrator_gra
    "not found" — annotate with `[需专家复核]` and set `cns_penetrance_level`
    based on drug class if applicable.
 
-2. **NCCN file path dependency**: The pre-parsed file
-   `workspace/sandbox/NCCN_CNS.md` must exist.  If it is absent or outdated,
-   the NCCN lookup will return no results and the SA will fall through to
-   PubMed.  Regenerate the file from the NCCN PDF when the guideline version
-   changes.
+2. **Guideline corpus dependency**: The local clinical evidence corpus under
+   `workspace/sandbox/Guidelines` must be current. New Markdown files are
+   auto-discovered as `auto_*` corpora; practice-tier corpus metadata is
+   maintained in `clinical_evidence_retrieval`.
 
 3. **PubMed fallback rate limits**: The PubMed E-utilities API enforces 3
    requests/second without an API key (10/second with key).  Batch parallel
