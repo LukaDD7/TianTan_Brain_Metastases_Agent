@@ -35,6 +35,7 @@ ENV/
 
 # Workspace generated files
 workspace/
+outputs/
 *.log
 
 # Environment variables
@@ -48,6 +49,8 @@ Thumbs.db
 # Temporary files
 *.tmp
 temp_visuals/
+scratch/
+scratch_*.py
 
 # =============================================================================
 # 敏感文件 - 绝不能提交！
@@ -121,3 +124,89 @@ analysis/*/*_complete.log
 
 # 患者输入文件
 analysis/*/patient_*_input.txt
+
+# 原始患者表格与临床结局数据（本地评估用，禁止提交/上传）
+patients_folder/
+
+# =============================================================================
+# Public repository safety exclusions
+# =============================================================================
+
+# Local agent/plugin cache
+.agents/
+
+# Patient/private inputs
+patient_input/
+patients_folder/
+**/Set-*_field_packets/
+
+# Private evaluation artifacts
+baseline/set1_inputs/
+baseline/results*/
+baseline/set1_results*/
+analysis/samples/
+analysis/reviews/
+analysis/reviews_blind_*/
+
+# Runtime, traces, and E2E outputs
+workspace/
+outputs/
+logs/
+test_output_*/
+*test_output*/
+*_test_output*/
+*.log
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
+
+# Caches and local bundles
+.cache/
+cache/
+*cache*/
+.pytest_cache/
+.mypy_cache/
+*.tar.gz
+*.zip
+*.xlsx
+
+# =============================================================================
+# Public repository boundary: private clinical data and generated artifacts
+# =============================================================================
+
+# Private clinical inputs and generated cases
+patient_input/
+patients_folder/
+**/Set-*_field_packets/
+案例分析*/
+
+# Private analyses, baselines, and historical archives
+analysis/
+baseline/
+archive/
+
+# Runtime, traces, and E2E outputs
+workspace/
+outputs/
+logs/
+test_output_*/
+*test_output*/
+*_test_output*/
+*.log
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
+
+# Local caches and bundles
+.agents/
+.cache/
+cache/
+*cache*/
+.pytest_cache/
+.mypy_cache/
+*.tar.gz
+*.zip
+*.xlsx
+*.csv
