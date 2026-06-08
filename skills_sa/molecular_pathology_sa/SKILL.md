@@ -45,7 +45,11 @@ This SA applies a strict separation between latent LLM judgment and deterministi
 
 - 对病历中每个明确的非阴性 biomarker 调用 `oncokb_query_skill(gene, alteration, tumor_type)`。
 - `KRAS G12V`、`BRAF V600E`、`EGFR L858R`、`NRAS Q61K` 这类 shorthand 已经足够查询 OncoKB；不要因缺 HGVS 或检测平台细节而跳过。
-- `tumor_type` 必须是临床肿瘤类型或 OncoTree 风格名称，不是本地指南 `corpus_id` 或旧检索 scope。
+- `tumor_type` 必须绑定**本病例已诊断/病理确认的原发肿瘤语境**，并使用临床肿瘤类型或 OncoTree 风格名称。不要为了探索同一 biomarker 在其他癌种的药物而切换肿瘤类型。
+  - 如果病历是“结肠癌/直肠癌/结直肠癌脑转移”，默认 `tumor_type="Colorectal Cancer"` 或更精确 CRC OncoTree 名称；肺部病灶若病理倾向结直肠转移，不得改查 `"Non-Small Cell Lung Cancer"`。
+  - 只有病历明确写有独立第二原发、原发不明需鉴别、或 Orchestrator 明确要求探索替代肿瘤语境时，才允许额外查询非本病例主语境。该结果必须标为 `evidence_role="comparator_not_applicable"` 或 `testing_contingent`，不得作为 patient-specific option。
+  - 肺转移、肺门/纵隔淋巴结转移、肺病灶活检并不等于肺癌；不要把 metastatic lung lesions 当成 NSCLC tumor_type。
+  - `tumor_type` 不是本地指南 `corpus_id` 或旧检索 scope。
   - GOOD: `"Lung Adenocarcinoma"`, `"Non-Small Cell Lung Cancer"`, `"Colorectal Cancer"`, `"Breast Cancer"`, `"Melanoma"`.
   - BAD: `"nsclc_oncogene"`, `"cns_general"`；这些不是 OncoKB tumor type，不应传给 OncoKB。
 - 如果 OncoKB 返回 `status=success` 但没有 `therapy_options`、`highest_sensitive_level` 或
@@ -60,7 +64,13 @@ This SA applies a strict separation between latent LLM judgment and deterministi
   - 选择最相关的原发肿瘤指南 `corpus_id`。
   - 再用 `search_evidence(query="molecular testing biomarkers <tumor type>" 或具体 biomarker 组合, corpus_id=<selected_corpus_id>, max_results=5)`。
   - 如果命中上下文不足，用 `fetch_evidence_passage(corpus_id, start_line, end_line)` 扩展后引用。
-- 只要 OncoKB 返回或你列出候选药物/组合，就要对每个药物成分调用 `drug_label_lookup_skill(drug_name=...)`。
+- 只要 OncoKB 返回或你列出候选药物/组合，必须先把药物分入 `therapy_options.evidence_role`，再决定是否查说明书：
+  - `patient_specific_option`: 本病例肿瘤语境+biomarker 匹配，可查 label。
+  - `rejected_resistance`: 如 KRAS exon2 CRC 对 cetuximab/panitumumab 的耐药/不利反应证据，可查 label 但必须说明这是排除/安全背景，不是推荐。
+  - `testing_contingent`: 仅在缺失检测可能转阳后才相关，通常先列为补检测逻辑；没有明确患者阳性结果时不要查 HER2/ERBB2 药物 label。
+  - `comparator_not_applicable`: 其他癌种证据只作“不可外推”说明；除非 Orchestrator 要求，不查 label，不进入推荐药物。
+  - `investigational`: 进入 clinical trial / PubMed 参考，不当作标准治疗。
+  每个 `drug_label_lookup_skill(drug_name=...)` 调用都必须能在 `therapy_options`、`drug_safety_disclosures.query_basis` 或 `local_rejected_alternatives` 中找到患者相关理由；不得仅因为某个缺失 biomarker（如 ERBB2 未检测）就查询 tucatinib/trastuzumab label。
 - 对中文名、商品名、研究代号或容易混淆的药物名，先调用
   `normalize_drug_name_skill(drug_name=<raw name>)`，再把 `canonical_drug_name` 和
   `aliases_tried` 用于 PubMed、药品标签和 trial 检索。
@@ -84,6 +94,11 @@ This SA applies a strict separation between latent LLM judgment and deterministi
 - 每个明确 biomarker 都有 OncoKB 工具结果，或有明确的未查询理由。
 - 如果没有可操作靶点或靶点谱不完整，`testing_priority` 必须列出应补 biomarker，并至少有一条指南/PubMed citation 支撑检测建议。
 - 每个 `therapy_options` 项都要说明支持 biomarker、证据等级、适应证、治疗线/批准状态、耐药信息或不确定性。
+- 每个 `therapy_options` 项必须填写：
+  - `evidence_role`
+  - `tumor_context_compatible`
+  - `applicability_notes`
+  其他癌种证据必须 `tumor_context_compatible=false` 且 `evidence_role="comparator_not_applicable"`，不得写成可用于本病例的治疗选项。
 - 每个候选药物都要尽量填写 `drug_safety_disclosures`，包括：
   - `contraindications`
   - `boxed_warning`
@@ -97,6 +112,9 @@ This SA applies a strict separation between latent LLM judgment and deterministi
 
 - 只能通过 `MolecularOutput` schema tool 提交最终结果。
 - `variant_details`：记录每个 biomarker 的病历原文、标准化解读、OncoKB 结果或未查询原因。
+- `kdp_votes`：必须至少对 `molecular_testing_need` 投票；如果分子证据足以支持或排除某类系统治疗，还应对 `systemic_therapy_class` 投票。不要因为本模块不做最终系统治疗排序就留空 KDP。
+- `therapy_options`：只把本病例可解释的药物/证据放入，并用 `evidence_role` 区分 patient-specific、rejected、testing-contingent、comparator-not-applicable 和 investigational。跨癌种证据不得混入推荐性措辞。
+- `drug_safety_disclosures`：每条 label 证据必须写 `evidence_role` 和 `query_basis`。如果药物不是 patient-specific option、rejected alternative 或明确 testing-contingent option，不要查 label，也不要放入 citation。
 - `further_testing_required`：只要 MSI/MMR、TMB、BRAF、HER2/ERBB2、NTRK/RET/ALK/ROS1/MET 等对该癌种可能改变治疗且未见结果，就设为 `true`。
 - `testing_priority`：用临床优先级写清楚“先补什么、为什么、什么结果会改变方案”。不要只写“建议完善 NGS”。
 - `molecular_citations` 必须包含：

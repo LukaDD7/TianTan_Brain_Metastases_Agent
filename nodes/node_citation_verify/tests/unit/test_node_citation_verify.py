@@ -143,6 +143,24 @@ def test_cns_drug_db_replay_verifies_success_json():
     assert n_v == 1 and n_f == 0
 
 
+def test_pubmed_fetch_pmids_replay_verifies_articles_json():
+    cites = [_cite(
+        "PMID:30059262",
+        tool_name="pubmed_fetch_pmids_skill",
+        tool_args={"pmids": ["30059262"]},
+    )]
+    with patch.dict(CITATION_TOOL_REGISTRY, {
+        "pubmed_fetch_pmids_skill": lambda **kw: json.dumps({
+            "status": "success",
+            "source": "PubMed",
+            "articles": [{"pmid": "30059262", "title": "CNS study"}],
+        })
+    }):
+        updated, n_v, n_f, _ = verify_citations(cites)
+    assert updated[0]["verified"] is True
+    assert n_v == 1 and n_f == 0
+
+
 def test_perioperative_safety_replay_verifies_success_json():
     cites = [_cite(
         "Local perioperative holding DB: bevacizumab",

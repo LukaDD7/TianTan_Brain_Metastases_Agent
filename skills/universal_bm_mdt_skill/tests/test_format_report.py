@@ -1,7 +1,7 @@
 import json
 from datetime import date
 import pytest
-from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
+from skills.universal_bm_mdt_skill.scripts.format_report import generate_html_report, generate_markdown_report
 
 def test_generate_markdown_report():
     report_dict = {
@@ -60,6 +60,299 @@ def test_generate_markdown_report():
     # Check that citation is woven into radiation text
     assert "[PubMed: PMID 31586411]" in report_dict["radiation_plan"]
     print("✅ test_generate_markdown_report passed successfully!")
+
+
+def test_generate_html_report_escapes_bracketed_drug_labels_without_truncation():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "继续评估。",
+        "patient_summary": {
+            "patient_id": "605525",
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结肠癌",
+            "kps_score": None,
+        },
+        "imaging_assessment": {},
+        "primary_tumor_assessment": "系统治疗证据需结合局部治疗。",
+        "claim_citations": [
+            {
+                "source_agent": "primary-oncology-specialist",
+                "citation": "DailyMed: TEMOZOLOMIDE CAPSULE [OPKO PHARMACEUTICALS, LLC]",
+                "evidence_level": "Drug label",
+                "claim": "Temozolomide label lookup succeeded.",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "tool_args_json": '{"drug_name":"temozolomide"}',
+            }
+        ],
+    }
+
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_html",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        gate_1_passed=True,
+        audit_result={"evidence_grounding_rate": 1.0, "support_consistency_rate": 1.0},
+    )
+
+    assert "<!doctype html>" in html
+    assert "DailyMed: TEMOZOLOMIDE CAPSULE [OPKO PHARMACEUTICALS, LLC]" in html
+    assert "OPKO PHARMACEUTICALS, LLC..." not in html
+    assert "&quot;drug_name&quot;" in html
+
+
+def test_formatter_prefers_final_gate_1_metrics_over_stale_audit_result():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "证据经修订后通过。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_gate_metrics",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        audit_result={
+            "evidence_grounding_rate": 0.5,
+            "support_consistency_rate": 0.5,
+            "pass_threshold": False,
+        },
+        gate_1_passed=True,
+        gate_1_metrics={
+            "egr": 1.0,
+            "support_consistency_rate": 1.0,
+            "passed": True,
+        },
+    )
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_gate_metrics",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        audit_result={
+            "evidence_grounding_rate": 0.5,
+            "support_consistency_rate": 0.5,
+            "pass_threshold": False,
+        },
+        gate_1_passed=True,
+        gate_1_metrics={
+            "egr": 1.0,
+            "support_consistency_rate": 1.0,
+            "passed": True,
+        },
+    )
+
+    assert "**证据扎根率 (EGR)**: `1.000`" in markdown
+    assert "**支持一致率 (SCR)**: `1.000`" in markdown
+    assert "AUDIT PASSED" in markdown
+    assert "<td>1.000</td>" in html
+    assert "<td>审计通过</td>" in html
+
+
+def test_html_formatter_uses_current_treatment_option_and_kdp_field_names():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议综合治疗。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "treatment_options": [
+            {
+                "option_id": "option_a",
+                "domain": "local_therapy",
+                "modality_or_action": "WBRT 30 Gy/10次",
+                "when_to_choose": "多发病灶且SRS条件不足。",
+                "risks_or_limitations": "需核对既往剂量分布。",
+                "confidence": 0.74,
+            }
+        ],
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "radiation-oncology-specialist",
+            "output": {
+                "kdp_votes": [
+                    {
+                        "kdp_id": "local_therapy_modality",
+                        "chosen_option": "WBRT",
+                        "confidence": 0.55,
+                        "evidence_level": "Level 4",
+                        "rationale_summary": "多发且涉及脑干；SRS阈值参数不足。",
+                    }
+                ]
+            },
+        }
+    ]
+
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_html_fields",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "WBRT 30 Gy/10次" in html
+    assert "需核对既往剂量分布" in html
+    assert "多发且涉及脑干；SRS阈值参数不足。" in html
+    assert (
+        "<th>KDP</th><th>选择</th><th>置信度</th><th>证据级别</th><th>理由</th>"
+        "</tr></thead><tbody><tr><td>local_therapy_modality</td><td>WBRT</td>"
+        "<td>0.55</td><td>Level 4</td><td>多发且涉及脑干；SRS阈值参数不足。</td>"
+        in html
+    )
+
+
+def test_formatter_does_not_render_failed_label_lookup_as_physical_citation():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议补齐安全证据后再实施。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "systemic_control_status": "unknown",
+                "recommended_systemic_drug": "mechanism conversion",
+                "oncology_citations": [
+                    {
+                        "claim": "Amivantamab label lookup failed.",
+                        "citation": "DailyMed/openFDA label lookup error 404",
+                        "evidence_level": "Drug label",
+                        "tool_name": "drug_label_lookup_skill",
+                    },
+                    {
+                        "claim": "Patient-specific timeline.",
+                        "citation": "Patient record timeline",
+                        "evidence_level": "N/A",
+                        "tool_name": "patient_record",
+                    },
+                ],
+            },
+        }
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_failed_label_gap",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_failed_label_gap",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "DailyMed/openFDA label lookup error 404" not in markdown
+    assert "DailyMed/openFDA label lookup error 404" not in html
+    assert "Patient record timeline" in markdown
+    assert "Patient record timeline" in html
+
+
+def test_html_formatter_collapses_adjacent_duplicate_inline_citations():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议综合治疗[OncoKB EGFR L858R Level 1][OncoKB EGFR L858R Level 1]。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "肺腺癌[OncoKB EGFR L858R Level 1][OncoKB EGFR L858R Level 1]",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "molecular_profile": "EGFR L858R阳性[OncoKB EGFR L858R Level 1][OncoKB EGFR L858R Level 1]。",
+        "claim_citations": [
+            {
+                "source_agent": "molecular-pathology-specialist",
+                "citation": "OncoKB EGFR L858R Level 1",
+                "evidence_level": "Level 1",
+                "claim": "EGFR L858R is actionable.",
+                "verified": True,
+                "tool_name": "oncokb_query_skill",
+            }
+        ],
+    }
+
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_duplicate_inline_citations",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    duplicate = "[OncoKB EGFR L858R Level 1][OncoKB EGFR L858R Level 1]"
+    assert duplicate not in html
+    assert html.count("[OncoKB EGFR L858R Level 1]") == 3
+
+
+def test_formatter_replaces_empty_orchestrator_placeholder_slots():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议多学科复核。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "surgical_assessment": "本报告不得擅自填写固定天数，故统一说明为：。若后续证实颅压风险升高，需再评估。",
+        "claim_citations": [],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_empty_placeholder",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_empty_placeholder",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "故统一说明为：。" not in markdown
+    assert "具体剂量/参数未在检索证据中明确" in markdown
+    assert "故统一说明为：。" not in html
+    assert "具体剂量/参数未在检索证据中明确" in html
 
 
 def test_academic_formatter_collapses_adjacent_duplicate_citations():
@@ -274,6 +567,47 @@ def test_formatter_converts_inline_evidence_gap_placeholder_to_clinical_note_not
     assert "[Evidence gap" not in markdown
     assert "证据缺口：本会话未检索到可审计物理证据" in markdown
     assert "`evidence_gap`" in markdown
+
+
+def test_formatter_does_not_autoweave_positive_citations_into_evidence_gap_text():
+    report_dict = {
+        "overall_confidence": "中等",
+        "primary_tumor_assessment": (
+            "当前方案卡培他滨的CNS穿透证据缺口，"
+            "本轮未提供可审计的CNS药代证据，不能据此推断颅内药物学优势。"
+        ),
+        "mdt_consensus": "建议局部治疗优先。",
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": 60,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [
+            {
+                "source_agent": "primary-oncology-specialist",
+                "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                "evidence_level": "Drug label",
+                "claim": "Capecitabine requires toxicity monitoring.",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+            }
+        ],
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_no_gap_autoweave",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "CNS穿透证据缺口" in markdown
+    assert "CNS穿透证据缺口，" in markdown
+    assert "CNS穿透证据缺口[1]" not in markdown
+    assert "药品说明书/标签数据库证据" not in markdown
 
 
 def test_formatter_uses_current_date_and_normalises_null_tool_name():
@@ -699,6 +1033,147 @@ def test_formatter_does_not_render_static_unrelated_safety_rule_examples():
     assert "肺癌 KRAS" not in markdown
     assert "EGFR 一代耐药" not in markdown
     assert "实际运行摘要" in markdown
+
+
+def test_formatter_renders_only_latest_specialist_revision():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": None,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "raw_text": "",
+                "_note": "structured extraction failed",
+                "_loop_diagnostics": {"duplicate_tool_call_count": 3},
+            },
+        },
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "systemic_control_status": "unknown",
+                "treatment_line_certainty": "unknown",
+                "cns_penetrance_level": "none",
+                "recommended_systemic_drug": None,
+                "treatment_line_summary": "当前方案 CNS 穿透证据缺口。",
+                "kdp_votes": [
+                    {
+                        "kdp_id": "systemic_therapy_class",
+                        "chosen_option": "Avoid_anti-EGFR_mAbs_for_KRAS_G12V_mCRC",
+                    }
+                ],
+            },
+        },
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_latest_revision",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert markdown.count("原发肿瘤专科") == 1
+    assert "第2次/修订输出" not in markdown
+    assert "structured extraction failed" not in markdown
+    assert "当前方案 CNS 穿透证据缺口" in markdown
+
+
+def test_formatter_hides_raw_reasoning_and_python_repr_in_module2():
+    report_dict = {
+        "overall_confidence": "中等",
+        "mdt_consensus": "综合评估。",
+        "patient_summary": {
+            "patient_demographics": "61岁男性",
+            "primary_diagnosis": "结直肠癌脑转移",
+            "kps_score": None,
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    sa_outputs = [
+        {
+            "agent": "radiation-oncology-specialist",
+            "output": {
+                "radiation_modality": "HA-WBRT",
+                "dose_fractionation": "20-30 Gy / 5-10 fractions",
+                "radionecrosis_risk_score": 0.55,
+                "reasoning": "Step1: patient geometry. Step2: modality selection.",
+                "kdp_votes": [],
+            },
+        },
+        {
+            "agent": "neurosurgery-specialist",
+            "output": {
+                "surgical_goal": "decompression",
+                "surgical_urgency": "elective",
+                "anesthesia_risk_asa": 3,
+                "bleeding_risk_concern": False,
+                "medication_holding": [
+                    "ivonescimab: holding_days_before=unknown",
+                    "capecitabine: holding_days_before=unknown",
+                    "regorafenib: holding_days_before=unknown (no local periop DB hit); restart_days_after=unknown (no local periop DB hit)",
+                ],
+                "surgical_rationale": [
+                    {
+                        "claim": "优势症状病灶可考虑减压。",
+                        "citation": "Patient MRI observation",
+                    }
+                ],
+                "kdp_votes": [],
+            },
+        },
+        {
+            "agent": "imaging-specialist",
+            "output": {
+                "lesion_count": None,
+                "max_diameter_cm": 2.2,
+                "mass_effect_level": "moderate",
+                "location_details": "头部MRI：多发强化灶，伴周围重度水肿及中线结构右移。",
+                "reasoning": "Step1: raw imaging scratchpad.",
+                "kdp_votes": [],
+            },
+        },
+        {
+            "agent": "primary-oncology-specialist",
+            "output": {
+                "systemic_control_status": "unknown",
+                "treatment_line_certainty": "unknown",
+                "cns_penetrance_level": "none",
+                "recommended_systemic_drug": None,
+                "reasoning": "Revision focus (evidence carriage only): preserve prior systemic stance.",
+                "kdp_votes": [],
+            },
+        },
+    ]
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_thread_no_raw_reasoning",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=sa_outputs,
+        conflict_records=[],
+    )
+
+    assert "Step1" not in markdown
+    assert "Revision focus" not in markdown
+    assert "{'claim':" not in markdown
+    assert "['ivonescimab" not in markdown
+    assert "优势症状病灶可考虑减压" in markdown
+    assert "ivonescimab: holding_days_before=unknown" in markdown
+    assert "regorafenib: 停复药窗口未获本地围术期证据" in markdown
+    assert "头部MRI：多发强化灶" in markdown
 
 if __name__ == "__main__":
     test_generate_markdown_report()

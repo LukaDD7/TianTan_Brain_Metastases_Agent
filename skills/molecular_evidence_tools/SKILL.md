@@ -40,9 +40,10 @@ codes, or search results appear too broad/too narrow, read:
 1. `oncokb_query_skill` for each explicit mutation/fusion/CNA.
 2. `drug_label_lookup_skill` for every drug surfaced by OncoKB or considered as a molecularly matched option.
 3. `cns_drug_db_skill` when medical oncology needs CNS penetration data for a candidate systemic drug.
-4. `clinical_trials_search_skill` for investigational options when standard options exist or are insufficient.
-5. `normalize_drug_name_skill` before PubMed/label/CNS lookups for Chinese, brand, research-code, or ambiguous drug names.
-6. `pubmed_search_skill(queries=[...], max_results_per_query=...)` for evidence gaps, new trial signals, PK/CNS data, safety context, or failed structured lookups.
+4. `pubmed_fetch_pmids_skill(pmids=[...])` to replay PMID pointers returned by local curated databases before treating local values as positive evidence.
+5. `clinical_trials_search_skill` for investigational options when standard options exist or are insufficient.
+6. `normalize_drug_name_skill` before PubMed/label/CNS lookups for Chinese, brand, research-code, or ambiguous drug names.
+7. `pubmed_search_skill(queries=[...], max_results_per_query=...)` for evidence gaps, new trial signals, PK/CNS data, safety context, or failed structured lookups.
 
 ## Output Discipline
 
@@ -106,6 +107,8 @@ Do not build URLs, JSON strings, query dicts, encoded parameters, or alternate O
 
 ### PubMed Search Examples
 
+- Exact PMID replay for local evidence pointers:
+  `pubmed_fetch_pmids_skill(pmids=["30059262", "29151359"])`.
 - Single query: `pubmed_search_skill(queries=["ivonescimab colorectal cancer"], max_results_per_query=5)`.
 - Bounded fanout:
   `pubmed_search_skill(queries=["ivonescimab colorectal cancer", "AK112 colorectal cancer", "ivonescimab brain metastases"], max_results_per_query=5)`.

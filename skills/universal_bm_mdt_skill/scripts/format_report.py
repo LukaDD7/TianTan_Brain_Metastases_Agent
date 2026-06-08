@@ -1,6 +1,6 @@
-import json
 import re
 import copy
+import html
 from datetime import date
 from typing import Dict, Any, List, Optional
 
@@ -13,6 +13,11 @@ def _is_evidence_gap_citation(text: str) -> bool:
         "no_hits",
         "returned 0 results",
         "0 results",
+        "404",
+        "not found",
+        "lookup error",
+        "lookup failed",
+        "failed lookup",
         "evidence gap",
         "no successful",
         "insufficient evidence",
@@ -47,6 +52,92 @@ def _display_tool_name(citation: Dict[str, Any]) -> str:
             return "evidence_gap"
         return "patient_record"
     return tool
+
+
+def _display_evidence_level(citation: Dict[str, Any]) -> str:
+    ev = str(citation.get("evidence_level") or "").strip()
+    tool = _display_tool_name(citation)
+    citation_type = str(citation.get("citation_type") or "").strip().lower()
+    citation_text = str(citation.get("citation") or "").strip().lower()
+    if (
+        tool == "drug_label_lookup_skill"
+        or citation_type == "drug_label"
+        or "dailymed" in citation_text
+        or "openfda" in citation_text
+    ):
+        return "Drug label"
+    return ev or "N/A"
+
+
+_EMPTY_PLACEHOLDER_FALLBACK = "具体剂量/参数未在检索证据中明确，需临床医师基于患者个体情况决定"
+
+
+def _collapse_adjacent_duplicate_inline_citations(text: str) -> str:
+    """Collapse exact adjacent bracket citations without changing citation content."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"(\[[^\[\]]+\])(?:\s*\1)+", r"\1", text)
+    return text
+
+
+def _clean_empty_placeholder_text(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    text = value
+    text = _collapse_adjacent_duplicate_inline_citations(text)
+    empty_slot_patterns = [
+        r"故统一说明为\s*[:：]\s*。",
+        r"统一说明为\s*[:：]\s*。",
+        r"具体为\s*[:：]\s*。",
+        r"说明为\s*[:：]\s*。",
+    ]
+    for pattern in empty_slot_patterns:
+        text = re.sub(pattern, f"故统一说明为：{_EMPTY_PLACEHOLDER_FALLBACK}。", text)
+    return text
+
+
+def _audit_display_metrics(
+    audit_result: Optional[Dict[str, Any]],
+    gate_1_passed: Optional[bool],
+    gate_1_metrics: Optional[Dict[str, Any]],
+    egr_score: Optional[float],
+) -> tuple[Any, Any, bool]:
+    audit_result = audit_result or {}
+    gate_1_metrics = gate_1_metrics or {}
+
+    if gate_1_metrics:
+        audit_egr = gate_1_metrics.get("egr", gate_1_metrics.get("evidence_grounding_rate"))
+        audit_scr = gate_1_metrics.get("support_consistency_rate")
+        audit_status_passed = bool(gate_1_metrics.get("passed"))
+    else:
+        audit_egr = audit_result.get("evidence_grounding_rate", audit_result.get("egr_score", egr_score))
+        audit_scr = audit_result.get("support_consistency_rate")
+        audit_status_passed = (
+            bool(gate_1_passed)
+            if gate_1_passed is not None
+            else bool(audit_result.get("pass_threshold"))
+        )
+
+    if audit_egr is None:
+        audit_egr = 1.0 if gate_1_passed else 0.0
+    return audit_egr, audit_scr, audit_status_passed
+
+
+def _radionecrosis_score_is_cited(citations: List[Dict[str, Any]], score: Any) -> bool:
+    if score in (None, "", [], {}):
+        return False
+    score_text = str(score)
+    for citation in citations or []:
+        if not isinstance(citation, dict):
+            continue
+        blob = " ".join(
+            str(citation.get(key) or "")
+            for key in ("claim", "citation", "source_core_summary", "verification_evidence")
+        ).lower()
+        if score_text in blob and ("radionecrosis" in blob or "放射性坏死" in blob or "坏死风险" in blob):
+            return True
+    return False
 
 
 def academic_format_report(report_dict: Dict[str, Any]) -> tuple[Dict[str, Any], List[str]]:
@@ -142,6 +233,7 @@ def academic_format_report(report_dict: Dict[str, Any]) -> tuple[Dict[str, Any],
     def process_string(val: str) -> str:
         if not isinstance(val, str):
             return val
+        val = _clean_empty_placeholder_text(val)
         val = clean_fake_citations(val)
         # Regex to match content inside brackets
         val = re.sub(r'\[([^\]]+)\]', replace_citation_match, val)
@@ -181,6 +273,80 @@ def _shorten_table_cell(value: Any, max_len: int = 180) -> str:
     if len(text) > max_len:
         return text[: max_len - 3] + "..."
     return text
+
+
+def _latest_sa_outputs(sa_outputs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return one output per specialist, keeping the newest revision."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for rec in sa_outputs or []:
+        if not isinstance(rec, dict):
+            continue
+        agent = rec.get("agent")
+        if not agent:
+            continue
+        if agent not in latest:
+            order.append(agent)
+        latest[agent] = rec
+    return [latest[agent] for agent in order if agent in latest]
+
+
+def _is_internal_reasoning_text(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    markers = (
+        "step1", "step 1", "step2", "step 2", "step3", "step 3",
+        "latent extraction", "revision focus", "tool_call_loop",
+        "orchestrator revision request",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _render_plain_list(items: Any, max_items: int = 5, max_len: int = 360) -> str:
+    if not items:
+        return "未提供"
+    if isinstance(items, str):
+        return _shorten_table_cell(items, max_len)
+    if isinstance(items, dict):
+        parts = []
+        for key, value in list(items.items())[:max_items]:
+            if value in (None, "", [], {}):
+                continue
+            parts.append(f"{key}: {_fmt_value(value)}")
+        return _shorten_table_cell("；".join(parts) if parts else "未提供", max_len)
+    if isinstance(items, list):
+        parts = []
+        for item in items[:max_items]:
+            if isinstance(item, dict):
+                claim = item.get("claim") or item.get("summary") or item.get("rationale") or item.get("citation")
+                parts.append(_fmt_value(claim))
+            else:
+                parts.append(_fmt_value(item))
+        return _shorten_table_cell("；".join(p for p in parts if p), max_len)
+    return _shorten_table_cell(items, max_len)
+
+
+def _render_medication_holding(items: Any, max_items: int = 6) -> str:
+    if not items:
+        return "未提供"
+    if not isinstance(items, list):
+        return _render_plain_list(items, max_items=max_items, max_len=420)
+
+    rendered = []
+    for item in items[:max_items]:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        drug = text.split(":", 1)[0].strip()
+        if "no local periop db hit" in text.lower():
+            rendered.append(f"{drug}: 停复药窗口未获本地围术期证据")
+        else:
+            rendered.append(_shorten_table_cell(text, 120))
+    remaining = len(items) - len(items[:max_items])
+    if remaining > 0:
+        rendered.append(f"另有 {remaining} 项需药学/麻醉复核")
+    return "；".join(rendered) if rendered else "未提供"
 
 
 def _render_treatment_options_table(processed_dict: Dict[str, Any]) -> List[str]:
@@ -259,9 +425,17 @@ def _render_kdp_vote_summary(sa_outputs: List[Dict[str, Any]]) -> List[str]:
 def _fmt_value(value: Any, default: str = "N/A") -> str:
     if value is None or value == "":
         return default
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False)
-    return str(value)
+    if isinstance(value, list):
+        rendered = [_fmt_value(v, default) for v in value if v not in (None, "", [], {})]
+        return "；".join(rendered) if rendered else default
+    if isinstance(value, dict):
+        rendered = []
+        for key, val in value.items():
+            if val in (None, "", [], {}):
+                continue
+            rendered.append(f"{key}: {_fmt_value(val, default)}")
+        return "；".join(rendered) if rendered else default
+    return str(_clean_empty_placeholder_text(value))
 
 
 def _fmt_measure(value: Any, unit: str, default: str = "未提供") -> str:
@@ -289,7 +463,7 @@ def _render_specialist_core(agent: str, output: Dict[str, Any]) -> List[str]:
         mass_effect = output.get("mass_effect") or output.get("mass_effect_level")
         finding = (
             output.get("key_imaging_findings")
-            or output.get("reasoning")
+            or output.get("location_details")
             or "未提供结构化影像总结"
         )
         return [
@@ -310,10 +484,12 @@ def _render_specialist_core(agent: str, output: Dict[str, Any]) -> List[str]:
         lines = [
             f"  - 原发/系统状态：{_fmt_value(output.get('systemic_control_status'))}；治疗线数：{treatment_line_text}（{certainty}）；KPS：{_fmt_value(output.get('kps_score'))}。",
             f"  - CNS活性/系统治疗：CNS penetrance={_fmt_value(output.get('cns_penetrance_level'))}；推荐/排除方向={_fmt_value(drug)}。",
-            f"  - 判断依据：{_shorten_table_cell(output.get('reasoning'), 520)}",
         ]
         if output.get("treatment_line_summary"):
             lines.insert(1, f"  - 治疗线摘要：{_shorten_table_cell(output.get('treatment_line_summary'), 520)}")
+        rejected = _render_plain_list(output.get("local_rejected_alternatives"), max_items=3, max_len=420)
+        if rejected != "未提供":
+            lines.append(f"  - 明确排除/保留不确定性：{rejected}")
         return lines
 
     if agent == "molecular-pathology-specialist":
@@ -347,20 +523,57 @@ def _render_specialist_core(agent: str, output: Dict[str, Any]) -> List[str]:
         return lines
 
     if agent == "neurosurgery-specialist":
+        rationale = _render_plain_list(output.get("surgical_rationale"), max_items=3, max_len=520)
+        if rationale == "未提供" and not _is_internal_reasoning_text(output.get("reasoning")):
+            rationale = _render_plain_list(output.get("reasoning"), max_items=1, max_len=520)
         return [
             f"  - 手术方向：{_fmt_value(output.get('surgical_goal'))}；紧急性：{_fmt_value(output.get('surgical_urgency') or output.get('treatment_urgency'))}；ASA：{_fmt_value(output.get('anesthesia_risk_asa') or output.get('asa_class'))}。",
-            f"  - 出血/围术期风险：{_fmt_value(output.get('bleeding_risk_concern'))}；停复药参数：{_shorten_table_cell(output.get('medication_holding'), 360)}",
-            f"  - 神外理由：{_shorten_table_cell(output.get('surgical_rationale') or output.get('reasoning'), 520)}",
+            f"  - 出血/围术期风险：{_fmt_value(output.get('bleeding_risk_concern'))}；停复药参数：{_render_medication_holding(output.get('medication_holding'))}",
+            f"  - 神外理由：{rationale}",
         ]
 
     if agent == "radiation-oncology-specialist":
-        return [
+        rn_score = output.get("radionecrosis_risk_score")
+        rn_text = (
+            _fmt_value(rn_score)
+            if _radionecrosis_score_is_cited(output.get("radiation_citations") or [], rn_score)
+            else "需结合既往剂量分布、病灶体积和随访影像综合评估"
+        )
+        lines = [
             f"  - 推荐放疗技术：{_fmt_value(output.get('radiation_modality'))}；结构化剂量：{_render_regimen_summary(output.get('recommended_regimens') or [])}。",
-            f"  - 剂量文本：{_fmt_value(output.get('dose_fractionation'))}；放射性坏死风险评分：{_fmt_value(output.get('radionecrosis_risk_score'))}。",
-            f"  - 放疗理由：{_shorten_table_cell(output.get('reasoning'), 520)}",
+            f"  - 剂量文本：{_fmt_value(output.get('dose_fractionation'))}；放射性坏死风险：{rn_text}。",
         ]
+        alternatives = _render_plain_list(output.get("local_rejected_alternatives"), max_items=3, max_len=420)
+        if alternatives != "未提供":
+            lines.append(f"  - 备选/限制说明：{alternatives}")
+        return lines
 
-    return [f"  {_shorten_table_cell(output, 520)}"]
+    return [f"  {_shorten_table_cell(_fmt_value(output), 520)}"]
+
+
+def _specialist_citations(output: Dict[str, Any]) -> List[Dict[str, Any]]:
+    citations: List[Dict[str, Any]] = []
+    for key in (
+        "oncology_citations", "surgical_rationale", "neurosurgery_citations",
+        "surgical_citations", "radiation_citations", "molecular_citations",
+        "imaging_citations",
+    ):
+        values = output.get(key) or []
+        if isinstance(values, dict):
+            values = [values]
+        if isinstance(values, list):
+            citations.extend(c for c in values if isinstance(c, dict))
+    return citations
+
+
+def _is_displayable_specialist_output(output: Dict[str, Any]) -> bool:
+    if not isinstance(output, dict):
+        return False
+    if output.get("_note") == "structured extraction failed":
+        return False
+    if output.get("_loop_diagnostics"):
+        return False
+    return True
 
 
 def _extract_age_from_summary(processed_dict: Dict[str, Any]) -> str:
@@ -447,6 +660,7 @@ def generate_markdown_report(
     conflicts_detected: int = 0,
     audit_result: Optional[Dict[str, Any]] = None,
     gate_1_passed: Optional[bool] = None,
+    gate_1_metrics: Optional[Dict[str, Any]] = None,
     egr_score: Optional[float] = None,
 ) -> str:
     """Deterministic, high-fidelity report formatter for universal_bm_mdt_skill.
@@ -456,6 +670,8 @@ def generate_markdown_report(
     perfectly restoring the stable V8 layout (Module 0 to Module 8) with all original tables
     and individual specialist suggestions.
     """
+
+    sa_outputs = _latest_sa_outputs(sa_outputs)
 
     # 1. Weave citations into individual modules if the LLM forgot to insert inline tags
     claim_citations = report_dict.get("claim_citations", [])
@@ -504,6 +720,8 @@ def generate_markdown_report(
                         val["key_imaging_findings"] = findings + " " + " ".join(list(set(cit_tags)))
         elif isinstance(val, str) and "Not assessed" not in val and val.strip():
             if "[" not in val:
+                if _is_evidence_gap_citation(val):
+                    continue
                 cit_tags = []
                 for c in mod_citations:
                     cit_val = c.get("citation", "")
@@ -520,12 +738,12 @@ def generate_markdown_report(
     # but builds the premium, academic, numbered report for clinicians!
     processed_dict, unique_citations = academic_format_report(report_dict)
 
-    audit_result = audit_result or {}
-    audit_egr = audit_result.get("evidence_grounding_rate", audit_result.get("egr_score", egr_score))
-    audit_scr = audit_result.get("support_consistency_rate")
-    if audit_egr is None:
-        audit_egr = 1.0 if gate_1_passed else 0.0
-    audit_status_passed = bool(gate_1_passed) if gate_1_passed is not None else bool(audit_result.get("pass_threshold"))
+    audit_egr, audit_scr, audit_status_passed = _audit_display_metrics(
+        audit_result,
+        gate_1_passed,
+        gate_1_metrics,
+        egr_score,
+    )
     audit_status_text = "✅ **审计通过 (AUDIT PASSED)**" if audit_status_passed else "⚠️ **审计未完全通过 (AUDIT WARNING/FAILED)**"
     audit_intro = (
         "本次多学科决议已通过 EBM 证据质量审计验证："
@@ -594,16 +812,14 @@ def generate_markdown_report(
 
     # We can extract the detailed findings and votes for each specialist from sa_outputs
     found_any_sa = False
-    agent_seen_counts: Dict[str, int] = {}
-    for specialist_idx, rec in enumerate(sa_outputs, 1):
+    specialist_idx = 0
+    for rec in sa_outputs:
         agent = rec.get("agent")
         output = rec.get("output") or {}
         if agent in specialist_names_map:
+            specialist_idx += 1
             found_any_sa = True
             cn_name = specialist_names_map[agent]
-            agent_seen_counts[agent] = agent_seen_counts.get(agent, 0) + 1
-            if agent_seen_counts[agent] > 1:
-                cn_name = f"{cn_name}（第{agent_seen_counts[agent]}次/修订输出）"
             md_lines.extend([
                 f"### 2.{specialist_idx} {cn_name}",
                 f"- **KDP 专科投票 (Votes)**:"
@@ -618,10 +834,13 @@ def generate_markdown_report(
 
             # Render specialist core assessment based on their specific schemas
             md_lines.append(f"- **专科评估核心建议 (Core Recommendation)**:")
-            md_lines.extend(_render_specialist_core(agent, output))
+            if _is_displayable_specialist_output(output):
+                md_lines.extend(_render_specialist_core(agent, output))
+            else:
+                md_lines.append(f"  *{_shorten_table_cell(output.get('_note') or '未获得可渲染的结构化专科输出', 180)}*")
 
             # List citations from this SA, cleaning up any placeholder values
-            sa_citations = output.get("oncology_citations") or output.get("surgical_rationale") or output.get("neurosurgery_citations") or output.get("surgical_citations") or output.get("radiation_citations") or output.get("molecular_citations") or output.get("imaging_citations") or []
+            sa_citations = _specialist_citations(output)
             if sa_citations:
                 cleaned_cits = []
                 seen_citations = set()
@@ -631,11 +850,12 @@ def generate_markdown_report(
                         continue
                     if _is_evidence_gap_citation(cit_val):
                         continue
-                    key = (str(cit_val), str(c.get("evidence_level")))
+                    ev_level = _display_evidence_level(c)
+                    key = (str(cit_val), str(ev_level))
                     if key in seen_citations:
                         continue
                     seen_citations.add(key)
-                    cleaned_cits.append(f"*{cit_val}* ({c.get('evidence_level')})")
+                    cleaned_cits.append(f"*{cit_val}* ({ev_level})")
                 if cleaned_cits:
                     md_lines.append(f"- **物理证据引文 (EBM Citations)**: {'; '.join(cleaned_cits)}")
             md_lines.append("")
@@ -706,7 +926,7 @@ def generate_markdown_report(
         ])
         for i, c in enumerate(claim_citations):
             status_icon = "✅ 验证成功" if c.get("verified") else "❌ 验证失败"
-            ev_level = c.get("evidence_level", "N/A")
+            ev_level = _display_evidence_level(c)
             claim = c.get("claim", "")
             if len(claim) > 40:
                 claim = claim[:37] + "..."
@@ -777,7 +997,7 @@ def generate_markdown_report(
             tool_name = _display_tool_name(c)
             md_lines.append(
                 f"| REF-{idx} | {c.get('source_agent', 'unknown')} | {citation} | "
-                f"{c.get('evidence_level', 'N/A')} | `{tool_name}` | {claim} |"
+                f"{_display_evidence_level(c)} | `{tool_name}` | {claim} |"
             )
 
     md_lines.extend([
@@ -788,3 +1008,426 @@ def generate_markdown_report(
     ])
 
     return "\n".join(md_lines)
+
+
+def _h(value: Any) -> str:
+    return html.escape(str(_clean_empty_placeholder_text(value if value is not None else "N/A")), quote=True)
+
+
+def _html_text(value: Any) -> str:
+    text = str(_clean_empty_placeholder_text(value if value is not None else "N/A")).strip()
+    if not text:
+        return "<p class=\"muted\">未提供</p>"
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+    return "".join(f"<p>{_h(p).replace(chr(10), '<br>')}</p>" for p in paragraphs)
+
+
+def _html_kv_table(rows: List[tuple[str, Any]], class_name: str = "kv") -> str:
+    body = "\n".join(
+        f"<tr><th>{_h(label)}</th><td>{_h(value)}</td></tr>"
+        for label, value in rows
+    )
+    return f"<table class=\"{class_name}\"><tbody>{body}</tbody></table>"
+
+
+def _html_data_table(headers: List[str], rows: List[List[Any]], class_name: str = "data") -> str:
+    thead = "".join(f"<th>{_h(h)}</th>" for h in headers)
+    body_rows = []
+    for row in rows:
+        body_rows.append("<tr>" + "".join(f"<td>{_h(cell)}</td>" for cell in row) + "</tr>")
+    return f"<table class=\"{class_name}\"><thead><tr>{thead}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
+
+
+def _html_list(items: Any, *, empty: str = "未提供") -> str:
+    if not items:
+        return f"<p class=\"muted\">{_h(empty)}</p>"
+    if isinstance(items, str):
+        return _html_text(items)
+    if isinstance(items, dict):
+        items = [f"{key}: {_fmt_value(value)}" for key, value in items.items()]
+    if not isinstance(items, list):
+        return _html_text(_fmt_value(items))
+    lis = []
+    for item in items:
+        if isinstance(item, dict):
+            text = item.get("claim") or item.get("summary") or item.get("rationale") or item.get("citation") or _fmt_value(item)
+        else:
+            text = _fmt_value(item)
+        if text:
+            lis.append(f"<li>{_h(text)}</li>")
+    return "<ul>" + "".join(lis) + "</ul>" if lis else f"<p class=\"muted\">{_h(empty)}</p>"
+
+
+def _html_specialist_section(agent: str, idx: int, title: str, output: Dict[str, Any]) -> str:
+    votes = output.get("kdp_votes") or []
+    vote_rows = [
+        [
+            v.get("kdp_id", "N/A"),
+            v.get("chosen_option", "N/A"),
+            v.get("confidence", "N/A"),
+            v.get("evidence_level", "N/A"),
+            v.get("rationale_summary") or v.get("rationale", "N/A"),
+        ]
+        for v in votes
+        if isinstance(v, dict)
+    ]
+
+    body: List[str] = [f"<section class=\"subsection\"><h3>2.{idx} {_h(title)}</h3>"]
+    body.append("<h4>KDP 专科投票</h4>")
+    body.append(
+        _html_data_table(["KDP", "选择", "置信度", "证据级别", "理由"], vote_rows)
+        if vote_rows else "<p class=\"muted\">未提供 KDP 投票记录</p>"
+    )
+    body.append("<h4>专科评估核心建议</h4>")
+
+    if agent == "molecular-pathology-specialist":
+        body.append("<h5>分子结果与解释</h5>")
+        body.append(_html_list(output.get("variant_details") or [], empty="未提供明确驱动基因/变异谱"))
+        body.append(_html_kv_table([
+            ("是否需补充分子检测", "是" if output.get("further_testing_required") else "否"),
+            ("优先补测", output.get("testing_priority") or output.get("further_testing_priority") or "未提供"),
+        ]))
+        therapy_rows = []
+        for opt in output.get("therapy_options") or []:
+            if not isinstance(opt, dict):
+                therapy_rows.append([opt, "", "", "", ""])
+                continue
+            therapy_rows.append([
+                opt.get("drug_name"),
+                opt.get("matched_biomarker"),
+                opt.get("evidence_role", "patient_specific_option"),
+                opt.get("indication") or opt.get("approval_status"),
+                opt.get("rationale") or opt.get("applicability_notes"),
+            ])
+        body.append("<h5>条件性治疗选项/排除点</h5>")
+        body.append(
+            _html_data_table(["药物/组合", "匹配 biomarker", "证据角色", "适应证/状态", "依据"], therapy_rows)
+            if therapy_rows else "<p class=\"muted\">未匹配到可直接执行的靶向治疗选项</p>"
+        )
+    elif agent == "primary-oncology-specialist":
+        body.append(_html_kv_table([
+            ("原发/系统状态", output.get("systemic_control_status")),
+            ("治疗线数", output.get("treatment_line") if output.get("treatment_line_certainty") in {"exact", "approximate"} else "未能精确判定"),
+            ("治疗线确定性", output.get("treatment_line_certainty", "unknown")),
+            ("治疗线摘要", output.get("treatment_line_summary", "未提供")),
+            ("CNS 活性/系统治疗", output.get("recommended_systemic_drug") or output.get("systemic_therapy_regimen") or "未提供"),
+            ("排除/不确定性", "；".join(output.get("local_rejected_alternatives") or []) or "未提供"),
+        ]))
+    elif agent == "imaging-specialist":
+        body.append(_html_kv_table([
+            ("病灶数量", _fmt_measure(output.get("lesion_count"), "个")),
+            ("最大径", _fmt_measure(output.get("max_diameter_cm"), "cm")),
+            ("占位效应", output.get("mass_effect") or output.get("mass_effect_level") or "未提供"),
+            ("关键影像判断", output.get("key_imaging_findings") or output.get("location_details") or "未提供"),
+        ]))
+    elif agent == "neurosurgery-specialist":
+        body.append(_html_kv_table([
+            ("手术方向", output.get("surgical_goal")),
+            ("紧急性", output.get("surgical_urgency") or output.get("treatment_urgency")),
+            ("ASA", output.get("anesthesia_risk_asa") or output.get("asa_class")),
+            ("出血/围术期风险", output.get("bleeding_risk_concern")),
+            ("停复药参数", _fmt_value(output.get("medication_holding"))),
+        ]))
+        body.append(_html_list(output.get("surgical_rationale") or output.get("reasoning")))
+    elif agent == "radiation-oncology-specialist":
+        rn_score = output.get("radionecrosis_risk_score")
+        rn_text = (
+            _fmt_value(rn_score)
+            if _radionecrosis_score_is_cited(output.get("radiation_citations") or [], rn_score)
+            else "需结合既往剂量分布、病灶体积和随访影像综合评估"
+        )
+        body.append(_html_kv_table([
+            ("推荐放疗技术", output.get("radiation_modality")),
+            ("结构化剂量", _render_regimen_summary(output.get("recommended_regimens") or [])),
+            ("剂量文本", output.get("dose_fractionation")),
+            ("放射性坏死风险", rn_text),
+            ("备选/限制说明", "；".join(output.get("local_rejected_alternatives") or []) or "未提供"),
+        ]))
+    else:
+        body.append(_html_text(_fmt_value(output)))
+
+    sa_citations = _specialist_citations(output)
+    if sa_citations:
+        citation_rows = []
+        seen = set()
+        for c in sa_citations:
+            citation = c.get("citation")
+            if not citation or _is_evidence_gap_citation(citation):
+                continue
+            ev_level = _display_evidence_level(c)
+            key = (str(citation), str(ev_level))
+            if key in seen:
+                continue
+            seen.add(key)
+            citation_rows.append([citation, ev_level, c.get("claim") or c.get("source_core_summary")])
+        if citation_rows:
+            body.append("<details><summary>物理证据引文</summary>")
+            body.append(_html_data_table(["引用", "证据级别", "支撑声明"], citation_rows))
+            body.append("</details>")
+
+    body.append("</section>")
+    return "\n".join(body)
+
+
+def generate_html_report(
+    report_dict: Dict[str, Any],
+    thread_id: str = "unknown",
+    gate_3_passed: bool = True,
+    safety_audit: Optional[Dict[str, Any]] = None,
+    sa_outputs: Optional[List[Dict[str, Any]]] = None,
+    conflict_records: Optional[List[Dict[str, Any]]] = None,
+    kendall_w: Optional[float] = None,
+    pairwise_kappa: Optional[float] = None,
+    conflicts_detected: int = 0,
+    audit_result: Optional[Dict[str, Any]] = None,
+    gate_1_passed: Optional[bool] = None,
+    gate_1_metrics: Optional[Dict[str, Any]] = None,
+    egr_score: Optional[float] = None,
+) -> str:
+    """Render a clinician-readable HTML report from structured MDT JSON.
+
+    HTML is generated deterministically from JSON and escaped at every text
+    boundary. The model never writes raw HTML.
+    """
+    report = copy.deepcopy(report_dict or {})
+    sa_outputs = _latest_sa_outputs(sa_outputs or [])
+    conflict_records = conflict_records or []
+    safety_audit = safety_audit or {}
+    generated_date = date.today().isoformat()
+    claim_citations = report.get("claim_citations") or []
+    patient = report.get("patient_summary") or {}
+    imaging = report.get("imaging_assessment") or {}
+    audit_egr, audit_scr, audit_status_passed = _audit_display_metrics(
+        audit_result,
+        gate_1_passed,
+        gate_1_metrics,
+        egr_score,
+    )
+
+    specialist_names_map = {
+        "imaging-specialist": "影像专科 (Imaging Specialist)",
+        "primary-oncology-specialist": "原发肿瘤专科 (Primary Oncology Specialist)",
+        "molecular-pathology-specialist": "分子病理专科 (Molecular Pathology Specialist)",
+        "neurosurgery-specialist": "神经外科专科 (Neurosurgery Specialist)",
+        "radiation-oncology-specialist": "放射肿瘤专科 (Radiation Oncology Specialist)",
+    }
+
+    specialist_sections = []
+    specialist_idx = 0
+    for rec in sa_outputs:
+        agent = rec.get("agent")
+        if agent not in specialist_names_map:
+            continue
+        specialist_idx += 1
+        specialist_sections.append(
+            _html_specialist_section(agent, specialist_idx, specialist_names_map[agent], rec.get("output") or {})
+        )
+
+    treatment_rows = []
+    for idx, opt in enumerate(report.get("treatment_options") or [], start=1):
+        if not isinstance(opt, dict):
+            continue
+        treatment_rows.append([
+            idx,
+            opt.get("option_id"),
+            opt.get("domain"),
+            opt.get("modality_or_action") or opt.get("action"),
+            opt.get("confidence"),
+            opt.get("when_to_choose"),
+            opt.get("risks_or_limitations") or opt.get("key_risks_or_limits"),
+        ])
+
+    kdp_rows = []
+    for rec in sa_outputs:
+        agent = rec.get("agent")
+        for vote in (rec.get("output") or {}).get("kdp_votes") or []:
+            if isinstance(vote, dict):
+                kdp_rows.append([
+                    vote.get("kdp_id"),
+                    agent,
+                    vote.get("chosen_option"),
+                    vote.get("confidence"),
+                    vote.get("evidence_level"),
+                    vote.get("rationale_summary") or vote.get("rationale"),
+                ])
+
+    citation_rows = []
+    for idx, c in enumerate(claim_citations, start=1):
+        if not isinstance(c, dict):
+            continue
+        citation_rows.append([
+            idx,
+            c.get("source_agent"),
+            c.get("citation"),
+            _display_evidence_level(c),
+            "验证成功" if c.get("verified") else "验证失败",
+            c.get("claim"),
+            c.get("tool_name") or _display_tool_name(c),
+            c.get("tool_args_json") or "",
+        ])
+
+    safety_rows = []
+    for line in _render_safety_invariant_summary(gate_3_passed, safety_audit):
+        if line.startswith("|") or not line.strip() or line.startswith("本模块"):
+            continue
+        safety_rows.append(line.replace("**", "").strip())
+
+    html_doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MDT 多学科综合诊疗报告 - {_h(thread_id)}</title>
+  <style>
+    :root {{
+      color-scheme: light;
+      --ink: #202124;
+      --muted: #5f6368;
+      --line: #dadce0;
+      --soft: #f6f8fa;
+      --accent: #0b57d0;
+      --warn: #b06000;
+      --ok: #137333;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+      color: var(--ink);
+      background: #fff;
+      line-height: 1.58;
+    }}
+    main {{ max-width: 1180px; margin: 0 auto; padding: 28px 24px 56px; }}
+    header {{ border-bottom: 2px solid var(--line); padding-bottom: 18px; margin-bottom: 24px; }}
+    h1 {{ font-size: 28px; margin: 0 0 12px; letter-spacing: 0; }}
+    h2 {{ font-size: 22px; margin: 34px 0 12px; border-top: 1px solid var(--line); padding-top: 22px; }}
+    h3 {{ font-size: 18px; margin: 22px 0 10px; }}
+    h4, h5 {{ margin: 16px 0 8px; }}
+    p {{ margin: 8px 0 12px; }}
+    .meta {{ display: flex; flex-wrap: wrap; gap: 10px; color: var(--muted); }}
+    .pill {{ border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; background: var(--soft); }}
+    .passed {{ color: var(--ok); font-weight: 700; }}
+    .failed {{ color: #a50e0e; font-weight: 700; }}
+    .muted {{ color: var(--muted); }}
+    table {{ width: 100%; border-collapse: collapse; table-layout: fixed; margin: 10px 0 16px; }}
+    th, td {{ border: 1px solid var(--line); padding: 8px 10px; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }}
+    th {{ background: var(--soft); text-align: left; font-weight: 650; }}
+    table.kv th {{ width: 220px; }}
+    details {{ border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin: 12px 0; background: #fff; }}
+    summary {{ cursor: pointer; font-weight: 650; color: var(--accent); }}
+    .subsection {{ padding: 8px 0 12px; }}
+    .audit-note {{ color: var(--warn); }}
+    @media print {{
+      main {{ max-width: none; padding: 12mm; }}
+      details {{ break-inside: avoid; }}
+      table {{ break-inside: auto; }}
+      tr {{ break-inside: avoid; }}
+    }}
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>MDT 多学科综合诊疗报告</h1>
+    <div class="meta">
+      <span class="pill">报告编号: MDT-{_h(thread_id)}</span>
+      <span class="pill">生成时间: {_h(generated_date)}</span>
+      <span class="pill">会诊状态: <span class="{'passed' if gate_3_passed else 'failed'}">{'通过 (PASSED)' if gate_3_passed else '阻断 (Safety Violation)'}</span></span>
+    </div>
+    <h3>总体决策置信度</h3>
+    {_html_text(report.get('overall_confidence', 'High'))}
+  </header>
+
+  <section>
+    <h2>Module 0: 患者信息与病例摘要</h2>
+    {_html_kv_table([
+        ('患者ID / 住院号', patient.get('patient_id', 'N/A')),
+        ('就诊序列', patient.get('patient_visit_label', 'N/A')),
+        ('输入来源', patient.get('patient_source_file', 'N/A')),
+        ('基本信息', patient.get('patient_demographics', 'N/A')),
+        ('原发肿瘤', patient.get('primary_diagnosis', 'N/A')),
+        ('KPS 评分', _fmt_value(patient.get('kps_score'), '未提供')),
+        ('核心推荐总结', report.get('mdt_consensus', 'N/A')),
+    ])}
+  </section>
+
+  <section>
+    <h2>Module 1: 既往治疗史与影像学演变</h2>
+    <h3>神经影像评估特征</h3>
+    {_html_kv_table([
+        ('活动性病灶数量', _fmt_measure(imaging.get('lesion_count'), '个')),
+        ('最大径', _fmt_measure(imaging.get('max_diameter_cm'), 'cm')),
+        ('占位效应', imaging.get('mass_effect', 'N/A')),
+        ('影像科关键表现', imaging.get('key_imaging_findings', 'N/A')),
+    ])}
+    <h3>系统性原发灶与全身状态</h3>
+    {_html_text(report.get('primary_tumor_assessment', 'N/A'))}
+  </section>
+
+  <section>
+    <h2>Module 2: 各专科独立建议</h2>
+    {''.join(specialist_sections) if specialist_sections else '<p class="muted">本轮会诊尚无专科 Agent 的原始 Schema 输出记录。</p>'}
+  </section>
+
+  <section>
+    <h2>Module 3: 冲突量化与辩论记录</h2>
+    <p>{_h(_agreement_warning(kendall_w, pairwise_kappa, conflict_records))}</p>
+    {_html_kv_table([
+        ('检测到冲突 KDP 点数', conflicts_detected),
+        ("Kendall's W 一致率近似值", f'{kendall_w:.3f}' if kendall_w is not None else 'N/A'),
+        ("平均配对 Cohen's Kappa", f'{pairwise_kappa:.3f}' if pairwise_kappa is not None else 'N/A'),
+    ])}
+  </section>
+
+  <section>
+    <h2>Module 4: 多学科评估与 KDP 投票</h2>
+    <h3>Orchestrator 多方案综合路径</h3>
+    {_html_data_table(['顺序', '方案 ID', '领域', '行动/方案', '置信度', '何时选择', '主要风险/限制'], treatment_rows) if treatment_rows else '<p class="muted">未提供结构化治疗方案。</p>'}
+    <h3>专科 KDP 投票摘要</h3>
+    {_html_data_table(['KDP', '专科 Agent', '选择', '置信度', '证据级别', '理由摘要'], kdp_rows) if kdp_rows else '<p class="muted">未提供 KDP 投票。</p>'}
+  </section>
+
+  <section>
+    <h2>Module 5: 证据质量评估</h2>
+    {_html_kv_table([
+        ('证据扎根率 EGR', f'{float(audit_egr):.3f}'),
+        ('支持一致率 SCR', f'{float(audit_scr):.3f}' if audit_scr is not None else 'N/A'),
+        ('核销状态', '审计通过' if audit_status_passed else '审计警报/失败'),
+    ])}
+    <details open><summary>物理核销通过的引文清单</summary>
+    {_html_data_table(['序号', '专科 Agent', '引用文献/指南信息', '证据级别', '物理验证状态', '支撑声明', '工具', '工具参数'], citation_rows) if citation_rows else '<p class="muted">本病例无外部文献/指南引用记录。</p>'}
+    </details>
+  </section>
+
+  <section>
+    <h2>Module 6: 安全不变量检查</h2>
+    {_html_list(safety_rows, empty='无安全不变量警报')}
+  </section>
+
+  <section>
+    <h2>Module 7: 预后评估</h2>
+    {_html_text(report.get('prognostic_assessment', '未提供预后评估'))}
+  </section>
+
+  <section>
+    <h2>Module 8: 综合治疗推荐与随访计划</h2>
+    <h3>分子检测与证据补全</h3>
+    {_html_text(report.get('molecular_profile', 'N/A'))}
+    <h3>局部放射治疗方案</h3>
+    {_html_text(report.get('radiation_plan', 'N/A'))}
+    <h3>系统性药物方案</h3>
+    {_html_text(report.get('systemic_therapy_recommendation', 'N/A'))}
+    <h3>外科手术备选参数</h3>
+    {_html_text(report.get('surgical_assessment', 'N/A'))}
+    <h3>随访监控协议</h3>
+    {_html_text(report.get('follow_up_protocol', 'N/A'))}
+  </section>
+
+  <footer>
+    <h2>Module 9: 参考文献与 Provenance</h2>
+    <p class="muted">HTML 报告由结构化 JSON 确定性渲染；所有文本边界均已转义，方括号、管道符和药品标签不参与 Markdown 语法解析。</p>
+  </footer>
+</main>
+</body>
+</html>"""
+    return html_doc

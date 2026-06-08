@@ -37,6 +37,13 @@ Field reference (v7.0):
     recommended_systemic_drug: Optional[str]
         Full drug name and dose regimen (e.g. "Osimertinib 80 mg QD").
 
+    candidate_drug_list: List[CandidateDrug]
+        Audit list of patient-specific systemic drugs/regimens that justified
+        drug-specific CNS, label, PubMed, or trial lookup. Each entry records
+        source_type, source_detail, and intended_use. This list may include
+        current drugs, rejected/comparator drugs, and guideline/OncoKB options;
+        it is not necessarily the final recommendation.
+
     treatment_line: int
         Number of completed prior therapy lines.  The *next* recommended
         line is described in recommended_systemic_drug, not this field.

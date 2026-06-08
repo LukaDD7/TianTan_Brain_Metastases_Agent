@@ -24,6 +24,7 @@ from skills.molecular_evidence_tools import (
     cns_drug_db_skill as _cns_drug_db_skill,
     drug_label_lookup_skill as _drug_label_lookup_skill,
     oncokb_query_skill as _oncokb_query_skill,
+    pubmed_fetch_pmids_skill as _pubmed_fetch_pmids_skill,
     pubmed_search_skill as _pubmed_search_skill,
 )
 from skills.perioperative_safety_skill import perioperative_safety_skill as _perioperative_safety_skill
@@ -41,6 +42,7 @@ CITATION_TOOL_REGISTRY: Dict[str, Any] = {
     "cns_drug_db_skill": _cns_drug_db_skill,
     "drug_label_lookup_skill": _drug_label_lookup_skill,
     "clinical_trials_search_skill": _clinical_trials_search_skill,
+    "pubmed_fetch_pmids_skill": _pubmed_fetch_pmids_skill,
     "pubmed_search_skill": _pubmed_search_skill,
     "perioperative_safety_skill": _perioperative_safety_skill,
     "drug_interaction_skill": _drug_interaction_skill,
@@ -86,6 +88,8 @@ def _is_json_tool_success(result_str: str, tool_name: str = "") -> bool:
     if result.get("reason") in {"missing_api_key", "api_failure", "db_missing", "db_parse_error"}:
         return False
     if tool_name == "pubmed_search_skill":
+        return bool(result.get("articles"))
+    if tool_name == "pubmed_fetch_pmids_skill":
         return bool(result.get("articles"))
     if tool_name == "clinical_trials_search_skill":
         return bool(result.get("trials") or result.get("studies"))

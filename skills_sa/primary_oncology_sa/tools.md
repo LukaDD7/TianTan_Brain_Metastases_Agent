@@ -7,8 +7,9 @@ variants; guideline lookup uses the clinical evidence ACI rather than shell.
 
 | Tool | Status | Signature | Return | Purpose |
 |---|---|---|---|---|
-| `oncokb_query_skill` | **MANDATORY** — must be called for every mutation identified in the patient record, without exception | `oncokb_query_skill(gene: str, alteration: str, tumor_type: str)` | `{"evidence_level": str, "therapeutic_implications": str, "oncokb_variant_id": str}` — e.g. `{"evidence_level": "Level 1", "therapeutic_implications": "Osimertinib sensitive", "oncokb_variant_id": "EGFR L858R"}` | Queries the OncoKB curated database for the therapeutic evidence level of a specific mutation. Required before any evidence level is cited in `oncology_citations` or used in a KDP vote. Do NOT skip for well-known mutations (EGFR L858R, ALK fusion, BRAF V600E, etc.) — evidence levels change as new trial data is published and LLM training data is stale |
-| `cns_drug_db_skill` | **MANDATORY** — must be called for every candidate drug returned by Step 2 (oncokb_query_skill results), before any CNS penetrance value is stated | `cns_drug_db_skill(drug_name: str)` | `{"penetrance_rate": float, "bbb_classification": str, "data_source": str}` — e.g. `{"penetrance_rate": 0.25, "bbb_classification": "High", "data_source": "PMID 28885881"}` | Looks up blood–brain barrier penetration and CSF/plasma ratio for a systemic drug. Batch multiple drug queries in parallel calls to conserve tool budget. If tool returns "not found", annotate with `[需专家复核]` — do NOT invent a value |
+| `oncokb_query_skill` | **MANDATORY** — must be called for every valid mutation identified in the patient record, without exception | `oncokb_query_skill(gene: str, alteration: str, tumor_type: str)` | OncoKB therapeutic evidence, resistance/sensitivity levels, and therapy options for the exact patient tumor/mutation context | Queries the OncoKB curated database for the therapeutic evidence level of a specific mutation. Required before any evidence level is cited in `oncology_citations` or used in a KDP vote. Do NOT skip for well-known mutations (EGFR L858R, ALK fusion, BRAF V600E, etc.) — evidence levels change as new trial data is published and LLM training data is stale |
+| `cns_drug_db_skill` | **MANDATORY only for drugs in the explicit patient-specific `candidate_drug_list`** | `cns_drug_db_skill(drug_name: str)` | Local CNS PK/efficacy fields such as CSF/plasma ratio, CNS ORR, key study, PMID, and evidence level when curated | Looks up blood–brain barrier penetration and CSF/plasma ratio for a patient-specific systemic drug. Never query a drug only because it appears in an example or a different tumor context. If tool returns `no_hits`, annotate the CNS evidence gap and route to guideline/PubMed fallback for that same candidate drug — do NOT invent a value |
+| `pubmed_fetch_pmids_skill` | Local PMID verification | `pubmed_fetch_pmids_skill(pmids: list[str])` | PubMed title/abstract metadata for known PMID pointers | Required after local CNS DB success when the DB provides PMIDs. Use it to verify local CNS values before citing them as positive evidence. |
 | `pubmed_search_skill` | Evidence-gap / CNS PK / emerging therapy fallback | `pubmed_search_skill(queries: list[str], max_results_per_query: int)` | PubMed PMIDs, abstracts, original rank, deduped fanout hits | Use 1 query for focused search or 2-4 query variants for aliases/research codes/CNS wording. Never repeat equivalent queries. |
 | `list_evidence_corpora` | Guideline discovery | `list_evidence_corpora()` | Visible local guideline/review corpora | Call before guideline search and select a concrete `corpus_id`. |
 | `search_evidence` | Guideline search | `search_evidence(query: str, corpus_id: str, max_results: int)` | Passage windows with line provenance | Search one selected corpus. No intent-based blocking. |
@@ -18,9 +19,12 @@ variants; guideline lookup uses the clinical evidence ACI rather than shell.
 
 ```
 Step 2: oncokb_query_skill × N  [MANDATORY, one per mutation]
-Step 3: cns_drug_db_skill × M   [MANDATORY, one per candidate drug from Step 2]
+Step 3: build candidate_drug_list → cns_drug_db_skill × M
+        [MANDATORY only for patient-specific current/recent drugs, Step 2 therapy options,
+         or explicit patient-specific recommended/rejected drugs]
+Step 3b: pubmed_fetch_pmids_skill [mandatory when local CNS DB returns PMIDs]
 Step 4: list_evidence_corpora → search_evidence → fetch_evidence_passage
-Step 4b: pubmed_search_skill    [if guideline/OncoKB/CNS DB evidence is insufficient]
+Step 4b: pubmed_search_skill    [if guideline/OncoKB/CNS DB evidence is insufficient or local CNS DB has no hit]
 Step 5: Latent synthesis        [Only AFTER Steps 2–4 complete]
 ```
 

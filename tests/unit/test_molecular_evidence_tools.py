@@ -9,6 +9,7 @@ from skills.molecular_evidence_tools import (
     drug_label_lookup_skill,
     normalize_drug_name_skill,
     oncokb_query_skill,
+    pubmed_fetch_pmids_skill,
     pubmed_search_skill,
 )
 from skills.molecular_evidence_tools.scripts import api_tools
@@ -429,6 +430,18 @@ def test_cns_drug_db_returns_curated_entry():
     if result["status"] == "success":
         assert result["source"] == "local_cns_penetration_db"
         assert result["drug_name"]
+        assert "last_reviewed" in result
+        assert "csf_plasma_ratio_range" in result
+        assert "cns_penetration_rating" in result
+
+
+def test_cns_drug_db_lorlatinib_pmids_are_not_known_bad_unrelated_records():
+    result = json.loads(cns_drug_db_skill("lorlatinib"))
+
+    assert result["status"] == "success"
+    assert "33207065" not in result["pmid"]
+    assert "36958790" not in result["pmid"]
+    assert {"33207094", "35605188", "36535300", "30413378"}.issubset(set(result["pmid"]))
 
 
 def test_normalize_drug_name_disambiguates_ivonescimab_from_ivosidenib():
@@ -640,6 +653,48 @@ def test_pubmed_search_fanout_deduplicates_and_preserves_query_hits(monkeypatch)
     assert result["articles"][0]["pmid"] == "1"
     assert result["articles"][0]["query_variant_count"] == 2
     assert len(result["articles"][0]["query_hits"]) == 2
+
+
+def test_pubmed_fetch_pmids_fetches_exact_records_and_reports_missing(monkeypatch):
+    monkeypatch.setenv("NCBI_API_KEY", "test-ncbi-key")
+    calls = []
+
+    class FakeResponse:
+        text = """
+        <PubmedArticleSet>
+          <PubmedArticle>
+            <MedlineCitation>
+              <PMID>30059262</PMID>
+              <Article>
+                <ArticleTitle>Osimertinib CNS activity study</ArticleTitle>
+                <Journal><Title>Journal</Title></Journal>
+                <Abstract><AbstractText>Brain metastases abstract text.</AbstractText></Abstract>
+              </Article>
+            </MedlineCitation>
+          </PubmedArticle>
+        </PubmedArticleSet>
+        """
+
+        def raise_for_status(self):
+            return None
+
+    def fake_requests_get(url, *, params=None, timeout=None):
+        calls.append((url, params.copy()))
+        return FakeResponse()
+
+    monkeypatch.setattr(api_tools.requests, "get", fake_requests_get)
+
+    result = json.loads(pubmed_fetch_pmids_skill(pmids=["30059262", "PMID:30059262", "29151359"]))
+
+    assert result["status"] == "success"
+    assert result["source"] == "PubMed"
+    assert result["requested_pmids"] == ["30059262", "29151359"]
+    assert result["found_pmids"] == ["30059262"]
+    assert result["missing_pmids"] == ["29151359"]
+    assert result["articles"][0]["title"] == "Osimertinib CNS activity study"
+    assert calls[0][1]["id"] == "30059262,29151359"
+    assert calls[0][1]["api_key"] == "test-ncbi-key"
+    assert "test-ncbi-key" not in json.dumps(result)
 
 
 def test_clinical_trials_compacts_v2_response(monkeypatch):

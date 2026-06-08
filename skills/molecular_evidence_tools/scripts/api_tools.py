@@ -936,12 +936,18 @@ def cns_drug_db_skill(drug_name: str) -> str:
         **alias_context,
         "drug_class": entry.get("drug_class"),
         "csf_plasma_ratio": entry.get("csf_plasma_ratio"),
+        "csf_plasma_ratio_range": entry.get("csf_plasma_ratio_range"),
         "csf_penetration": entry.get("csf_penetration"),
+        "cns_penetration_rating": entry.get("cns_penetration_rating"),
         "cns_orr_percent": entry.get("cns_orr_percent"),
+        "cns_dcr_percent": entry.get("cns_dcr_percent"),
         "cns_pfs_improvement": entry.get("cns_pfs_improvement"),
+        "cns_pfs_months": entry.get("cns_pfs_months"),
         "key_study": entry.get("key_study"),
         "evidence_level": entry.get("evidence_level"),
         "pmid": entry.get("pmid", []),
+        "mechanism": entry.get("mechanism"),
+        "last_reviewed": entry.get("last_reviewed"),
         "note": entry.get("note"),
     })
 
@@ -989,29 +995,60 @@ def _pubmed_search_single(query: str, max_results: int = 5) -> str:
     if not ids:
         return _json({**common, "articles": []})
 
+    fetch_result = _pubmed_fetch_articles_by_pmids(ids)
+    if fetch_result.get("status") == "error":
+        return _json({
+            **common,
+            "status": "partial",
+            "pmids": ids,
+            "error": fetch_result.get("error"),
+        })
+    articles = fetch_result.get("articles") or []
+
+    ranked_articles = _score_pubmed_articles(query=query, articles=articles, pmid_ranked_list=ids)
+    return _json({**common, "articles": ranked_articles})
+
+
+def _pubmed_fetch_articles_by_pmids(pmids: list[str]) -> dict[str, Any]:
+    """Shared PubMed EFetch implementation for search results and exact PMID replay."""
+
+    ncbi_api_key = _env_value("NCBI_API_KEY")
+    ncbi_email = _env_value("NCBI_EMAIL", "research@tiantan.edu.cn")
+    params = {
+        "db": "pubmed",
+        "id": ",".join(pmids),
+        "retmode": "xml",
+        "rettype": "abstract",
+        "tool": "tiantan_agent",
+        "email": ncbi_email,
+    }
+    if ncbi_api_key:
+        params["api_key"] = ncbi_api_key
+
     try:
-        efetch_params = {
-            "db": "pubmed",
-            "id": ",".join(ids),
-            "retmode": "xml",
-            "rettype": "abstract",
-            "tool": "tiantan_agent",
-            "email": ncbi_email,
-        }
-        if ncbi_api_key:
-            efetch_params["api_key"] = ncbi_api_key
         response = requests.get(
             f"{NCBI_EUTILS}/efetch.fcgi",
-            params=efetch_params,
+            params=params,
             timeout=REQUEST_TIMEOUT,
         )
         response.raise_for_status()
         articles = _parse_pubmed_xml(response.text)
     except Exception as exc:  # noqa: BLE001
-        return _json({**common, "status": "partial", "pmids": ids, "error": _sanitize_error_text(exc)})
-
-    ranked_articles = _score_pubmed_articles(query=query, articles=articles, pmid_ranked_list=ids)
-    return _json({**common, "articles": ranked_articles})
+        return {
+            "status": "error",
+            "reason": "api_failure",
+            "source": "PubMed",
+            "requested_pmids": pmids,
+            "error": _sanitize_error_text(exc),
+            "api_key_used": bool(ncbi_api_key),
+        }
+    return {
+        "status": "success",
+        "source": "PubMed",
+        "requested_pmids": pmids,
+        "articles": articles,
+        "api_key_used": bool(ncbi_api_key),
+    }
 
 
 def pubmed_search_skill(
@@ -1108,6 +1145,53 @@ def pubmed_search_skill(
         "per_query_results": per_query_results,
         "deduped_pmid_list": [article.get("pmid") for article in deduped_articles],
         "articles": deduped_articles,
+    })
+
+
+def pubmed_fetch_pmids_skill(pmids: list[str]) -> str:
+    """Fetch exact PubMed records by PMID for deterministic citation replay.
+
+    This is intentionally separate from keyword search. It is used when a local
+    curated database provides PMID pointers that must be verified before an
+    agent treats the local value as usable clinical evidence.
+    """
+
+    requested_pmids: list[str] = []
+    for pmid in pmids or []:
+        text = re.sub(r"\D+", "", str(pmid or ""))
+        if text and text not in requested_pmids:
+            requested_pmids.append(text)
+    requested_pmids = requested_pmids[:20]
+    if not requested_pmids:
+        return _json({
+            "status": "error",
+            "reason": "empty_pmids",
+            "message": "Provide at least one PMID.",
+            "requested_pmids": [],
+        })
+
+    fetch_result = _pubmed_fetch_articles_by_pmids(requested_pmids)
+    if fetch_result.get("status") == "error":
+        return _json({
+            "status": "error",
+            "reason": "api_failure",
+            "source": "PubMed",
+            "requested_pmids": requested_pmids,
+            "error": fetch_result.get("error"),
+            "api_key_used": bool(fetch_result.get("api_key_used")),
+        })
+    articles = fetch_result.get("articles") or []
+
+    found_pmids = [str(article.get("pmid")) for article in articles if article.get("pmid")]
+    missing_pmids = [pmid for pmid in requested_pmids if pmid not in found_pmids]
+    return _json({
+        "status": "success" if articles else "no_hits",
+        "source": "PubMed",
+        "requested_pmids": requested_pmids,
+        "found_pmids": found_pmids,
+        "missing_pmids": missing_pmids,
+        "articles": articles,
+        "api_key_used": bool(fetch_result.get("api_key_used")),
     })
 
 def _query_rank_terms(query: str) -> list[str]:

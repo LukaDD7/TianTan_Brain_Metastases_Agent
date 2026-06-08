@@ -73,7 +73,7 @@ class CitedClaim(BaseModel):
             "'fetch_evidence_passage'. "
             "For molecular/systemic citations use replayable tool names such as "
             "'oncokb_query_skill', 'cns_drug_db_skill', 'drug_label_lookup_skill', "
-            "'clinical_trials_search_skill', or 'pubmed_search_skill'. "
+            "'clinical_trials_search_skill', 'pubmed_fetch_pmids_skill', or 'pubmed_search_skill'. "
             "Leave None for direct patient observations (MRI measurements, pathology report values) "
             "only when no external replayable tool exists."
         )
@@ -199,6 +199,39 @@ class  KDPVote(BaseModel):
     rationale_summary: str = Field(description="选择理由，50字以内")
 
 
+class CandidateDrug(BaseModel):
+    """Patient-specific systemic drug candidate audited before drug-specific lookup."""
+
+    drug_name: str = Field(description="Canonical or record drug/regimen name being evaluated.")
+    source_type: Literal[
+        "patient_current_or_recent_regimen",
+        "oncokb_patient_specific_option",
+        "guideline_patient_specific_option",
+        "explicit_patient_specific_recommendation_or_rejection",
+        "orchestrator_requested_comparator",
+    ] = Field(
+        description=(
+            "Auditable reason this drug is in scope for this patient. Do not use examples, "
+            "general oncology memory, or another tumor context as a source."
+        )
+    )
+    source_detail: str = Field(
+        default="",
+        description="Brief pointer to the patient record, OncoKB result, guideline hit, or revision request that made this drug relevant."
+    )
+    intended_use: Literal[
+        "continue_or_hold_assessment",
+        "new_recommendation",
+        "rejected_or_comparator",
+        "safety_review",
+        "cns_evidence_review",
+        "clinical_trial_screen",
+    ] = Field(
+        default="new_recommendation",
+        description="Why drug-specific evidence was queried for this candidate."
+    )
+
+
 # ===========================================================
 # 1. Imaging-Specialist (神经影像专家)
 # ===========================================================
@@ -291,6 +324,13 @@ class PrimaryOncologyOutput(BaseModel):
         default="",
         description="Brief ordered therapy history summary, preserving uncertainty when line counting is ambiguous."
     )
+    candidate_drug_list: List[CandidateDrug] = Field(
+        default_factory=list,
+        description=(
+            "Patient-specific systemic drugs/regimens that justify downstream drug-specific CNS, label, PubMed, "
+            "or trial queries. This is an audit list, not necessarily a final recommendation."
+        )
+    )
     oncology_citations: List[CitedClaim]
     local_rejected_alternatives: List[str] = Field(
         description="排除的治疗线判定或其他全身方案及其理由"
@@ -333,6 +373,33 @@ class MolecularTherapyOption(BaseModel):
     therapy_line: Optional[str] = Field(default=None, description="first-line, subsequent-line, adjuvant, unknown, etc.")
     approval_status: Literal["approved", "guideline_supported", "investigational", "off_label", "unknown"] = "unknown"
     source: str = Field(description="Evidence source, usually OncoKB or guideline corpus")
+    evidence_role: Literal[
+        "patient_specific_option",
+        "rejected_resistance",
+        "comparator_not_applicable",
+        "testing_contingent",
+        "investigational",
+    ] = Field(
+        default="patient_specific_option",
+        description=(
+            "How this option should be used downstream. Use patient_specific_option only when the "
+            "drug's tumor context and biomarker match this patient. Use rejected_resistance for "
+            "anti-target/resistance evidence, comparator_not_applicable for evidence from another "
+            "tumor type, testing_contingent when it depends on missing testing, and investigational "
+            "for trial-only options."
+        ),
+    )
+    tumor_context_compatible: bool = Field(
+        default=True,
+        description=(
+            "True only when the evidence tumor type/indication is compatible with the patient's "
+            "diagnosed primary tumor or explicitly confirmed pathology context."
+        ),
+    )
+    applicability_notes: Optional[str] = Field(
+        default=None,
+        description="Short note explaining patient applicability, especially for rejected/comparator evidence.",
+    )
     rationale: str = Field(description="Short evidence-backed rationale; no final treatment ranking")
     resistance_notes: List[str] = Field(
         default_factory=list,
@@ -348,6 +415,24 @@ class DrugSafetyDisclosure(BaseModel):
     """Drug label safety disclosure for clinician review."""
 
     drug_name: str
+    evidence_role: Literal[
+        "patient_specific_option",
+        "rejected_resistance",
+        "comparator_not_applicable",
+        "testing_contingent",
+        "investigational",
+        "safety_only",
+    ] = Field(
+        default="patient_specific_option",
+        description=(
+            "Why this label was retrieved. It must correspond to a MolecularTherapyOption or a "
+            "clearly documented rejected/comparator/testing-contingent drug."
+        ),
+    )
+    query_basis: Optional[str] = Field(
+        default=None,
+        description="Patient-specific therapy option, rejected alternative, comparator, or testing-contingent rationale that justified label lookup.",
+    )
     label_source: Literal["DailyMed", "openFDA drug label", "OncoKB", "unknown"] = "unknown"
     boxed_warning: Optional[str] = None
     contraindications: List[str] = Field(default_factory=list)

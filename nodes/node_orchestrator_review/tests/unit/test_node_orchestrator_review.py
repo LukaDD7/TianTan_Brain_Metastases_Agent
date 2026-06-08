@@ -223,6 +223,39 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         self.assertEqual(citations[0]["tool_name"], "drug_label_lookup_skill")
         self.assertIn('"drug_name": "Dabrafenib"', citations[0]["tool_args_json"])
 
+    def test_patient_observation_citation_type_is_normalised(self):
+        from core.v9_orchestrator_graph import _extract_citations_from_sa_outputs
+
+        sa_outputs = [
+            {
+                "agent": "neurosurgery-specialist",
+                "output": {
+                    "surgical_rationale": [
+                        {
+                            "claim": "头部MRI提示左侧脑室受压并中线结构右移。",
+                            "citation": "Patient MRI observation (for direct imaging measurements with no external reference)",
+                            "source_core_summary": "头部MRI：左侧脑室受压变形；中线结构右移。",
+                            "evidence_level": "N/A",
+                            "verified": True,
+                            "tool_name": None,
+                            "tool_args": None,
+                            "claim_type": "guideline_recommendation",
+                            "citation_type": "pubmed",
+                        }
+                    ]
+                },
+            }
+        ]
+
+        citations = _extract_citations_from_sa_outputs(sa_outputs)
+
+        self.assertEqual(len(citations), 1)
+        self.assertEqual(citations[0]["tool_name"], "patient_record")
+        self.assertEqual(citations[0]["claim_type"], "patient_observation")
+        self.assertEqual(citations[0]["citation_type"], "patient_record")
+        self.assertEqual(citations[0]["verification_method"], "patient_record")
+        self.assertTrue(citations[0]["verified"])
+
     def test_merge_report_citations_resolves_temporary_ref_entries(self):
         from core.v9_orchestrator_graph import _merge_report_citations
 
@@ -248,6 +281,94 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["citation"], source[0]["citation"])
         self.assertTrue(merged[0]["verified"])
+
+    def test_merge_report_citations_dedupes_same_external_source_across_agents(self):
+        from core.v9_orchestrator_graph import _merge_report_citations
+
+        source = [
+            {
+                "claim": "Capecitabine requires toxicity monitoring.",
+                "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                "evidence_level": "Drug label",
+                "source_agent": "primary-oncology-specialist",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "tool_args_json": '{"drug_name": "capecitabine"}',
+            },
+            {
+                "claim": "Capecitabine has renal impairment considerations.",
+                "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                "evidence_level": "Drug label",
+                "source_agent": "molecular-pathology-specialist",
+                "verified": True,
+                "tool_name": "drug_label_lookup_skill",
+                "tool_args_json": '{"drug_name": "capecitabine"}',
+            },
+        ]
+
+        merged = _merge_report_citations([], source)
+
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(
+            merged[0]["citation"],
+            "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+        )
+
+    def test_high_risk_inline_backfill_skips_evidence_gap_statement(self):
+        from core.v9_orchestrator_graph import _ensure_high_risk_inline_citations
+
+        report = {
+            "primary_tumor_assessment": (
+                "关于当前方案依沃西单抗、替莫唑胺、卡培他滨的血脑屏障穿透能力，"
+                "本轮SA输出未提供可审计的CNS药代证据，因此不能做出高/中/低穿透判断；"
+                "当前实际方案的CNS穿透证据缺口，不能据此推断其颅内药物学优势。"
+            ),
+            "claim_citations": [
+                {
+                    "claim": "Capecitabine requires toxicity monitoring.",
+                    "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                    "evidence_level": "Drug label",
+                    "source_agent": "primary-oncology-specialist",
+                    "verified": True,
+                    "tool_name": "drug_label_lookup_skill",
+                    "source_core_summary": "Capecitabine label includes toxicity monitoring.",
+                }
+            ],
+        }
+
+        _ensure_high_risk_inline_citations(report)
+
+        self.assertNotIn("DailyMed capecitabine label", report["primary_tumor_assessment"])
+
+    def test_high_risk_inline_cleanup_removes_bad_refs_from_existing_gap_sentence(self):
+        from core.v9_orchestrator_graph import _ensure_high_risk_inline_citations
+
+        report = {
+            "primary_tumor_assessment": (
+                "当前方案卡培他滨相关毒性需监测[DailyMed capecitabine label (queried via drug_label_lookup_skill)]。"
+                "关于当前方案依沃西单抗、替莫唑胺、卡培他滨的CNS穿透，本轮SA输出未提供可审计的CNS药代证据；"
+                "当前实际方案的CNS穿透证据缺口，不能据此推断其颅内药物学优势"
+                "[DailyMed capecitabine label (queried via drug_label_lookup_skill)]。"
+            ),
+            "claim_citations": [
+                {
+                    "claim": "Capecitabine requires toxicity monitoring.",
+                    "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                    "evidence_level": "Drug label",
+                    "source_agent": "primary-oncology-specialist",
+                    "verified": True,
+                    "tool_name": "drug_label_lookup_skill",
+                    "source_core_summary": "Capecitabine label includes toxicity monitoring.",
+                }
+            ],
+        }
+
+        _ensure_high_risk_inline_citations(report)
+
+        text = report["primary_tumor_assessment"]
+        self.assertIn("毒性需监测[DailyMed capecitabine label", text)
+        self.assertIn("CNS穿透证据缺口，不能据此推断其颅内药物学优势。", text)
+        self.assertNotIn("优势[DailyMed capecitabine label", text)
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_orchestrator_review_does_not_reinject_bare_ref_citations(self, mock_llm_factory):

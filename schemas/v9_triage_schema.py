@@ -13,7 +13,12 @@ class TriageIndicators(BaseModel):
         description="True if the primary cancer type (e.g., NSCLC, Breast, Melanoma) is diagnosed and known. False if it is a Cancer of Unknown Primary (CUP)."
     )
     has_mass_effect_or_hydrocephalus: bool = Field(
-        description="True if imaging reports mention 'mass effect', 'midline shift', 'hydrocephalus', 'herniation risk', or lesions >3cm causing significant compression."
+        description=(
+            "True if imaging reports mention 'mass effect', 'midline shift', 'hydrocephalus', "
+            "'herniation risk', lesions >3cm causing significant compression, or clinically "
+            "significant edema/posterior fossa-brainstem risk with raised-intracranial-pressure "
+            "or focal neurologic symptoms requiring neurosurgical review."
+        )
     )
     needs_molecular_testing: bool = Field(
         description="True if molecular profiling is pending, incomplete, unavailable, or resistance/retesting is explicitly needed."

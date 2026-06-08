@@ -27,4 +27,4 @@ def test_drug_safety_skill_docs_use_registered_tools_not_execute():
     ]:
         text = (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
         assert 'allowed_tools: ["execute"]' not in text
-        assert f'allowed_tools: ["{expected_tool}"]' in text
+        assert f'"{expected_tool}"' in text

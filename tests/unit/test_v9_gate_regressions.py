@@ -1,8 +1,10 @@
 import json
 
+import pytest
 from langgraph.graph import END
 
 from core.v9_orchestrator_graph import (
+    _apply_triage_safety_overrides,
     _ensure_high_risk_inline_citations,
     _extract_citations_from_sa_outputs,
     _apply_patient_identity,
@@ -10,11 +12,13 @@ from core.v9_orchestrator_graph import (
     _is_positive_evidence_citation,
     _merge_report_citations,
     _normalise_citation,
+    _remove_uncited_radionecrosis_score,
     _restore_ref_citations_and_substitute,
     _scan_sa_evidence_coverage,
     node_gate_1,
     node_inline_citation_audit,
     route_after_failure_arbitration,
+    route_after_gate_1,
     route_after_orchestrator_sa_preflight_review,
     update_patient_session_index,
 )
@@ -126,6 +130,8 @@ def test_gate_1_does_not_let_inconsistent_auditor_veto_override_passing_findings
     })
 
     assert out["gate_1_passed"] is True
+    assert out["gate_1_metrics"]["passed"] is True
+    assert out["gate_1_metrics"]["support_consistency_rate"] == pytest.approx(15 / 17)
 
 
 def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass():
@@ -141,6 +147,52 @@ def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass():
     })
 
     assert out["gate_1_passed"] is False
+
+
+def test_gate_1_soft_warns_when_auditor_text_flags_partial_support_but_metrics_pass():
+    out = node_gate_1({
+        "audit_result": {
+            "evidence_grounding_rate": 1.0,
+            "support_consistency_rate": 1.0,
+            "pass_threshold": True,
+            "detected_violations": [],
+            "audit_findings": [
+                {
+                    "claim": "Surgery threshold statement.",
+                    "physical_traceability": True,
+                    "support_consistency": True,
+                    "ebm_level_correctness": True,
+                    "audit_comments": "Partially supported: source verifies lesion size but not the >3 cm guideline threshold; recommend revision.",
+                }
+            ],
+            "revision_suggestions": "Revise the surgery threshold citation wording.",
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_passed"] is True
+    assert out["gate_1_soft_warnings"]
+    assert "partial" in out["messages"][0].content.lower()
+
+
+def test_route_after_gate_1_soft_warning_uses_report_revision_budget():
+    route = route_after_gate_1({
+        "gate_1_passed": True,
+        "gate_1_soft_warnings": ["audit_findings[1]: partially supported"],
+        "revision_count": 1,
+    })
+
+    assert route == "node_orchestrator_review"
+
+
+def test_route_after_gate_1_soft_warning_continues_after_revision_budget_exhausted():
+    route = route_after_gate_1({
+        "gate_1_passed": True,
+        "gate_1_soft_warnings": ["audit_findings[1]: partially supported"],
+        "revision_count": 3,
+    })
+
+    assert route == "node_gate_2"
 
 
 def test_citation_merge_drops_unmatched_llm_fabricated_citation():
@@ -197,7 +249,97 @@ def test_normalise_citation_converts_string_null_tool_name_to_none():
         },
     )
 
-    assert normalised["tool_name"] is None
+    assert normalised["tool_name"] == "patient_record"
+    assert normalised["claim_type"] == "patient_observation"
+    assert normalised["citation_type"] == "patient_record"
+
+
+def test_normalise_citation_corrects_oncokb_level_from_source_summary():
+    normalised = _normalise_citation(
+        "molecular-pathology-specialist",
+        {
+            "claim": "EGFR L858R has OncoKB sensitive evidence in lung adenocarcinoma.",
+            "citation": "OncoKB EGFR L858R Level 1 in Lung Adenocarcinoma",
+            "evidence_level": "Level 2",
+            "tool_name": "oncokb_query_skill",
+            "source_core_summary": "success=true; highest_sensitive_level=LEVEL_1; therapies=osimertinib",
+        },
+    )
+
+    assert normalised["evidence_level"] == "Level 1"
+
+
+def test_normalise_citation_relabels_external_na_evidence_levels():
+    normalised = _normalise_citation(
+        "primary-oncology-specialist",
+        {
+            "claim": "Osimertinib has CNS activity.",
+            "citation": "local_cns_penetration_db: Osimertinib",
+            "evidence_level": "N/A",
+            "tool_name": "cns_drug_db_skill",
+            "source_core_summary": "CNS ORR and CSF penetration summary.",
+        },
+    )
+
+    assert normalised["evidence_level"] == "Local CNS PK/efficacy evidence"
+
+
+def test_normalise_citation_relabels_numeric_drug_label_evidence_level():
+    normalised = _normalise_citation(
+        "primary-oncology-specialist",
+        {
+            "claim": "Lorlatinib label safety information was retrieved.",
+            "citation": "DailyMed: LORBRENA (lorlatinib) tablet, film coated",
+            "evidence_level": "5",
+            "tool_name": "drug_label_lookup_skill",
+            "source_core_summary": "DailyMed label lookup succeeded.",
+        },
+    )
+
+    assert normalised["evidence_level"] == "Drug label"
+
+
+def test_uncited_radionecrosis_score_is_removed_from_final_prose():
+    report = {
+        "radiation_plan": (
+            "推荐WBRT 30 Gy/10次[NCCN CNS]。"
+            "本例放射性坏死风险评分约为0.25，属较低风险背景，"
+            "但既往TOMO剂量仍需核对[NCCN CNS]。"
+        ),
+        "claim_citations": [
+            {
+                "claim": "WBRT dose",
+                "citation": "NCCN CNS",
+                "source_core_summary": "WBRT 30 Gy in 10 fractions.",
+                "tool_name": "search_evidence",
+                "verified": True,
+            }
+        ],
+    }
+
+    _remove_uncited_radionecrosis_score(report)
+
+    assert "0.25" not in report["radiation_plan"]
+    assert "放射性坏死风险需结合既往剂量分布" in report["radiation_plan"]
+
+
+def test_triage_safety_override_routes_symptomatic_edema_to_neurosurgery_flag():
+    flags = {
+        "has_cns_metastases": True,
+        "primary_tumor_known": True,
+        "has_mass_effect_or_hydrocephalus": False,
+        "needs_molecular_testing": False,
+        "has_known_actionable_biomarker": True,
+        "is_postoperative_recurrence": False,
+    }
+
+    updated = _apply_triage_safety_overrides(
+        flags,
+        "多发脑转移伴周围水肿，近一周头痛、呕吐并左侧肢体无力。",
+    )
+
+    assert updated["has_mass_effect_or_hydrocephalus"] is True
+    assert updated["_deterministic_neurosurgery_override"] is True
 
 
 def test_citation_merge_keeps_compatible_llm_rephrasing_and_restores_source_provenance():
@@ -474,11 +616,20 @@ def test_sa_evidence_density_passes_molecular_no_biomarker_when_testing_guidelin
                 "tool_calls_made": [
                     {"tool": "search_evidence", "args_summary": {"query": "molecular testing colorectal"}},
                 ],
-                "output": {
-                    "further_testing_required": True,
-                    "molecular_citations": [
-                        {
-                            "claim": "mCRC molecular testing should include RAS/BRAF/MMR/MSI.",
+                    "output": {
+                        "further_testing_required": True,
+                        "kdp_votes": [
+                            {
+                                "kdp_id": "molecular_testing_need",
+                                "chosen_option": "Yes",
+                                "confidence": 0.8,
+                                "evidence_level": "Level 4",
+                                "rationale_summary": "mCRC molecular testing should include RAS/BRAF/MMR/MSI.",
+                            }
+                        ],
+                        "molecular_citations": [
+                            {
+                                "claim": "mCRC molecular testing should include RAS/BRAF/MMR/MSI.",
                             "citation": "ESMO colorectal molecular testing section",
                             "source_core_summary": "RAS BRAF MMR MSI testing",
                             "evidence_level": "Level 4",
@@ -492,6 +643,216 @@ def test_sa_evidence_density_passes_molecular_no_biomarker_when_testing_guidelin
     })
 
     assert signals == []
+
+
+def test_sa_preflight_warns_primary_oncology_drug_tool_without_candidate_list():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结直肠癌脑转移，KRAS G12V。",
+        "stage_1_agents": ["primary-oncology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "primary-oncology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "cns_drug_db_skill", "args_summary": {"drug_name": "osimertinib"}},
+                ],
+                "output": {
+                    "candidate_drug_list": [],
+                    "oncology_citations": [
+                        {
+                            "claim": "CNS drug lookup was performed.",
+                            "citation": "local_cns_penetration_db",
+                            "source_core_summary": "local lookup",
+                            "evidence_level": "Level 4",
+                            "verified": True,
+                        }
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("candidate_drug_list is empty" in signal for signal in signals)
+
+
+def test_sa_preflight_warns_primary_oncology_drug_tool_outside_candidate_list():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结直肠癌脑转移，当前卡培他滨治疗。",
+        "stage_1_agents": ["primary-oncology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "primary-oncology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "osimertinib"}},
+                ],
+                "output": {
+                    "candidate_drug_list": [
+                        {
+                            "drug_name": "capecitabine",
+                            "source_type": "patient_current_or_recent_regimen",
+                            "source_detail": "病历当前治疗",
+                            "intended_use": "safety_review",
+                        }
+                    ],
+                    "oncology_citations": [],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("not represented in candidate_drug_list" in signal for signal in signals)
+
+
+def test_sa_preflight_allows_primary_oncology_drug_tool_inside_candidate_regimen():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结直肠癌脑转移，当前卡培他滨联合贝伐珠单抗治疗。",
+        "stage_1_agents": ["primary-oncology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "primary-oncology-specialist",
+                "status": "success",
+                "extraction_method": "structured_response",
+                "tool_calls_made": [
+                    {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "capecitabine"}},
+                ],
+                "output": {
+                    "candidate_drug_list": [
+                        {
+                            "drug_name": "capecitabine + bevacizumab",
+                            "source_type": "patient_current_or_recent_regimen",
+                            "source_detail": "病历当前治疗",
+                            "intended_use": "safety_review",
+                        }
+                    ],
+                    "oncology_citations": [
+                        {
+                            "claim": "Capecitabine safety was reviewed.",
+                            "citation": "DailyMed capecitabine label",
+                            "source_core_summary": "label safety",
+                            "evidence_level": "Drug label/Regulatory label",
+                            "verified": True,
+                            "tool_name": "drug_label_lookup_skill",
+                        }
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert not any("candidate_drug_list" in signal for signal in signals)
+
+
+def test_sa_preflight_warns_molecular_oncokb_cross_tumor_context():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结肠癌术后，肺及颅内转移。组织NGS提示 KRAS G12V。",
+        "stage_1_agents": ["molecular-pathology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "molecular-pathology-specialist",
+                "status": "success",
+                "tool_calls_made": [
+                    {
+                        "tool": "oncokb_query_skill",
+                        "args_summary": {
+                            "gene": "KRAS",
+                            "alteration": "G12V",
+                            "tumor_type": "Non-Small Cell Lung Cancer",
+                        },
+                    }
+                ],
+                "output": {
+                    "variant_details": ["KRAS G12V"],
+                    "molecular_citations": [
+                        {
+                            "claim": "NSCLC context evidence.",
+                            "citation": "OncoKB KRAS G12V Level 3A in NSCLC",
+                            "tool_name": "oncokb_query_skill",
+                        }
+                    ],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("non-patient tumor_type 'Non-Small Cell Lung Cancer'" in signal for signal in signals)
+
+
+def test_sa_preflight_warns_molecular_unrelated_drug_label_lookup():
+    signals = _scan_sa_evidence_coverage({
+        "patient_input": "结直肠癌脑转移，KRAS G12V；ERBB2未检测。",
+        "stage_1_agents": ["molecular-pathology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [
+            {
+                "agent": "molecular-pathology-specialist",
+                "status": "success",
+                "tool_calls_made": [
+                    {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "Tucatinib"}},
+                ],
+                "output": {
+                    "variant_details": ["KRAS G12V"],
+                    "therapy_options": [
+                        {
+                            "drug_name": "Cetuximab",
+                            "matched_biomarker": "KRAS G12V",
+                            "evidence_role": "rejected_resistance",
+                            "tumor_context_compatible": True,
+                            "source": "OncoKB",
+                            "rationale": "KRAS exon2 mutation predicts lack of favorable response.",
+                        }
+                    ],
+                    "molecular_citations": [],
+                    "local_rejected_alternatives": ["Cetuximab not favored in KRAS-mutant CRC"],
+                },
+            }
+        ],
+        "messages": [],
+    })
+
+    assert any("drug_label_lookup_skill calls are not tied" in signal for signal in signals)
+
+
+def test_gate_1_soft_warns_final_report_oncokb_cross_tumor_context():
+    out = node_gate_1({
+        "patient_input": "结肠癌术后，肺及颅内转移。组织NGS提示 KRAS G12V。",
+        "sa_outputs": [],
+        "final_report": json.dumps({
+            "claim_citations": [
+                {
+                    "source_agent": "molecular-pathology-specialist",
+                    "tool_name": "oncokb_query_skill",
+                    "tool_args_json": json.dumps({
+                        "gene": "KRAS",
+                        "alteration": "G12V",
+                        "tumor_type": "Non-Small Cell Lung Cancer",
+                    }),
+                    "citation": "OncoKB KRAS G12V Level 3A daraxonrasib in Non-Small Cell Lung Cancer",
+                    "claim": "NSCLC context evidence.",
+                    "verified": True,
+                }
+            ]
+        }, ensure_ascii=False),
+        "audit_result": {
+            "evidence_grounding_rate": 1.0,
+            "support_consistency_rate": 1.0,
+            "pass_threshold": True,
+            "audit_findings": [{"support_consistency": True}],
+        },
+    })
+
+    assert out["gate_1_passed"] is True
+    assert any("not compatible with inferred patient tumor context" in w for w in out["gate_1_soft_warnings"])
 
 
 def test_markdown_formatter_uses_actual_gate_1_audit_metrics():
@@ -604,7 +965,7 @@ def test_orchestrator_sa_preflight_review_false_positive_proceeds_without_revisi
     assert route == ["node_cross_validate", "node_conflict_calculate"]
 
 
-def test_orchestrator_sa_preflight_review_can_stop_when_orchestrator_says_not_to_continue():
+def test_orchestrator_sa_preflight_review_does_not_stop_when_orchestrator_says_not_to_continue():
     route = route_after_orchestrator_sa_preflight_review({
         "sa_revision_requests": [],
         "sa_revision_count": 0,
@@ -615,7 +976,7 @@ def test_orchestrator_sa_preflight_review_can_stop_when_orchestrator_says_not_to
         },
     })
 
-    assert route == END
+    assert route == ["node_cross_validate", "node_conflict_calculate"]
 
 
 def test_failure_arbitration_can_route_exhausted_gate_1_to_continue_with_warnings():

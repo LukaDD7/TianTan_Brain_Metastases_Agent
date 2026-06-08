@@ -24,6 +24,7 @@ Your job is strictly **Latent**: reading the complex, unstructured medical text 
    - *False* if it is a Cancer of Unknown Primary (CUP).
 3. **has_mass_effect_or_hydrocephalus**:
    - *True* if imaging reports mention "mass effect", "midline shift" ("中线移位/中线偏移"), "hydrocephalus" ("脑积水"), "herniation risk" ("脑疝风险"), or lesions >3cm causing significant compression.
+   - *True* if the record describes clinically significant edema, posterior fossa/brainstem risk, or progressive neurologic symptoms suggesting raised intracranial pressure or focal deficit (e.g. headache with vomiting, limb weakness, aphasia, seizure) even if the literal phrase "mass effect" is absent.
    - *False* otherwise.
 4. **needs_molecular_testing**:
    - *True* if molecular profiling is pending, incomplete, unavailable, or resistance/retesting is explicitly needed.

@@ -86,6 +86,8 @@ class MDTState(TypedDict):
 
     # 8. Phase 3 Gate Results
     gate_1_passed: Optional[bool]
+    gate_1_metrics: Optional[Dict[str, Any]]
+    gate_1_soft_warnings: Optional[List[str]]
     gate_2_passed: Optional[bool]
     gate_3_passed: Optional[bool]
     gate_3_critical_violations: Optional[List[str]]

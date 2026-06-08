@@ -50,6 +50,7 @@ from skills.molecular_evidence_tools import (
     drug_label_lookup_skill,
     normalize_drug_name_skill,
     oncokb_query_skill,
+    pubmed_fetch_pmids_skill,
     pubmed_search_skill,
 )
 from skills.perioperative_safety_skill import perioperative_safety_skill
@@ -105,6 +106,7 @@ _MOLECULAR_EVIDENCE_TOOLS = [
     lc_tool(dedup(oncokb_query_skill)),
     lc_tool(dedup(drug_label_lookup_skill)),
     lc_tool(dedup(clinical_trials_search_skill)),
+    lc_tool(dedup(pubmed_fetch_pmids_skill)),
     lc_tool(dedup(pubmed_search_skill)),
 ]
 _SYSTEMIC_ONCOLOGY_TOOLS = [
@@ -114,6 +116,7 @@ _SYSTEMIC_ONCOLOGY_TOOLS = [
     lc_tool(dedup(cns_drug_db_skill)),
     lc_tool(dedup(drug_label_lookup_skill)),
     lc_tool(dedup(clinical_trials_search_skill)),
+    lc_tool(dedup(pubmed_fetch_pmids_skill)),
     lc_tool(dedup(pubmed_search_skill)),
 ]
 from schemas.v6_expert_schemas import (

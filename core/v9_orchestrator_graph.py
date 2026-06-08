@@ -76,27 +76,26 @@ def infer_patient_identity(patient_input: str = "", source_file: Optional[str] =
     visit_label = "independent_case"
     source = str(source_file or "")
 
+    text = patient_input or ""
+    patterns = [
+        r"(?:住院号|病案号|病例号|患者编号|患者ID|Patient\s*ID)\s*[:：]?\s*([A-Za-z0-9_-]{4,20})",
+        r"patient_(\d{4,})(?:_(V\d+))?_input",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, text, flags=re.IGNORECASE)
+        if m:
+            patient_id = m.group(1)
+            break
+
     if source:
         name = Path(source).name
         m = re.search(r"case_[^/\\]+?_patient_([A-Za-z0-9_-]{4,})_input\.txt$", name, flags=re.IGNORECASE)
-        if m:
+        if m and not patient_id:
             patient_id = m.group(1)
         else:
             m = re.search(r"patient_(\d{4,})(?:_(V\d+))?_input\.txt$", name, flags=re.IGNORECASE)
-            if m:
+            if m and not patient_id:
                 patient_id = m.group(1)
-
-    if not patient_id:
-        text = patient_input or ""
-        patterns = [
-            r"(?:住院号|病案号|病例号|患者编号|患者ID|Patient\s*ID)\s*[:：]?\s*([A-Za-z0-9_-]{4,20})",
-            r"patient_(\d{4,})(?:_(V\d+))?_input",
-        ]
-        for pattern in patterns:
-            m = re.search(pattern, text, flags=re.IGNORECASE)
-            if m:
-                patient_id = m.group(1)
-                break
 
     return {
         "patient_id": patient_id or "unknown_patient",
@@ -152,6 +151,7 @@ def update_patient_session_index(
         "patient_source_file": summary.get("patient_source_file") or "",
         "report_json": str(trace_root / thread_id / "report.json"),
         "report_md": str(trace_root / thread_id / "report.md"),
+        "report_html": str(trace_root / thread_id / "report.html"),
     }
 
     sessions = [s for s in index.get(patient_id, []) if s.get("thread_id") != thread_id]
@@ -465,6 +465,46 @@ def get_triage_skill_prompt() -> str:
         return f.read()
 
 
+def _apply_triage_safety_overrides(flags: Dict[str, Any], patient_text: str) -> Dict[str, Any]:
+    """Conservative deterministic triage guard for urgent neurosurgical review.
+
+    The LLM still extracts latent flags, but symptomatic CNS disease with edema,
+    posterior fossa/brainstem risk, or raised-ICP signs should not miss the
+    neurosurgery SA solely because the record lacks the literal words "mass
+    effect" or "hydrocephalus".
+    """
+    updated = dict(flags or {})
+    if updated.get("has_mass_effect_or_hydrocephalus"):
+        return updated
+
+    text = str(patient_text or "")
+    has_cns_context = bool(updated.get("has_cns_metastases")) or bool(
+        re.search(r"脑转移|颅内|脑膜|脑实质|CNS|brain|intracranial|leptomeningeal", text, re.IGNORECASE)
+    )
+    if not has_cns_context:
+        return updated
+
+    direct_risk = re.search(
+        r"脑积水|脑疝|中线(?:移位|偏移)|midline shift|hydrocephalus|herniation|mass effect",
+        text,
+        re.IGNORECASE,
+    )
+    symptom_risk = re.search(
+        r"头痛|呕吐|恶心呕吐|喷射性呕吐|肢体无力|偏瘫|失语|癫痫|抽搐|意识障碍|颅压|颅内压|focal deficit|weakness|vomit|headache",
+        text,
+        re.IGNORECASE,
+    )
+    imaging_risk = re.search(
+        r"水肿|脑水肿|edema|占位|压迫|脑室受压|脑干|小脑|幕下|后颅窝|多发(?:脑)?转移|多发(?:强化)?(?:结节|病灶)",
+        text,
+        re.IGNORECASE,
+    )
+    if direct_risk or (symptom_risk and imaging_risk):
+        updated["has_mass_effect_or_hydrocephalus"] = True
+        updated["_deterministic_neurosurgery_override"] = True
+    return updated
+
+
 def node_triage(state: MDTState):
     """Phase 0: Triage — Latent Extraction & Deterministic Routing"""
     print(f"🏥 [Triage Node] Extracting clinical flags from patient input...")
@@ -482,6 +522,10 @@ def node_triage(state: MDTState):
     extracted_flags = structured_llm.invoke(messages)
     flags_dict = extracted_flags.model_dump()
     print(f"   -> LLM Flags Extracted: {flags_dict}")
+    flags_dict = _apply_triage_safety_overrides(flags_dict, patient_text)
+    override_applied = bool(flags_dict.pop("_deterministic_neurosurgery_override", False))
+    if override_applied:
+        print("   -> Deterministic override: symptomatic/risk CNS disease requires neurosurgery review.")
 
     # Deterministic routing
     all_agents = resolve_triage_agents(flags_dict)
@@ -970,6 +1014,217 @@ def _tool_call_count(record: Dict[str, Any], tool_name: str | None = None) -> in
     return sum(1 for c in calls if isinstance(c, dict) and c.get("tool") == tool_name)
 
 
+_DRUG_SPECIFIC_TOOLS = {
+    "cns_drug_db_skill": "drug_name",
+    "drug_label_lookup_skill": "drug_name",
+    "clinical_trials_search_skill": "drug",
+}
+
+
+def _normalise_drug_for_audit(value: Any) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(value or "").casefold())
+
+
+def _candidate_drug_names(output: Dict[str, Any]) -> list[str]:
+    candidates = output.get("candidate_drug_list") or []
+    if not isinstance(candidates, list):
+        return []
+    names: list[str] = []
+    for item in candidates:
+        if hasattr(item, "model_dump"):
+            item = item.model_dump()
+        if not isinstance(item, dict):
+            continue
+        for key in ("drug_name", "normalized_drug_name", "canonical_drug_name"):
+            name = str(item.get(key) or "").strip()
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _drug_matches_candidate(drug: str, candidate_names: list[str]) -> bool:
+    drug_norm = _normalise_drug_for_audit(drug)
+    if not drug_norm:
+        return True
+    for candidate in candidate_names:
+        cand_norm = _normalise_drug_for_audit(candidate)
+        if not cand_norm:
+            continue
+        if drug_norm == cand_norm or drug_norm in cand_norm or cand_norm in drug_norm:
+            return True
+    return False
+
+
+def _drug_specific_tool_calls(record: Dict[str, Any]) -> list[Dict[str, str]]:
+    calls = record.get("tool_calls_made") or []
+    if not isinstance(calls, list):
+        return []
+    extracted: list[Dict[str, str]] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        tool = str(call.get("tool") or "")
+        arg_name = _DRUG_SPECIFIC_TOOLS.get(tool)
+        if not arg_name:
+            continue
+        args = call.get("args_summary") or {}
+        if not isinstance(args, dict):
+            continue
+        drug = str(args.get(arg_name) or "").strip()
+        if drug:
+            extracted.append({"tool": tool, "drug": drug, "arg_name": arg_name})
+    return extracted
+
+
+_TUMOR_CONTEXT_ALIASES = {
+    "colorectal": {
+        "colorectal cancer", "colon cancer", "rectal cancer", "colon adenocarcinoma",
+        "rectal adenocarcinoma", "crc", "coadread", "coad", "read",
+    },
+    "lung": {
+        "non-small cell lung cancer", "nsclc", "lung adenocarcinoma",
+        "lung cancer", "small cell lung cancer", "sclc",
+    },
+    "breast": {"breast cancer", "breast carcinoma"},
+    "melanoma": {"melanoma", "cutaneous melanoma"},
+    "rcc": {"renal cell carcinoma", "kidney renal cell carcinoma", "rcc"},
+    "gi": {"gastric cancer", "stomach cancer", "esophageal cancer", "gastroesophageal cancer"},
+}
+
+
+def _normalise_tumor_context(value: Any) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", str(value or "").casefold()).strip()
+
+
+def _infer_patient_tumor_context_keys(patient_input: str, outputs: Dict[str, Dict[str, Any]] | None = None) -> set[str]:
+    """Infer broad patient tumor context for drift auditing.
+
+    This intentionally stays coarse. It is only used to flag obvious cross-tumor
+    tool calls for Orchestrator review, not to make a clinical diagnosis.
+    """
+    text = str(patient_input or "")
+    outputs = outputs or {}
+    for output in outputs.values():
+        if not isinstance(output, dict):
+            continue
+        for key in ("primary_tumor_type", "primary_diagnosis", "histology"):
+            val = output.get(key)
+            if val:
+                text += "\n" + str(val)
+
+    lowered = text.casefold()
+    keys: set[str] = set()
+    if re.search(r"结肠|直肠|结直肠|colorectal|colon|rectal|crc", lowered):
+        keys.add("colorectal")
+    if re.search(r"乳腺|breast", lowered):
+        keys.add("breast")
+    if re.search(r"黑色素|melanoma", lowered):
+        keys.add("melanoma")
+    if re.search(r"肾细胞|肾癌|renal cell|rcc", lowered):
+        keys.add("rcc")
+    if re.search(r"胃癌|食管|gastric|stomach|esophageal|gastroesophageal", lowered):
+        keys.add("gi")
+
+    lung_primary = re.search(r"肺癌|肺腺癌|非小细胞肺癌|小细胞肺癌|nsclc|sclc|lung adenocarcinoma|lung cancer", lowered)
+    lung_metastasis_only = re.search(r"肺[及和、, ]*(?:转移|多发转移|病灶)|lung metast", lowered)
+    if lung_primary and not (keys and lung_metastasis_only and not re.search(r"肺原发|第二原发|双原发|独立原发", lowered)):
+        keys.add("lung")
+    return keys
+
+
+def _allows_alternate_tumor_context(patient_input: str) -> bool:
+    text = str(patient_input or "").casefold()
+    return bool(re.search(r"原发不明|双原发|第二原发|独立原发|考虑.*原发|primary unknown|second primary|dual primary", text))
+
+
+def _tumor_type_matches_patient_context(tumor_type: Any, patient_context_keys: set[str]) -> bool:
+    if not patient_context_keys:
+        return True
+    norm = _normalise_tumor_context(tumor_type)
+    if not norm:
+        return True
+    for key in patient_context_keys:
+        aliases = _TUMOR_CONTEXT_ALIASES.get(key, set())
+        for alias in aliases:
+            alias_norm = _normalise_tumor_context(alias)
+            if alias_norm and (alias_norm in norm or norm in alias_norm):
+                return True
+    return False
+
+
+def _oncokb_tool_calls(record: Dict[str, Any]) -> list[Dict[str, str]]:
+    calls = record.get("tool_calls_made") or []
+    if not isinstance(calls, list):
+        return []
+    extracted: list[Dict[str, str]] = []
+    for call in calls:
+        if not isinstance(call, dict) or call.get("tool") != "oncokb_query_skill":
+            continue
+        args = call.get("args_summary") or {}
+        if not isinstance(args, dict):
+            continue
+        extracted.append({
+            "gene": str(args.get("gene") or args.get("hugoSymbol") or "").strip(),
+            "alteration": str(args.get("alteration") or "").strip(),
+            "tumor_type": str(args.get("tumor_type") or args.get("tumorType") or "").strip(),
+        })
+    return extracted
+
+
+def _therapy_option_drug_names(output: Dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for option in output.get("therapy_options") or []:
+        if hasattr(option, "model_dump"):
+            option = option.model_dump()
+        if not isinstance(option, dict):
+            continue
+        drug = str(option.get("drug_name") or "").strip()
+        if drug:
+            names.append(drug)
+    for item in output.get("drug_safety_disclosures") or []:
+        if hasattr(item, "model_dump"):
+            item = item.model_dump()
+        if not isinstance(item, dict):
+            continue
+        drug = str(item.get("drug_name") or "").strip()
+        if drug:
+            names.append(drug)
+    for item in output.get("local_rejected_alternatives") or []:
+        if item:
+            names.append(str(item))
+    return list(dict.fromkeys(names))
+
+
+def _therapy_option_context_signals(output: Dict[str, Any], patient_context_keys: set[str]) -> list[str]:
+    signals: list[str] = []
+    if not patient_context_keys:
+        return signals
+    for option in output.get("therapy_options") or []:
+        if hasattr(option, "model_dump"):
+            option = option.model_dump()
+        if not isinstance(option, dict):
+            continue
+        drug = str(option.get("drug_name") or "").strip() or "unknown drug"
+        role = str(option.get("evidence_role") or "patient_specific_option")
+        compatible = option.get("tumor_context_compatible")
+        context = option.get("indication") or option.get("applicability_notes") or option.get("rationale") or ""
+        context_text = str(context)
+        explicit_mismatch = not _tumor_type_matches_patient_context(context_text, patient_context_keys) and any(
+            alias in _normalise_tumor_context(context_text)
+            for aliases in _TUMOR_CONTEXT_ALIASES.values()
+            for alias in (_normalise_tumor_context(a) for a in aliases)
+        )
+        if compatible is False and role == "patient_specific_option":
+            signals.append(
+                f"therapy option {drug} is marked tumor_context_compatible=false but evidence_role remains patient_specific_option"
+            )
+        if explicit_mismatch and role not in {"comparator_not_applicable", "testing_contingent", "investigational", "rejected_resistance"}:
+            signals.append(
+                f"therapy option {drug} appears to use a non-patient tumor context but is not classified as comparator/testing-contingent/rejected"
+            )
+    return signals
+
+
 def _is_rate_limit_error(exc: Exception) -> bool:
     text = f"{exc.__class__.__name__}: {exc}".lower()
     return "ratelimit" in text or "rate limit" in text or "too many requests" in text or "429" in text
@@ -1036,6 +1291,139 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
         "auditor_passed": auditor_passed,
         "passed": egr_passed and support_passed and auditor_passed,
     }
+
+
+_AUDIT_SOFT_WARNING_MARKERS = (
+    "partially supported",
+    "partly supported",
+    "weak support",
+    "weakly supported",
+    "not fully supported",
+    "not sufficiently supported",
+    "insufficiently supported",
+    "unsupported",
+    "needs revision",
+    "recommend revision",
+    "revise",
+    "部分支持",
+    "弱支持",
+    "不完全支持",
+    "未充分支持",
+    "支撑不足",
+    "需要修订",
+    "建议修订",
+    "需修订",
+)
+_AUDIT_SOFT_WARNING_NEGATIONS = (
+    "no revision",
+    "no revisions required",
+    "no revision required",
+    "all sampled claims verified",
+    "无需修订",
+    "不需要修订",
+)
+
+
+def _audit_soft_revision_warnings(audit_output: dict[str, Any], metrics: dict[str, Any]) -> list[str]:
+    """Extract non-veto auditor weak-support signals for Orchestrator revision.
+
+    These warnings deliberately do not fail Gate 1. They cover internally
+    inconsistent auditor output where numeric/boolean fields pass, but free-text
+    comments still flag partial support or ask for revision.
+    """
+
+    if not isinstance(audit_output, dict) or not metrics.get("passed"):
+        return []
+    warnings: list[str] = []
+
+    def has_marker(text: Any) -> bool:
+        lowered = str(text or "").casefold()
+        if not lowered or any(neg in lowered for neg in _AUDIT_SOFT_WARNING_NEGATIONS):
+            return False
+        return any(marker in lowered for marker in _AUDIT_SOFT_WARNING_MARKERS)
+
+    revision_suggestions = audit_output.get("revision_suggestions")
+    if has_marker(revision_suggestions):
+        warnings.append(f"revision_suggestions: {str(revision_suggestions)[:500]}")
+
+    findings = audit_output.get("audit_findings") or []
+    if isinstance(findings, list):
+        for idx, finding in enumerate(findings, start=1):
+            if hasattr(finding, "model_dump"):
+                finding = finding.model_dump()
+            if not isinstance(finding, dict):
+                continue
+            # Explicit support_consistency=false already feeds SCR and may hard-fail.
+            if finding.get("support_consistency") is False:
+                continue
+            comments = finding.get("audit_comments") or finding.get("comment") or finding.get("rationale")
+            if has_marker(comments):
+                claim = str(finding.get("claim") or finding.get("claim_text") or "")[:180]
+                warnings.append(
+                    f"audit_findings[{idx}]: {str(comments)[:360]}"
+                    + (f" | claim={claim}" if claim else "")
+                )
+
+    return warnings[:8]
+
+
+def _final_report_applicability_warnings(state: MDTState) -> list[str]:
+    """Detect evidence that replays physically but is clinically off-context.
+
+    Gate 1's auditor can verify that an OncoKB/label citation exists and
+    supports the cited sentence while still missing that the evidence belongs
+    to a different cancer type. These warnings are soft revision signals.
+    """
+    final_report = state.get("final_report", "")
+    try:
+        report_dict = json.loads(final_report)
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+    records = {
+        e.get("agent"): e
+        for e in _latest_sa_outputs(state.get("sa_outputs", []))
+        if isinstance(e, dict) and e.get("agent")
+    }
+    outputs_by_agent = {
+        agent: (record.get("output") or {})
+        for agent, record in records.items()
+        if isinstance(record, dict)
+    }
+    patient_context_keys = _infer_patient_tumor_context_keys(state.get("patient_input", ""), outputs_by_agent)
+    if not patient_context_keys:
+        return []
+
+    warnings: list[str] = []
+    for idx, citation in enumerate(report_dict.get("claim_citations") or [], start=1):
+        if not isinstance(citation, dict):
+            continue
+        source_agent = str(citation.get("source_agent") or "")
+        tool = str(citation.get("tool_name") or "")
+        citation_text = str(citation.get("citation") or "")
+        tool_args = citation.get("tool_args_json") or {}
+        if isinstance(tool_args, str):
+            try:
+                tool_args = json.loads(tool_args)
+            except json.JSONDecodeError:
+                tool_args = {}
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        tumor_type = tool_args.get("tumor_type") or tool_args.get("tumorType")
+        if tool == "oncokb_query_skill" and tumor_type and not _tumor_type_matches_patient_context(tumor_type, patient_context_keys):
+            warnings.append(
+                f"claim_citations[{idx}]: OncoKB tumor_type '{tumor_type}' is not compatible with inferred patient tumor context; citation={citation_text[:220]}"
+            )
+            continue
+        if source_agent == "molecular-pathology-specialist" and tool == "drug_label_lookup_skill":
+            drug = tool_args.get("drug_name") or tool_args.get("drug")
+            molecular = records.get("molecular-pathology-specialist") or {}
+            molecular_output = molecular.get("output") or {}
+            if drug and not _drug_matches_candidate(str(drug), _therapy_option_drug_names(molecular_output)):
+                warnings.append(
+                    f"claim_citations[{idx}]: molecular drug label '{drug}' is not tied to therapy_options/drug_safety_disclosures/local_rejected_alternatives"
+                )
+    return warnings[:8]
 
 
 def node_cross_validate(state: MDTState):
@@ -1206,6 +1594,13 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
 
     signals: list[str] = []
     patient_input = state.get("patient_input", "")
+    outputs_by_agent = {
+        agent: (record.get("output") or {})
+        for agent, record in records.items()
+        if isinstance(record, dict)
+    }
+    patient_context_keys = _infer_patient_tumor_context_keys(patient_input, outputs_by_agent)
+    alternate_context_allowed = _allows_alternate_tumor_context(patient_input)
 
     def add(agent: str, reason: str) -> None:
         signals.append(f"{agent}: {reason}")
@@ -1214,6 +1609,11 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
     molecular = records.get(molecular_agent)
     if molecular_agent in invoked and molecular:
         output = molecular.get("output") or {}
+        if not output.get("kdp_votes"):
+            add(
+                molecular_agent,
+                "structured output is missing kdp_votes; MolecularOutput should vote on molecular_testing_need and systemic_therapy_class where applicable",
+            )
         if _has_explicit_biomarker(patient_input):
             if _tool_call_count(molecular, "oncokb_query_skill") == 0:
                 add(
@@ -1241,6 +1641,42 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
                     molecular_agent,
                     "further molecular testing required but molecular_citations does not support testing priorities",
                 )
+        for call in _oncokb_tool_calls(molecular):
+            tumor_type = call.get("tumor_type")
+            if tumor_type and not _tumor_type_matches_patient_context(tumor_type, patient_context_keys):
+                if not alternate_context_allowed:
+                    add(
+                        molecular_agent,
+                        (
+                            "oncokb_query_skill used a non-patient tumor_type "
+                            f"'{tumor_type}' for {call.get('gene') or 'unknown gene'} {call.get('alteration') or ''}; "
+                            "revise to the diagnosed/pathology-confirmed tumor context or classify it as "
+                            "comparator_not_applicable outside patient-specific therapy evidence"
+                        ),
+                    )
+        for reason in _therapy_option_context_signals(output, patient_context_keys):
+            add(molecular_agent, reason)
+
+        molecular_drug_calls = [
+            call for call in _drug_specific_tool_calls(molecular)
+            if call["tool"] == "drug_label_lookup_skill"
+        ]
+        molecular_drug_names = _therapy_option_drug_names(output)
+        unmatched_molecular_drugs = [
+            f"{call['tool']}({call['drug']})"
+            for call in molecular_drug_calls
+            if not _drug_matches_candidate(call["drug"], molecular_drug_names)
+        ]
+        if unmatched_molecular_drugs:
+            add(
+                molecular_agent,
+                (
+                    "drug_label_lookup_skill calls are not tied to therapy_options, "
+                    "drug_safety_disclosures.query_basis, or local_rejected_alternatives: "
+                    f"{'; '.join(unmatched_molecular_drugs[:5])}. Remove unrelated label evidence "
+                    "or classify it as patient_specific_option/rejected_resistance/testing_contingent with a patient-specific basis"
+                ),
+            )
 
     minimum_citations = {
         "primary-oncology-specialist": 6,
@@ -1308,6 +1744,35 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
                     f"{label_calls} drug_label_lookup_skill calls but only {label_citations} structured drug-label citation(s); safety/monitoring evidence may be under-carried",
                 )
 
+        if agent == "primary-oncology-specialist":
+            drug_calls = _drug_specific_tool_calls(record)
+            candidate_names = _candidate_drug_names(output)
+            if drug_calls and not candidate_names:
+                add(
+                    agent,
+                    (
+                        "drug-specific evidence tools were called but output.candidate_drug_list is empty; "
+                        "the SA should revise with patient-specific drug candidates and source_type/source_detail "
+                        "instead of relying on hidden reasoning"
+                    ),
+                )
+            elif drug_calls and candidate_names:
+                unmatched = [
+                    f"{call['tool']}({call['drug']})"
+                    for call in drug_calls
+                    if not _drug_matches_candidate(call["drug"], candidate_names)
+                ]
+                if unmatched:
+                    add(
+                        agent,
+                        (
+                            "drug-specific tool calls are not represented in candidate_drug_list: "
+                            f"{'; '.join(unmatched[:5])}. Treat as a contract violation unless the "
+                            "SA revises the candidate list with an auditable patient-specific source or "
+                            "removes the irrelevant drug evidence"
+                        ),
+                    )
+
     return signals
 
 
@@ -1373,7 +1838,7 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "You are the MDT Orchestrator performing a preflight review of specialist-agent diligence "
         "before final MDT synthesis.\n"
         "The automated scanner signals below are only heuristics and may be wrong. You have highest "
-        "authority over whether to revise, continue, or stop.\n\n"
+        "authority over whether to revise or continue with warnings.\n\n"
         "You have at most 2 total targeted SA revision passes for the whole MDT session. Spend a "
         "revision only when it materially improves clinical reliability. If a signal is a false "
         "positive or the SA already provides adequate reasoning, continue without revision.\n\n"
@@ -1387,8 +1852,10 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "was a false positive.\n\n"
         "Do not request revision merely to increase citation count. Request revision only when the "
         "reportable clinical reasoning is materially under-supported or a required lookup appears missing.\n\n"
-        "Set continue_pipeline=false only when no meaningful MDT report can be safely synthesized "
-        "even after considering available SA outputs and remaining revision budget.\n\n"
+        "Do not stop the pipeline from this preflight review. Even severe SA defects should be "
+        "handled by targeted revision while budget remains, or by continuing with explicit warnings "
+        "when revision budget is exhausted. Use continue_pipeline=false only as a non-routing severity "
+        "signal; Python will not terminate here.\n\n"
         f"Remaining SA revision budget: {max(0, SA_REVISION_BUDGET - (state.get('sa_revision_count', 0) or 0))} "
         f"of {SA_REVISION_BUDGET}.\n\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
@@ -1737,8 +2204,80 @@ def _normalise_tool_name(value: Any) -> Optional[str]:
     return None if text.lower() in {"", "none", "null"} else text
 
 
+def _is_patient_observation_citation(claim: Dict[str, Any]) -> bool:
+    text = " ".join(
+        str(claim.get(key) or "")
+        for key in (
+            "claim",
+            "citation",
+            "source_core_summary",
+            "verification_evidence",
+            "tool_name",
+            "citation_type",
+        )
+    ).lower()
+    return any(
+        marker in text
+        for marker in (
+            "patient mri observation",
+            "patient record",
+            "direct imaging measurements",
+            "病例客观事实",
+            "病历",
+            "头部mri",
+            "脑mri",
+            "影像学实际",
+        )
+    )
+
+
+def _evidence_level_is_blank_or_na(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"", "n/a", "na", "none", "null", "level n/a"}
+
+
+def _normalise_external_evidence_level(tool_name: Optional[str], claim: Dict[str, Any], current: Any) -> Any:
+    """Use replayable tool provenance to prevent citation evidence-level drift."""
+    tool = str(tool_name or "").strip()
+    blob = " ".join(
+        str(claim.get(key) or "")
+        for key in (
+            "claim",
+            "citation",
+            "source_core_summary",
+            "verification_evidence",
+            "evidence_level",
+        )
+    )
+
+    if tool == "oncokb_query_skill":
+        oncokb_patterns = [
+            ("Level R1", r"\bLEVEL_R1\b|\bLevel\s*R1\b"),
+            ("Level R2", r"\bLEVEL_R2\b|\bLevel\s*R2\b"),
+            ("Level 1", r"\bLEVEL_1\b|\bLevel\s*1\b|highest_sensitive_level\s*[:=]\s*(?:LEVEL_)?1\b"),
+            ("Level 2", r"\bLEVEL_2\b|\bLevel\s*2\b|highest_sensitive_level\s*[:=]\s*(?:LEVEL_)?2\b"),
+            ("Level 3A", r"\bLEVEL_3A\b|\bLevel\s*3A\b|highest_sensitive_level\s*[:=]\s*(?:LEVEL_)?3A\b"),
+            ("Level 3B", r"\bLEVEL_3B\b|\bLevel\s*3B\b|highest_sensitive_level\s*[:=]\s*(?:LEVEL_)?3B\b"),
+            ("Level 4", r"\bLEVEL_4\b|\bLevel\s*4\b|highest_sensitive_level\s*[:=]\s*(?:LEVEL_)?4\b"),
+        ]
+        for label, pattern in oncokb_patterns:
+            if re.search(pattern, blob, flags=re.IGNORECASE):
+                return label
+
+    if tool == "drug_label_lookup_skill":
+        return "Drug label"
+    if not _evidence_level_is_blank_or_na(current):
+        return current
+    if tool == "cns_drug_db_skill":
+        return "Local CNS PK/efficacy evidence"
+    if tool in {"pubmed_search_skill", "pubmed_fetch_pmids_skill"}:
+        return "PubMed evidence"
+    if tool in {"search_evidence", "fetch_evidence_passage"}:
+        return "Local guideline/review evidence"
+    return current
+
+
 def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    normalised = {
         "claim": claim.get("claim", ""),
         "citation": claim.get("citation", ""),
         "evidence_level": claim.get("evidence_level", "Level 4"),
@@ -1757,6 +2296,56 @@ def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
         "citation_type": claim.get("citation_type"),
         "verification_method": claim.get("verification_method"),
     }
+    if _is_patient_observation_citation(claim):
+        normalised.update({
+            "verified": True,
+            "tool_name": "patient_record",
+            "tool_args_json": None,
+            "claim_type": "patient_observation",
+            "citation_type": "patient_record",
+            "verification_method": "patient_record",
+        })
+        if normalised.get("evidence_level") in {None, "", "Level 4"}:
+            normalised["evidence_level"] = "N/A"
+    else:
+        normalised["evidence_level"] = _normalise_external_evidence_level(
+            normalised.get("tool_name"),
+            claim,
+            normalised.get("evidence_level"),
+        )
+    return normalised
+
+
+def _radionecrosis_score_has_structured_citation(report_dict: Dict[str, Any], score_text: str) -> bool:
+    for citation in report_dict.get("claim_citations") or []:
+        if not isinstance(citation, dict):
+            continue
+        blob = " ".join(
+            str(citation.get(key) or "")
+            for key in ("claim", "citation", "source_core_summary", "verification_evidence")
+        ).lower()
+        if score_text in blob and ("radionecrosis" in blob or "放射性坏死" in blob or "坏死风险" in blob):
+            return True
+    return False
+
+
+def _remove_uncited_radionecrosis_score(report_dict: Dict[str, Any]) -> None:
+    """Prevent unsupported deterministic/SA scalar scores from entering prose."""
+    radiation_plan = report_dict.get("radiation_plan")
+    if not isinstance(radiation_plan, str):
+        return
+    match = re.search(r"放射性坏死风险评分[^。；;]*?([0-9]+(?:\.[0-9]+)?)", radiation_plan)
+    if not match:
+        return
+    score_text = match.group(1)
+    if _radionecrosis_score_has_structured_citation(report_dict, score_text):
+        return
+    replacement = "放射性坏死风险需结合既往剂量分布、病灶体积和后续影像进一步核对"
+    report_dict["radiation_plan"] = re.sub(
+        r"[^。]*放射性坏死风险评分[^。]*。",
+        replacement + "。",
+        radiation_plan,
+    )
 
 
 def _citation_match_score(candidate: Dict[str, Any], source: Dict[str, Any]) -> int:
@@ -1808,8 +2397,15 @@ def _citation_claim_compatible(candidate: Dict[str, Any], source: Dict[str, Any]
 
 
 def _citation_identity(citation: Dict[str, Any]) -> tuple[str, str, str, str]:
+    if _is_patient_observation_citation(citation):
+        return (
+            "patient_record",
+            str(citation.get("citation") or ""),
+            str(citation.get("claim") or ""),
+            str(citation.get("source_core_summary") or ""),
+        )
     return (
-        str(citation.get("source_agent") or ""),
+        "external_source",
         str(citation.get("citation") or ""),
         str(citation.get("tool_name") or ""),
         str(citation.get("tool_args_json") or ""),
@@ -2107,8 +2703,8 @@ _INLINE_EVIDENCE_GAP_MARKERS = (
     "reference needed",
 )
 _HIGH_RISK_REPORT_FIELDS = (
-    "radiation_plan", "systemic_therapy_recommendation", "molecular_profile",
-    "surgical_assessment", "mdt_consensus", "dissenting_opinions",
+    "primary_tumor_assessment", "radiation_plan", "systemic_therapy_recommendation",
+    "molecular_profile", "surgical_assessment", "mdt_consensus", "dissenting_opinions",
 )
 _HIGH_RISK_CLAIM_RE = re.compile(
     r"(\d+(?:\.\d+)?\s*(?:gy|mg|μg|ug)|wbrt|srs|fsrt|ha-wbrt|"
@@ -2193,6 +2789,46 @@ _INLINE_CITATION_SYNONYMS = {
 }
 
 
+def _is_evidence_gap_statement(text: str) -> bool:
+    text_lc = str(text or "").lower()
+    return any(
+        marker in text_lc
+        for marker in (
+            "evidence gap",
+            "no auditable",
+            "not verified",
+            "未提供可审计",
+            "未获得可审计",
+            "无可审计",
+            "证据缺口",
+            "证据不足",
+            "未检索到",
+            "未能获得",
+            "不能据此推断",
+            "不能做出",
+        )
+    )
+
+
+def _strip_non_gap_inline_refs_from_gap_sentences(text: str) -> str:
+    parts = re.split(r"([。！？!?；;])", str(text or ""))
+    cleaned_parts: list[str] = []
+    for idx in range(0, len(parts), 2):
+        sentence = parts[idx]
+        punct = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if _is_evidence_gap_statement(sentence):
+            sentence = _INLINE_CITATION_RE.sub(
+                lambda m: (
+                    m.group(0)
+                    if any(marker in m.group(1).lower() for marker in _INLINE_EVIDENCE_GAP_MARKERS)
+                    else ""
+                ),
+                sentence,
+            )
+        cleaned_parts.append(sentence + punct)
+    return "".join(cleaned_parts)
+
+
 def _citation_relevance_score(path: str, text: str, citation: Dict[str, Any]) -> int:
     haystack = " ".join(
         str(citation.get(key) or "")
@@ -2253,6 +2889,17 @@ def _valid_inline_refs(text: str) -> list[str]:
     ]
 
 
+def _strip_inline_evidence_gap_refs(text: str) -> str:
+    return _INLINE_CITATION_RE.sub(
+        lambda m: (
+            ""
+            if any(gap_marker in m.group(1).lower() for gap_marker in _INLINE_EVIDENCE_GAP_MARKERS)
+            else m.group(0)
+        ),
+        str(text or ""),
+    )
+
+
 def _ensure_high_risk_inline_citations(report_dict: Dict[str, Any]) -> None:
     """Deterministically add a real inline citation when the LLM used only placeholders."""
     citations = report_dict.get("claim_citations", []) or []
@@ -2262,7 +2909,18 @@ def _ensure_high_risk_inline_citations(report_dict: Dict[str, Any]) -> None:
             continue
         if not _HIGH_RISK_CLAIM_RE.search(text):
             continue
+        stripped_text = _strip_inline_evidence_gap_refs(text)
+        if stripped_text != text:
+            report_dict[field] = stripped_text
+            text = stripped_text
+        if _is_evidence_gap_statement(text):
+            cleaned = _strip_non_gap_inline_refs_from_gap_sentences(text)
+            if cleaned != text:
+                report_dict[field] = cleaned
+                text = cleaned
         if _valid_inline_refs(text):
+            continue
+        if _is_evidence_gap_statement(text):
             continue
         citation = _best_inline_citation_for_text(field, text, citations)
         if citation:
@@ -2477,9 +3135,22 @@ def node_orchestrator_review(state: MDTState):
     remediation_block = ""
     audit_result = state.get("audit_result")
     if audit_result:
+        audit_label = "Previous audit failed" if state.get("gate_1_passed") is False else "Previous audit feedback"
         remediation_block += (
-            f"\n🚨 [AUDIT FEEDBACK] Previous audit failed with EGR={state.get('egr_score', 0):.2f}, SCR={audit_result.get('support_consistency_rate', 0):.2f}.\n"
+            f"\n🚨 [AUDIT FEEDBACK] {audit_label} with EGR={state.get('egr_score', 0):.2f}, SCR={audit_result.get('support_consistency_rate', 0):.2f}.\n"
             f"Revision Suggestions: {audit_result.get('revision_suggestions', '')}\n"
+        )
+
+    gate_1_soft_warnings = state.get("gate_1_soft_warnings") or []
+    if gate_1_soft_warnings:
+        warnings_str = "\n".join(f"  - {w}" for w in gate_1_soft_warnings[:8])
+        remediation_block += (
+            "\n⚠️ [SOFT AUDIT WARNING] Gate 1 numeric thresholds passed, but the auditor's "
+            "free-text comments flagged weak/partial support or requested revision. "
+            "Treat this as an Orchestrator review signal, not an auditor veto. "
+            "Revise only the affected claim if the warning is valid; otherwise preserve "
+            "the SA-backed content and clarify uncertainty/citation wording:\n"
+            f"{warnings_str}\n"
         )
 
     gate_3_violations = state.get("gate_3_critical_violations")
@@ -2584,6 +3255,7 @@ def node_orchestrator_review(state: MDTState):
         citations,
     )
     _apply_patient_identity(report_dict, state)
+    _remove_uncited_radionecrosis_score(report_dict)
     _ensure_high_risk_inline_citations(report_dict)
 
     report_json = json.dumps(report_dict, indent=2, ensure_ascii=False)
@@ -2748,6 +3420,9 @@ def node_gate_1(state: MDTState):
     egr = metrics["egr"]
     support = metrics["support_consistency_rate"]
     passed = metrics["passed"]
+    soft_warnings = _audit_soft_revision_warnings(audit_result, metrics)
+    soft_warnings.extend(_final_report_applicability_warnings(state))
+    soft_warnings = soft_warnings[:8]
     reasons: list[str] = []
     if not metrics["egr_passed"]:
         reasons.append(f"EGR<{EGR_THRESHOLD:.2f}")
@@ -2762,12 +3437,20 @@ def node_gate_1(state: MDTState):
         f"SCR = {support if support is not None else 'N/A'} → "
         f"{'PASS' if passed else 'FAIL'}{reason_text}"
     )
+    if passed and soft_warnings:
+        print(f"  ⚠️ [Gate 1 Soft Audit] {len(soft_warnings)} weak-support warning(s) for Orchestrator revision.")
     msg = SystemMessage(content=(
         f"[Gate 1 - Audit Marker] EGR={egr:.3f}, "
         f"SCR={support if support is not None else 'N/A'} "
         f"{'✅ PASS' if passed else '❌ FAIL'}{reason_text}"
+        + (f"; soft_warnings={json.dumps(soft_warnings, ensure_ascii=False)}" if soft_warnings else "")
     ))
-    return {"gate_1_passed": passed, "messages": [msg]}
+    return {
+        "gate_1_passed": passed,
+        "gate_1_metrics": metrics,
+        "gate_1_soft_warnings": soft_warnings,
+        "messages": [msg],
+    }
 
 
 def node_gate_2(state: MDTState):
@@ -2998,8 +3681,7 @@ def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[
         print("⚠️ [Orchestrator SA Preflight Review] SA revision budget exhausted; proceeding under orchestrator warning state.")
     decision = state.get("sa_preflight_decision") or state.get("sa_evidence_review_decision") or {}
     if decision.get("continue_pipeline") is False:
-        print("🛑 [Orchestrator SA Preflight Review] Orchestrator chose to stop before synthesis.")
-        return END
+        print("⚠️ [Orchestrator SA Preflight Review] continue_pipeline=false recorded as warning; proceeding to avoid preflight shutdown.")
     return ["node_cross_validate", "node_conflict_calculate"]
 
 
@@ -3016,6 +3698,15 @@ def route_after_inline_citation_audit(state: MDTState) -> str:
 
 def route_after_gate_1(state: MDTState) -> str:
     if state.get("gate_1_passed"):
+        if state.get("gate_1_soft_warnings"):
+            revision_count = state.get("revision_count", 0) or 0
+            if revision_count <= 2:
+                print(
+                    f"🔄 [Gate 1 SOFT] Routing back to node_orchestrator_review for weak-support review "
+                    f"(revision_count={revision_count})..."
+                )
+                return "node_orchestrator_review"
+            print("⚠️ [Gate 1 SOFT] Report revision budget exhausted; continuing with soft audit warnings.")
         return "node_gate_2"
     revision_count = state.get("revision_count", 0) or 0
     if revision_count <= 2:
@@ -3332,6 +4023,8 @@ if __name__ == "__main__":
         "failure_arbitration_decision": None,
         "failure_arbitration_count": 0,
         "failure_arbitration_warning": "",
+        "gate_1_metrics": None,
+        "gate_1_soft_warnings": [],
     }
 
     config = {
@@ -3433,22 +4126,26 @@ if __name__ == "__main__":
             json_path.write_text(final_report_raw, encoding="utf-8")
             print(f"\n📂 Saved raw report to: {json_path} (Failed to format: {e})")
 
-        # Save Markdown Report (Module-by-Module format)
+        # Save rendered clinician reports (HTML primary, Markdown compatibility)
         md_path = report_dir / "report.md"
+        html_path = report_dir / "report.html"
         try:
             report_dict = json.loads(final_report_raw)
             _apply_patient_identity(report_dict, final_state.values if final_state else {})
 
             # Retrieve clinical metrics from final state values
             vals = final_state.values if final_state else {}
-            sa_outputs_list = vals.get("sa_outputs") or []
+            sa_outputs_list = _latest_sa_outputs(vals.get("sa_outputs") or [])
             conflict_recs = vals.get("conflict_records") or []
             k_w = vals.get("kendall_w_approx")
             p_k = vals.get("pairwise_kappa")
             c_det = vals.get("conflicts_detected") or 0
 
             # Import formatting script from the universal_bm_mdt_skill
-            from skills.universal_bm_mdt_skill.scripts.format_report import generate_markdown_report
+            from skills.universal_bm_mdt_skill.scripts.format_report import (
+                generate_html_report,
+                generate_markdown_report,
+            )
 
             md_content = generate_markdown_report(
                 report_dict=report_dict,
@@ -3462,16 +4159,34 @@ if __name__ == "__main__":
                 conflicts_detected=c_det,
                 audit_result=vals.get("audit_result"),
                 gate_1_passed=vals.get("gate_1_passed"),
+                gate_1_metrics=vals.get("gate_1_metrics"),
                 egr_score=vals.get("egr_score"),
             )
 
             md_path.write_text(md_content, encoding="utf-8")
-            print(f"📄 Saved beautifully formatted Markdown report to: {md_path}")
+            html_content = generate_html_report(
+                report_dict=report_dict,
+                thread_id=thread_id,
+                gate_3_passed=gate_3,
+                safety_audit=safety_audit,
+                sa_outputs=sa_outputs_list,
+                conflict_records=conflict_recs,
+                kendall_w=k_w,
+                pairwise_kappa=p_k,
+                conflicts_detected=c_det,
+                audit_result=vals.get("audit_result"),
+                gate_1_passed=vals.get("gate_1_passed"),
+                gate_1_metrics=vals.get("gate_1_metrics"),
+                egr_score=vals.get("egr_score"),
+            )
+            html_path.write_text(html_content, encoding="utf-8")
+            print(f"📄 Saved clinician HTML report to: {html_path}")
+            print(f"📄 Saved Markdown compatibility report to: {md_path}")
             if args.write_patient_session_index:
                 index_path = update_patient_session_index(args.trace_dir, thread_id, report_dict)
                 print(f"🗂️ Updated patient-session index: {index_path}")
         except Exception as e:
-            print(f"⚠️ Failed to write report.md: {e}")
+            print(f"⚠️ Failed to write rendered reports: {e}")
 
         # Print screen summary/JSON
         try:

@@ -128,7 +128,7 @@ def query_and_print_session(session_id: str, db_path: str):
 
     conflict_records = vals.get("conflict_records", [])
     if not conflict_records:
-        print("\nAll clinical key decision points (KDPs) reached unanimous consensus.")
+        print("\nNo hard conflict_records were produced. Check Kendall's W / Kappa above for agreement strength; this does not imply unanimous KDP consensus.")
     else:
         print(f"\nDetailed Conflict Records ({len(conflict_records)}):")
         print(json.dumps(conflict_records, ensure_ascii=False, indent=2))

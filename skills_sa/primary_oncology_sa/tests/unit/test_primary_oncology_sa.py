@@ -8,6 +8,7 @@ and the actual SKILL.md file on disk.
 
 import os
 import sys
+from pathlib import Path
 
 # Allow imports from the project root without installing the package.
 sys.path.insert(
@@ -321,6 +322,7 @@ class TestSKILLMDFrontmatter:
         tools = frontmatter["allowed_tools"]
         assert "cns_drug_db_skill" in tools
         assert "oncokb_query_skill" in tools
+        assert "pubmed_fetch_pmids_skill" in tools
         assert "pubmed_search_skill" in tools
 
 
@@ -376,3 +378,16 @@ class TestSKILLMDBody:
         assert "pdf-inspector" in skill_md_body
         assert "perioperative_safety_skill" in skill_md_body
         assert "drug_interaction_skill" in skill_md_body
+
+    def test_prompt_docs_do_not_use_specific_cns_drug_examples(self, skill_md_body):
+        """Agent-facing prompt docs must not seed non-patient-specific CNS drug queries."""
+        prompt_paths = [
+            Path(_SKILL_MD_PATH),
+            Path(_SKILL_MD_PATH).with_name("tools.md"),
+            Path(_SKILL_MD_PATH).with_name("boundary.md"),
+        ]
+        combined = "\n".join(p.read_text(encoding="utf-8").lower() for p in prompt_paths)
+
+        assert "candidate_drug_list" in combined
+        assert "osimertinib" not in combined
+        assert "奥希替尼" not in combined

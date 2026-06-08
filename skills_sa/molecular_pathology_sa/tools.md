@@ -26,19 +26,21 @@ Final:  MolecularOutput schema tool
 
 1. OncoKB is mandatory for every non-negative explicit biomarker.
 2. Normal call form is `oncokb_query_skill(gene, alteration, tumor_type)`. Use the patient-record wording for `alteration`.
-3. Do not construct URL/query JSON or hand-normalize OncoKB names. The deterministic tool routes to the official OncoKB endpoint:
+3. `tumor_type` must be the patient's diagnosed primary/pathology-confirmed tumor context. Do not query another cancer type only because the same biomarker is actionable there. Lung metastasis is not NSCLC. If a non-patient tumor context is explicitly requested for comparison, mark it `comparator_not_applicable` and do not use it as a patient-specific option.
+4. Do not construct URL/query JSON or hand-normalize OncoKB names. The deterministic tool routes to the official OncoKB endpoint:
    - protein mutation: `/annotate/mutations/byProteinChange`
    - HGVSg: `/annotate/mutations/byHGVSg`
    - genomic location `chromosome,start,end,referenceAllele,variantAllele`: `/annotate/mutations/byGenomicChange`
    - fusion: `/annotate/structuralVariants`
    - copy-number gain/loss/amplification/deletion: `/annotate/copyNumberAlterations`
-4. Pass optional `alteration_type` only for ambiguity the tool cannot infer safely, mainly bare `deletion` when the report clearly means CNA.
-5. Do not manually retry guessed OncoKB spellings. Use `attempted_queries`, `matched_alteration`, and `alias_applied` from the tool result.
-6. Do not collapse matched drugs into one option; preserve multiple OncoKB-supported drugs/regimens in `therapy_options`.
-7. Drug label lookup is mandatory for every listed candidate drug.
-8. Trial options are investigational and must stay separate from standard therapy options.
-9. PubMed is fallback only; cite only returned PMIDs.
-10. No retry loops: if a tool returns `no_hits`, `missing_api_key`, or `api_failure`, record uncertainty and proceed.
+5. Pass optional `alteration_type` only for ambiguity the tool cannot infer safely, mainly bare `deletion` when the report clearly means CNA.
+6. Do not manually retry guessed OncoKB spellings. Use `attempted_queries`, `matched_alteration`, and `alias_applied` from the tool result.
+7. Do not collapse matched drugs into one option; preserve multiple OncoKB-supported drugs/regimens in `therapy_options`.
+8. Before label lookup, classify every drug as `patient_specific_option`, `rejected_resistance`, `testing_contingent`, `comparator_not_applicable`, or `investigational`. Do not look up labels for unrelated drugs or drugs tied only to a missing/unconfirmed biomarker.
+9. Drug label lookup is mandatory only for patient-specific options and clinically relevant rejected/resistance options; it is optional for testing-contingent options and normally forbidden for comparator-not-applicable evidence.
+10. Trial options are investigational and must stay separate from standard therapy options.
+11. PubMed is fallback only; cite only returned PMIDs.
+12. No retry loops: if a tool returns `no_hits`, `missing_api_key`, or `api_failure`, record uncertainty and proceed.
 
 ## Copyable OncoKB Calls
 
@@ -58,3 +60,5 @@ oncokb_query_skill(gene="CDKN2A", alteration="deletion", tumor_type="Glioma", al
 - `pdf-inspector` or `analyze_image`.
 - Stating evidence levels, drug toxicities, monitoring labs, NCT IDs, or PMIDs without a current-session tool result.
 - Printing JSON via `execute`/`echo`; use the structured output tool only.
+- Querying NSCLC, breast, gastric, melanoma, or other non-patient tumor contexts when the record already establishes a different primary tumor, unless explicitly framed as non-applicable comparator evidence.
+- Querying tucatinib/trastuzumab or other HER2-directed labels solely because ERBB2 testing is missing; first obtain a patient-positive ERBB2 result or a guideline-backed testing-contingent rationale.

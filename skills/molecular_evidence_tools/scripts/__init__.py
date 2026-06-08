@@ -3,6 +3,7 @@ from .api_tools import (
     cns_drug_db_skill,
     drug_label_lookup_skill,
     oncokb_query_skill,
+    pubmed_fetch_pmids_skill,
     pubmed_search_skill,
 )
 
@@ -11,5 +12,6 @@ __all__ = [
     "cns_drug_db_skill",
     "drug_label_lookup_skill",
     "oncokb_query_skill",
+    "pubmed_fetch_pmids_skill",
     "pubmed_search_skill",
 ]
