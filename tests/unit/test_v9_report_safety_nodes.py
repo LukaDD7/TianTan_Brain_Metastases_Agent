@@ -1,9 +1,14 @@
 import json
 
 from core.v9_orchestrator_graph import (
+    _apply_mandatory_brain_met_routing,
+    _apply_triage_safety_overrides,
     _audit_quality_metrics,
+    _build_report_metadata,
+    _downgrade_actionable_language_for_missing_data,
     _latest_sa_outputs,
     _merge_report_citations,
+    _report_actionability_warnings,
     _scan_sa_evidence_coverage,
     node_inline_citation_audit,
     node_sa_completion_gate,
@@ -135,7 +140,7 @@ def test_sa_evidence_density_gate_flags_explicit_biomarker_without_oncokb():
 
     signals = _scan_sa_evidence_coverage(state)
 
-    assert "no OncoKB tool call" in signals[0]
+    assert any("no OncoKB tool call" in signal for signal in signals)
 
 
 def test_sa_evidence_density_gate_flags_missing_testing_evidence_without_biomarker():
@@ -161,7 +166,98 @@ def test_sa_evidence_density_gate_flags_missing_testing_evidence_without_biomark
 
     signals = _scan_sa_evidence_coverage(state)
 
-    assert "testing-recommendation evidence" in signals[0]
+    assert any("testing-recommendation evidence" in signal for signal in signals)
+
+
+def test_triage_overrides_force_broad_brain_met_mdt_floor():
+    patient_text = "肺癌脑转移，多发颅内病灶伴头痛和水肿，NGS提示EGFR突变。"
+    flags = _apply_triage_safety_overrides({"has_cns_metastases": False}, patient_text)
+
+    routed = _apply_mandatory_brain_met_routing([], patient_text, flags)
+
+    assert flags["has_cns_metastases"] is True
+    assert flags["needs_molecular_testing"] is True
+    assert flags["has_mass_effect_or_hydrocephalus"] is True
+    assert {
+        "imaging-specialist",
+        "radiation-oncology-specialist",
+        "primary-oncology-specialist",
+        "molecular-pathology-specialist",
+        "neurosurgery-specialist",
+    }.issubset(set(routed))
+
+
+def test_report_metadata_marks_warning_completion_as_research_use_only():
+    metadata = _build_report_metadata({
+        "final_report": "{}",
+        "gate_1_passed": True,
+        "gate_2_passed": True,
+        "gate_3_passed": True,
+        "inline_citation_audit_passed": True,
+        "gate_1_soft_warnings": ["coverage warning"],
+        "actionability_warnings": ["KPS/PS缺失"],
+    })
+
+    assert metadata["completion_status"] == "completed_with_warnings"
+    assert metadata["research_use_only"] is True
+    assert "gate_1_soft_warnings" in metadata["warning_reasons"]
+    assert "actionability_limited" in metadata["warning_reasons"]
+
+
+def test_missing_core_facts_downgrade_executable_recommendations():
+    report = {
+        "patient_summary": {
+            "primary_diagnosis": "原发不明脑转移",
+            "kps_score": None,
+        },
+        "imaging_assessment": {
+            "lesion_count": None,
+            "max_diameter_cm": None,
+        },
+        "missing_data_that_changes_decision": ["KPS", "病灶数量", "最大径"],
+        "mdt_consensus": "首选尽快实施WBRT 30 Gy/10次。",
+        "radiation_plan": "建议WBRT 30 Gy/10次。",
+        "systemic_therapy_recommendation": "推荐奥希替尼。",
+        "surgical_assessment": "暂无手术。",
+        "treatment_options": [
+            {
+                "modality_or_action": "WBRT 30 Gy/10次",
+                "risks_or_limitations": "",
+            }
+        ],
+    }
+
+    warnings = _report_actionability_warnings(report)
+    _downgrade_actionable_language_for_missing_data(report, warnings)
+
+    assert any("KPS/PS缺失" in warning for warning in warnings)
+    assert any("病灶数或最大径缺失" in warning for warning in warnings)
+    assert any("原发肿瘤类型未明" in warning for warning in warnings)
+    assert any("具体治疗/剂量/药物方向" in warning for warning in warnings)
+    assert report["mdt_consensus"].startswith("【资料完整性限制】")
+    assert "条件性MDT讨论" in report["treatment_options"][0]["risks_or_limitations"]
+
+
+def test_actionability_warns_when_primary_histology_is_unconfirmed():
+    report = {
+        "patient_summary": {
+            "primary_diagnosis": "脑转移瘤术后复发，疑肺源性，但原发癌种及组织学类型均需原发病理确认。",
+            "kps_score": 80,
+        },
+        "imaging_assessment": {
+            "lesion_count": 1,
+            "max_diameter_cm": 2.0,
+        },
+        "missing_data_that_changes_decision": ["原发肿瘤病理类型与组织学分型未明确"],
+        "mdt_consensus": "建议局部治疗。",
+        "radiation_plan": "建议SRS。",
+        "systemic_therapy_recommendation": "系统治疗待定。",
+        "surgical_assessment": "暂无急诊手术。",
+    }
+
+    warnings = _report_actionability_warnings(report)
+
+    assert any("原发肿瘤类型未明" in warning for warning in warnings)
 
 
 def test_latest_sa_outputs_keeps_newest_revision_per_agent():

@@ -104,6 +104,108 @@ def test_generate_html_report_escapes_bracketed_drug_labels_without_truncation()
     assert "&quot;drug_name&quot;" in html
 
 
+def test_generate_html_report_renders_research_status_banner():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议作为研究样本复核。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+        "report_metadata": {
+            "completion_status": "completed_with_warnings",
+            "gate_1_passed": True,
+            "gate_2_passed": True,
+            "gate_3_passed": True,
+            "inline_citation_audit_passed": False,
+            "warning_reasons": ["inline_citation_audit_unresolved"],
+            "inline_citation_audit_errors": ["systemic_therapy_recommendation: citation format issue"],
+        },
+    }
+
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_status_banner",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "研究运行状态" in html
+    assert "已生成报告，含研究审阅警告" in html
+    assert "Inline citation: FAIL" in html
+    assert "systemic_therapy_recommendation: citation format issue" in html
+
+
+def test_markdown_uses_metadata_status_instead_of_gate3_safety_violation_label():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "建议带警告复核。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+        "report_metadata": {
+            "completion_status": "completed_with_warnings",
+            "research_use_only": True,
+        },
+    }
+
+    markdown = generate_markdown_report(
+        report_dict=report_dict,
+        thread_id="test_metadata_status",
+        gate_3_passed=False,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "**会诊状态**: ⚠️ 带警告完成 (REVIEW REQUIRED)" in markdown
+    assert "Safety Violation" not in markdown
+
+
+def test_html_status_banner_renders_actionability_warnings():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "仅作条件性MDT讨论。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+        "report_metadata": {
+            "completion_status": "completed_with_warnings",
+            "gate_1_passed": True,
+            "gate_2_passed": True,
+            "gate_3_passed": True,
+            "inline_citation_audit_passed": True,
+            "warning_reasons": ["actionability_limited"],
+            "actionability_warnings": ["KPS/PS缺失：治疗强度不可执行化。"],
+        },
+    }
+
+    html = generate_html_report(
+        report_dict=report_dict,
+        thread_id="test_actionability_banner",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+    )
+
+    assert "actionability_limited" in html
+    assert "KPS/PS缺失：治疗强度不可执行化。" in html
+
+
 def test_formatter_prefers_final_gate_1_metrics_over_stale_audit_result():
     report_dict = {
         "overall_confidence": "中",

@@ -124,6 +124,59 @@ def _audit_display_metrics(
     return audit_egr, audit_scr, audit_status_passed
 
 
+def _html_workflow_status_banner(report: Dict[str, Any]) -> str:
+    metadata = report.get("report_metadata") or {}
+    if not isinstance(metadata, dict):
+        return ""
+
+    completion_status = str(metadata.get("completion_status") or "unknown")
+    status_labels = {
+        "gates_passed": "全流程质量门通过",
+        "completed_with_warnings": "已生成报告，含研究审阅警告",
+        "research_report_saved_with_unresolved_gates": "已生成研究报告，质量门未全通过",
+        "citation_audit_budget_exhausted_saved": "已生成研究报告，引用修订预算耗尽",
+        "saved_no_completion_banner": "已保存报告，完成状态需复核",
+    }
+    status_label = status_labels.get(completion_status, completion_status)
+    severity = "ok" if completion_status == "gates_passed" else "warn"
+    warning_items = []
+    for item in metadata.get("warning_reasons") or []:
+        warning_items.append(str(item))
+    for item in metadata.get("gate_1_soft_warnings") or []:
+        warning_items.append(str(item))
+    for item in metadata.get("actionability_warnings") or []:
+        warning_items.append(str(item))
+    for item in metadata.get("inline_citation_audit_errors") or []:
+        warning_items.append(str(item))
+    if metadata.get("failure_arbitration_warning"):
+        warning_items.append(str(metadata.get("failure_arbitration_warning")))
+    warning_items = [item for item in warning_items if item][:8]
+
+    gates = [
+        ("Gate 1", metadata.get("gate_1_passed")),
+        ("Gate 2", metadata.get("gate_2_passed")),
+        ("Gate 3", metadata.get("gate_3_passed")),
+        ("Inline citation", metadata.get("inline_citation_audit_passed")),
+    ]
+    gate_text = " | ".join(
+        f"{name}: {'PASS' if value is True else 'FAIL' if value is False else 'N/A'}"
+        for name, value in gates
+    )
+    warnings_html = (
+        _html_list(warning_items, empty="")
+        if warning_items
+        else '<p class="muted">无额外质量警告。</p>'
+    )
+    return (
+        f'<section class="status-banner status-{severity}">'
+        f'<h2>研究运行状态</h2>'
+        f'<p><strong>{_h(status_label)}</strong></p>'
+        f'<p class="muted">{_h(gate_text)}</p>'
+        f'{warnings_html}'
+        f'</section>'
+    )
+
+
 def _radionecrosis_score_is_cited(citations: List[Dict[str, Any]], score: Any) -> bool:
     if score in (None, "", [], {}):
         return False
@@ -751,6 +804,16 @@ def generate_markdown_report(
         else "本次多学科决议存在证据质量审计警报，已由 Orchestrator 仲裁后带警示放行："
     )
     generated_date = date.today().isoformat()
+    metadata = report_dict.get("report_metadata") or {}
+    completion_status = str(metadata.get("completion_status") or "")
+    if completion_status == "gates_passed":
+        consultation_status = "✅ 通过 (PASSED)"
+    elif completion_status == "completed_with_warnings":
+        consultation_status = "⚠️ 带警告完成 (REVIEW REQUIRED)"
+    elif completion_status == "research_report_saved_with_unresolved_gates":
+        consultation_status = "⚠️ 研究报告，质量门未全通过"
+    else:
+        consultation_status = "❌ 阻断或状态未明"
 
     # 3. Build Markdown Lines in the CLASSIC V8 9-MODULE STRUCTURE (Module 0 to Module 8)
     md_lines = []
@@ -761,7 +824,7 @@ def generate_markdown_report(
         f"",
         f"**报告编号**: MDT-{thread_id}  ",
         f"**生成时间**: {generated_date}  ",
-        f"**会诊状态**: {'✅ 通过 (PASSED)' if gate_3_passed else '❌ 阻断 (Safety Violation)'}  ",
+        f"**会诊状态**: {consultation_status}  ",
         f"**总体决策置信度**: {processed_dict.get('overall_confidence', 'High')}  ",
         f"",
         f"---",
@@ -1197,6 +1260,7 @@ def generate_html_report(
     claim_citations = report.get("claim_citations") or []
     patient = report.get("patient_summary") or {}
     imaging = report.get("imaging_assessment") or {}
+    workflow_banner = _html_workflow_status_banner(report)
     audit_egr, audit_scr, audit_status_passed = _audit_display_metrics(
         audit_result,
         gate_1_passed,
@@ -1309,6 +1373,22 @@ def generate_html_report(
     .passed {{ color: var(--ok); font-weight: 700; }}
     .failed {{ color: #a50e0e; font-weight: 700; }}
     .muted {{ color: var(--muted); }}
+    .status-banner {{
+      border: 1px solid var(--line);
+      border-left: 5px solid var(--accent);
+      border-radius: 6px;
+      padding: 12px 16px;
+      margin: 0 0 22px;
+      background: #fff;
+    }}
+    .status-banner h2 {{
+      border: 0;
+      padding: 0;
+      margin: 0 0 8px;
+      font-size: 18px;
+    }}
+    .status-ok {{ border-left-color: var(--ok); background: #f3faf4; }}
+    .status-warn {{ border-left-color: var(--warn); background: #fff8ef; }}
     table {{ width: 100%; border-collapse: collapse; table-layout: fixed; margin: 10px 0 16px; }}
     th, td {{ border: 1px solid var(--line); padding: 8px 10px; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }}
     th {{ background: var(--soft); text-align: left; font-weight: 650; }}
@@ -1337,6 +1417,7 @@ def generate_html_report(
     <h3>总体决策置信度</h3>
     {_html_text(report.get('overall_confidence', 'High'))}
   </header>
+  {workflow_banner}
 
   <section>
     <h2>Module 0: 患者信息与病例摘要</h2>

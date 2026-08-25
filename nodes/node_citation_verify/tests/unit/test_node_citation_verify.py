@@ -312,6 +312,61 @@ def test_oncokb_no_annotation_result_class_fails():
     assert n_v == 0 and n_f == 1
 
 
+def test_negative_oncokb_error_citation_is_uncertainty_not_egr_denominator():
+    cites = [_cite(
+        "OncoKB API error: 401 Unauthorized",
+        tool_name="oncokb_query_skill",
+        tool_args={"gene": "EGFR", "alteration": "L858R", "tumor_type": "NSCLC"},
+    )]
+    cites[0]["claim"] = "OncoKB API error; targeted therapy evidence was not retrieved."
+    cites[0]["source_core_summary"] = "OncoKB API error 401 Unauthorized."
+
+    updated, n_v, n_f, n_s = verify_citations(cites)
+
+    assert updated[0]["verified"] is False
+    assert updated[0]["excluded_from_egr"] is True
+    assert "Negative/error evidence record" in updated[0]["verification_warning"]
+    assert n_v == 0 and n_f == 0 and n_s == 1
+    assert compute_egr(updated) == 1.0
+
+
+def test_negative_no_hit_citation_does_not_penalize_positive_egr():
+    cites = [
+        {
+            "claim": "Guideline supports WBRT 30 Gy/10 fractions.",
+            "citation": "NCCN CNS 2026 BMET-A",
+            "verified": True,
+            "citation_type": "guideline",
+        },
+        {
+            "claim": "No successful evidence retrieval for a conditional drug option.",
+            "citation": "Tool not executed in this session / no hits",
+            "verified": False,
+            "citation_type": "uncertainty_log",
+        },
+    ]
+
+    assert compute_egr(cites) == 1.0
+
+
+def test_clinical_reasoning_missing_quantification_excluded_from_egr():
+    cites = [
+        {
+            "claim": "If mass effect worsens, surgical urgency should increase.",
+            "citation": "Clinical reasoning based on mass effect escalation; missing midline shift quantification.",
+            "verified": False,
+            "citation_type": "pubmed",
+            "source_core_summary": "imaging-specialist: mass effect not measurable from provided text.",
+        }
+    ]
+
+    updated, n_v, n_f, n_s = verify_citations(cites)
+
+    assert updated[0]["excluded_from_egr"] is True
+    assert n_v == 0 and n_f == 0 and n_s == 1
+    assert compute_egr(updated) == 1.0
+
+
 def test_oncokb_biological_annotation_only_can_verify_biology_claim():
     cites = [_cite(
         "OncoKB KRAS G12V oncogenic gain-of-function",

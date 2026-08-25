@@ -370,6 +370,134 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         self.assertIn("CNS穿透证据缺口，不能据此推断其颅内药物学优势。", text)
         self.assertNotIn("优势[DailyMed capecitabine label", text)
 
+    def test_inline_audit_accepts_patient_record_label_when_structured(self):
+        from core.v9_orchestrator_graph import node_inline_citation_audit
+
+        report = {
+            "surgical_assessment": (
+                "神经外科建议先完善影像并评估活检路径"
+                "[Patient record: 复发病灶位于右侧颞叶；现有资料不足以确认切除可行性。]"
+            ),
+            "claim_citations": [
+                {
+                    "claim": "复发病灶位于右侧颞叶，现有资料不足以确认切除可行性。",
+                    "citation": "Patient record: 复发病灶位于右侧颞叶；现有资料不足以确认切除可行性。",
+                    "evidence_level": "N/A",
+                    "source_agent": "neurosurgery-specialist",
+                    "verified": True,
+                    "tool_name": "patient_record",
+                    "source_core_summary": "复发病灶位于右侧颞叶。",
+                }
+            ],
+        }
+
+        out = node_inline_citation_audit({"final_report": json.dumps(report, ensure_ascii=False)})
+
+        self.assertTrue(out["inline_citation_audit_passed"])
+        self.assertEqual(out["inline_citation_patch_requests"], [])
+
+    def test_inline_citation_patch_repairs_high_risk_field_without_rewrite(self):
+        from core.v9_orchestrator_graph import node_inline_citation_audit, node_inline_citation_patch
+
+        report = {
+            "surgical_assessment": "神经外科建议择期手术活检以明确病理。",
+            "claim_citations": [
+                {
+                    "claim": "手术活检可用于明确病理。",
+                    "citation": "Patient record: 右侧颞叶复发病灶，需进一步明确病理。",
+                    "evidence_level": "N/A",
+                    "source_agent": "neurosurgery-specialist",
+                    "verified": True,
+                    "tool_name": "patient_record",
+                    "source_core_summary": "右侧颞叶复发病灶。",
+                }
+            ],
+        }
+        state = {"final_report": json.dumps(report, ensure_ascii=False)}
+
+        audit = node_inline_citation_audit(state)
+        self.assertFalse(audit["inline_citation_audit_passed"])
+        self.assertEqual(audit["inline_citation_patch_requests"][0]["op"], "replace")
+        self.assertEqual(audit["inline_citation_patch_requests"][0]["path"], "/surgical_assessment")
+
+        patched = node_inline_citation_patch({
+            "final_report": state["final_report"],
+            "inline_citation_patch_requests": audit["inline_citation_patch_requests"],
+            "inline_citation_patch_count": 0,
+        })
+        patched_report = json.loads(patched["final_report"])
+        self.assertIn("[Patient record: 右侧颞叶复发病灶", patched_report["surgical_assessment"])
+
+        reaudit = node_inline_citation_audit({"final_report": patched["final_report"]})
+        self.assertTrue(reaudit["inline_citation_audit_passed"])
+
+    def test_nonfatal_inline_audit_failure_routes_to_evidence_auditor(self):
+        from core.v9_orchestrator_graph import route_after_inline_citation_audit
+
+        route = route_after_inline_citation_audit({
+            "inline_citation_audit_passed": False,
+            "inline_citation_audit_status": "semantic_review_required",
+            "inline_citation_patch_requests": [],
+            "inline_citation_patch_count": 2,
+            "revision_count": 0,
+        })
+
+        self.assertEqual(route, "node_evidence_audit")
+
+    def test_fatal_inline_audit_failure_still_routes_to_orchestrator(self):
+        from core.v9_orchestrator_graph import route_after_inline_citation_audit
+
+        route = route_after_inline_citation_audit({
+            "inline_citation_audit_passed": False,
+            "inline_citation_audit_status": "fatal_structure_issue",
+            "inline_citation_patch_requests": [],
+            "inline_citation_patch_count": 0,
+            "revision_count": 0,
+        })
+
+        self.assertEqual(route, "node_orchestrator_review")
+
+    def test_remove_uncited_radionecrosis_chinese_risk_level(self):
+        from core.v9_orchestrator_graph import _remove_uncited_radionecrosis_score
+
+        report = {
+            "radiation_plan": (
+                "目前放疗科给出的放射性坏死风险评分约为中等风险。"
+                "由于现有资料未提供剂量分布，需复核。"
+            ),
+            "claim_citations": [],
+        }
+
+        _remove_uncited_radionecrosis_score(report)
+
+        self.assertNotIn("风险评分约为中等风险", report["radiation_plan"])
+        self.assertIn("放射性坏死风险需结合既往剂量分布", report["radiation_plan"])
+
+    def test_high_risk_support_boundary_warns_for_context_only_citation(self):
+        from core.v9_orchestrator_graph import _high_risk_support_boundary_warnings
+
+        report = {
+            "systemic_therapy_recommendation": (
+                "建议继续卡培他滨并严密监测毒性"
+                "[DailyMed capecitabine label (queried via drug_label_lookup_skill)]。"
+            ),
+            "claim_citations": [
+                {
+                    "claim": "Capecitabine label includes toxicity monitoring.",
+                    "citation": "DailyMed capecitabine label (queried via drug_label_lookup_skill)",
+                    "evidence_level": "Drug label",
+                    "source_agent": "primary-oncology-specialist",
+                    "verified": True,
+                    "tool_name": "drug_label_lookup_skill",
+                }
+            ],
+        }
+
+        warnings = _high_risk_support_boundary_warnings(report)
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("context/safety sources", warnings[0])
+
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_orchestrator_review_does_not_reinject_bare_ref_citations(self, mock_llm_factory):
         """Regression for DEMO_PATIENT_003: restored citations must not be polluted by raw REF-X entries."""

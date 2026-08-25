@@ -176,10 +176,58 @@ _EXTERNAL_CITATION_TYPES = {
     "guideline",
 }
 
+_NEGATIVE_OR_ERROR_MARKERS = (
+    "oncokb api error",
+    "401 unauthorized",
+    "client error",
+    "tool not executed",
+    "not executed in this session",
+    "unverified conditional option",
+    "clinical reasoning based on",
+    "missing midline shift",
+    "missing quantification",
+    "not measurable",
+    "no hit",
+    "no hits",
+    "not found",
+    "0 results",
+    "zero results",
+    "returned 0",
+    "evidence gap",
+    "insufficient evidence",
+    "insufficiently supported",
+    "no successful",
+    "未检索到",
+    "未找到",
+    "未命中",
+    "未返回",
+    "未获得",
+    "未能",
+    "无可审计",
+    "证据缺口",
+    "证据不足",
+)
+
 
 def _is_patient_observation_claim(citation: Dict) -> bool:
     citation_type = str(citation.get("citation_type") or "").lower()
     return citation_type in _PATIENT_OBSERVATION_TYPES or _is_observation(citation.get("citation", ""))
+
+
+def _is_negative_or_error_citation(citation: Dict) -> bool:
+    if _is_patient_observation_claim(citation):
+        return False
+    blob = " ".join(
+        str(citation.get(key) or "")
+        for key in (
+            "claim",
+            "citation",
+            "source_core_summary",
+            "verification_evidence",
+            "verification_warning",
+        )
+    ).lower()
+    return any(marker in blob for marker in _NEGATIVE_OR_ERROR_MARKERS)
 
 
 def _has_external_evidence_type(citation: Dict) -> bool:
@@ -251,6 +299,15 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
     for c in citations:
         citation_str = c.get("citation", "")
         tool_name = c.get("tool_name")
+        if _is_negative_or_error_citation(c):
+            c["verified"] = False
+            c["excluded_from_egr"] = True
+            c["verification_warning"] = (
+                "Negative/error evidence record retained for uncertainty tracing but excluded "
+                "from the positive external-evidence EGR denominator."
+            )
+            n_skipped += 1
+            continue
         if isinstance(tool_name, str) and tool_name in TOOL_NAME_ALIASES:
             tool_name = TOOL_NAME_ALIASES[tool_name]
             c["tool_name"] = tool_name
@@ -346,6 +403,8 @@ def compute_egr(citations: List[Dict]) -> float:
     positive_citations = [
         c for c in citations
         if not _is_patient_observation_claim(c)
+        and not c.get("excluded_from_egr")
+        and not _is_negative_or_error_citation(c)
     ]
     if not positive_citations:
         return 1.0  # Perfect score if there are no external medical evidence claims to ground

@@ -11,6 +11,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -19,6 +20,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACE_ROOT = REPO_ROOT / "workspace" / "traces" / "batch_runs"
+COMPLETED_CASE_STATUSES = {
+    "gates_passed",
+    "completed_with_warnings",
+    "citation_audit_budget_exhausted_saved",
+    "saved_no_completion_banner",
+}
+QUALITY_PASSED_CASE_STATUSES = {"gates_passed"}
 
 
 def _case_sort_key(path: Path) -> tuple[int, str]:
@@ -71,6 +79,33 @@ def _latest_case_results(summary: dict) -> dict[str, dict]:
     return latest
 
 
+def _refresh_case_metadata_from_log(item: dict) -> dict:
+    """Backfill completion_status for older summaries using the saved log."""
+    if not isinstance(item, dict) or item.get("completion_status"):
+        return item
+    log_path_raw = item.get("log_path")
+    if not log_path_raw:
+        return item
+    log_path = Path(log_path_raw)
+    if not log_path.is_absolute():
+        log_path = REPO_ROOT / log_path
+    if not log_path.exists():
+        return item
+    try:
+        output = log_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return item
+    item.update(_classify_case_output(output, int(item.get("returncode") or 1)))
+    return item
+
+
+def _should_skip_resume_case(prior: dict | None) -> bool:
+    if not prior:
+        return False
+    _refresh_case_metadata_from_log(prior)
+    return prior.get("completion_status") in COMPLETED_CASE_STATUSES
+
+
 def _attempt_number(summary: dict, rel_case: str) -> int:
     return 1 + sum(1 for item in summary.get("cases") or [] if item.get("case_file") == rel_case)
 
@@ -117,6 +152,79 @@ def _is_retryable_failure(output: str) -> bool:
     return any(marker in text for marker in retryable_markers)
 
 
+def _classify_case_output(output: str, returncode: int) -> dict:
+    text = output or ""
+
+    def first_match(pattern: str) -> str | None:
+        match = re.search(pattern, text)
+        return match.group(1) if match else None
+
+    all_gates_passed = "MDT SESSION COMPLETE: ALL SAFETY GATES PASSED" in text
+    completed_with_warnings = "MDT SESSION COMPLETE WITH ORCHESTRATOR WARNINGS" in text
+    override_exhausted = "Override budget exhausted" in text
+    report_json = first_match(r"Saved structured JSON report to:\s*(\S+)")
+    report_html = first_match(r"Saved clinician HTML report to:\s*(\S+)")
+
+    if all_gates_passed:
+        completion_status = "gates_passed"
+    elif completed_with_warnings:
+        completion_status = "completed_with_warnings"
+    elif report_json and override_exhausted:
+        completion_status = "citation_audit_budget_exhausted_saved"
+    elif report_json:
+        completion_status = "saved_no_completion_banner"
+    elif returncode == 0:
+        completion_status = "returncode_zero_without_report"
+    else:
+        completion_status = "failed_or_incomplete"
+
+    result = {
+        "completion_status": completion_status,
+        "quality_passed": completion_status in QUALITY_PASSED_CASE_STATUSES,
+        "session_id": first_match(r"LangGraph Session Thread ID:\s*(\S+)"),
+        "report_json_path": report_json,
+        "report_html_path": report_html,
+        "all_gates_passed": all_gates_passed,
+        "completed_with_warnings": completed_with_warnings,
+        "override_budget_exhausted": override_exhausted,
+        "inline_citation_fail_count": text.count("[Inline Citation Audit] FAIL"),
+        "traceback_detected": "Traceback" in text,
+    }
+    _apply_report_metadata_classification(result)
+    return result
+
+
+def _apply_report_metadata_classification(result: dict) -> None:
+    report_json = result.get("report_json_path")
+    if not report_json:
+        return
+    report_path = Path(str(report_json))
+    if not report_path.is_absolute():
+        report_path = REPO_ROOT / report_path
+    if not report_path.exists():
+        return
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    metadata = report.get("report_metadata") or {}
+    if not isinstance(metadata, dict):
+        return
+    status = metadata.get("completion_status")
+    if status:
+        result["completion_status"] = str(status)
+    result["quality_passed"] = result.get("completion_status") == "gates_passed"
+    result["report_metadata_completion_status"] = metadata.get("completion_status")
+    result["research_use_only"] = metadata.get("research_use_only")
+    result["gate_1_passed"] = metadata.get("gate_1_passed")
+    result["gate_2_passed"] = metadata.get("gate_2_passed")
+    result["gate_3_passed"] = metadata.get("gate_3_passed")
+    result["inline_citation_audit_status"] = metadata.get("inline_citation_audit_status")
+    result["warning_reasons"] = metadata.get("warning_reasons") or []
+    result["gate_1_soft_warning_count"] = len(metadata.get("gate_1_soft_warnings") or [])
+    result["actionability_warning_count"] = len(metadata.get("actionability_warnings") or [])
+
+
 def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, stream: bool) -> dict:
     rel_case = case_path.relative_to(REPO_ROOT)
     cmd = [
@@ -139,6 +247,8 @@ def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, str
                 cwd=REPO_ROOT,
                 env=env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=1,
@@ -157,6 +267,8 @@ def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, str
             cwd=REPO_ROOT,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
@@ -166,7 +278,7 @@ def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, str
         log_path.write_text(output, encoding="utf-8")
 
     end = dt.datetime.now(dt.timezone.utc)
-    return {
+    result = {
         "case_file": str(rel_case),
         "attempt": attempt,
         "returncode": returncode,
@@ -176,6 +288,8 @@ def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, str
         "duration_seconds": round((end - start).total_seconds(), 2),
         "log_path": str(log_path.relative_to(REPO_ROOT)),
     }
+    result.update(_classify_case_output(output, returncode))
+    return result
 
 
 def _run_case_with_retries(
@@ -200,6 +314,7 @@ def _run_case_with_retries(
         print(
             f"  returncode={result['returncode']} "
             f"attempt={result['attempt']} "
+            f"status={result.get('completion_status')} "
             f"duration={result['duration_seconds']}s "
             f"log={result['log_path']}"
         )
@@ -239,7 +354,7 @@ def main() -> int:
         action="store_true",
         help=(
             "Resume an existing --run-dir: skip cases whose latest summary entry "
-            "has returncode 0 and rerun missing/failed cases."
+            "has a saved/completed report status and rerun missing/failed cases."
         ),
     )
     parser.add_argument(
@@ -288,6 +403,9 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     summary = _load_existing_summary(run_dir) if args.resume else {"cases": []}
+    if args.resume:
+        for item in summary.get("cases") or []:
+            _refresh_case_metadata_from_log(item)
     summary.update({
         "input_dir": str(input_dir.relative_to(REPO_ROOT)),
         "python": args.python,
@@ -299,8 +417,11 @@ def main() -> int:
     for idx, case_path in enumerate(cases, start=1):
         rel_case = str(case_path.relative_to(REPO_ROOT))
         prior = latest.get(rel_case)
-        if args.resume and prior and prior.get("returncode") == 0:
-            print(f"\n[{idx}/{len(cases)}] Skipping {case_path.name} (already succeeded)")
+        if args.resume and _should_skip_resume_case(prior):
+            print(
+                f"\n[{idx}/{len(cases)}] Skipping {case_path.name} "
+                f"(already saved: {prior.get('completion_status')})"
+            )
             continue
 
         action = "Resuming" if args.resume and prior else "Running"
@@ -320,8 +441,13 @@ def main() -> int:
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     latest = _latest_case_results(summary)
     failures = [case for case in latest.values() if case.get("returncode") != 0]
+    status_counts: dict[str, int] = {}
+    for case in latest.values():
+        status = case.get("completion_status") or "unknown"
+        status_counts[status] = status_counts.get(status, 0) + 1
     print(f"\nSummary: {summary_path.relative_to(REPO_ROOT)}")
     print(f"Failures: {len(failures)}")
+    print(f"Completion status: {json.dumps(status_counts, ensure_ascii=False, sort_keys=True)}")
     return 1 if failures else 0
 
 

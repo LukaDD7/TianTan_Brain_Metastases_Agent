@@ -38,10 +38,10 @@ def test_build_packets_treats_duplicate_patient_ids_as_independent_cases(tmp_pat
 
     assert [item.source_case_id for item in summaries] == ["Case1", "Case2"]
     assert [item.patient_id for item in summaries] == ["DEMO_PATIENT_003", "DEMO_PATIENT_003"]
-    assert (tmp_path / "out" / "case_Case1_patient_demo_003_input.txt").exists()
-    assert (tmp_path / "out" / "case_Case2_patient_demo_003_input.txt").exists()
-    first = (tmp_path / "out" / "case_Case1_patient_demo_003_input.txt").read_text(encoding="utf-8")
-    second = (tmp_path / "out" / "case_Case2_patient_demo_003_input.txt").read_text(encoding="utf-8")
+    assert Path(summaries[0].output_file).exists()
+    assert Path(summaries[1].output_file).exists()
+    first = Path(summaries[0].output_file).read_text(encoding="utf-8")
+    second = Path(summaries[1].output_file).read_text(encoding="utf-8")
     assert "case_mode: independent_single_visit" in first
     assert "_V2" not in first + second
 
@@ -58,7 +58,7 @@ def test_decision_outcome_fields_are_fully_hidden_from_agent_packet(tmp_path: Pa
 
     summaries = build_packets(source, tmp_path / "out", dataset_name="unit")
 
-    packet = (tmp_path / "out" / "case_Case1_patient_demo_006_input.txt").read_text(encoding="utf-8")
+    packet = Path(summaries[0].output_file).read_text(encoding="utf-8")
     assert summaries[0].excluded_decision_outcome_field_count == 2
     assert "诊疗经过" not in packet
     assert "病理诊断" not in packet
@@ -76,7 +76,7 @@ def test_brain_mri_size_pattern_is_only_quality_note(tmp_path: Path):
 
     summaries = build_packets(source, tmp_path / "out", dataset_name="unit")
 
-    packet = (tmp_path / "out" / "case_Case1_patient_demo_006_input.txt").read_text(encoding="utf-8")
+    packet = Path(summaries[0].output_file).read_text(encoding="utf-8")
     assert summaries[0].brain_mri_has_size_pattern is True
     assert "Input Quality Notes" not in packet
     assert "头部MRI字段内是否检测到尺寸样式" not in packet
