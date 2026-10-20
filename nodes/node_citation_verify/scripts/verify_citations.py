@@ -12,7 +12,10 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Tuple
 
+from core.evidence_policy import tool_permitted, current_context, blocked_result
+
 import json as _json
+from skills.clinical_evidence_retrieval.scripts.full_pdf_tools import read_evidence_page as _read_evidence_page, view_evidence_page_metadata as _view_evidence_page
 
 from skills.clinical_evidence_retrieval import (
     fetch_evidence_passage as _fetch_evidence_passage,
@@ -29,15 +32,20 @@ from skills.molecular_evidence_tools import (
 )
 from skills.perioperative_safety_skill import perioperative_safety_skill as _perioperative_safety_skill
 from skills.drug_interaction_skill import drug_interaction_skill as _drug_interaction_skill
+from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_label_lookup
+from core.evidence_receipts import bind_claim_receipts, validate_receipt, fetch_evidence_receipt
 
 # Single deterministic retrieval tool. Replay cost is one file-read + substring
 # scan (~1-5ms), so REPLAY here is equivalent to LOG-INSPECT in correctness —
 # same args → same result by construction of `clinical_evidence_retrieval`.
 # Future optimisation: inline `provenance` into CitedClaim and skip the call.
 CITATION_TOOL_REGISTRY: Dict[str, Any] = {
+    "fetch_evidence_receipt": fetch_evidence_receipt,
     "search_evidence": _search_evidence,
     "fetch_evidence_passage": _fetch_evidence_passage,
     "list_evidence_corpora": _list_evidence_corpora,
+    "read_evidence_page": _read_evidence_page,
+    "view_evidence_page": _view_evidence_page,
     "oncokb_query_skill": _oncokb_query_skill,
     "cns_drug_db_skill": _cns_drug_db_skill,
     "drug_label_lookup_skill": _drug_label_lookup_skill,
@@ -46,6 +54,7 @@ CITATION_TOOL_REGISTRY: Dict[str, Any] = {
     "pubmed_search_skill": _pubmed_search_skill,
     "perioperative_safety_skill": _perioperative_safety_skill,
     "drug_interaction_skill": _drug_interaction_skill,
+    "pharmacy_label_lookup": pharmacy_label_lookup,
 }
 
 TOOL_NAME_ALIASES: Dict[str, str] = {
@@ -81,7 +90,11 @@ def _is_json_tool_success(result_str: str, tool_name: str = "") -> bool:
             and "STOP —" not in result_str
         )
     status = str(result.get("status", "")).lower()
-    if status in {"error", "no_hits", "partial"}:
+    if status in {"error", "no_hits", "partial", "blocked_by_policy"}:
+        return False
+    if tool_name in {"drug_label_lookup_skill", "pharmacy_label_lookup"} and result.get("result_version") == "2.0.0":
+        return result.get("retrieval_status") == "content_available" and bool(result.get("safety_sections"))
+    if status in {"metadata_only", "partial_content"}:
         return False
     if result.get("stop") is not None:
         return False
@@ -284,7 +297,7 @@ def _is_pmid(citation: str) -> bool:
     return citation.strip().upper().startswith("PMID:")
 
 
-def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
+def verify_citations(citations: List[Dict], *, evidence_receipts=None) -> Tuple[List[Dict], int, int, int]:
     """
     Replay each citation's recorded tool call and set verified=True/False.
 
@@ -295,6 +308,10 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
         - skipped:  PMID citations (no pubmed tool available in this session)
     """
     n_verified = n_failed = n_skipped = 0
+    replay_cache: dict[tuple[str, str], str] = {}
+    receipt_table = {r.get("receipt_id"): r for r in (evidence_receipts or [])}
+    if evidence_receipts is not None:
+        bind_claim_receipts(citations, evidence_receipts, current_context())
 
     for c in citations:
         citation_str = c.get("citation", "")
@@ -330,6 +347,14 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
             n_verified += 1
             continue
 
+        receipt = receipt_table.get(c.get("evidence_receipt_id"))
+        if evidence_receipts is not None and not validate_receipt(receipt, current_context()):
+            c["verified"] = False
+            c["physical_replay_status"] = "failed"
+            c["verification_warning"] = "External claim lacks a valid execution-owned run receipt"
+            n_failed += 1
+            continue
+
         if c.get("evidence_level") == "N/A" and _has_external_evidence_type(c):
             c["ebm_level_correctness"] = False
             c["verification_warning"] = (
@@ -356,14 +381,28 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
             n_failed += 1
             continue
 
+        if not tool_permitted(tool_name):
+            blocked_result(tool_name, "citation_replay_blocked_by_policy")
+            c["verified"] = False
+            c["physical_replay_status"] = "blocked_by_policy"
+            c["verification_warning"] = "Evidence source is outside this run's allowed manifests"
+            n_failed += 1
+            continue
+        pinned = bool(c.get("source_provenance"))
+        allow_summary_fallback = (current_context().get("evidence_policy", "standard") == "standard"
+                                  and not current_context().get("systemic_contract_v2") and not pinned
+                                  and tool_name != "drug_label_lookup_skill")
         try:
             tool_args = _normalize_replay_tool_args(tool_name, tool_args)
-            result: str = fn(**tool_args)
+            replay_key = (tool_name, _json.dumps(tool_args, sort_keys=True, ensure_ascii=False))
+            if replay_key not in replay_cache:
+                replay_cache[replay_key] = receipt["result_json"] if evidence_receipts is not None else fn(**tool_args)
+            result: str = replay_cache[replay_key]
             if tool_name in {"search_evidence", "fetch_evidence_passage", "list_evidence_corpora"}:
                 found = _is_search_evidence_hit(result)
                 # Fallback: if search returned no hits but we have a real, verified source_core_summary
                 # extracted from NCCN/ESMO Guidelines in the actual run, verify it.
-                if not found:
+                if not found and allow_summary_fallback:
                     summary = c.get("source_core_summary", "")
                     if isinstance(summary, str) and len(summary.strip()) > 30 and "no_hits" not in summary.lower() and "returned 0 results" not in summary.lower():
                         found = True
@@ -373,12 +412,25 @@ def verify_citations(citations: List[Dict]) -> Tuple[List[Dict], int, int, int]:
                 # original SA preserved a positive source snippet and the
                 # citation names the expected source family, keep EGR stable
                 # rather than letting live network/DNS failures change it.
-                if not found and _can_use_preserved_api_summary(c, tool_name):
+                if not found and allow_summary_fallback and _can_use_preserved_api_summary(c, tool_name):
                     found = True
                     c["verification_warning"] = (
                         f"{tool_name} replay did not return a live hit, but a positive "
                         "source_core_summary from the original tool result was preserved."
                     )
+            if found and pinned:
+                expected = c["source_provenance"]
+                replay = _json.loads(result)
+                candidates = [hit.get("provenance", {}) for hit in replay.get("hits", [])]
+                if tool_name in {"fetch_evidence_receipt", "view_evidence_page"} or (tool_name in {"drug_label_lookup_skill", "pharmacy_label_lookup"} and replay.get("result_version") == "2.0.0"):
+                    candidates = [replay.get("source_provenance") or {}]
+                found = bool(expected.get("source_sha256") and expected.get("document_id")) and any(
+                    all(actual.get(key) == expected.get(key)
+                        for key in ("source_sha256", "document_id", "block_id") if expected.get(key))
+                    for actual in candidates)
+                if not found:
+                    c["verification_warning"] = "Pinned source identity/hash did not match replay"
+            c["physical_replay_status"] = "replayable" if found else "failed"
             c["verified"] = found
             if found:
                 n_verified += 1

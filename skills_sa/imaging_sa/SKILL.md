@@ -1,7 +1,7 @@
 ---
 name: imaging_sa
 description: "Neuroradiology SA for TiantanBM MDT. Extracts objective geometric parameters (max_diameter_cm, lesion_count, midline_shift_mm) from brain imaging reports. Outputs ImagingOutput JSON. Does NOT recommend treatment."
-allowed_tools: ["pdf-inspector"]
+allowed_tools: ["pdf-inspector", "read_evidence_page", "view_evidence_page"]
 ---
 
 # /imaging_sa
@@ -128,3 +128,23 @@ Step 5 [Deterministic — assemble output]:
 1. **绝对不要**通过 `execute` 工具（如 `echo` 或 `python print`）打印 JSON。
 2. **绝对不要**在纯文本回复中直接输出 JSON。
 3. 你的唯一合法退出路径是调用 ImagingOutput schema 工具。
+
+
+## 完整PDF共享证据库（1.0.0-rc.1）
+
+如本次profile提供doctor_full_*文档，先用list_evidence_corpora查看33篇共享目录和日期/质量标记，再按本专科问题调用search_evidence；corpus_id为空可显式跨全文库检索。结果的retrieval_mode/semantic_status说明是否使用真实本地向量，排名不是证据等级。无命中时缩短问题、中英改写或选文档直接读页，不能断言没有证据。
+
+read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+
+当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
+
+
+## 回执交接v1：按问题取证与失败修复
+
+当run启用evidence_handoff_version=1.0.0时：
+1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
+2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
+3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
+4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
+5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
+6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。

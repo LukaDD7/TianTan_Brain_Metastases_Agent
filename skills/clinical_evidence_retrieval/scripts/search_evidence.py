@@ -10,6 +10,10 @@ Factories close over per-SA scope at registration time.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
+import json
+import re
+from functools import lru_cache, wraps
 from typing import Callable
 
 from ..contracts import (
@@ -46,14 +50,87 @@ _STOPWORDS = frozenset({
 })
 
 
-def _tokenize(query: str) -> list[str]:
-    """Lowercase + split on non-alphanumeric, drop stopwords + 1-char tokens.
+@lru_cache(maxsize=1)
+def _drug_alias_groups():
+    path = cat._REPO_ROOT / "skills/molecular_evidence_tools/data/drug_name_aliases.json"
+    return [tuple(dict.fromkeys(str(a).casefold() for a in [e["canonical_name"], *e["aliases"]])) for e in json.loads(path.read_text())["entries"]]
 
-    Natural-language input like "SRS dose Gy fraction brain metastases"
-    yields ['srs', 'dose', 'gy', 'fraction', 'brain', 'metastases']."""
-    import re
-    raw = re.split(r"[^a-zA-Z0-9]+", query.lower())
-    return [t for t in raw if t and len(t) > 1 and t not in _STOPWORDS]
+
+def _tokenize(query: str) -> list[str]:
+    known = {a for group in _drug_alias_groups() for a in group}
+    # Preserve drug names embedded in an unspaced Chinese clinical question.
+    for name in sorted((a for a in known if re.fullmatch(r"[\u4e00-\u9fff]+", a)), key=len, reverse=True):
+        query = query.replace(name, f" {name} ")
+    for name in _QUERY_ALIASES:
+        query = query.replace(name, f" {name} ")
+    raw = re.findall(r"[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*|[\u4e00-\u9fff]+", query.casefold())
+    tokens = []
+    for token in raw:
+        if len(token) < 2 or token in _STOPWORDS:
+            continue
+        if re.fullmatch(r"[\u4e00-\u9fff]{7,}", token) and token not in known:
+            tokens.extend(token[i:i+2] for i in range(len(token)-1))
+        else:
+            tokens.append(token)
+    return list(dict.fromkeys(tokens))
+
+
+def _catalog_errors(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except (ValueError, OSError) as exc:
+            return SearchEvidenceResult(stop=_stop("source_hash_mismatch", f"Pinned catalog unavailable: {type(exc).__name__}; repair the snapshot, do not use preserved text as verified evidence.")).model_dump_json()
+    return wrapped
+
+
+_QUERY_ALIASES = {
+    "肾功能": ("renal", "kidney", "肾功能"),
+    "减量": ("dose reduction", "dose adjustment", "减量"),
+    "骨髓抑制": ("myelosuppression", "neutropenia", "骨髓抑制"),
+    "鞘内": ("intrathecal", "鞘内"),
+    "脑膜转移": ("leptomeningeal", "脑膜转移"),
+}
+
+
+def _variants(token):
+    for group in _drug_alias_groups():
+        if token in group:
+            return group
+    return _QUERY_ALIASES.get(token, (token,))
+
+
+def _provenance(entry, start, end):
+    result = Provenance(corpus_id=entry.corpus_id, path=str(entry.path), line_range=(start, end),
+                      tier_hit=entry.tier, document_id=entry.document_id,
+                      source_sha256=entry.source_sha256, source_version=entry.source_version,
+                      published_at=entry.published_at,
+                      text_sha256=entry.text_sha256,
+                      pdf_pages=[entry.pdf_page] if entry.pdf_page else [], block_id=entry.block_id,
+                      extraction_version="pdftotext-layout-or-vision-reviewed-1" if entry.manifest_id else None,
+                      quality_status=entry.quality_status, quality_flags=list(entry.quality_flags),
+                      page_count=entry.page_count, eligible_as_of_cutoff=entry.eligible_as_of_cutoff)
+    if entry.full_manifest_path:
+        from skills.full_pdf_evidence.scripts.runtime import load_snapshot, connection
+        manifest = load_snapshot(entry.full_manifest_path)
+        with connection(entry.full_manifest_path, manifest) as db:
+            result.pdf_pages = [r[0] for r in db.execute(
+                'SELECT pdf_page FROM pages WHERE corpus_id=? AND start_line<=? AND end_line>=? ORDER BY pdf_page',
+                (entry.corpus_id,end,start))]
+        result.index_sha256 = manifest['index_sha256']
+        result.extraction_version = 'full-pdf-native-ocr-layout-1'
+    return result
+
+
+def _read_source(entry):
+    raw = entry.path.read_bytes()
+    if entry.text_sha256 and hashlib.sha256(raw).hexdigest() != entry.text_sha256:
+        raise ValueError("source_hash_mismatch")
+    if entry.pdf_path and entry.source_sha256:
+        if hashlib.sha256(entry.pdf_path.read_bytes()).hexdigest() != entry.source_sha256:
+            raise ValueError("source_hash_mismatch")
+    return raw.decode("utf-8")
 
 
 def _corpus_permitted(entry: CorpusEntry, allowed_scopes: dict[str, bool] | None) -> bool:
@@ -82,7 +159,10 @@ def _score_window(window_lc: str, query_lc: str, tokens: list[str]) -> tuple[boo
         return found, (1 if found else 0, 0, 0, 0)
 
     phrase = 1 if query_lc and query_lc in window_lc else 0
-    matched = sum(1 for tok in tokens if tok in window_lc)
+    subjects = [t for t in tokens if any(t in group for group in _drug_alias_groups())]
+    if any(not any(v in window_lc for v in _variants(t)) for t in subjects):
+        return False, (0, 0, 0, 0)
+    matched = sum(1 for tok in tokens if any(v in window_lc for v in _variants(tok)))
     all_terms = 1 if matched == len(tokens) else 0
     if len(tokens) == 1:
         required = 1
@@ -105,7 +185,7 @@ def _scan_corpus(entry: CorpusEntry, needle: str, remaining: int) -> tuple[list[
     """
     if remaining <= 0:
         return [], 0
-    text = entry.path.read_text(encoding="utf-8", errors="replace")
+    text = _read_source(entry)
     lines = text.splitlines()
     tokens = _tokenize(needle)
     needle_lc = needle.lower()
@@ -122,12 +202,7 @@ def _scan_corpus(entry: CorpusEntry, needle: str, remaining: int) -> tuple[list[
                     start,
                     EvidenceHit(
                         text=window,
-                        provenance=Provenance(
-                            corpus_id=entry.corpus_id,
-                            path=str(entry.path),
-                            line_range=(start, end),
-                            tier_hit=entry.tier,
-                        ),
+                        provenance=_provenance(entry, start, end),
                     ),
                 )
             )
@@ -154,7 +229,12 @@ def _scan_corpus(entry: CorpusEntry, needle: str, remaining: int) -> tuple[list[
         candidates = high_confidence
 
     hits: list[EvidenceHit] = []
+    selected_ranges = []
     for _, _, hit in candidates:
+        a, b = hit.provenance.line_range
+        if any(max(0, min(b, d)-max(a, c)+1) / max(1, min(b-a+1, d-c+1)) >= 0.6 for c, d in selected_ranges):
+            continue
+        selected_ranges.append((a, b))
         hits.append(hit)
         if len(hits) >= remaining:
             break
@@ -176,19 +256,20 @@ def _ordered_corpora_for_tier(
 
 
 def _all_permitted_corpora(allowed_scopes: dict[str, bool] | None) -> list[CorpusEntry]:
-    entries = sorted(cat.CORPUS.values(), key=lambda e: (e.tier != "practice", e.corpus_id))
+    entries = sorted(cat.runtime_corpus().values(), key=lambda e: (e.tier != "practice", e.corpus_id))
     return [entry for entry in entries if _corpus_permitted(entry, allowed_scopes)]
 
 
 def _legacy_context_corpora(tumor_context: str, allowed_scopes: dict[str, bool] | None) -> list[CorpusEntry]:
     return [
-        entry for entry in by_scope(tumor_context)
+        entry for entry in cat.runtime_corpus().values() if tumor_context in entry.tumor_scope
         if _corpus_permitted(entry, allowed_scopes)
     ]
 
 
 # --- Public API ------------------------------------------------------------
 
+@_catalog_errors
 def search_evidence(
     query: str,
     corpus_id: str = "",
@@ -211,6 +292,8 @@ def search_evidence(
     corpus instead of asking Python to infer one from tumour context.
     """
     query = str(query or "").strip()
+    if isinstance(intent, int):
+        max_results, intent = intent, None
     if not query:
         return SearchEvidenceResult(
             stop=_stop("empty_query", "query must not be empty or whitespace-only"),
@@ -220,15 +303,37 @@ def search_evidence(
     # search_evidence(query, tumor_context, intent, max_results). In that form
     # the second positional value is a scope key, not a corpus id.
     lookup_key = str(corpus_id or "").strip()
-    legacy_context = tumor_context or (lookup_key if lookup_key not in cat.CORPUS else None)
+    legacy_context = tumor_context or (lookup_key if lookup_key not in cat.runtime_corpus() else None)
 
     try:
         max_results_int = max(1, min(int(max_results), _MAX_SEARCH_HITS))
     except Exception:
         max_results_int = 5
 
-    if lookup_key in cat.CORPUS:
-        entry = cat.CORPUS[lookup_key]
+    catalog = cat.runtime_corpus()
+    full = [entry for entry in catalog.values() if entry.full_manifest_path and _corpus_permitted(entry, allowed_scopes)]
+    if (lookup_key in catalog and catalog[lookup_key].full_manifest_path) or (not lookup_key and not tumor_context and full):
+        from skills.full_pdf_evidence.scripts.runtime import search_snapshot
+        selected = [entry for entry in full if not lookup_key or entry.corpus_id == lookup_key]
+        if not selected:
+            return SearchEvidenceResult(stop=_stop('out_of_scope','The document is outside the bound scope.')).model_dump_json()
+        expanded = ' '.join(v for token in _tokenize(query) for v in _variants(token))
+        response = search_snapshot(selected[0].full_manifest_path,query,lookup_key,max_results_int,expanded_query=expanded)
+        visible = {entry.corpus_id:entry for entry in selected}
+        full_hits = []
+        for row in response['hits']:
+            if row['corpus_id'] not in visible: continue
+            provenance = _provenance(visible[row['corpus_id']],row['start_line'],row['end_line'])
+            provenance.ranking = row['ranking']
+            full_hits.append(EvidenceHit(text=row['text'],provenance=provenance))
+        return SearchEvidenceResult(hits=full_hits,
+            stop=None if full_hits else _stop('no_hits','No indexed passage retrieved; shorten or translate the query, inspect document pages; this is not proof of no clinical evidence.'),
+            corpora_searched=list(visible),tier_searched=sorted({e.tier for e in selected}),
+            retrieval_mode=response['retrieval_mode'],semantic_status=response['semantic_status'],
+            context_note='Rank is retrieval relevance, not clinical support. '+('Local semantic encoder unavailable; explicit lexical fallback.' if response['semantic_status']=='unavailable' else 'Read surrounding text/table footnotes before citing.')).model_dump_json()
+
+    if lookup_key in cat.runtime_corpus():
+        entry = cat.runtime_corpus()[lookup_key]
         if not _corpus_permitted(entry, allowed_scopes):
             return SearchEvidenceResult(
                 stop=_stop(
@@ -258,7 +363,7 @@ def search_evidence(
 
     # When a concrete corpus is selected, search only that source. In legacy
     # context/all-corpus mode, preserve practice-before-review ordering.
-    tiers = [candidates[0].tier] if len(candidates) == 1 and lookup_key in cat.CORPUS else ["practice", "review"]
+    tiers = [candidates[0].tier] if len(candidates) == 1 and lookup_key in cat.runtime_corpus() else ["practice", "review"]
     for tier in tiers:
         if hits:
             break
@@ -268,7 +373,10 @@ def search_evidence(
         tiers_searched.append(tier)  # type: ignore[arg-type]
         for entry in ordered:
             corpora_searched.append(entry.corpus_id)
-            found, total_found = _scan_corpus(entry, query, remaining)
+            try:
+                found, total_found = _scan_corpus(entry, query, remaining)
+            except (OSError, ValueError):
+                return SearchEvidenceResult(stop=_stop("source_hash_mismatch", "Source snapshot changed or unavailable; do not use as evidence.")).model_dump_json()
             if total_found > _MAX_SEARCH_HITS:
                 return SearchEvidenceResult(
                     stop=_stop(
@@ -310,6 +418,7 @@ def search_evidence(
     ).model_dump_json()
 
 
+@_catalog_errors
 def list_evidence_corpora(
     tumor_context: str = "",
     *,
@@ -331,13 +440,8 @@ def list_evidence_corpora(
             continue
         hits.append(
             EvidenceHit(
-                text=f"{entry.corpus_id}\t{entry.tier}\t{entry.path}",
-                provenance=Provenance(
-                    corpus_id=entry.corpus_id,
-                    path=str(entry.path),
-                    line_range=(1, 1),
-                    tier_hit=entry.tier,
-                ),
+                text=f"{entry.corpus_id}\t{entry.tier}\t{entry.title or entry.path.stem}\t{entry.source_version or 'version unknown'}\t{entry.quality_status}\tPDF page: {entry.pdf_page or 'N/A'}; total pages: {entry.page_count or 'N/A'}; read with fetch_evidence_passage/read_evidence_page; flags: {','.join(entry.quality_flags)}",
+                provenance=_provenance(entry, 1, 1),
             )
         )
     if not hits:
@@ -351,6 +455,7 @@ def list_evidence_corpora(
     ).model_dump_json()
 
 
+@_catalog_errors
 def fetch_evidence_passage(
     corpus_id: str,
     start_line: int,
@@ -363,7 +468,7 @@ def fetch_evidence_passage(
     This is the audit-friendly counterpart to `sed -n '<start>,<end>p'`.
     It accepts flat scalar arguments to avoid shell/JSON escaping issues.
     """
-    entry = cat.CORPUS.get(corpus_id)
+    entry = cat.runtime_corpus().get(corpus_id)
     if entry is None:
         return SearchEvidenceResult(
             stop=_stop("no_hits", f"unknown corpus_id={corpus_id!r}")
@@ -376,7 +481,10 @@ def fetch_evidence_passage(
             )
         ).model_dump_json()
 
-    text = entry.path.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = _read_source(entry)
+    except (OSError, ValueError):
+        return SearchEvidenceResult(stop=_stop("source_hash_mismatch", "Source snapshot changed or unavailable.")).model_dump_json()
     lines = text.splitlines()
     start = max(1, int(start_line))
     end = min(len(lines), int(end_line))
@@ -384,19 +492,18 @@ def fetch_evidence_passage(
         return SearchEvidenceResult(
             stop=_stop("empty_query", f"invalid line range: {start_line}-{end_line}")
         ).model_dump_json()
-    if end - start + 1 > _MAX_FETCH_LINES:
+    truncated = end - start + 1 > _MAX_FETCH_LINES
+    if truncated:
         end = start + _MAX_FETCH_LINES - 1
 
     return SearchEvidenceResult(
+        truncated=truncated,
+        continuation_start_line=end + 1 if truncated else None,
+        context_note="Continue fetching to include table footnotes/context" if truncated else None,
         hits=[
             EvidenceHit(
                 text="\n".join(lines[start - 1 : end]),
-                provenance=Provenance(
-                    corpus_id=entry.corpus_id,
-                    path=str(entry.path),
-                    line_range=(start, end),
-                    tier_hit=entry.tier,
-                ),
+                provenance=_provenance(entry, start, end),
             )
         ],
         tier_searched=[entry.tier],

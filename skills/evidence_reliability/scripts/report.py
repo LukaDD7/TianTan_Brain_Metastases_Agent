@@ -1,0 +1,88 @@
+"""Final artifact identity, fact traceability and audit arithmetic."""
+from copy import deepcopy
+import hashlib
+import json
+
+
+def audit_metrics(report, audit_output):
+    claims = report.get('claim_citations') or []
+    findings = audit_output.get('audit_findings') or []
+    table = {}
+    duplicate_ids = set()
+    for finding in findings:
+        cid = finding.get('claim_id')
+        if cid in table:
+            duplicate_ids.add(cid)
+        if cid:
+            table[cid] = finding
+    external = [c for c in claims if c.get('tool_name') != 'patient_record']
+    def reviewed(c):
+        return c.get('claim_id') in table and c.get('claim_id') not in duplicate_ids
+    def supported(c):
+        f = table.get(c.get('claim_id'), {})
+        return (reviewed(c) and f.get('support_consistency') is True
+                and f.get('semantic_support_status') == 'direct'
+                and f.get('patient_applicability') in {'applicable','extrapolated'})
+    grounded = sum(c.get('verified') is True and reviewed(c)
+                   and table[c['claim_id']].get('physical_traceability') is True for c in external)
+    egr = grounded / len(external) if external else 0.0
+    scr = sum(supported(c) for c in claims) / len(claims) if claims else 0.0
+    missing = [c.get('claim_id') for c in claims if not reviewed(c)]
+    violations = bool(audit_output.get('detected_violations'))
+    return {'egr':egr,'support_consistency_rate':scr,'auditor_pass_threshold':audit_output.get('pass_threshold'),
+            'audit_findings_support_failures':sum(not supported(c) for c in claims),
+            'audit_findings_count':len(claims),'has_detected_violations':violations,
+            'egr_passed':egr>=0.85,'support_passed':scr>=0.85,
+            'auditor_passed':not violations and not missing,
+            'passed':egr>=0.85 and scr>=0.85 and not violations and not missing,
+            'basis':'active_claims_and_per_claim_judgments_v1','external_count':len(external),
+            'missing_audit_claim_ids':missing,'duplicate_audit_claim_ids':sorted(x for x in duplicate_ids if x)}
+
+
+def fact_ledger(patient, review):
+    rows = []
+    for check in (review or {}).get('fact_checks') or []:
+        quote = check.get('source_quote') or ''
+        start = patient.find(quote) if quote else -1
+        rows.append({'parameter':check['parameter'],'declared_status':check['status'],
+                     'source_quote':quote or None,'source_span':[start,start+len(quote)] if start>=0 else None,
+                     'quote_matches_record':bool(quote) and start>=0,'observed_at':check.get('observed_at'),
+                     'current_value_confirmed':False,
+                     'freshness_note':'Date and current suitability require clinical interpretation; no historical value is promoted by this ledger.'})
+    return {'record_sha256':hashlib.sha256(patient.encode()).hexdigest(),'facts':rows,'clinical_approval':False}
+
+
+def actionability_warnings(report):
+    warnings = []; summary = report.get('patient_summary') or {}
+    if summary.get('kps_score') is None:
+        warnings.append('预后评分所需KPS未提供；不能据此计算该评分，也不自动推断ECOG或所有治疗域均不可讨论。')
+    diagnosis = str(summary.get('primary_diagnosis') or '').strip()
+    if not diagnosis or diagnosis in {'unknown','未知','原发未明'}:
+        warnings.append('原发诊断字段未确定；相关病种策略需要专科澄清。')
+    for task in ((report.get('pharmacy_assessment') or {}).get('evidence_obligations') or []):
+        if task.get('status') not in {'fulfilled','not_applicable'}:
+            warnings.append(f"药学任务{task.get('obligation_id')}尚未完成：{task.get('explanation','')}")
+    return warnings
+
+
+def final_report_checks(report: dict, patient: str, outputs: list, receipts: list, context: dict) -> dict:
+    from core.v9_orchestrator_graph import read_final_report
+    from core.evidence_policy import evidence_context
+    from nodes.node_citation_verify.scripts.verify_citations import verify_citations
+    from core.safety_invariants import run_safety_check
+    schema_error = None
+    try:
+        read_final_report(report)
+    except ValueError as exc:
+        schema_error = str(exc)
+    with evidence_context(context):
+        citations, n_good, n_bad, n_skipped = verify_citations(deepcopy(report.get('claim_citations') or []), evidence_receipts=receipts)
+    rules = run_safety_check(json.dumps(report,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
+    proposed = [a for a in report.get('proposed_actions') or [] if a.get('intent') in {'proposed','conditional'}]
+    projected_rules = run_safety_check(json.dumps(proposed,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
+    return {'check_version':'1.0.0','schema_valid':schema_error is None,'schema_error':schema_error,
+            'physical_citation_counts':{'verified':n_good,'failed':n_bad,'skipped':n_skipped},
+            'legacy_full_report_rules':rules,'structured_action_rules':projected_rules,
+            'structured_action_count':len(proposed),'rules_disagreement_requires_review':rules.get('passed')!=projected_rules.get('passed'),
+            'patient_fact_ledger':fact_ledger(patient,report.get('pharmacy_assessment')),
+            'clinical_approval':False,'graph_gate_result_unchanged':True}

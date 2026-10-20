@@ -402,6 +402,90 @@ def _render_medication_holding(items: Any, max_items: int = 6) -> str:
     return "；".join(rendered) if rendered else "未提供"
 
 
+def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
+    assessment = report.get("systemic_assessment")
+    if not isinstance(assessment, dict):
+        return []
+    heading = "肿瘤内科方案草稿与条件（药学另审）" if report.get("payload_version") in {"3.0.0", "3.1.0"} else "系统治疗方案与实施条件（结构化）"
+    lines = [f"### {heading}", ""]
+    citations = {c.get("claim_id"): c.get("citation", "") for c in report.get("claim_citations", []) if c.get("claim_id")}
+    def evidence(ids):
+        return "；".join(f"{ref}: {citations.get(ref) or '引用未回填'}" for ref in ids)
+    context = assessment.get("decision_context") or {}
+    lines += [f"- 来源：{assessment.get('source_sa_output_id') or '未提供'}；revision：{assessment.get('source_revision')}",
+              f"- 本次问题：{context.get('clinical_question', '')}；目标：{context.get('treatment_goal', '')}；临床时点：{context.get('clinical_as_of') or '未提供'}"]
+    current = assessment.get("current_regimen") or {}
+    for c in current.get("components", []):
+        lines.append(f"- 当前处方记录：{c.get('raw_drug_name') or c.get('drug_name', '')}；{c.get('status', '')}；{c.get('route') or '途径未提供'}；{c.get('observed_at') or '日期未提供'}；{c.get('fact_ref') or '出处未提供'}")
+    if current.get("identity_uncertainty"):
+        lines.append(f"- 处方身份待确认：{current['identity_uncertainty']}")
+    for episode in assessment.get("treatment_history", []):
+        lines.append(f"- 治疗史 {episode.get('episode_id', '')}：{episode.get('start_date') or ''}—{episode.get('end_date') or ''}；线次：{episode.get('line_number')}（{episode.get('line_certainty')}）；{', '.join(c.get('drug_name', '') for c in episode.get('components', []))}；反应：{episode.get('response_by_compartment', '')}；变更原因：{episode.get('change_reason') or '未提供'}")
+    for compartment in assessment.get("disease_compartments", []):
+        lines.append(f"- 疾病区室 {compartment.get('compartment', '')}：{compartment.get('assessment', '')}")
+    exposure = report.get("cns_exposure_assessment") or {}
+    if exposure:
+        lines.append(f"- CNS暴露证据：{exposure.get('evidence_status', '')}；分类：{exposure.get('penetrance_category') or '未确定'}；{exposure.get('limitations', '')}")
+    for option in assessment.get("systemic_options", []):
+        lines += [f"**{option.get('option_id', '')} · {option.get('title', '')}**", "",
+                  f"- 行动：{option.get('action', '')}", f"- 依据：{option.get('rationale', '')}",
+                  f"- 选择条件：{option.get('when_to_choose', '')}", f"- 限制：{option.get('limitations', '')}",
+                  f"- 备选与不选理由：{option.get('alternatives_and_rejections', '')}"]
+        if option.get("evidence_ids"):
+            lines.append(f"- 方案证据：{evidence(option['evidence_ids'])}")
+        for c in option.get("components", []):
+            dose = "" if c.get("dose_value") is None else f"{c['dose_value']} {c.get('dose_unit') or ''}"
+            lines.append(f"- 组件：{c.get('drug_name', '')}；{c.get('route') or ''}；{c.get('status', '')}；{dose}；{c.get('dose_basis') or ''}；{c.get('administration_days') or ''}；{c.get('cycle') or ''}；{evidence(c.get('evidence_ids', []))}")
+        lines.append("")
+    for condition in assessment.get("eligibility_and_safety", []):
+        fact = condition.get("patient_fact") or {}
+        lines += [f"- 安全/支持：{condition.get('parameter', '')}；规则：{condition.get('rule_statement') or '未提供'}；患者值：{fact.get('value') or '未提供'}；日期：{fact.get('observed_at') or '未提供'}；下一步：{condition.get('prerequisite_action', '')}；{condition.get('toxicity_adjustment_or_support', '')}"]
+        if condition.get("rule_evidence_ids"):
+            lines.append(f"  规则证据：{evidence(condition['rule_evidence_ids'])}")
+    for follow in assessment.get("monitoring_and_reassessment", []):
+        lines += [f"- 复评：{follow.get('monitoring', '')}；{follow.get('timing') or '时间未提供'}；继续条件：{follow.get('continue_condition', '')}；停换触发：{follow.get('hold_or_switch_trigger', '')}"]
+    for gap in assessment.get("decision_gaps", []):
+        lines += [f"- 待补问题 {gap.get('gap_id', '')}：{gap.get('decision_impact', '')}；{gap.get('responsible_party', '')}：{gap.get('next_action', '')}；补齐前：{gap.get('limitation_until_resolved', '')}；补齐后：{gap.get('branches_after_resolution', '')}"]
+    for warning in report.get("systemic_contract_warnings", []):
+        lines.append(f"- 系统治疗契约提示：{warning}")
+    lines += [""]
+    return lines
+
+
+def _render_pharmacy_contract(report: Dict[str, Any]) -> List[str]:
+    review = report.get("pharmacy_assessment")
+    validation = report.get("workflow_validation")
+    if not isinstance(review, dict) and not isinstance(validation, dict):
+        return []
+    lines = ["### 独立药学审查与程序验证", ""]
+    citations = {c.get("claim_id"): c.get("citation", "") for c in report.get("claim_citations", []) if c.get("claim_id")}
+    def evidence(ids):
+        return "；".join(f"{ref}: {citations.get(ref) or '引用未回填'}" for ref in ids)
+    if isinstance(review, dict):
+        lines += [f"- 药学来源：{review.get('source_sa_output_id') or '未提供'}；revision：{review.get('source_revision')}",
+                  f"- 上游版本hash：{review.get('source_context_sha256') or '未提供'}"]
+        for row in review.get("option_reviews", []):
+            lines.append(f"- 方案 {row.get('source_option_id')}：{row.get('status')}；{row.get('assessment')}；限制：{row.get('limitations')}；{evidence(row.get('evidence_ids', []))}")
+        for row in review.get("eligibility_and_safety", []):
+            fact = row.get("patient_fact") or {}
+            lines.append(f"- 药学条件 {row.get('parameter')}：{row.get('rule_statement') or '规则待取证'}；患者记录：{fact.get('value') or '未提供'}；日期：{fact.get('observed_at') or '未提供'}；{row.get('prerequisite_action')}；{row.get('toxicity_adjustment_or_support')}；{evidence(row.get('rule_evidence_ids', []))}")
+        for row in review.get("monitoring_and_reassessment", []):
+            lines.append(f"- 药学复评：{row.get('monitoring')}；{row.get('timing') or '时间待明确'}；继续条件：{row.get('continue_condition')}；停换触发：{row.get('hold_or_switch_trigger')}；{evidence(row.get('evidence_ids', []))}")
+        for row in review.get("fact_checks", []):
+            lines.append(f"- 事实核对 {row.get('parameter')}：{row.get('status')}；{row.get('assessment')}；原句：{row.get('source_quote') or '未提供'}")
+        for row in review.get("evidence_obligations", []):
+            lines.append(f"- 取证任务 {row.get('drug_or_regimen')} / {row.get('purpose')}：{row.get('status')}；{row.get('explanation')}")
+        for row in review.get("findings", []):
+            lines.append(f"- 药学问题：{row.get('description')}；责任：{row.get('owner')}；下一步：{row.get('repair_instruction')}")
+        lines.append(f"- 药学限制：{review.get('limitations', '')}")
+    if isinstance(validation, dict):
+        lines.append(f"- 程序验证：{validation.get('status')}；范围：{validation.get('scope')}；该状态不代表临床批准。")
+        for row in validation.get("findings", []):
+            lines.append(f"- 程序核对问题：{row.get('description')}；责任：{row.get('owner')}；下一步：{row.get('repair_instruction')}")
+    lines.append("")
+    return lines
+
+
 def _render_treatment_options_table(processed_dict: Dict[str, Any]) -> List[str]:
     options = processed_dict.get("treatment_options") or []
     lines = [
@@ -1023,6 +1107,8 @@ def generate_markdown_report(
         f"4. **外科手术备选参数 (Surgical Backup)**:",
         f"   - {processed_dict.get('surgical_assessment', 'N/A')}",
         f"",
+        *_render_systemic_contract(processed_dict),
+        *_render_pharmacy_contract(processed_dict),
         f"### 8.2 随访监控协议 (Follow-up Protocol)",
         f"{processed_dict.get('follow_up_protocol', 'N/A')}",
     ])
@@ -1498,6 +1584,8 @@ def generate_html_report(
     {_html_text(report.get('radiation_plan', 'N/A'))}
     <h3>系统性药物方案</h3>
     {_html_text(report.get('systemic_therapy_recommendation', 'N/A'))}
+    {_html_text(chr(10).join(_render_systemic_contract(report))) if report.get('systemic_assessment') else ''}
+    {_html_text(chr(10).join(_render_pharmacy_contract(report)))}
     <h3>外科手术备选参数</h3>
     {_html_text(report.get('surgical_assessment', 'N/A'))}
     <h3>随访监控协议</h3>

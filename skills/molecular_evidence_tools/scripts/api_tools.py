@@ -8,6 +8,7 @@ the caller can continue with explicit uncertainty.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import requests
+
+from core.evidence_policy import network_permitted, blocked_result, current_context
 
 ONCOKB_BASE_URL = "https://www.oncokb.org/api/v1"
 DAILYMED_BASE_URL = "https://dailymed.nlm.nih.gov/dailymed/services/v2"
@@ -173,10 +176,12 @@ def normalize_drug_name_skill(drug_name: str) -> str:
 
 
 def _safe_get(url: str, *, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not network_permitted():
+        return {"ok": False, "error": "blocked_by_policy", "url": url}
     try:
         response = requests.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
-        return {"ok": True, "data": response.json(), "url": response.url}
+        return {"ok": True, "data": ({"spl_xml": response.text} if url.endswith(".xml") else response.json()), "url": response.url}
     except Exception as exc:  # noqa: BLE001 - tool returns typed failures to the agent
         return {"ok": False, "error": str(exc), "url": url}
 
@@ -735,86 +740,286 @@ def oncokb_query_skill(
     })
 
 
-def drug_label_lookup_skill(drug_name: str) -> str:
-    """Lookup drug label safety information from DailyMed, falling back to openFDA."""
+_LABEL_SECTIONS = {
+    "BOXED WARNING": "boxed_warning",
+    "WARNINGS AND PRECAUTIONS": "warnings_precautions",
+    "WARNINGS AND CAUTIONS": "warnings_precautions",
+    "WARNINGS": "warnings_precautions",
+    "PRECAUTIONS": "warnings_precautions",
+    "CONTRAINDICATIONS": "contraindications",
+    "DRUG INTERACTIONS": "drug_interactions",
+    "DOSAGE AND ADMINISTRATION": "dosage_administration",
+    "USE IN SPECIFIC POPULATIONS": "special_populations",
+    "ADVERSE REACTIONS": "adverse_reactions",
+}
 
-    alias_context = _drug_name_alias_context(drug_name)
-    label: dict[str, Any] = {
-        "status": "no_hits",
-        "source": "DailyMed/openFDA",
-        "drug_name": alias_context["canonical_drug_name"],
-        "input_drug_name": drug_name,
-        "canonical_drug_name": alias_context["canonical_drug_name"],
-        "display_name": alias_context["display_name"],
-        "aliases_tried": alias_context["aliases_tried"],
-        "drug_name_confusion_warnings": alias_context["drug_name_confusion_warnings"],
-        "monitoring_labs": [],
-        "safety_sections": {},
-    }
 
-    for candidate in alias_context["aliases_tried"]:
-        daily = _safe_get(f"{DAILYMED_BASE_URL}/spls.json", params={"drug_name": candidate})
-        if not daily["ok"]:
-            continue
-        data = daily["data"]
-        spls = data.get("data") or []
-        if not spls:
-            continue
-        setid = spls[0].get("setid")
-        label.update({
-            "status": "success",
-            "source": "DailyMed",
-            "queried_drug_name": candidate,
-            "setid": setid,
-            "title": spls[0].get("title"),
-        })
-        detail = _safe_get(f"{DAILYMED_BASE_URL}/spls/{setid}.json") if setid else {"ok": False}
-        if detail.get("ok"):
-            sections = detail["data"].get("data", {}).get("sections") or []
-            wanted = {
-                "BOXED WARNING": "boxed_warning",
-                "WARNINGS AND PRECAUTIONS": "warnings_precautions",
-                "ADVERSE REACTIONS": "adverse_reactions",
-                "DOSAGE AND ADMINISTRATION": "dosage_administration",
-                "USE IN SPECIFIC POPULATIONS": "special_populations",
-            }
-            for section in sections:
-                title = (section.get("title") or "").upper()
-                for marker, key in wanted.items():
-                    if marker in title and key not in label["safety_sections"]:
-                        text = re.sub(r"\s+", " ", section.get("text") or "")[:1600]
-                        label["safety_sections"][key] = text
-            label["monitoring_labs"] = _infer_monitoring_labs(label["safety_sections"])
-        return _json(label)
+def _spl_sections(payload: dict) -> tuple[dict[str, str], dict]:
+    """Parse the official SPL XML, retaining table rows and full section text.
 
-    last_error: str | None = None
-    for candidate in alias_context["aliases_tried"]:
-        search = f'openfda.generic_name:"{candidate}" OR openfda.brand_name:"{candidate}" OR openfda.substance_name:"{candidate}"'
-        fda = _safe_get(OPENFDA_LABEL_URL, params={"search": search, "limit": 1})
-        if not fda["ok"]:
-            last_error = fda["error"]
-            continue
-        results = fda["data"].get("results") or []
-        if not results:
-            continue
-        item = results[0]
-        sections = {
-            "boxed_warning": _first_text(item.get("boxed_warning")),
-            "warnings_precautions": _first_text(item.get("warnings_and_precautions")),
-            "adverse_reactions": _first_text(item.get("adverse_reactions")),
-            "dosage_administration": _first_text(item.get("dosage_and_administration")),
+    Official endpoint: /spls/{SETID}.xml (not .json). No unmarked 1600-char cut.
+    """
+    xml = payload.get("spl_xml")
+    metadata: dict = {}
+    if xml:
+        root = ET.fromstring(xml)
+        ns = {"s": "urn:hl7-org:v3"}
+        for tag, key, attr in [("effectiveTime", "source_version", "value"), ("versionNumber", "version_number", "value")]:
+            node = root.find("s:" + tag, ns)
+            metadata[key] = node.get(attr) if node is not None else None
+        metadata["routes"] = sorted({n.get("displayName", "") for n in root.findall(".//s:routeCode", ns)})
+        ingredients = []
+        for ingredient in root.findall(".//s:ingredient[@classCode='ACTIB']", ns):
+            name = ingredient.find(".//s:name", ns)
+            if name is not None and name.text:
+                ingredients.append(name.text.strip())
+        metadata["active_ingredients"] = sorted(set(ingredients))
+        sections = []
+        for node in root.findall(".//s:section", ns):
+            title = node.find("s:title", ns)
+            if title is None:
+                continue
+            # Real SPL parents often have only a heading and child sections.
+            # Collect each descendant section's direct text once, keeping its
+            # heading and table cells/footnotes in document order.
+            chunks = []
+            body_found = False
+            def render_text(element):
+                if element.text and element.text.strip():
+                    chunks.append(element.text.strip())
+                for child in element:
+                    render_text(child)
+                    if child.tail and child.tail.strip():
+                        chunks.append(child.tail.strip())
+                tag = element.tag.rsplit("}", 1)[-1]
+                if tag in {"td", "th"}:
+                    chunks.append(" | ")
+                elif tag in {"tr", "paragraph", "list", "item", "footnote"}:
+                    chunks.append("\n")
+            for subsection in node.iter("{urn:hl7-org:v3}section"):
+                heading = subsection.find("s:title", ns)
+                text = subsection.find("s:text", ns)
+                if heading is not None:
+                    chunks.append("\n" + " ".join(heading.itertext()).strip() + "\n")
+                if text is not None:
+                    body_found = body_found or bool(" ".join(text.itertext()).strip())
+                    render_text(text)
+            if not body_found:
+                continue
+            sections.append({"title": " ".join(title.itertext()), "text": " ".join(chunks)})
+        metadata["content_hash"] = hashlib.sha256(xml.encode()).hexdigest()
+    else:
+        # Also accept previously saved normalized local SPL snapshots.
+        sections = (payload.get("data") or {}).get("sections", [])
+        metadata["content_hash"] = hashlib.sha256(_json(payload).encode()).hexdigest()
+    result = {}
+    for section in sections:
+        title = " ".join((section.get("title") or "").upper().replace("&", " AND ").split())
+        for marker, key in _LABEL_SECTIONS.items():
+            if marker in title and str(section.get("text") or "").strip():
+                value = str(section["text"]).strip()
+                previous = result.get(key, "")
+                if not previous or previous in value:
+                    result[key] = value
+                elif value not in previous:
+                    result[key] += "\n\n" + value
+    return result, metadata
+
+
+def drug_label_lookup_skill(
+    drug_name: str,
+    expected_route: str | None = None,
+    required_sections: list[str] | None = None,
+    jurisdiction: str | None = None,
+) -> str:
+    """Get full SPL safety sections with explicit content/identity coverage.
+
+    Empty metadata is not safety evidence. Offline modes never invoke HTTP;
+    offline_fixed can read explicitly hash-pinned label snapshots in manifests.
+    """
+    aliases = _drug_name_alias_context(drug_name)
+    required = required_sections if required_sections is not None else ["dosage_administration", "warnings_precautions"]
+    from skills.evidence_reliability.scripts.identity import SECTION_ALIASES, route_key
+    if current_context().get('evidence_handoff_version'):
+        required = [SECTION_ALIASES.get(x, x) for x in required]
+        expected_route = route_key(expected_route) or None
+    if any(x not in _LABEL_SECTIONS.values() for x in required):
+        return _json({"result_version": "2.0.0", "status": "error", "reason": "unknown_required_section",
+                      "invalid_sections":[x for x in required if x not in _LABEL_SECTIONS.values()],
+                      "allowed_sections":sorted(set(_LABEL_SECTIONS.values()))})
+    label = {"result_version": "2.0.0", "status": "no_hits", "retrieval_status": "no_hits",
+             "source": "DailyMed/openFDA", "drug_name": aliases["canonical_drug_name"],
+             **aliases, "safety_sections": {}, "monitoring_labs": [], "sections": [], "attempts": [],
+             "identity": {"input_name": drug_name, "canonical_name": aliases["canonical_drug_name"],
+                          "route": expected_route, "jurisdiction": "US", "source_version": None}}
+
+    def finish(sections: dict, metadata: dict, source: str) -> dict:
+        cutoff = current_context().get("knowledge_cutoff")
+        if cutoff:
+            version = re.sub(r"[^0-9]", "", str(metadata.get("source_version") or ""))
+            if len(version) != 8 or version > cutoff.replace("-", ""):
+                label.update({"status": "error", "retrieval_status": "error", "reason": "label_date_outside_or_unknown_at_knowledge_cutoff",
+                              "missing_sections": required, "safety_sections": {}, "sections": [], "source": source})
+                label["identity"].update(metadata)
+                return label
+        label["safety_sections"] = sections
+        label["source"] = source
+        label["identity"].update(metadata)
+        label["content_hash"] = metadata.get("content_hash")
+        label["missing_sections"] = [x for x in required if not sections.get(x)]
+        label["section_coverage"] = {x: ("present" if sections.get(x) else "absent" if x in required else "not_requested") for x in _LABEL_SECTIONS.values()}
+        label["retrieval_status"] = ("content_available" if sections and not label["missing_sections"]
+                                     else "partial_content" if sections else "metadata_only")
+        label["status"] = "success" if label["retrieval_status"] == "content_available" else "partial"
+        family = "dailymed_spl" if source == "DailyMed" else "openfda_label" if source.startswith("openFDA") else "local_label_snapshot"
+        label["source_provenance"] = {
+            "provenance_version": "2.0.0",
+            "document_id": f"{family}:{metadata.get('setid') or aliases['canonical_drug_name']}",
+            "source_sha256": metadata.get("content_hash"),
+            "source_version": metadata.get("source_version"),
+            "pdf_pages": [], "block_id": None,
+            "extraction_version": "hierarchical_spl_or_fda_sections_2",
+            "quality_status": label["retrieval_status"],
         }
-        sections = {k: re.sub(r"\s+", " ", v)[:1600] for k, v in sections.items() if v}
-        label.update({
-            "status": "success",
-            "source": "openFDA drug label",
-            "queried_drug_name": candidate,
-            "safety_sections": sections,
-            "monitoring_labs": _infer_monitoring_labs(sections),
-        })
-        return _json(label)
-    if last_error:
-        label.update({"status": "error", "reason": "api_failure", "error": last_error})
+        label["monitoring_labs"] = _infer_monitoring_labs(sections)
+        label["sections"] = [{"section_id": k, "raw_text": v, "truncated": False,
+                              "source_ref": metadata.get("source_url"), "content_hash": hashlib.sha256(v.encode()).hexdigest()}
+                             for k, v in sections.items()]
+        return label
+
+    if current_context().get('evidence_handoff_version'):
+        from skills.full_pdf_evidence.scripts.common import contained
+        from skills.evidence_reliability.scripts.identity import drug_key
+        for manifest_path in current_context().get('manifest_paths', []):
+            manifest = json.loads(Path(manifest_path).read_text())
+            expected_hash = current_context().get('manifest_hashes', {}).get(str(Path(manifest_path).resolve()))
+            if expected_hash and hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest() != expected_hash:
+                return _json({'status':'error','reason':'manifest_hash_mismatch'})
+            for snapshot in manifest.get('label_snapshots', []):
+                if drug_key(snapshot['canonical_name'])[0] != drug_key(aliases['canonical_drug_name'])[0]:
+                    continue
+                path = contained(Path(manifest_path).parent, snapshot['path']); raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != snapshot['sha256']:
+                    return _json({'status':'error','reason':'source_hash_mismatch'})
+                saved = json.loads(raw)
+                if jurisdiction and saved.get('jurisdiction','').casefold() != jurisdiction.casefold():
+                    continue
+                if expected_route and route_key(saved.get('route')) != expected_route:
+                    continue
+                return _json(finish(saved['safety_sections'], {'source_version':saved.get('source_version'),
+                    'canonical_name':snapshot['canonical_name'],'route':saved.get('route'),
+                    'jurisdiction':saved.get('jurisdiction','unknown'),'product':saved.get('product'),
+                    'content_hash':snapshot['sha256'],'source_url':str(path)}, 'local_label_snapshot'))
+        if jurisdiction and jurisdiction.upper() != 'US':
+            label.update(status='no_hits', retrieval_status='no_hits', reason='requested_jurisdiction_not_registered',
+                         requested_jurisdiction=jurisdiction, clinical_approval=False)
+            return _json(label)
+    if not network_permitted():
+        if current_context().get("evidence_policy") == "offline_fixed":
+            for manifest_path in current_context().get("manifest_paths", []):
+                manifest = json.loads(Path(manifest_path).read_text())
+                expected_manifest = current_context().get("manifest_hashes", {}).get(str(Path(manifest_path).resolve()))
+                if expected_manifest and hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest() != expected_manifest:
+                    return _json({"result_version": "2.0.0", "status": "error", "retrieval_status": "error", "reason": "manifest_hash_mismatch"})
+                for snapshot in manifest.get("label_snapshots", []):
+                    if snapshot["canonical_name"].casefold() != aliases["canonical_drug_name"].casefold():
+                        continue
+                    path = Path(manifest_path).parent / snapshot["path"]
+                    raw = path.read_bytes()
+                    if hashlib.sha256(raw).hexdigest() != snapshot["sha256"]:
+                        return _json({"result_version": "2.0.0", "status": "error", "retrieval_status": "error", "reason": "source_hash_mismatch"})
+                    saved = json.loads(raw)
+                    if expected_route and saved.get("route", "").casefold() != expected_route.casefold():
+                        continue
+                    return _json(finish(saved["safety_sections"], {"source_version": saved.get("source_version"),
+                                       "content_hash": snapshot["sha256"], "source_url": str(path)}, "local_label_snapshot"))
+        return blocked_result("drug_label_lookup_skill", "no_allowed_label_snapshot")
+
+    best = None
+    for candidate in aliases["aliases_tried"][:3]:
+        daily = _safe_get(f"{DAILYMED_BASE_URL}/spls.json", params={"drug_name": candidate})
+        label["attempts"].append({"source": "DailyMed", "query": candidate, "request_ok": bool(daily.get("ok")), "metadata_found": bool(daily.get("ok") and (daily.get("data") or {}).get("data"))})
+        if not daily.get("ok"):
+            continue
+        for item in (daily["data"].get("data") or [])[:3]:
+            setid = item.get("setid")
+            title = item.get("title") or ""
+            if not setid or _normalise_drug_alias_key(candidate) not in _normalise_drug_alias_key(title):
+                continue
+            url = f"{DAILYMED_BASE_URL}/spls/{setid}.xml"
+            detail = _safe_get(url)
+            label["attempts"].append({"source": "DailyMed", "setid": setid, "content_available": bool(detail.get("ok"))})
+            if not detail.get("ok"):
+                best = best or ({}, {"setid": setid, "product": title, "source_url": url}, "DailyMed")
+                continue
+            try:
+                sections, metadata = _spl_sections(detail["data"])
+            except (ET.ParseError, TypeError, ValueError):
+                label["attempts"].append({"setid": setid, "rejected": "malformed_body"})
+                continue
+            active = metadata.get("active_ingredients", [])
+            if len(active) > 1:
+                # A single-drug query must not inherit a combination product's
+                # contraindications/dosing. Explicit combo lookup remains a gap.
+                label["attempts"].append({"setid": setid, "rejected": "combination_identity_requires_confirmation"})
+                continue
+            route = {"iv": "intravenous", "po": "oral", "it": "intrathecal"}.get((expected_route or "").lower(), expected_route)
+            if route and not any(route.casefold() in r.casefold() for r in metadata.get("routes", [])):
+                label["attempts"].append({"setid": setid, "rejected": "route_mismatch"})
+                continue
+            metadata.update({"setid": setid, "product": title, "source_url": url})
+            if best is None or len(sections) > len(best[0]):
+                best = (sections, metadata, "DailyMed")
+            if sections and all(sections.get(k) for k in required):
+                return _json(finish(sections, metadata, "DailyMed"))
+
+    # Missing content or required chapters must reach a real fallback.
+    for candidate in aliases["aliases_tried"][:3]:
+        search = f'openfda.generic_name:"{candidate}" OR openfda.brand_name:"{candidate}" OR openfda.substance_name:"{candidate}"'
+        fda = _safe_get(OPENFDA_LABEL_URL, params={"search": search, "limit": 3})
+        label["attempts"].append({"source": "openFDA", "query": candidate, "request_ok": bool(fda.get("ok")), "content_available": bool(fda.get("ok"))})
+        if not fda.get("ok"):
+            continue
+        for item in fda["data"].get("results") or []:
+            identity = item.get("openfda") or {}
+            names = identity.get("generic_name", []) + identity.get("brand_name", []) + identity.get("substance_name", [])
+            if not names or not any(_normalise_drug_alias_key(candidate) == _normalise_drug_alias_key(n) for n in names):
+                continue
+            if len(identity.get("generic_name", [])) > 1:
+                continue
+            route = {"iv": "intravenous", "po": "oral", "it": "intrathecal"}.get((expected_route or "").lower(), expected_route)
+            if route and not any(route.casefold() in r.casefold() for r in identity.get("route", [])):
+                continue
+            keys = {"boxed_warning": "boxed_warning", "warnings_and_precautions": "warnings_precautions",
+                    "warnings_and_cautions": "warnings_precautions", "warnings": "warnings_precautions",
+                    "precautions": "warnings_precautions",
+                    "contraindications": "contraindications", "drug_interactions": "drug_interactions",
+                    "dosage_and_administration": "dosage_administration", "use_in_specific_populations": "special_populations",
+                    "adverse_reactions": "adverse_reactions"}
+            sections = {}
+            for key, out in keys.items():
+                parts = []
+                for field in (key, key + "_table"):
+                    value = item.get(field)
+                    if value:
+                        parts.append("\n".join(value) if isinstance(value, list) else str(value))
+                value = "\n".join(parts)
+                if value and value not in sections.get(out, ""):
+                    sections[out] = (sections.get(out, "") + "\n" + value).strip()
+            metadata = {"source_version": item.get("effective_time"), "setid": item.get("set_id"),
+                        "product": identity.get("brand_name"), "generic_names": identity.get("generic_name"), "routes": identity.get("route"),
+                        "source_url": OPENFDA_LABEL_URL, "content_hash": hashlib.sha256(_json(item).encode()).hexdigest()}
+            if best is None or len(sections) > len(best[0]):
+                best = (sections, metadata, "openFDA drug label")
+            if sections and all(sections.get(k) for k in required):
+                return _json(finish(sections, metadata, "openFDA drug label"))
+    if best:
+        return _json(finish(*best))
+    request_statuses = [a["request_ok"] for a in label["attempts"] if "request_ok" in a]
+    failed = bool(request_statuses) and not any(request_statuses)
+    label.update({"missing_sections": required, "retrieval_status": "error" if failed else "no_hits",
+                  "status": "error" if failed else "no_hits",
+                  "section_coverage": {x: "absent" if x in required else "not_requested" for x in _LABEL_SECTIONS.values()}})
     return _json(label)
 
 
@@ -1025,6 +1230,8 @@ def _pubmed_fetch_articles_by_pmids(pmids: list[str]) -> dict[str, Any]:
     if ncbi_api_key:
         params["api_key"] = ncbi_api_key
 
+    if not network_permitted():
+        return json.loads(blocked_result("pubmed_fetch_pmids_skill"))
     try:
         response = requests.get(
             f"{NCBI_EUTILS}/efetch.fcgi",

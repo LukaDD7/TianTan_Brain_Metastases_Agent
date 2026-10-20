@@ -9,6 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import json
+import calendar
+from datetime import date
+from core.evidence_policy import current_context
 from typing import Literal
 
 Tier = Literal["practice", "review"]
@@ -20,6 +24,21 @@ class CorpusEntry:
     path: Path
     tier: Tier
     tumor_scope: tuple[str, ...]
+    manifest_id: str | None = None
+    document_id: str | None = None
+    source_sha256: str | None = None
+    text_sha256: str | None = None
+    pdf_path: Path | None = None
+    pdf_page: int | None = None
+    block_id: str | None = None
+    title: str = ""
+    source_version: str | None = None
+    quality_status: str = "legacy_unpinned"
+    quality_flags: tuple[str, ...] = ()
+    published_at: str | None = None
+    page_count: int | None = None
+    full_manifest_path: str | None = None
+    eligible_as_of_cutoff: bool | None = None
 
 
 # Repository root — three parents up from this file:
@@ -278,3 +297,82 @@ def by_scope(tumor_context: str) -> list[CorpusEntry]:
 
 def by_tier(entries: list[CorpusEntry], tier: Tier) -> list[CorpusEntry]:
     return [e for e in entries if e.tier == tier]
+
+
+def runtime_corpus() -> dict[str, CorpusEntry]:
+    """Resolve the pinned per-run manifests without mutating global CORPUS."""
+    context = current_context()
+    result = dict(CORPUS) if context.get("evidence_policy", "standard") == "standard" and not context.get("knowledge_cutoff") else {}
+    if (context.get('evidence_profile') or {}).get('profile') == 'doctor-full-v1':
+        result = {}
+    for filename in context.get("manifest_paths", []):
+        path = Path(filename)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        import hashlib
+        expected = (context.get("manifest_hashes") or {}).get(str(path.resolve()))
+        if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError("manifest_hash_mismatch")
+        if manifest["manifest_id"] not in context.get("allowed_manifest_ids", []):
+            continue
+        if manifest.get("manifest_version") == "2.0.0":
+            from skills.full_pdf_evidence.scripts.runtime import load_snapshot
+            from skills.full_pdf_evidence.scripts.common import contained
+            load_snapshot(str(path))
+            for item in manifest["corpora"]:
+                cid = item["corpus_id"]
+                if cid in result:
+                    raise ValueError(f"Duplicate manifest corpus_id: {cid}")
+                publication = item.get("published_at")
+                flags = list(item.get("quality_flags", []))
+                eligible = None
+                cutoff = context.get("knowledge_cutoff")
+                if cutoff:
+                    eligible = False
+                    if publication and re.fullmatch(r"\d{4}(?:-\d{2})?(?:-\d{2})?", publication):
+                        parts = [int(x) for x in publication.split("-")]
+                        y, mo = parts[0], parts[1] if len(parts)>1 else 12
+                        day = parts[2] if len(parts)>2 else calendar.monthrange(y,mo)[1]
+                        eligible = date(y,mo,day) <= date.fromisoformat(cutoff)
+                        if not eligible: flags.append("after_knowledge_cutoff")
+                    else: flags.append("date_unknown_at_cutoff")
+                result[cid] = CorpusEntry(
+                    corpus_id=cid, path=contained(path.parent,item["text_path"]),
+                    tier=item.get("tier","review"),tumor_scope=tuple(item["tumor_scope"]),
+                    manifest_id=manifest["manifest_id"],document_id=item["document_id"],
+                    source_sha256=item["source_sha256"],text_sha256=item["text_sha256"],
+                    pdf_path=contained(path.parent,item["pdf_path"]),block_id=item["block_id"],
+                    title=item["title"],source_version=item.get("source_version"),
+                    quality_status=item["quality_status"],quality_flags=tuple(flags),published_at=publication,
+                    page_count=item["page_count"],full_manifest_path=str(path.resolve()),
+                    eligible_as_of_cutoff=eligible)
+            continue
+        for item in manifest.get("corpora", []):
+            if item.get("quality_status") != "accepted_block":
+                continue
+            publication = item.get("published_at") or item.get("source_version")
+            cutoff = context.get("knowledge_cutoff")
+            if cutoff:
+                # Unknown dates are discoverable in the original collection,
+                # but cannot become positive evidence under a fixed cutoff.
+                if not publication or not re.fullmatch(r"\d{4}(?:-\d{2})?(?:-\d{2})?", publication):
+                    continue
+                parts = [int(p) for p in publication.split("-")]
+                year, month = parts[0], parts[1] if len(parts) > 1 else 12
+                day = parts[2] if len(parts) > 2 else calendar.monthrange(year, month)[1]
+                if date(year, month, day) > date.fromisoformat(cutoff):
+                    continue
+            cid = item["corpus_id"]
+            if cid in result:
+                raise ValueError(f"Duplicate manifest corpus_id: {cid}")
+            result[cid] = CorpusEntry(
+                corpus_id=cid, path=(path.parent / item["text_path"]).resolve(),
+                tier=item.get("tier", "review"), tumor_scope=tuple(item["tumor_scope"]),
+                manifest_id=manifest["manifest_id"], document_id=item["document_id"],
+                source_sha256=item["source_sha256"], text_sha256=item["text_sha256"],
+                pdf_path=(path.parent / item["pdf_path"]).resolve() if item.get("pdf_path") else None,
+                pdf_page=item.get("pdf_page"), block_id=item["block_id"], title=item["title"],
+                source_version=item.get("source_version"), quality_status=item["quality_status"],
+                quality_flags=tuple(item.get("quality_flags", [])),
+                published_at=publication,
+            )
+    return result

@@ -25,7 +25,8 @@ def drug_interaction_skill(
                 "source": "NLM RxNav Interaction API",
                 "drug_a": drug_a,
                 "drug_b": drug_b,
-                "interaction_found": False,
+                "interaction_found": None,
+                "interaction_status": "unknown",
             },
             ensure_ascii=False,
         )
@@ -38,8 +39,12 @@ def drug_interaction_skill(
     elif source_text.startswith("⚠️"):
         interaction_found = True
 
+    if status == "error":
+        interaction_found = None
     return json.dumps(
         {
+            "interaction_status": "unknown" if status == "error" else "found" if interaction_found else "not_reported_by_source",
+            "retryable": status == "error",
             "status": status,
             "source": "NLM RxNav Interaction API",
             "drug_a": drug_a,

@@ -55,8 +55,7 @@ A JSON-encoded `SearchEvidenceResult` with fields:
 - `stop`: optional `{reason, message, route_to}`
 - `tier_searched`, `corpora_searched`: audit fields
 
-The deterministic-substring contract means same args → same bytes →
-same JSON. Auditors verify by log-inspection and/or deterministic replay.
+Legacy selected-page lexical access is deterministic. Full-PDF hybrid access is pinned to the snapshot and encoder version; preserve the actual execution receipt, including semantic fallback status, for audit replay. Retrieval relevance is not clinical verification.
 
 ## Where output goes
 Pass `hits[*].provenance` upward into your reasoning trace verbatim.
@@ -65,3 +64,12 @@ For final citations, prefer the final supporting tool call:
 `start_line`, and `end_line`. If the search hit itself is already sufficiently
 specific, `tool_name="search_evidence"` remains valid with `tool_args`
 containing `query`, `corpus_id`, and `max_results`.
+
+
+## 完整PDF共享证据库（1.0.0-rc.1）
+
+如本次profile提供doctor_full_*文档，先用list_evidence_corpora查看33篇共享目录和日期/质量标记，再按本专科问题调用search_evidence；corpus_id为空可显式跨全文库检索。结果的retrieval_mode/semantic_status说明是否使用真实本地向量，排名不是证据等级。无命中时缩短问题、中英改写或选文档直接读页，不能断言没有证据。
+
+read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+
+当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。

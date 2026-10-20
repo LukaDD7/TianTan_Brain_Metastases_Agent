@@ -477,7 +477,7 @@ def test_external_na_gets_ebm_warning_but_replays_tool():
     assert n_v == 1 and n_f == 0
 
 
-def test_drug_label_replay_failure_uses_preserved_positive_summary():
+def test_drug_label_replay_failure_does_not_certify_preserved_summary():
     cites = [_cite(
         "DailyMed/openFDA drug label: TAGRISSO",
         tool_name="drug_label_lookup_skill",
@@ -494,9 +494,9 @@ def test_drug_label_replay_failure_uses_preserved_positive_summary():
     }):
         updated, n_v, n_f, _ = verify_citations(cites)
 
-    assert updated[0]["verified"] is True
-    assert "original tool result was preserved" in updated[0]["verification_warning"]
-    assert n_v == 1 and n_f == 0
+    assert updated[0]["verified"] is False
+    assert updated[0]["physical_replay_status"] == "failed"
+    assert n_v == 0 and n_f == 1
 
 
 def test_oncokb_replay_failure_uses_preserved_positive_summary():

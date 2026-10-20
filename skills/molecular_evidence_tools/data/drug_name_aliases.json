@@ -1,5 +1,5 @@
 {
-  "version": "2026-06-04",
+  "version": "2026-10-19",
   "entries": [
     {
       "canonical_name": "ivonescimab",
@@ -54,6 +54,87 @@
       ],
       "must_not_confuse_with": [],
       "notes": "Oral fluoropyrimidine prodrug."
+    },
+    {
+      "canonical_name": "pemetrexed",
+      "display_name": "pemetrexed",
+      "aliases": [
+        "pemetrexed",
+        "培美曲塞",
+        "Alimta",
+        "PEMFEXY",
+        "pemetrexed disodium",
+        "培美曲塞二钠"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "carboplatin",
+      "display_name": "carboplatin",
+      "aliases": [
+        "carboplatin",
+        "卡铂"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "cisplatin",
+      "display_name": "cisplatin",
+      "aliases": [
+        "cisplatin",
+        "顺铂"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "paclitaxel",
+      "display_name": "paclitaxel",
+      "aliases": [
+        "paclitaxel",
+        "紫杉醇"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "docetaxel",
+      "display_name": "docetaxel",
+      "aliases": [
+        "docetaxel",
+        "多西他赛"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "trastuzumab",
+      "display_name": "trastuzumab",
+      "aliases": [
+        "trastuzumab",
+        "曲妥珠单抗",
+        "Herceptin"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "tucatinib",
+      "display_name": "tucatinib",
+      "aliases": [
+        "tucatinib",
+        "图卡替尼",
+        "Tukysa"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "iparomlimab/tuvonralimab",
+      "display_name": "iparomlimab/tuvonralimab",
+      "aliases": [
+        "iparomlimab/tuvonralimab",
+        "艾帕洛利托沃瑞利",
+        "艾帕洛利托沃瑞利单抗",
+        "QL1706",
+        "iparomlimab tuv onralimab"
+      ],
+      "must_not_confuse_with": []
     }
   ]
 }

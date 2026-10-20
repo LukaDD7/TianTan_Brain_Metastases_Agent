@@ -93,6 +93,10 @@ temp/
 
 # 测试脚本（临时）
 test_*.py
+!tests/unit/test_systemic_contract_v2.py
+!tests/unit/test_llm_factory_transport.py
+!skills_sa/oncology_pharmacy_sa/tests/**/test_*.py
+!skills/full_pdf_evidence/tests/**/test_*.py
 !tests/
 
 # =============================================================================
@@ -210,3 +214,5 @@ cache/
 *.zip
 *.xlsx
 *.csv
+
+!skills/evidence_reliability/tests/**/test_*.py

@@ -1,0 +1,23 @@
+# Public Python API
+
+```python
+def enabled(context: dict) -> bool: ...
+def receipt_handle(row: dict) -> str: ...
+def resolve_handle(rows: list, value: str, context: dict) -> tuple: ...
+def envelope(row: dict, context: dict, reused: bool = False) -> dict: ...
+def selected_source(row: dict, selector: str) -> dict: ...
+def reconcile_drug(target: str, result: dict, expected_route: str = '') -> dict: ...
+def final_report_checks(report: dict, patient: str, outputs: list, receipts: list, context: dict) -> dict: ...
+```
+
+A handle is an exact alias registered by a genuine execution row; truncated cryptographic IDs are never accepted. selected_source rejects ambiguous multi-hit references. Envelope transport is not clinical approval. See the frozen contract and test evidence for failure cases and integration boundaries.
+
+## Functions
+
+- `enabled(context)` checks the active protocol.
+- `receipt_handle(row)` returns an exact registered alias.
+- `resolve_handle(rows, value, context)` checks identity and permission.
+- `envelope(row, context, reused=False)` returns bounded transport metadata.
+- `selected_source(row, selector)` selects a real passage or available section.
+- `reconcile_drug(target, result, expected_route='')` returns identity status.
+- `final_report_checks(report, patient, outputs, receipts, context)` records independent final checks.

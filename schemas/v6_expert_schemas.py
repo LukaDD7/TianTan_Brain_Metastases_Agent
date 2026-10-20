@@ -9,7 +9,8 @@ v7.0 升级:
 """
 
 from typing import List, Optional, Literal, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, validate_evidence_links
 
 
 # ===========================================================
@@ -18,6 +19,10 @@ from pydantic import BaseModel, Field
 
 class CitedClaim(BaseModel):
     """一条带物理引用且具备支撑一致性校验的临床声明 (v7.0 升级)"""
+    claim_id: str | None = None
+    evidence_handle: str | None = Field(default=None, description="Exact execution-returned hit/section/read handle; never invent or truncate it.")
+    evidence_receipt_id: str | None = None
+    source_provenance: SourceProvenanceV2 | None = None
     claim: str = Field(description="具体的临床陈述")
     citation: str = Field(
         description=(
@@ -295,6 +300,13 @@ class ImagingOutput(BaseModel):
 
 class PrimaryOncologyOutput(BaseModel):
     """原发系统治疗专家输出 (v7.0)"""
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_version_boundary(cls, data):
+        if cls is PrimaryOncologyOutput and isinstance(data, dict) and data.get("payload_version", "1.0.0") != "1.0.0":
+            raise ValueError("unsupported_contract_version: use the versioned reader")
+        return data
+
     reasoning: str = Field(description="得出结论前的病史总结与指南靶向药推导过程（必须先输出）")
     primary_tumor_type: str
     histology: Optional[str]
@@ -658,6 +670,10 @@ class MolecularOutput(BaseModel):
 # ===========================================================
 
 class AuditFinding(BaseModel):
+    claim_id: Optional[str] = None
+    physical_replay_status: Optional[Literal["not_checked", "replayable", "failed", "blocked_by_policy"]] = None
+    semantic_support_status: Optional[Literal["direct", "partial", "unsupported", "uncertain"]] = None
+    patient_applicability: Optional[Literal["applicable", "extrapolated", "not_applicable", "uncertain"]] = None
     """审计发现"""
     claim: str
     citation: str
@@ -691,3 +707,59 @@ class AuditorOutput(BaseModel):
         default_factory=list,
         description="审计发现的所有安全不变量违规列表。若无违规，返回空列表。必须根据患者具体病例和临床报告内容进行语义判断，评估所有 15 条安全规则 (SI-001 到 SI-015)。"
     )
+
+
+class PrimaryOncologyOutputV2(PrimaryOncologyOutput):
+    """Explicit opt-in payload. Legacy readers must not interpret it as V1."""
+    payload_version: Literal["2.0.0"] = "2.0.0"
+    contract_id: Literal["TTBM-SYSTEMIC-THERAPY"] = "TTBM-SYSTEMIC-THERAPY"
+    contract_version: Literal["1.0.0-rc.1"] = "1.0.0-rc.1"
+    has_targetable_mutation: Optional[bool] = None
+    cns_penetrance_level: None = None
+    systemic_assessment: SystemicAssessmentV1
+    cns_exposure_assessment: CnsExposureAssessmentV1
+
+    @model_validator(mode="after")
+    def evidence_links(self):
+        validate_evidence_links(self.systemic_assessment.model_dump(), self.cns_exposure_assessment.model_dump(),
+                                [c.model_dump() for c in self.oncology_citations])
+        return self
+
+
+from schemas.pharmacy import PharmacyAssessment, ClinicalAuditFinding, RevisionResolution
+
+
+class OncologyPharmacyOutput(BaseModel):
+    payload_version: Literal["1.0.0"] = "1.0.0"
+    contract_id: Literal["TTBM-MDT-PHARMACY"] = "TTBM-MDT-PHARMACY"
+    contract_version: Literal["1.0.0-rc.1"] = "1.0.0-rc.1"
+    reasoning: str
+    pharmacy_assessment: PharmacyAssessment
+    pharmacy_citations: list[CitedClaim]
+
+    @model_validator(mode="after")
+    def linked_claims(self):
+        for claim in self.pharmacy_citations:
+            if not claim.claim_id or not claim.claim_id.startswith("ph_"):
+                raise ValueError("Pharmacy claim_id must start with ph_")
+        # Findings can point to another specialist's existing claim. Only the
+        # pharmacy's own rules/options/reconciliation must use local ph_ IDs.
+        assessment = self.pharmacy_assessment.model_dump(exclude={"findings"})
+        validate_evidence_links(assessment, {},
+                                [c.model_dump() for c in self.pharmacy_citations])
+        return self
+
+
+class ClinicalAuditorOutput(AuditorOutput):
+    clinical_audit_version: Literal["1.0.0"] = "1.0.0"
+    clinical_findings: list[ClinicalAuditFinding] = Field(default_factory=list)
+    revision_resolutions: list[RevisionResolution] = Field(default_factory=list)
+
+
+def read_primary_oncology_output(payload: dict):
+    version = payload.get("payload_version", "1.0.0")
+    if version == "2.0.0":
+        return PrimaryOncologyOutputV2.model_validate(payload)
+    if version == "1.0.0":
+        return PrimaryOncologyOutput.model_validate(payload)
+    raise ValueError("unsupported_contract_version")

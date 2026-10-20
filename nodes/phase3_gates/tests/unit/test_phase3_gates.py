@@ -348,7 +348,9 @@ class TestGate3:
         parsed = json.loads(result["safety_audit_json"])
         assert parsed["passed"] is True
         assert len(parsed["major_violations"]) == 1
-        assert len(parsed["minor_violations"]) == 1
+        # Semantic observations must survive; deterministic checks now always
+        # contribute their own warnings instead of being skipped by this list.
+        assert any(v["rule_id"] == "SI-012" for v in parsed["minor_violations"])
 
     def test_gate3_budget_exhaustion_routes_to_failure_arbitration(self):
         route = route_after_gate_3({

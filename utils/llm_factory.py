@@ -1,5 +1,7 @@
 import os
 import sys
+import math
+import hashlib
 # 引入 LangChain 的封装，因为 DeepAgents 需要 LangChain 对象，而不是纯 OpenAI client
 from langchain_openai import ChatOpenAI, AzureChatOpenAI
 from openai import OpenAI, AzureOpenAI # 保留原生 Client 给 VLM 用
@@ -91,17 +93,62 @@ _shared_client = httpx.Client(
 )
 
 
+def brain_transport_settings():
+    """Non-secret effective settings; long structured reports may exceed 120s."""
+    default_timeout = 600 if _is_azure_openai(config.BRAIN_BASE_URL) else 1800
+    try:
+        timeout = float(os.getenv("BRAIN_REQUEST_TIMEOUT_SECONDS", str(default_timeout)))
+    except ValueError:
+        raise ValueError("BRAIN_REQUEST_TIMEOUT_SECONDS must be a finite positive number") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("BRAIN_REQUEST_TIMEOUT_SECONDS must be a finite positive number")
+    try:
+        retries = int(os.getenv("BRAIN_MAX_RETRIES", "3"))
+    except ValueError:
+        raise ValueError("BRAIN_MAX_RETRIES must be a non-negative integer") from None
+    if retries < 0:
+        raise ValueError("BRAIN_MAX_RETRIES must be a non-negative integer")
+    return {"request_timeout_seconds": timeout, "sdk_max_retries": retries}
+
+
+def chat_model_compatibility(model_name: str) -> dict:
+    """Sol/Luna Chat Completions function tools require reasoning disabled.
+
+    Preserve existing settings for other models; never silently change API or model.
+    """
+    if any(model_name == name or model_name.startswith(name + "-")
+           for name in ("gpt-6-sol", "gpt-6-luna")):
+        return {"reasoning_effort": "none"}
+    return {}
+
+
+def model_route_snapshot() -> dict:
+    """Non-secret effective routes used to reject cross-model checkpoint resumes."""
+    routes = {}
+    for role, prefix in (("brain", "BRAIN"), ("subagent", "SUBAGENT"), ("vlm", "VLM")):
+        model = getattr(config, prefix + "_MODEL_NAME")
+        endpoint = getattr(config, prefix + "_BASE_URL") or ""
+        routes[role] = {
+            "model": model,
+            "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
+            "api_version": getattr(config, prefix + "_API_VERSION", None),
+            "compatibility": chat_model_compatibility(model) if role != "vlm" else {},
+        }
+    return routes
+
+
 def get_brain_client_langchain():
     """
     [Orchestrator] 获取支持思考模式的 LangChain 对象
     用于复杂推理任务（仲裁、报告合成、多阶段规划）
 
     路由规则:
-    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, timeout=120s
+    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, default timeout=600s
     - Azure MaaS / DashScope → ChatOpenAI, timeout=1800s (DeepSeek silent buffering)
     """
     if not config.BRAIN_API_KEY:
         raise ValueError(f"❌ MISSING: API key for model '{config.BRAIN_MODEL_NAME}'.")
+    transport = brain_transport_settings()
 
     if _is_azure_openai(config.BRAIN_BASE_URL):
         return AzureChatOpenAI(
@@ -110,10 +157,11 @@ def get_brain_client_langchain():
             api_version=getattr(config, "BRAIN_API_VERSION", None) or os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
             api_key=config.BRAIN_API_KEY,
             temperature=0.6,
-            request_timeout=120,  # GPT 无 silent buffering，120s 充裕
-            max_retries=3,
+            request_timeout=transport["request_timeout_seconds"],
+            max_retries=transport["sdk_max_retries"],
             http_client=_shared_client,
             callbacks=[_retry_monitor],
+            **chat_model_compatibility(config.BRAIN_MODEL_NAME),
         )
 
     kwargs = dict(
@@ -121,9 +169,10 @@ def get_brain_client_langchain():
         api_key=config.BRAIN_API_KEY,
         base_url=config.BRAIN_BASE_URL,
         temperature=0.6,
-        request_timeout=1800,  # DeepSeek reasoning silent buffering 需要长超时
-        max_retries=3,
+        request_timeout=transport["request_timeout_seconds"],
+        max_retries=transport["sdk_max_retries"],
         http_client=_shared_client,
+        **chat_model_compatibility(config.BRAIN_MODEL_NAME),
     )
     if "dashscope" in config.BRAIN_BASE_URL:
         kwargs["extra_body"] = {"enable_thinking": True}
@@ -158,6 +207,7 @@ def get_subagent_client_langchain():
             max_retries=3,
             http_client=_shared_client,
             callbacks=[_retry_monitor],
+            **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
         )
 
     if not config.SUBAGENT_API_KEY:
@@ -173,6 +223,7 @@ def get_subagent_client_langchain():
         max_retries=3,
         http_client=_shared_client,
         callbacks=[_retry_monitor],
+        **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
     )
     if "dashscope" in config.SUBAGENT_BASE_URL:
         kwargs["extra_body"] = {"enable_thinking": True}

@@ -1,0 +1,4 @@
+name: evidence_reliability
+type: library
+involves_llm: false
+version: 1.0.0-rc.1

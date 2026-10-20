@@ -9,6 +9,7 @@ The orchestrator graph imports these configs directly; no legacy side-effects.
 """
 
 import os
+import json
 from typing import Dict, Any, List
 
 from langchain_core.tools import tool as lc_tool
@@ -44,6 +45,7 @@ from skills.clinical_evidence_retrieval import (
     make_list_evidence_corpora_tool,
     make_search_evidence_tool,
 )
+from skills.clinical_evidence_retrieval.scripts.full_pdf_tools import read_evidence_page, view_evidence_page, bind_page_scope
 from skills.molecular_evidence_tools import (
     clinical_trials_search_skill,
     cns_drug_db_skill,
@@ -80,6 +82,8 @@ def _make_evidence_tools(scope: Dict[str, bool], sa_name: str) -> List[Any]:
         lc_tool(dedup(make_list_evidence_corpora_tool(scope, sa_name=sa_name))),
         lc_tool(dedup(make_search_evidence_tool(scope, sa_name=sa_name))),
         lc_tool(dedup(make_fetch_evidence_passage_tool(scope, sa_name=sa_name))),
+        lc_tool(bind_page_scope(read_evidence_page,scope)),
+        lc_tool(response_format='content_and_artifact')(bind_page_scope(view_evidence_page,scope)),
     ]
 
 
@@ -119,6 +123,20 @@ _SYSTEMIC_ONCOLOGY_TOOLS = [
     lc_tool(dedup(pubmed_fetch_pmids_skill)),
     lc_tool(dedup(pubmed_search_skill)),
 ]
+from core.evidence_policy import current_context, bind_evidence_tool, make_evidence_middleware, temporal_context
+from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
+from schemas.v6_expert_schemas import OncologyPharmacyOutput, ClinicalAuditorOutput
+from core.evidence_receipts import fetch_evidence_receipt, list_run_receipts
+from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_label_lookup
+
+_PHARMACY_TOOLS = [
+    *_make_evidence_tools(_ALL_GUIDELINE_SCOPE, "oncology-pharmacy-specialist"),
+    lc_tool(dedup(normalize_drug_name_skill)), lc_tool(dedup(pharmacy_label_lookup)),
+    lc_tool(dedup(drug_interaction_skill)), lc_tool(dedup(perioperative_safety_skill)),
+    lc_tool(dedup(pubmed_search_skill)), lc_tool(dedup(pubmed_fetch_pmids_skill)),
+    lc_tool(dedup(cns_drug_db_skill)),
+]
+
 from schemas.v6_expert_schemas import (
     ImagingOutput,
     PrimaryOncologyOutput,
@@ -178,7 +196,6 @@ def _build_sa_config(
         "description": description,
         "system_prompt": system_prompt,
         "response_format": make_tool_strategy(response_schema),
-        "model": get_subagent_client_langchain(),
         "skills": [skills_path],
         "debug": True,  # enables per-step tool call logging in deepagents
     }
@@ -326,18 +343,96 @@ def _register_all() -> None:
     # that appears in the report (NCCN sections, ESMO guidelines, or local file refs).
     # Injected after build because it needs both _NCCN_TOOLS and _TUMOR_GUIDELINE_TOOLS.
     SA_CONFIGS["evidence-auditor"]["tools"] = _AUDITOR_TOOLS
+    SA_CONFIGS['imaging-specialist']['tools'] = [*SA_CONFIGS['imaging-specialist'].get('tools',[]), *_make_evidence_tools(_ALL_GUIDELINE_SCOPE,'imaging-specialist')]
+    SA_CONFIGS["oncology-pharmacy-specialist"] = _build_sa_config(
+        "oncology-pharmacy-specialist", "Independently review latest clinical options for medication reconciliation, implementation conditions, support and monitoring; never replace tumor strategy or final audit.",
+        _load_skill_md_prompt("oncology_pharmacy_sa"), OncologyPharmacyOutput, "oncology-pharmacy")
+    SA_CONFIGS["oncology-pharmacy-specialist"]["tools"] = _PHARMACY_TOOLS
+    # The full prompt is loaded above. No host skill directory is needed.
+    SA_CONFIGS["oncology-pharmacy-specialist"].pop("skills", None)
 
 
 _register_all()
 
 
-def get_sa_config(agent_name: str) -> Dict[str, Any]:
+def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, Any]:
     """Return a copy of the SA config for the given agent name.
 
+    Set resolve_model=True when executing; inspection needs no credentials.
     Raises KeyError if the agent is not registered.
     """
     if agent_name not in SA_CONFIGS:
         raise KeyError(
             f"Unknown SA '{agent_name}'. Registered: {sorted(SA_CONFIGS.keys())}"
         )
-    return dict(SA_CONFIGS[agent_name])
+    config = dict(SA_CONFIGS[agent_name])
+    # Resolve credentials only when executing an SA. Schema inspection and
+    # offline replay must remain available without a model API key.
+    if resolve_model:
+        config["model"] = get_subagent_client_langchain()
+    context = current_context()
+    if agent_name == "evidence-auditor":
+        safety_path = os.path.join(os.path.dirname(__file__), "..", "skills", "safety_invariants_audit_skill", "SKILL.md")
+        with open(safety_path, encoding="utf-8") as safety_file:
+            config["system_prompt"] += (
+                "\n=== Registered safety_invariants_audit_skill (provided by runtime) ===\n"
+                + safety_file.read()
+                + "\n=== End registered safety skill ===\n"
+                "Use the complete rules above; no read_file or host filesystem access is needed."
+            )
+    if context.get("pharmacy_review_v1"):
+        config["tools"] = [*config.get("tools", []), lc_tool(fetch_evidence_receipt)]
+        if agent_name == "evidence-auditor":
+            config["response_format"] = make_tool_strategy(ClinicalAuditorOutput)
+        config["system_prompt"] += (
+            "\nExecution receipts are authoritative. Evidence tools return evidence_receipt_id; "
+            "use that ID on external CitedClaims. Read existing run receipts with fetch_evidence_receipt "
+            "and continuation_offset; do not invent receipt IDs or self-verify execution. "
+            "Submitted coverage is not independent validation. Clinical audit is separate."
+        )
+    if context.get('evidence_handoff_version'):
+        config['tools'] = [*config.get('tools', []), lc_tool(list_run_receipts)]
+    if context.get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
+        config["response_format"] = make_tool_strategy(PrimaryOncologyOutputV2)
+        config["system_prompt"] = _load_skill_md_prompt("primary_oncology_sa/v2")
+        config["description"] = "Evaluate complete systemic regimens, prior failures, conditional options, implementation safety and reassessment with auditable evidence."
+        if context.get("pharmacy_review_v1"):
+            config["system_prompt"] += (
+                "\nAn independent oncology-pharmacy SA will review your latest options after all clinical SAs. "
+                "You remain responsible for disease strategy, prior failures and comparative benefit. "
+                "Provide complete candidate options, record facts and evidence; implementation conditions "
+                "are proposals pending pharmacy review, not an independent pharmacy clearance. "
+                "Preserve execution-returned evidence_receipt_id on every external claim."
+            )
+    if context:
+        from langchain_core.tools import StructuredTool
+        tools = []
+        for tool in config.get("tools", []):
+            func = getattr(tool, "func", None)
+            if func is not None:
+                tools.append(StructuredTool.from_function(
+                    func=bind_evidence_tool(func, context), name=tool.name,
+                    description=tool.description, args_schema=tool.args_schema,
+                    response_format=getattr(tool,'response_format','content')))
+            else:
+                raise ValueError(f"Tool {getattr(tool, 'name', '?')} has no policy-bindable executor")
+        config["tools"] = tools
+        if context.get("evidence_policy", "standard") != "standard" or agent_name != "imaging-specialist":
+            if context.get("evidence_policy", "standard") != "standard":
+                config.pop("backend", None)
+                config.pop("skills", None)
+            config["middleware"] = [make_evidence_middleware(context, {t.name for t in tools})]
+        config["system_prompt"] += "\nRun evidence context (authoritative tool enforcement): " + json.dumps(
+            {key: context.get(key) for key in ("evidence_policy", "clinical_as_of", "knowledge_cutoff", "allowed_manifest_ids")},
+            ensure_ascii=False)
+    if context.get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
+        config["system_prompt"] += (
+            "\nV2 ENABLED: output PrimaryOncologyOutputV2, payload_version=2.0.0. "
+            "Complete systemic_assessment (assessment_version=1.0.0), all seven coverage slots and "
+            "cns_exposure_assessment. Unknown exposure requires null category, NEVER none. "
+            "Legacy cns_penetrance_level must be null. Every conditional/unresolved slot needs an actionable decision_gap. "
+            "Use actual patient dates, never claim historical CBC is current. "
+            "Use claim_id and source_provenance for hash-pinned page-block evidence."
+        )
+    config["system_prompt"] += "\n" + temporal_context(context)
+    return config

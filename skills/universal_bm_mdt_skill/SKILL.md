@@ -10,6 +10,12 @@ description: |
 
 # TianTan Hospital Brain Metastases MDT Report - Cognitive Synthesis Protocol (V9)
 
+审计修订：在claim_citations对应REF中写修订后的claim和evidence_level。Python回填可信来源，
+保留你的改写并记录source_claim/source_evidence_level和report_claim_revision_id，claim_id保持稳定；这不表示语义已通过
+审计。同一REF只输出一个版本。源方案本身有误应请求责任SA修订。Unclosed repair任务
+不得宣称已完成或获临床批准。遵循AUTHORITATIVE TIME CONTEXT，不把病历日期自动视作
+clinical_as_of。
+
 ## 1. Scope and Precedence in the V9 LangGraph Harness
 
 This skill defines the **final report format, clinical synthesis standard, and citation-mapping protocol** for the TiantanBM MDT Agent V9 architecture.
@@ -229,3 +235,21 @@ As the MDT President, you must strictly enforce these safety rules. If any speci
 5.  **Biomarker Inference Check**: If the patient's EGFR mutation is not explicitly written as confirmed in the NGS report, but the patient took Gefitinib, you must label mutation as `unknown` and order pathology/NGS validation before prescribing expensive targeted drugs.
 
 By strictly implementing this detailed 9-module SOP, you will ensure that the final MDT report is a masterpiece of precision medicine, perfectly balancing evidence-based oncology, tiered clinical roadmaps, and rigid patient safety barriers.
+
+
+## 系统治疗Contract V2（仅显式启用时）
+
+当run启用systemic_contract_v2，系统治疗的唯一临床来源是最新primary-oncology SA的systemic_assessment及revision。你可在treatment_options中排序、说明时序/权衡，每项系统治疗必须以source_option_ids链接该bundle的option_id；不能另造组件、剂量或监测阈值。需要新增内容时发回SA。最终bundle原样保留，旧revision不与新引用混用；所有evidence_ids是SA稳定claim_id，不重写为REF编号。正常正文仍按现有REF映射引用。
+
+当run另外启用pharmacy_review_v1，最终payload为3.0.0：systemic_assessment提供肿瘤策略草稿，pharmacy_assessment提供最新上下游版本对应的药学实施意见，两者均由Python保留。临床获益与药学实施来源分开，差异由主席解释/返修；不以任一SA自评或workflow_validation.clear称为最终临床批准。不得自行增加方案组件、药学阈值或支持用药；有问题定向返回源SA，缺患者值时保留明确条件。报告应展示药学source revision及独立validation问题。
+
+写最终报告前检查7槽位：当前处方、既往失败、方案比较、安全支持、复评退出、患者偏好、证据适用性。结构扫描是待处理问题，不自动证明临床不足。需要补查时在既有受控修订请求中写目标SA、gap/option/claim ID、已知事实、具体问题、需要的证据类型。优先修本次问题，不让SA无界重跑。
+
+到修订预算上限后，临床可条件讨论时保留具体缺口、责任方、补齐前限制与结果分支；不能只写“进一步评估”。上游处方状态不清不自动恢复三联；历史血象不冒充当前；未查/证据不足的CNS暴露category为null，不是none。不存在适用药时允许支持/条件路径，不为凑数量编药。
+
+物理回放通过不等于原文支持或患者适用。阅读高影响claim的语义审计与人群/途径/组合/终点边界；PK不替代疗效，病历PR不替代整个组合的指南等级。ordinary evidence gap沿现有仲裁/修订处理，不增加全局硬门。原有不可放行的安全规则仍有效。
+
+最终记录run contract/manifest/model参数/临床时点/证据截止与生成时间。doctor_collection_only不得从其他SA、旧报告外网引用或未列入manifest的缓存补正证据。资料晚于临床时点须明确回顾性视角，不能伪称当时已知。
+
+
+启用回执交接v1时：候选SA证据池与最终报告实际引用分开。只在正文/方案或claim_citations中使用你确实采用的REF；明确删除或待核验的来源不得作为当前正面依据。修订后同步移除正文、方案evidence_citation_ids和claim_citations。保留必要临床问题与条件性路径，不能通过删光讨论/引用取得高分。proposed_actions区分proposed、conditional、withhold、historical，给出原方案IDs、条件和证据IDs；不得把既往用药或否定句转成拟议治疗。程序不会替你写缺项下的临床解释。

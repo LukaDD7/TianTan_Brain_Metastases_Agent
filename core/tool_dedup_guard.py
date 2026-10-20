@@ -148,4 +148,5 @@ def dedup(fn: Callable[..., Any], name: Optional[str] = None) -> Callable[..., A
 
         return fn(*args, **kwargs)
 
+    wrapped._dedup_original = fn
     return wrapped

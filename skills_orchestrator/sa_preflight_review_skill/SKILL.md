@@ -51,8 +51,23 @@ as CitedClaims, unless the evidence is genuinely irrelevant to the final report.
 
 ## Budget
 
-The whole MDT session has only two targeted SA revision passes. Spend a revision
-only when it is likely to improve clinical reliability.
+When pharmacy_review_v1 is enabled, also review oncology-pharmacy-specialist
+against all latest clinical outputs. A source_context hash only proves which
+version was reviewed; workflow_validation is an independent structural and
+identified-fact signal, not clinical approval. Prioritize obtainable rules and
+wrong patient facts for source-SA repair. Drug or strategy changes go back to
+primary oncology; pharmacy implementation defects go to pharmacy. Do not ask
+the report-only synthesizer to invent missing evidence. Preserve genuine
+patient-data gaps or policy-limited sources as conditional branches.
+
+The whole MDT session has two ordinary targeted SA revision passes. For pharmacy
+runs, preflight may spend at most one; reserve the other for formal audit of
+source semantics. Completion repairs can still use the ordinary budget, and
+the existing bounded failure arbitration remains available.
+
+Use the authoritative clinical_as_of/knowledge_cutoff context. If clinical_as_of
+is null, do not silently replace it with admission date. Distinguish retrospective
+knowledge from evidence available at the historical encounter.
 
 ## Output
 
@@ -64,3 +79,12 @@ Return structured output only:
 - `rationale`: concise explanation.
 - `revision_requests`: targeted instructions, each naming the SA and specifying
   what to verify, what evidence to add, and what uncertainty to preserve.
+  Preserve finding_id, name target_field, and provide acceptance_checks:
+  nonempty_field (exact dotted output path), matrix_option_coverage, or
+  bound_claims (actual claim_ids). These check execution/structure only. State
+  clinical acceptance criteria in instruction. A structured Output alone never
+  resolves an issue; review the unclosed task ledger.
+  If supporting evidence cannot be obtained, explicitly permit withdrawal of
+  the unsupported claim and removal of its structured references while keeping
+  the gap and next action. A failed query is an execution record, not positive
+  evidence for a clinical rule. The auditor must review the withdrawal.

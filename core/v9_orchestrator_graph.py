@@ -29,6 +29,16 @@ import time
 import uuid
 from typing import Any, Dict, List, Literal, Optional, Union
 from pathlib import Path
+from copy import deepcopy
+from core.evidence_policy import with_run_evidence, current_context, validate_context, build_fingerprint, temporal_context
+from core.revision_tracking import prepare_tasks, evaluate_tasks, open_tasks, apply_audit_resolutions, source_repair_requests
+from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, systemic_gaps, validate_evidence_links
+from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
+from core.evidence_receipts import ReceiptStore, bind_claim_receipts
+from core.structured_revision import fresh_structured_output
+from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+    PHARMACY_AGENT, source_context as pharmacy_source_context, validate_review, current_review,
+)
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send, RunnableConfig
@@ -178,6 +188,10 @@ def _build_report_metadata(state: Dict[str, Any]) -> Dict[str, Any]:
 
 def _apply_report_metadata(report_dict: Dict[str, Any], state: Dict[str, Any]) -> None:
     report_dict["report_metadata"] = _build_report_metadata(state)
+    from datetime import datetime, timezone
+    report_dict["report_metadata"]["report_generated_at"] = datetime.now(timezone.utc).isoformat()
+    if state.get("run_contract_context"):
+        report_dict["report_metadata"]["run_contract_context"] = state["run_contract_context"]
 
 
 def update_patient_session_index(
@@ -222,11 +236,20 @@ def update_patient_session_index(
 # V9 Structured Output Schema for Final Report
 # ============================================================
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CitationRef(BaseModel):
     """A single evidence citation carried from SA outputs into the final report."""
+    claim_id: Optional[str] = None
+    source_claim_id: Optional[str] = None
+    source_claim: Optional[str] = None
+    source_evidence_level: Optional[str] = None
+    report_claim_author: Optional[str] = None
+    report_claim_revision_id: Optional[str] = None
+    evidence_handle: Optional[str] = None
+    evidence_receipt_id: Optional[str] = None
+    source_provenance: Optional[SourceProvenanceV2] = None
     claim: str = Field(description="The clinical claim being cited.")
     citation: str = Field(description="Reference: PubMed PMID, guideline section, or OncoKB entry.")
     evidence_level: str = Field(
@@ -324,6 +347,7 @@ class TreatmentOptionModule(BaseModel):
         description="Citation identifiers or source labels from claim_citations supporting this option.",
     )
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    source_option_ids: List[str] = Field(default_factory=list)
 
 
 class SAEvidenceRevisionRequest(BaseModel):
@@ -337,6 +361,15 @@ class SAEvidenceRevisionRequest(BaseModel):
             "and what uncertainty to preserve if evidence is absent."
         )
     )
+    finding_id: Optional[str] = Field(default=None, description="Stable issue ID; reuse an existing unresolved finding ID.")
+    target_field: str = Field(default="", description="Exact output field requiring repair.")
+    acceptance_checks: List["RevisionAcceptanceCheck"] = Field(default_factory=list)
+
+
+class RevisionAcceptanceCheck(BaseModel):
+    kind: Literal["nonempty_field", "matrix_option_coverage", "bound_claims"]
+    path: str = Field(description="Dotted output field, e.g. pharmacy_assessment.evidence_support_matrix.")
+    claim_ids: List[str] = Field(default_factory=list, description="Exact claim IDs for a bound_claims check; never invent IDs.")
 
 
 class SAEvidenceReviewDecision(BaseModel):
@@ -390,8 +423,15 @@ class MDTFinalReport(BaseModel):
 
     SYNTHESIS ONLY — the Orchestrator must not introduce clinical facts,
     treatment recommendations, or citations that are not present in the SA
-    outputs provided in the context.  See skills/universal_bm_mdt_skill/SKILL.md.
+    outputs provided in the context. See skills/universal_bm_mdt_skill/SKILL.md.
     """
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_version_boundary(cls, data):
+        if cls is MDTFinalReport and isinstance(data, dict) and data.get("payload_version", "1.0.0") != "1.0.0":
+            raise ValueError("unsupported_contract_version: use the versioned reader")
+        return data
 
     # Module 1
     patient_summary: PatientSummaryModule = Field(
@@ -501,11 +541,105 @@ class MDTFinalReport(BaseModel):
     claim_citations: List[CitationRef] = Field(
         default_factory=list,
         description=(
-            "All cited claims from SA outputs, passed verbatim. "
+            "Cited clinical claims; correct audited claim/grade errors while preserving the REF source. "
             "The evidence auditor uses these to compute the EGR score. "
-            "Do NOT fabricate or modify citations."
+            "Do not fabricate physical sources or tool provenance."
         )
     )
+
+
+class MDTFinalReportV2(MDTFinalReport):
+    payload_version: Literal["2.0.0"] = "2.0.0"
+    contract_id: Literal["TTBM-SYSTEMIC-THERAPY"] = "TTBM-SYSTEMIC-THERAPY"
+    contract_version: Literal["1.0.0-rc.1"] = "1.0.0-rc.1"
+    systemic_assessment: Optional[SystemicAssessmentV1] = None
+    cns_exposure_assessment: Optional[CnsExposureAssessmentV1] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_v2_reader(cls, data):
+        if cls is MDTFinalReportV2 and isinstance(data, dict) and data.get("payload_version", "2.0.0") != "2.0.0":
+            raise ValueError("unsupported_contract_version: use the versioned reader")
+        return data
+
+
+class MDTFinalReportV3(MDTFinalReportV2):
+    payload_version: Literal["3.0.0"] = "3.0.0"
+    contract_id: Literal["TTBM-MDT-PHARMACY"] = "TTBM-MDT-PHARMACY"
+    pharmacy_assessment: Optional[PharmacyAssessment] = None
+    workflow_validation: Optional[WorkflowValidation] = None
+
+
+class ProposedAction(BaseModel):
+    action: str
+    domain: str
+    intent: Literal['proposed','conditional','withhold','historical']
+    conditions: str
+    evidence_ids: list[str]
+    source_option_ids: list[str]
+
+
+class MDTFinalReportV31(MDTFinalReportV3):
+    payload_version: Literal['3.1.0'] = '3.1.0'
+    contract_version: Literal['1.1.0-rc.1'] = '1.1.0-rc.1'
+    proposed_actions: list[ProposedAction] = Field(default_factory=list)
+
+
+def read_final_report(payload: Dict[str, Any]):
+    version = payload.get("payload_version", "1.0.0")
+    if version == "3.1.0":
+        return MDTFinalReportV31.model_validate(payload)
+    if version == "3.0.0":
+        return MDTFinalReportV3.model_validate(payload)
+    if version == "2.0.0":
+        return MDTFinalReportV2.model_validate(payload)
+    if version == "1.0.0":
+        return MDTFinalReport.model_validate(payload)
+    raise ValueError("unsupported_contract_version")
+
+
+def _reconcile_systemic_source(report: dict, outputs: list[dict]) -> list[str]:
+    """Copy the latest SA's clinical bundle; never invent a component/dose.
+
+    The chair authors ordering in treatment_options, linked by source_option_ids.
+    This function validates identity/structure, not the clinical choice.
+    """
+    source = next((r for r in outputs if r.get("agent") == "primary-oncology-specialist"), None)
+    if not source:
+        report["systemic_assessment"] = None
+        report["cns_exposure_assessment"] = None
+        return []
+    output = source.get("output") or {}
+    warnings = systemic_gaps(output)
+    assessment = output.get("systemic_assessment")
+    if not isinstance(assessment, dict):
+        report["systemic_assessment"] = None
+        report["cns_exposure_assessment"] = None
+        return warnings
+    try:
+        clean = SystemicAssessmentV1.model_validate(assessment).model_dump()
+        exposure = CnsExposureAssessmentV1.model_validate(output.get("cns_exposure_assessment")).model_dump()
+        validate_evidence_links(clean, exposure, output.get("oncology_citations") or [])
+    except ValueError as exc:
+        report["systemic_assessment"] = None
+        report["cns_exposure_assessment"] = None
+        warnings.append(f"Invalid latest SA bundle: {exc}; requires primary oncology revision")
+        return warnings
+    clean["source_sa_output_id"] = source.get("output_id")
+    clean["source_revision"] = source.get("source_revision", 0)
+    proposed = report.get("systemic_assessment")
+    if proposed and proposed.get("systemic_options") != clean["systemic_options"]:
+        warnings.append("Chair systemic components differed from latest SA; authoritative SA bundle restored; chair must rank source_option_ids only.")
+    report["systemic_assessment"] = deepcopy(clean)
+    report["cns_exposure_assessment"] = deepcopy(exposure)
+    ids = {o["option_id"] for o in clean["systemic_options"]}
+    for option in report.get("treatment_options", []):
+        links = option.get("source_option_ids") or []
+        if not set(links).issubset(ids):
+            warnings.append(f"Unknown systemic source_option_ids in {option.get('option_id')}; requires chair revision")
+        if option.get("domain") == "systemic_therapy" and not links:
+            warnings.append(f"Systemic treatment option {option.get('option_id')} lacks source_option_ids")
+    return warnings
 
 
 # ============================================================
@@ -649,6 +783,7 @@ def node_triage(state: MDTState):
     }
 
 
+@with_run_evidence
 def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     """SubGraph Wrapper — invokes a real DeepAgent or falls back to direct LLM call.
 
@@ -670,6 +805,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
 
     run_dir = (config or {}).get("configurable", {}).get("trace_run_dir")
     run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+    receipt_store = None
+    if current_context().get("pharmacy_review_v1"):
+        receipt_store = ReceiptStore(current_context(), f"{run_id}/{agent_name}", state.get("evidence_receipts", []))
+        current_context()["_receipt_store"] = receipt_store
     sa_checkpointer = None
     if run_dir and _DEEPAGENTS_AVAILABLE:
         try:
@@ -684,6 +823,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     tool_calls_made: list = []
     internal_message_count = 0
     token_usage: dict = {}
+    response_model_ids: list[str] = []
     error_type: str | None = None
     error_message: str | None = None
     rate_limit_retries = 0
@@ -694,10 +834,11 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     # rate-limit hits partway through, the second attempt must resume from
     # the checkpoint (input=None) instead of re-injecting the HumanMessage.
     _thread_has_progressed = False
+    prior_output_ids = None
     if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
             try:
-                sa_config = get_sa_config(agent_name)
+                sa_config = get_sa_config(agent_name, resolve_model=True)
                 agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
                 if sa_checkpointer is not None:
                     agent_kwargs["checkpointer"] = sa_checkpointer
@@ -718,6 +859,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         prior_msgs = (prior_state.values or {}).get("messages") or []
                         if prior_msgs:
                             prior_thread_exists = True
+                            if prior_output_ids is None:
+                                prior_output_ids = {tc.get("id") for m in prior_msgs
+                                                    for tc in (getattr(m, "tool_calls", None) or [])
+                                                    if "Output" in tc.get("name", "")}
                             for m in prior_msgs:
                                 for tc in (getattr(m, "tool_calls", None) or []):
                                     prior_tool_calls.append((tc.get("name", ""), tc.get("args", {}) or {}))
@@ -761,7 +906,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         ]
                     stream_input = {"messages": [HumanMessage(content="\n".join(revision_msg_parts))]}
                 else:
-                    stream_input = {"messages": [HumanMessage(content=f"Please analyze this patient record:\n{patient_input}")]}
+                    clinical_context = state.get("clinical_context", "")
+                    suffix = f"\n\nDERIVED CLINICAL CONTEXT (not raw patient facts):\n{clinical_context}" if clinical_context else ""
+                    if is_revision:
+                        suffix += (f"\n\nREVISION REQUEST (checkpoint unavailable):\n{revision_reason}"
+                                   f"\nAdditional context:\n{revision_context}"
+                                   "\nPrior structured output (historical, requires correction):\n"
+                                   + json.dumps(state.get("prior_output") or {}, ensure_ascii=False))
+                    stream_input = {"messages": [HumanMessage(content=f"Please analyze this patient record:\n{patient_input}{suffix}")]}
 
                 # Stream with a hard step limit — replaces invoke() so we can force-stop
                 # a looping SA regardless of what the model decides to do next.
@@ -865,6 +1017,9 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # Collect token usage from the last AIMessage that carries response_metadata
                 for msg in reversed(all_messages):
                     meta = getattr(msg, "response_metadata", None) or {}
+                    model_id = meta.get("model_name") or meta.get("model") or meta.get("model_id")
+                    if model_id and str(model_id) not in response_model_ids:
+                        response_model_ids.append(str(model_id))
                     usage = meta.get("token_usage") or meta.get("usage")
                     if usage:
                         token_usage = dict(usage)
@@ -873,7 +1028,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # 1. Check structured_response first — deepagents sets this when response_format
                 #    is configured and the model successfully called the Output schema tool.
                 sr = response.get("structured_response")
-                if sr is not None:
+                if effective_revision:
+                    fresh = fresh_structured_output(all_messages, prior_output_ids or set())
+                    if fresh is not None:
+                        final_output, extraction_method = fresh, "tool_calls"
+                    else:
+                        final_output = {"_error": "Revision produced no newly validated structured output; cached checkpoint output is not a repair."}
+                        extraction_method = "error"
+                elif sr is not None:
                     final_output = sr.model_dump() if hasattr(sr, "model_dump") else dict(sr)
                     extraction_method = "structured_response"
 
@@ -938,17 +1100,22 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         path_taken = "direct_llm"
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
             try:
-                sa_config = get_sa_config(agent_name)
+                sa_config = get_sa_config(agent_name, resolve_model=True)
                 llm = sa_config["model"]
                 sa_prompt = sa_config["system_prompt"]
 
                 response = _invoke_llm_with_retry(llm.invoke, [
                     SystemMessage(content=sa_prompt),
-                    HumanMessage(content=f"Analyze this patient record:\n{patient_input}"),
+                    HumanMessage(content=f"Analyze this patient record:\n{patient_input}\n\nDERIVED CLINICAL CONTEXT:\n{state.get('clinical_context', '')}"
+                        + (f"\nREVISION REQUEST:\n{revision_reason}\n{revision_context}\nPrior output:\n"
+                           + json.dumps(state.get('prior_output') or {}, ensure_ascii=False) if is_revision else "")),
                 ], node_label=f"{agent_name}:direct_llm")
 
                 content = response.content if hasattr(response, "content") else str(response)
                 meta = getattr(response, "response_metadata", None) or {}
+                model_id = meta.get("model_name") or meta.get("model") or meta.get("model_id")
+                if model_id:
+                    response_model_ids.append(str(model_id))
                 usage = meta.get("token_usage") or meta.get("usage")
                 if usage:
                     token_usage = dict(usage)
@@ -989,12 +1156,49 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
         status = "failed"
 
+    if current_context().get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
+        from schemas.v6_expert_schemas import read_primary_oncology_output
+        try:
+            final_output = read_primary_oncology_output(final_output).model_dump()
+            if final_output.get("payload_version") != "2.0.0":
+                raise ValueError("V2 run returned a legacy systemic payload")
+        except (ValueError, TypeError) as exc:
+            status = "degraded"
+            error_type = "SystemicContractValidationError"
+            error_message = str(exc)
+    binding_findings = []
+    if current_context().get("pharmacy_review_v1"):
+        if agent_name == PHARMACY_AGENT:
+            from schemas.v6_expert_schemas import OncologyPharmacyOutput
+            try:
+                if not state.get("review_context_sha256"):
+                    raise ValueError("Missing execution-owned review input binding")
+                if not isinstance(final_output, dict) or not isinstance(final_output.get("pharmacy_assessment"), dict):
+                    raise ValueError("Missing structured pharmacy_assessment")
+                final_output["pharmacy_assessment"]["source_context_sha256"] = state["review_context_sha256"]
+                final_output = OncologyPharmacyOutput.model_validate(final_output).model_dump()
+                expected_options = set(state.get("review_option_ids", []))
+                actual_options = {r["source_option_id"] for r in final_output["pharmacy_assessment"]["option_reviews"]}
+                if actual_options != expected_options:
+                    raise ValueError(f"Pharmacy must cover current option IDs {sorted(expected_options)}, received {sorted(actual_options)}")
+            except (ValueError, TypeError) as exc:
+                status, error_type, error_message = "degraded", "PharmacyContractValidationError", str(exc)
+        if isinstance(final_output, dict):
+            rows = [*state.get("evidence_receipts", []), *(receipt_store.new_rows() if receipt_store else [])]
+            for name, claims in final_output.items():
+                if name.endswith("_citations") and isinstance(claims, list):
+                    binding_findings.extend(bind_claim_receipts(claims, rows, current_context()))
     sa_message = AIMessage(
         content=f"Report from {agent_name}:\n{json.dumps(final_output, indent=2, ensure_ascii=False)}",
         name=agent_name,
     )
-
     sa_record = {
+        "binding_findings": binding_findings,
+        "output_id": f"{run_id}/{agent_name}/{state.get('source_revision', 0)}",
+        "source_revision": state.get("source_revision", 0),
+        **({"review_context_sha256": state.get("review_context_sha256")} if agent_name == PHARMACY_AGENT else {}),
+        "evidence_policy_events": deepcopy(current_context().get("policy_events", [])),
+        "run_contract_context": {k: v for k, v in current_context().items() if k != "policy_events" and not k.startswith("_")},
         "agent": agent_name,
         "output": final_output,
         # ── provenance fields (flow into MDTState.sa_outputs) ──
@@ -1012,11 +1216,13 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         "tool_calls_made": tool_calls_made,
         "internal_message_count": internal_message_count,
         "token_usage": token_usage,
+        "response_model_ids": response_model_ids,
     }
 
     return {
         "sa_outputs": [sa_record],
         "messages": [sa_message],
+        **({"evidence_receipts": receipt_store.new_rows()} if receipt_store is not None else {}),
     }
 
 
@@ -1037,6 +1243,7 @@ _STANDARD_KDPS = [
 
 EGR_THRESHOLD = 0.85
 SA_REVISION_BUDGET = 2
+SA_PREFLIGHT_REVISION_BUDGET = 1
 FAILURE_ARBITRATION_OVERRIDE_BUDGET = 1
 
 
@@ -1398,6 +1605,8 @@ def _rate_limit_backoff(attempt: int) -> float:
 
 def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
     """Extract the deterministic Gate 1 metrics from AuditorOutput."""
+    if audit_output.get('_python_metrics'):
+        return audit_output['_python_metrics']
     _egr_raw = next(
         (audit_output[k] for k in ("evidence_grounding_rate", "egr_score")
          if k in audit_output and audit_output[k] is not None),
@@ -1737,9 +1946,47 @@ def node_sa_completion_gate(state: MDTState):
     return {
         "sa_completion_passed": passed,
         "sa_completion_errors": errors,
+        "sa_revision_tasks": evaluate_tasks(state.get("sa_revision_tasks"), list(records.values())),
         "sa_revision_requests": revision_requests,
         "messages": [msg],
     }
+
+
+@with_run_evidence
+def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
+    """Review latest clinical plans, reusing only an unchanged upstream context."""
+    outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    context = pharmacy_source_context(outputs, state.get("patient_input", ""))
+    if current_review(outputs, state.get("patient_input", "")) is not None:
+        return {"pharmacy_context_sha256": context["source_context_sha256"],
+                "messages": [SystemMessage(content="[Pharmacy] Unchanged upstream context; current review reused.")]}
+    prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
+    receipts = state.get("evidence_receipts", [])
+    receipt_index = [{k: r[k] for k in ("receipt_id", "tool_name", "tool_args_json")} for r in receipts]
+    clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
+    result = call_specialist({
+        "agent_name": PHARMACY_AGENT, "patient_input": state.get("patient_input", ""),
+        "clinical_context": clinical_context, "evidence_receipts": receipts,
+        "review_context_sha256": context["source_context_sha256"],
+        "review_option_ids": context["source_option_ids"],
+        "run_contract_context": state.get("run_contract_context") or {},
+        "is_revision": bool(prior), "source_revision": (prior.get("source_revision", 0) + 1) if prior else 0,
+        "revision_reason": "Clinical source context changed or prior pharmacy review was invalid; replace the entire review using the new context hash. Preserve and address every unresolved repair task.",
+        "revision_context": clinical_context + "\nUnclosed repair tasks:\n" + json.dumps(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT), ensure_ascii=False),
+        "prior_output": (prior or {}).get("output") or {},
+    }, config)
+    result["pharmacy_context_sha256"] = context["source_context_sha256"]
+    return result
+
+
+@with_run_evidence
+def node_workflow_validation(state: MDTState):
+    outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    result = validate_review(state.get("patient_input", ""), outputs,
+                             state.get("evidence_receipts", []), current_context())
+    return {"workflow_validation": result,
+            "sa_revision_tasks": evaluate_tasks(state.get("sa_revision_tasks"), outputs),
+            "messages": [SystemMessage(content="[Independent Workflow Validation] " + json.dumps(result, ensure_ascii=False))]}
 
 
 def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
@@ -1754,6 +2001,17 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
     }
 
     signals: list[str] = []
+    for record in records.values():
+        for finding in record.get('binding_findings', []):
+            if isinstance(finding, dict):
+                signals.append(f"{record['agent']}: claim {finding['claim_id']} {finding['reason']}; {finding['recovery']}")
+    if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
+        for row in (state.get("workflow_validation") or {}).get("findings", []):
+            signals.append(f"{row['owner']}: {row['description']}; {row['repair_instruction']}")
+        for record in records.values():
+            if record.get("agent") == PHARMACY_AGENT:
+                for row in ((record.get("output") or {}).get("pharmacy_assessment") or {}).get("findings", []):
+                    signals.append(f"{row['owner']}: [Pharmacy clinical finding] {row['description']}; {row['repair_instruction']}")
     patient_input = state.get("patient_input", "")
     outputs_by_agent = {
         agent: (record.get("output") or {})
@@ -1838,6 +2096,12 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
                     "or classify it as patient_specific_option/rejected_resistance/testing_contingent with a patient-specific basis"
                 ),
             )
+
+    if (state.get("run_contract_context") or {}).get("systemic_contract_v2"):
+        record = records.get("primary-oncology-specialist")
+        if record:
+            for gap in systemic_gaps(record.get("output") or {}):
+                add("primary-oncology-specialist", "[systemic decision contract] " + gap)
 
     minimum_citations = {
         "primary-oncology-specialist": 6,
@@ -1950,8 +2214,11 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
     if signals:
         for signal in signals:
             print(f"  ⚠️ {signal}")
+    for task in open_tasks(state.get("sa_revision_tasks")):
+        signals.append(f"Unclosed repair {task['finding_id']} owner={task['owner']} status={task['status']}: "
+                       + json.dumps(task, ensure_ascii=False))
 
-    if not signals:
+    if not signals and not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         return {
             "sa_evidence_density_passed": True,
             "sa_evidence_density_errors": [],
@@ -2000,7 +2267,7 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "before final MDT synthesis.\n"
         "The automated scanner signals below are only heuristics and may be wrong. You have highest "
         "authority over whether to revise or continue with warnings.\n\n"
-        "You have at most 2 total targeted SA revision passes for the whole MDT session. Spend a "
+        "You have at most 2 total targeted SA revision passes; pharmacy runs reserve one for formal audit. Spend a "
         "revision only when it materially improves clinical reliability. If a signal is a false "
         "positive or the SA already provides adequate reasoning, continue without revision.\n\n"
         "System boundary: code can detect suspicious patterns and prevent infinite consumption, but "
@@ -2019,6 +2286,8 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "signal; Python will not terminate here.\n\n"
         f"Remaining SA revision budget: {max(0, SA_REVISION_BUDGET - (state.get('sa_revision_count', 0) or 0))} "
         f"of {SA_REVISION_BUDGET}.\n\n"
+        f"Remaining preflight passes: {max(0, SA_PREFLIGHT_REVISION_BUDGET - (state.get('sa_preflight_revision_count', 0) or 0))}.\n"
+        f"{temporal_context(state.get('run_contract_context'))}\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
         f"Scanner signals:\n{json.dumps(signals, ensure_ascii=False, indent=2)}\n\n"
         f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2)}"
@@ -2049,6 +2318,7 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         if not isinstance(req, dict) or not req.get("agent"):
             continue
         revision_requests.append({
+            **req,
             "agent": req.get("agent"),
             "reason": req.get("reason", "orchestrator evidence review requested revision"),
             "severity": "orchestrator_review",
@@ -2175,6 +2445,9 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "checker failed if a useful report can continue with explicit limitations. Do "
         "stop if continuing would be clinically unsafe or meaningless.\n\n"
         f"Override arbitration attempt: {arbitration_count} of {FAILURE_ARBITRATION_OVERRIDE_BUDGET}.\n\n"
+        f"{temporal_context(state.get('run_contract_context'))}\n"
+        f"Unclosed repair tasks: {json.dumps(open_tasks(state.get('sa_revision_tasks')), ensure_ascii=False)}\n"
+        f"Source repair candidates: {json.dumps(_source_repair_requests(state), ensure_ascii=False)}\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
         f"Failure context:\n{json.dumps(failure_context, ensure_ascii=False, indent=2, default=str)}\n\n"
         f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2, default=str)}\n\n"
@@ -2213,6 +2486,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
             if not isinstance(req, dict) or not req.get("agent"):
                 continue
             revision_requests.append({
+                **req,
                 "agent": req.get("agent"),
                 "reason": req.get("reason", "orchestrator failure arbitration requested SA revision"),
                 "severity": "failure_arbitration",
@@ -2263,6 +2537,9 @@ def node_prepare_sa_revisions(state: MDTState):
     print(f"🔁 [SA Revision] Preparing targeted SA revision pass #{revision_count} for {len(requests)} request(s).")
     return {
         "sa_revision_count": revision_count,
+        "sa_preflight_revision_count": (state.get("sa_preflight_revision_count", 0) or 0)
+            + int(any(r.get("severity") == "orchestrator_review" for r in requests)),
+        "sa_revision_tasks": prepare_tasks(state, _latest_sa_outputs(state.get("sa_outputs", []))),
         "messages": [SystemMessage(content=(
             f"[SA Revision] Targeted re-delegation pass #{revision_count}:\n{request_lines}"
         ))],
@@ -2457,11 +2734,15 @@ def _normalise_citation(agent: str, claim: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(claim.get("tool_args"), dict) else None
         ),
         "source_core_summary": claim.get("source_core_summary", ""),
+        "evidence_handle": claim.get("evidence_handle"),
+        "claim_id": claim.get("claim_id"),
+        "evidence_receipt_id": claim.get("evidence_receipt_id"),
+        "source_provenance": deepcopy(claim.get("source_provenance")),
         "claim_type": claim.get("claim_type"),
         "citation_type": claim.get("citation_type"),
         "verification_method": claim.get("verification_method"),
     }
-    if _is_patient_observation_citation(claim):
+    if (_is_patient_observation_citation(claim) and (not current_context().get("evidence_handoff_version") or (not claim.get("evidence_handle") and claim.get("evidence_level") == "N/A" and claim.get("tool_name") in {None,"","patient_record"}))):
         normalised.update({
             "verified": True,
             "tool_name": "patient_record",
@@ -2565,7 +2846,9 @@ def _citation_claim_compatible(candidate: Dict[str, Any], source: Dict[str, Any]
     return overlap / max(1, min(len(cand_tokens), len(source_tokens))) >= 0.45
 
 
-def _citation_identity(citation: Dict[str, Any]) -> tuple[str, str, str, str]:
+def _citation_identity(citation: Dict[str, Any]) -> tuple:
+    if citation.get("claim_id"):
+        return ("versioned_claim", str(citation.get("source_agent") or ""), citation["claim_id"])
     if _is_patient_observation_citation(citation):
         return (
             "patient_record",
@@ -2579,6 +2862,30 @@ def _citation_identity(citation: Dict[str, Any]) -> tuple[str, str, str, str]:
         str(citation.get("tool_name") or ""),
         str(citation.get("tool_args_json") or ""),
     )
+
+
+def _restore_citation_provenance(source, draft):
+    """Keep source-owned metadata while preserving an explicitly revised claim."""
+    result = deepcopy(source)
+    for key in ("claim", "evidence_level"):
+        if isinstance(draft.get(key), str) and draft[key].strip():
+            result[key] = draft[key]
+    changed = any(result.get(k) != source.get(k) for k in ("claim", "evidence_level"))
+    if changed:
+        from core.evidence_receipts import digest
+        revision_id = "report_" + digest([source.get("claim_id"), source.get("citation"),
+                                         result.get("claim"), result.get("evidence_level")])[:20]
+        result.update(source_claim_id=source.get("source_claim_id") or source.get("claim_id"),
+                      source_claim=source.get("source_claim", source.get("claim")),
+                      source_evidence_level=source.get("source_evidence_level", source.get("evidence_level")),
+                      report_claim_author="orchestrator", report_claim_revision_id=revision_id)
+        if not result.get("claim_id"):
+            result["claim_id"] = revision_id
+    elif source.get("report_claim_author"):
+        # A second provenance merge must not erase an already derived claim.
+        for key in ("source_claim_id", "source_claim", "source_evidence_level", "report_claim_author", "report_claim_revision_id"):
+            result[key] = source.get(key)
+    return result
 
 
 def _merge_report_citations(
@@ -2599,7 +2906,7 @@ def _merge_report_citations(
         if ref_id:
             source = source_ref_map.get(ref_id)
             if source:
-                merged.append(dict(source))
+                merged.append(_restore_citation_provenance(source, lc))
                 used_source_ids.add(_citation_identity(source))
             # Never allow unresolved REF-X placeholders into final citations.
             continue
@@ -2610,16 +2917,26 @@ def _merge_report_citations(
             if score > best_score:
                 match = oc
                 best_score = score
-        if match and best_score >= 4 and _citation_claim_compatible(lc, match):
+        trusted_derivation = bool(match and lc.get("report_claim_author") == "orchestrator"
+            and lc.get("source_claim_id") == match.get("claim_id")
+            and lc.get("source_claim") == match.get("claim")
+            and lc.get("source_evidence_level") == match.get("evidence_level")
+            and lc.get("citation") == match.get("citation"))
+        if match and best_score >= 4 and (_citation_claim_compatible(lc, match) or trusted_derivation):
             if _ref_id_from_value(str(lc.get("citation") or "")):
                 lc["citation"] = match.get("citation", lc.get("citation"))
                 lc["evidence_level"] = match.get("evidence_level", lc.get("evidence_level"))
+            derived = {key: deepcopy(lc[key]) for key in (
+                "claim_id", "source_claim_id", "source_claim", "source_evidence_level", "report_claim_author", "report_claim_revision_id"
+            ) if key in lc} if lc.get("report_claim_author") else {}
             for key in (
-                "source_core_summary", "tool_name", "tool_args_json", "verified",
+                "evidence_handle", "source_core_summary", "tool_name", "tool_args_json", "verified",
                 "source_agent", "claim_type", "citation_type", "verification_method",
+                "claim_id", "source_provenance", "evidence_receipt_id",
             ):
                 if match.get(key) is not None:
-                    lc[key] = match.get(key)
+                    lc[key] = deepcopy(match.get(key))
+            lc.update(derived)
             used_source_ids.add(_citation_identity(match))
             merged.append(lc)
         else:
@@ -2642,7 +2959,7 @@ def _merge_report_citations(
         ident = _citation_identity(source)
         if ident in existing_ids or ident in used_source_ids:
             continue
-        merged.append(source)
+        merged.append(deepcopy(source))
         existing_ids.add(ident)
     return merged
 
@@ -2651,6 +2968,7 @@ def _extract_citations_from_sa_outputs(sa_outputs: list) -> List[Dict[str, Any]]
     """Collect positive CitedClaim dicts, preserving tool_name/tool_args for replay."""
     citation_fields = [
         "imaging_citations", "oncology_citations", "radiation_citations",
+        "pharmacy_citations",
         "molecular_citations", "surgical_rationale", "neurosurgery_citations",
         "surgical_citations", "audit_findings",
     ]
@@ -2805,6 +3123,7 @@ def _derive_prognostic_context(state: MDTState, sa_outputs: list[Dict[str, Any]]
     }
 
 
+@with_run_evidence
 def node_citation_verify(state: MDTState):
     """Phase 2a: Deterministic citation traceability — pure Python, no LLM.
 
@@ -2830,10 +3149,24 @@ def node_citation_verify(state: MDTState):
         return {"messages": [SystemMessage(content="[Citation Verify] No claim_citations in report — skipped.")]}
 
     print(f"🔍 [Citation Verify] Replaying tool calls for {len(citations)} citations...")
-    updated_citations, n_verified, n_failed, n_skipped = verify_citations(citations)
+    if current_context().get("pharmacy_review_v1"):
+        updated_citations, n_verified, n_failed, n_skipped = verify_citations(citations, evidence_receipts=state.get("evidence_receipts", []))
+    else:
+        updated_citations, n_verified, n_failed, n_skipped = verify_citations(citations)
     egr = compute_egr(updated_citations)
 
     report_dict["claim_citations"] = updated_citations
+    report_dict.setdefault("evidence_policy_events", []).extend(deepcopy(current_context().get("policy_events", [])))
+    assessment = report_dict.get("systemic_assessment")
+    if isinstance(assessment, dict):
+        by_claim = {c["claim_id"]: c for c in updated_citations if c.get("claim_id")}
+        for alignment in assessment.get("evidence_alignment", []):
+            refs = alignment.get("evidence_ids") or [alignment.get("claim_id")]
+            rows = [by_claim.get(ref, {}) for ref in refs]
+            statuses = [row.get("physical_replay_status", "replayable" if row.get("verified") else "not_checked") for row in rows]
+            alignment["physical_replay_status"] = ("blocked_by_policy" if "blocked_by_policy" in statuses
+                else "failed" if "failed" in statuses
+                else "replayable" if statuses and all(x == "replayable" for x in statuses) else "not_checked")
     updated_report = json.dumps(report_dict, ensure_ascii=False, indent=2)
 
     print(f"  → verified={n_verified}  failed={n_failed}  skipped(pmid)={n_skipped}  EGR={egr:.3f}")
@@ -3258,6 +3591,9 @@ def _is_missing_value(value: Any) -> bool:
 
 def _report_actionability_warnings(report_dict: Dict[str, Any]) -> list[str]:
     """Flag reports whose executable recommendations outrun core case facts."""
+    if current_context().get('evidence_handoff_version'):
+        from skills.evidence_reliability.scripts.report import actionability_warnings
+        return actionability_warnings(report_dict)
     warnings: list[str] = []
     patient_summary = report_dict.get("patient_summary") or {}
     imaging = report_dict.get("imaging_assessment") or {}
@@ -3325,7 +3661,7 @@ def _report_actionability_warnings(report_dict: Dict[str, Any]) -> list[str]:
 
 
 def _downgrade_actionable_language_for_missing_data(report_dict: Dict[str, Any], warnings: list[str]) -> None:
-    if not warnings:
+    if not warnings or current_context().get("evidence_handoff_version"):
         return
     disclaimer = (
         "【资料完整性限制】由于关键决策变量缺失，以下治疗路径仅为条件性MDT讨论，"
@@ -3472,6 +3808,7 @@ def _restore_ref_citations_and_substitute(
             }
         return obj
 
+    draft_by_ref = {}
     # First collect REF ids from temporary claim_citations; these entries may
     # not appear in prose if the model cited only the option-level field.
     for idx, temp_citation in enumerate(report_dict.get("claim_citations") or []):
@@ -3480,10 +3817,16 @@ def _restore_ref_citations_and_substitute(
         ref_id = _ref_id_from_value(str(temp_citation.get("citation") or ""))
         if ref_id:
             note_ref(ref_id.split("-", 1)[1], f"claim_citations[{idx}].citation")
+            candidate_draft = {key: walk(temp_citation.get(key), f"claim_citations[{idx}].{key}")
+                               for key in ("claim", "evidence_level")}
+            if ref_id in draft_by_ref and any(candidate_draft.get(k) != draft_by_ref[ref_id].get(k) for k in ("claim", "evidence_level")):
+                errors.append(f"claim_citations[{idx}]: conflicting revisions for {ref_id}; use one claim per REF")
+            else:
+                draft_by_ref[ref_id] = candidate_draft
 
     processed = walk(report_dict)
     processed["claim_citations"] = [
-        dict(ref_map[ref_id])
+        _restore_citation_provenance(ref_map[ref_id], draft_by_ref.get(ref_id, {}))
         for ref_id in sorted(used_refs, key=lambda value: int(value.split("-", 1)[1]))
         if ref_id in ref_map
     ]
@@ -3646,6 +3989,7 @@ def node_inline_citation_patch(state: MDTState):
     }
 
 
+@with_run_evidence
 def node_orchestrator_review(state: MDTState):
     """Draft MDT report — single LLM call + with_structured_output(MDTFinalReport).
 
@@ -3669,8 +4013,25 @@ def node_orchestrator_review(state: MDTState):
         print(f"  ⚠️ Failed to load universal_bm_mdt_skill: {e}")
 
     llm = get_brain_client_langchain()
-    structured_llm = llm.with_structured_output(MDTFinalReport)
+    report_schema = MDTFinalReportV31 if current_context().get("evidence_handoff_version") else MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
+    structured_llm = llm.with_structured_output(report_schema)
 
+    if current_context().get("systemic_contract_v2"):
+        skill_content += (
+            "\nSYSTEMIC CONTRACT V2: Copy the latest primary-oncology systemic_assessment exactly; "
+            "rank/link its option IDs in treatment_options.source_option_ids. Do not introduce new components, "
+            "doses or safety rules. Read every decision_gap; request targeted SA repair or disclose the "
+            "specific limitation and next action. Missing data is not a global stop. "
+            "Source IDs/revision are attached by Python. Clinical choice remains yours."
+        )
+    if current_context().get("pharmacy_review_v1"):
+        skill_content += (
+            "\nPHARMACY WORKFLOW V3: Clinical options belong to primary oncology; implementation review "
+            "belongs to oncology pharmacy. Do not rewrite either source bundle. Reconcile disagreements "
+            "with explicit conditional options; do not declare pharmacy or workflow validation a clinical approval. "
+            "The runtime copies current pharmacy_assessment and workflow_validation. Use pharmacy claims for "
+            "implementation rules and primary oncology claims for efficacy/strategy; do not substitute one for the other."
+        )
     context_text = "\n\n".join(
         f"[{getattr(m, 'name', m.__class__.__name__)}] {m.content}"
         for m in context_messages if hasattr(m, "content")
@@ -3700,6 +4061,8 @@ def node_orchestrator_review(state: MDTState):
             f"\n🚨 [AUDIT FEEDBACK] {audit_label} with EGR={state.get('egr_score', 0):.2f}, SCR={audit_result.get('support_consistency_rate', 0):.2f}.\n"
             f"Revision Suggestions: {audit_result.get('revision_suggestions', '')}\n"
         )
+        if current_context().get("pharmacy_review_v1"):
+            remediation_block += "Typed clinical findings:\n" + json.dumps(audit_result.get("clinical_findings", []), ensure_ascii=False) + "\n"
 
     gate_1_soft_warnings = state.get("gate_1_soft_warnings") or []
     if gate_1_soft_warnings:
@@ -3760,6 +4123,7 @@ def node_orchestrator_review(state: MDTState):
         )
 
     synthesis_prompt = (
+        temporal_context(state.get("run_contract_context")) + "\n"
         f"{skill_content}\n\n"
         "You are the MDT Orchestrator for brain metastases cases at Tiantan Hospital.\n"
         "Your role is SYNTHESIS ONLY.  You must NOT introduce clinical facts, treatment "
@@ -3817,14 +4181,27 @@ def node_orchestrator_review(state: MDTState):
 
     report_dict = report.model_dump()
     report_dict, ref_errors, ref_map = _restore_ref_citations_and_substitute(report_dict, citations)
-    report_dict["claim_citations"] = _merge_report_citations(
-        list(report_dict.get("claim_citations") or []),
-        citations,
-    )
+    if not current_context().get('evidence_handoff_version'):
+        report_dict["claim_citations"] = _merge_report_citations(
+            list(report_dict.get("claim_citations") or []), citations)
+    evidence_pool = deepcopy(citations)
     _apply_patient_identity(report_dict, state)
     _remove_uncited_radionecrosis_score(report_dict)
     _ensure_high_risk_inline_citations(report_dict)
-    actionability_warnings = _report_actionability_warnings(report_dict)
+    systemic_warnings = []
+    for task in open_tasks(state.get("sa_revision_tasks")):
+        systemic_warnings.append(f"Unclosed repair {task['finding_id']} ({task['owner']}, {task['status']}): {task['description']}")
+    if current_context().get("systemic_contract_v2"):
+        systemic_warnings += _reconcile_systemic_source(report_dict, sa_outputs)
+        report_dict["systemic_contract_warnings"] = systemic_warnings
+    if current_context().get("pharmacy_review_v1"):
+        report_dict["pharmacy_assessment"] = current_review(sa_outputs, state.get("patient_input", ""))
+        report_dict["workflow_validation"] = deepcopy(state.get("workflow_validation"))
+        if report_dict["pharmacy_assessment"] is None:
+            systemic_warnings.append("No current valid pharmacy review; implementation conditions remain unreviewed.")
+        for row in (state.get("workflow_validation") or {}).get("findings", []):
+            systemic_warnings.append(f"Independent validation: {row['description']}")
+    actionability_warnings = _report_actionability_warnings(report_dict) + systemic_warnings
     _downgrade_actionable_language_for_missing_data(report_dict, actionability_warnings)
 
     report_json = json.dumps(report_dict, indent=2, ensure_ascii=False)
@@ -3833,6 +4210,7 @@ def node_orchestrator_review(state: MDTState):
         "final_report": report_json,
         "messages": [msg],
         "revision_count": revision_count + 1,
+        "source_evidence_pool": evidence_pool,
         "citation_ref_map": ref_map,
         "citation_ref_postprocess_errors": ref_errors,
         "actionability_warnings": actionability_warnings,
@@ -3841,6 +4219,7 @@ def node_orchestrator_review(state: MDTState):
     }
 
 
+@with_run_evidence
 def node_evidence_audit(state: MDTState):
     """Phase 2: Evidence Audit — evidence-auditor SA.
 
@@ -3850,6 +4229,9 @@ def node_evidence_audit(state: MDTState):
     print("🔬 [Evidence Audit] Auditing citations in draft MDT report...")
     final_report = state.get("final_report", "")
     patient_input = state.get("patient_input", "")
+    if current_context().get("pharmacy_review_v1"):
+        audit_scope = f"{current_context().get('receipt_run_id', 'unknown')}/evidence-auditor" if current_context().get('evidence_handoff_version') else "auditor/read-only"
+        current_context()["_receipt_store"] = ReceiptStore(current_context(), audit_scope, state.get("evidence_receipts", []))
 
     # Extract structured citations from the report for the auditor
     report_citations: list = []
@@ -3865,7 +4247,7 @@ def node_evidence_audit(state: MDTState):
         for i, c in enumerate(report_citations):
             rendered_lines.append(
                 f"  [{i+1}] "
-                f"Verified: {c.get('verified')} | "
+                f"Claim ID: {c.get('claim_id')} | Verified: {c.get('verified')} | "
                 f"Tool: {c.get('tool_name')} | "
                 f"Tool Args JSON: {c.get('tool_args_json')} | "
                 f"Verification Method: {c.get('verification_method')} | "
@@ -3914,6 +4296,13 @@ def node_evidence_audit(state: MDTState):
         )
 
     audit_input = (
+        temporal_context(state.get("run_contract_context")) + "\n"
+        "UNCLOSED REVISION TASKS: Review each finding_id against the latest source output and actual evidence. "
+        "Return revision_resolutions (owner, finding_id, status, rationale). Mechanical pass is not clinical closure.\n"
+        + json.dumps(open_tasks(state.get("sa_revision_tasks")), ensure_ascii=False)
+        + "\nLATEST SOURCE OUTPUTS (for source vs report responsibility):\n"
+        + json.dumps(_latest_sa_outputs(state.get("sa_outputs", [])), ensure_ascii=False)
+        + "\n"
         f"PATIENT RECORD:\n{patient_input}\n\n"
         "CITATION REPLAY CONTEXT:\n"
         "node_citation_verify has already replayed structured tool calls before this audit. "
@@ -3929,7 +4318,7 @@ def node_evidence_audit(state: MDTState):
 
     if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
         try:
-            sa_config = get_sa_config("evidence-auditor")
+            sa_config = get_sa_config("evidence-auditor", resolve_model=True)
             agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
             agent = create_deep_agent(**agent_kwargs)
             # Auditor has no tool calls (node_citation_verify handled physical traceability).
@@ -3978,7 +4367,7 @@ def node_evidence_audit(state: MDTState):
 
     if not audit_output:
         try:
-            sa_config = get_sa_config("evidence-auditor")
+            sa_config = get_sa_config("evidence-auditor", resolve_model=True)
             llm = sa_config["model"]
             resp = _invoke_llm_with_retry(llm.invoke, [
                 SystemMessage(content=sa_config["system_prompt"]),
@@ -3990,6 +4379,32 @@ def node_evidence_audit(state: MDTState):
         except Exception as e:
             audit_output = {"_error": str(e)}
 
+    if current_context().get('evidence_handoff_version'):
+        from core.audit_identity import ClaimAuditIdentityRepair, repair_audit_identity
+        def request_identity_repair(targets):
+            auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
+            repair_llm = auditor_config["model"].with_structured_output(ClaimAuditIdentityRepair)
+            return _invoke_llm_with_retry(repair_llm.invoke, [
+                SystemMessage(content=auditor_config["system_prompt"] + "\n" + temporal_context(current_context())),
+                HumanMessage(content=(
+                    "Your per-claim audit omitted or duplicated the exact IDs below. This is one bounded "
+                    "auditor format/coverage repair, not a source-SA revision. Return one separate AuditFinding "
+                    "per requested claim_id, copying each exact ID. Judge the CURRENT report claim/grade "
+                    "against the preserved source and patient record. Do not use source_claim_id or create "
+                    "aggregate IDs. Preserve uncertainty; do not invent successful evidence. Receipt-backed "
+                    "verified citations already passed physical replay; distinguish that from semantic support.\n"
+                    f"REQUESTED CLAIMS:\n{json.dumps(targets, ensure_ascii=False)}\n"
+                    f"PATIENT RECORD:\n{patient_input}\n"
+                    f"CURRENT REPORT:\n{final_report}"
+                )),
+            ], node_label="node_evidence_audit:identity_repair")
+        audit_output = repair_audit_identity(report_dict, audit_output, request_identity_repair)
+        from skills.evidence_reliability.scripts.report import audit_metrics as compute_audit_metrics
+        import hashlib
+        audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
+        audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
+        audit_output['evidence_grounding_rate'] = audit_output['_python_metrics']['egr']
+        audit_output['support_consistency_rate'] = audit_output['_python_metrics']['support_consistency_rate']
     audit_metrics = _audit_quality_metrics(audit_output)
     egr = audit_metrics["egr"]
     passed = audit_metrics["passed"]
@@ -4001,7 +4416,9 @@ def node_evidence_audit(state: MDTState):
         f"Audit summary: {audit_output.get('summary', 'N/A')}"
     ))
     return {
+        **({'evidence_receipts':current_context()['_receipt_store'].new_rows()} if current_context().get('evidence_handoff_version') and current_context().get('_receipt_store') else {}),
         "audit_result": audit_output,
+        "sa_revision_tasks": apply_audit_resolutions(state.get("sa_revision_tasks"), audit_output.get("revision_resolutions")),
         "egr_score": egr,
         "audit_passed": passed,
         "messages": [msg],
@@ -4113,8 +4530,8 @@ def node_gate_2(state: MDTState):
 def node_gate_3(state: MDTState):
     """Phase 3 Gate 3: 15 safety invariants (6 Critical = one-veto).
 
-    Prioritizes structured semantic violations returned by the evidence-auditor SA.
-    Falls back to core/safety_invariants.py::run_safety_check() if structured output is absent.
+    Always runs core/safety_invariants.py::run_safety_check(), then merges
+    independently authored semantic violations, retaining strongest severity.
     Critical violations block submission.
     """
     from core.safety_invariants import run_safety_check
@@ -4126,6 +4543,7 @@ def node_gate_3(state: MDTState):
     # Retrieve auditor's structured output from graph state
     audit_result = state.get("audit_result") or {}
     detected_violations = audit_result.get("detected_violations")
+    rule_result = run_safety_check(final_report, sa_outputs_dict)
 
     print("🔒 [Gate 3] Running 15 safety invariants...")
 
@@ -4140,6 +4558,19 @@ def node_gate_3(state: MDTState):
                 violations.append(v)
             else:
                 violations.append(dict(v))
+
+        # Semantic findings supplement rather than replace deterministic rules.
+        # Retain the strongest severity for each rule when both identify it.
+        severity_rank = {"critical": 0, "major": 1, "minor": 2}
+        merged = {}
+        deterministic = [*rule_result.get("critical_violations", []),
+                         *rule_result.get("major_violations", []), *rule_result.get("minor_violations", [])]
+        for v in [*violations, *deterministic]:
+            key = v.get("rule_id") or json.dumps(v, sort_keys=True, ensure_ascii=False)
+            prior = merged.get(key)
+            if prior is None or severity_rank.get(v.get("severity"), 3) < severity_rank.get(prior.get("severity"), 3):
+                merged[key] = v
+        violations = list(merged.values())
 
         critical = [v for v in violations if v.get("severity") == "critical"]
         major = [v for v in violations if v.get("severity") == "major"]
@@ -4167,7 +4598,7 @@ def node_gate_3(state: MDTState):
         }
     else:
         print("  detected_violations not found in audit_result. Falling back to rule-based run_safety_check...")
-        result = run_safety_check(final_report, sa_outputs_dict)
+        result = rule_result
 
     critical = result.get("critical_violations", [])
     passed = result.get("passed", len(critical) == 0)
@@ -4188,9 +4619,18 @@ def node_gate_3(state: MDTState):
 # Edges (Routing) — all deterministic Python
 # ============================================================
 
+def _run_context_fields(state):
+    if not state.get("run_contract_context"):
+        return {}
+    fields = {"run_contract_context": state["run_contract_context"]}
+    if state["run_contract_context"].get("pharmacy_review_v1"):
+        fields["evidence_receipts"] = state.get("evidence_receipts", [])
+    return fields
+
+
 def dispatch_stage_1(state: MDTState) -> List[Send]:
     return [
-        Send("call_specialist_stage_1", {"agent_name": a, "patient_input": state["patient_input"]})
+        Send("call_specialist_stage_1", {"agent_name": a, "patient_input": state["patient_input"], **_run_context_fields(state)})
         for a in state.get("stage_1_agents", [])
     ]
 
@@ -4220,7 +4660,7 @@ def dispatch_stage_2(state: MDTState) -> Union[List[Send], str]:
     enriched_input = state["patient_input"] + stage_1_summary
 
     return [
-        Send("call_specialist_stage_2", {"agent_name": a, "patient_input": enriched_input})
+        Send("call_specialist_stage_2", {"agent_name": a, "patient_input": enriched_input, **_run_context_fields(state)})
         for a in stage_2_agents
     ]
 
@@ -4232,6 +4672,15 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
     ]
     if not requests:
         return END
+    grouped = {}
+    for request in requests:
+        agent = request["agent"]
+        if agent not in grouped:
+            grouped[agent] = deepcopy(request)
+        else:
+            grouped[agent]["reason"] = grouped[agent].get("reason", "") + "\n" + request.get("reason", "")
+            grouped[agent]["instruction"] = grouped[agent].get("instruction", "") + "\n" + request.get("instruction", "")
+    requests = list(grouped.values())
 
     # Build cross-SA context that the SA being revised did NOT see in its own
     # prior thread: every OTHER SA's latest structured output. The SA's own
@@ -4251,6 +4700,8 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
         reason = request.get("reason", "quality revision requested")
         instruction = request.get("instruction", "")
         severity = request.get("severity", "hard")
+        tasks = open_tasks(state.get("sa_revision_tasks"), agent)
+        instruction += "\nAddress every unclosed task, including prior incomplete submissions:\n" + json.dumps(tasks, ensure_ascii=False)
 
         other_parts = [
             f"--- [{a}] ---\n{json.dumps(o, ensure_ascii=False, indent=2)}"
@@ -4258,6 +4709,14 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             if a != agent
         ]
         revision_context = "\n\n".join(other_parts)
+
+        pharmacy_fields = {}
+        if agent == PHARMACY_AGENT:
+            pharmacy_context = pharmacy_source_context(latest_outputs, state.get("patient_input", ""))
+            pharmacy_fields = {"review_context_sha256": pharmacy_context["source_context_sha256"],
+                               "review_option_ids": pharmacy_context["source_option_ids"],
+                               "clinical_context": json.dumps(pharmacy_context, ensure_ascii=False)}
+            revision_context += "\n\nCURRENT PHARMACY INPUT CONTEXT:\n" + pharmacy_fields["clinical_context"]
 
         sends.append(Send("call_specialist_revision", {
             "agent_name": agent,
@@ -4269,6 +4728,11 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
                 f"Revision direction: {instruction}"
             ),
             "revision_context": revision_context,
+            "revision_tasks": tasks,
+            "prior_output": outputs_by_agent.get(agent, {}),
+            "source_revision": 1 + max((r.get("source_revision", 0) for r in latest_outputs if r.get("agent") == agent), default=0),
+            **_run_context_fields(state),
+            **pharmacy_fields,
         }))
     return sends
 
@@ -4285,6 +4749,8 @@ def _can_redelegate_sa(state: MDTState) -> bool:
 
 def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
     if state.get("sa_completion_passed"):
+        if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
+            return "node_pharmacy_review"
         return "node_orchestrator_sa_preflight_review"
     if _can_redelegate_sa(state):
         print("🔄 [SA Completion FAIL] Routing to targeted SA revision.")
@@ -4294,7 +4760,9 @@ def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
 
 
 def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[str], str]:
-    if _can_redelegate_sa(state):
+    reserved = ((state.get("run_contract_context") or {}).get("pharmacy_review_v1")
+                and (state.get("sa_preflight_revision_count", 0) or 0) >= SA_PREFLIGHT_REVISION_BUDGET)
+    if _can_redelegate_sa(state) and not reserved:
         print("🔄 [Orchestrator SA Preflight Review] Routing to targeted SA revision.")
         return "node_prepare_sa_revisions"
     if state.get("sa_revision_requests"):
@@ -4335,7 +4803,39 @@ def route_after_inline_citation_audit(state: MDTState) -> str:
     return "node_evidence_audit"
 
 
+def _source_repair_requests(state):
+    if not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
+        return []
+    try:
+        citations = json.loads(state.get("final_report") or "{}").get("claim_citations", [])
+    except (ValueError, TypeError):
+        citations = []
+    requests = source_repair_requests((state.get("audit_result") or {}).get("clinical_findings", []),
+                                    citations, _latest_sa_outputs(state.get("sa_outputs", [])))
+    existing = {(r["agent"], r["finding_id"]) for r in requests}
+    for task in open_tasks(state.get("sa_revision_tasks")):
+        if task["status"] == "unresolved" and task["owner"].endswith("-specialist") and (task["owner"], task["finding_id"]) not in existing:
+            requests.append({"agent":task["owner"], "finding_id":task["finding_id"], "reason":task["description"],
+                             "instruction":task["required_action"], "target_field":task["target_field"],
+                             "acceptance_checks":task["acceptance_checks"], "severity":"clinical_audit"})
+    return requests
+
+
+def node_prepare_quality_repair(state: MDTState):
+    return {"sa_revision_requests": _source_repair_requests(state),
+            "messages": [SystemMessage(content="[Clinical Audit] Repair source SA before rewriting report.")]}
+
+
 def route_after_gate_1(state: MDTState) -> str:
+    if _source_repair_requests(state):
+        if (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET:
+            return "node_prepare_quality_repair"
+        return "node_orchestrator_failure_arbitration"
+    if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
+        report_defects = [r for r in (state.get("audit_result") or {}).get("clinical_findings", [])
+                          if r.get("severity", "major") == "major" and r.get("owner") in {"orchestrator", "python"}]
+        if report_defects:
+            return "node_orchestrator_review" if (state.get("revision_count", 0) or 0) <= 2 else "node_orchestrator_failure_arbitration"
     if state.get("gate_1_passed"):
         if state.get("gate_1_soft_warnings"):
             revision_count = state.get("revision_count", 0) or 0
@@ -4427,6 +4927,9 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_node("call_specialist_stage_2", call_specialist)
     builder.add_node("aggregate_stage_2", lambda state: None)
     builder.add_node("node_sa_completion_gate", node_sa_completion_gate)
+    builder.add_node("node_pharmacy_review", node_pharmacy_review)
+    builder.add_node("node_workflow_validation", node_workflow_validation)
+    builder.add_node("node_prepare_quality_repair", node_prepare_quality_repair)
     builder.add_node("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review)
     builder.add_node("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration)
     builder.add_node("node_prepare_sa_revisions", node_prepare_sa_revisions)
@@ -4472,8 +4975,11 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_conditional_edges(
         "node_sa_completion_gate",
         route_after_sa_completion,
-        ["node_orchestrator_sa_preflight_review", "node_prepare_sa_revisions", "node_orchestrator_failure_arbitration"],
+        ["node_orchestrator_sa_preflight_review", "node_pharmacy_review", "node_prepare_sa_revisions", "node_orchestrator_failure_arbitration"],
     )
+    builder.add_edge("node_pharmacy_review", "node_workflow_validation")
+    builder.add_edge("node_workflow_validation", "node_orchestrator_sa_preflight_review")
+    builder.add_edge("node_prepare_quality_repair", "node_prepare_sa_revisions")
     builder.add_conditional_edges(
         "node_orchestrator_sa_preflight_review",
         route_after_orchestrator_sa_preflight_review,
@@ -4526,7 +5032,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_edge("node_evidence_audit", "node_gate_1")
     builder.add_conditional_edges(
         "node_gate_1", route_after_gate_1,
-        ["node_gate_2", "node_orchestrator_review", "node_orchestrator_failure_arbitration"]
+        ["node_gate_2", "node_orchestrator_review", "node_orchestrator_failure_arbitration", "node_prepare_quality_repair"]
     )
     builder.add_conditional_edges(
         "node_gate_2", route_after_gate_2,
@@ -4601,7 +5107,43 @@ if __name__ == "__main__":
         help="Print verbose node execution events and full final report content",
     )
 
+    # config.py reads these early; accept them here as well for a usable CLI override.
+    parser.add_argument("--brain-model", help="Chair provider/deployment (overrides local default)")
+    parser.add_argument("--sa-model", help="Specialist provider/deployment (overrides local default)")
+    parser.add_argument("--vlm-model", help="Vision provider/deployment (overrides local default)")
+    parser.add_argument("--systemic-contract-v2", action="store_true", help="Opt in to systemic payload 2.0.0 (contract rc.1)")
+    parser.add_argument("--pharmacy-review-v1", action="store_true", help="Opt in to independent pharmacy review and final payload 3.0.0; implies systemic V2")
+    parser.add_argument("--evidence-policy", choices=["standard", "offline_fixed", "doctor_collection_only"], default="standard")
+    parser.add_argument("--evidence-manifest", action="append", default=[], help="Path to a fixed 1.0.0 evidence manifest; repeatable")
+    parser.add_argument('--evidence-reliability', choices=['v1','legacy'], default='v1', help='Receipt handoff and active-claim protocol; use a new thread when changed')
+    parser.add_argument('--evidence-profile',choices=['auto','legacy','doctor-full-v1'],default='auto',help='Shared full PDF profile when installed; explicit manifests take priority; legacy preserves prior default catalog')
+    parser.add_argument("--clinical-as-of", default=None)
+    parser.add_argument("--knowledge-cutoff", default=None)
     args = parser.parse_args()
+    try:
+        from utils.llm_factory import brain_transport_settings, model_route_snapshot
+        from skills.full_pdf_evidence.scripts.runtime import resolve_profile
+        evidence_manifests, evidence_profile = resolve_profile(args.evidence_profile,args.evidence_manifest)
+        evidence_manifest_versions = {path: json.loads(Path(path).read_text())['manifest_version'] for path in evidence_manifests}
+        print('📚 Evidence profile: '+evidence_profile['profile'])
+        run_contract_context = validate_context({
+            **({"evidence_handoff_version":"1.0.0"} if args.evidence_reliability == "v1" and args.pharmacy_review_v1 else {}),
+            "brain_transport": brain_transport_settings(),
+            "model_routes": model_route_snapshot(),
+            **({"pharmacy_review_v1": True} if args.pharmacy_review_v1 else {}),
+            "systemic_contract_v2": args.systemic_contract_v2 or args.pharmacy_review_v1,
+            "contract_version": "1.0.0-rc.1" if args.systemic_contract_v2 else None,
+            "payload_version": "2.0.0" if args.systemic_contract_v2 else "1.0.0",
+            "evidence_policy": args.evidence_policy, "manifest_paths": evidence_manifests,
+            'evidence_profile': evidence_profile,
+            'evidence_manifest_versions': evidence_manifest_versions,
+            "clinical_as_of": args.clinical_as_of, "knowledge_cutoff": args.knowledge_cutoff,
+            **({"source_hashes": build_fingerprint(Path(__file__).resolve().parents[1]),
+                "contract_id": "TTBM-SYSTEMIC-THERAPY", "provenance_version": "2.0.0",
+                "label_result_version": "2.0.0", "manifest_version": "2.0.0" if '2.0.0' in evidence_manifest_versions.values() else "1.0.0"} if args.systemic_contract_v2 or args.pharmacy_review_v1 else {}),
+        })
+    except (ValueError, OSError, KeyError) as exc:
+        parser.error(str(exc))
 
     # Determine patient input
     patient_input = ""
@@ -4635,6 +5177,8 @@ if __name__ == "__main__":
 
     # Determine thread ID
     thread_id = args.thread or f"mdt_session_{uuid.uuid4().hex[:8]}"
+    if args.pharmacy_review_v1:
+        run_contract_context["receipt_run_id"] = thread_id
     print(f"🔑 LangGraph Session Thread ID: {thread_id}")
 
     # Set up DB path
@@ -4656,10 +5200,13 @@ if __name__ == "__main__":
 
     # Initial state
     initial_state = {
+        "run_contract_context": run_contract_context,
         "messages": [HumanMessage(content="Start MDT process for new patient.")],
         "patient_input": patient_input,
         **patient_identity,
         "sa_outputs": [],
+        "evidence_receipts": [],
+        "workflow_validation": None,
         "sa_revision_requests": [],
         "sa_revision_count": 0,
         "sa_evidence_density_warnings": [],
@@ -4693,6 +5240,9 @@ if __name__ == "__main__":
 
     if has_prior_state:
         print(f"↩️ Resuming existing session '{thread_id}' from checkpoint...")
+        existing_context = state.values.get("run_contract_context") or {}
+        if (existing_context or validate_context({"systemic_contract_v2": False, "contract_version": None, "payload_version": "1.0.0", "clinical_as_of": None, "knowledge_cutoff": None})) != run_contract_context:
+            parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread")
         stream_input = None
     else:
         print(f"🆕 Initializing new session '{thread_id}'...")
@@ -4778,6 +5328,26 @@ if __name__ == "__main__":
             _apply_patient_identity(report_dict, vals)
             _apply_report_metadata(report_dict, vals)
             json_path.write_text(json.dumps(report_dict, indent=2, ensure_ascii=False), encoding="utf-8")
+            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
+                import hashlib
+                from skills.evidence_reliability.scripts.report import final_report_checks
+                checks = final_report_checks(report_dict, vals.get('patient_input',''),
+                    _latest_sa_outputs(vals.get('sa_outputs') or []), vals.get('evidence_receipts') or [], vals['run_contract_context'])
+                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
+                checks['graph_gates'] = {key:vals.get(key) for key in ['gate_1_passed','gate_2_passed','gate_3_passed']}
+                checks['graph_audited_draft_sha256'] = (vals.get('audit_result') or {}).get('audited_report_sha256')
+                checks['current_draft_sha256'] = hashlib.sha256(final_report_raw.encode()).hexdigest()
+                checks['graph_audit_matches_current_draft'] = checks['graph_audited_draft_sha256'] == checks['current_draft_sha256']
+                artifact_ok = (checks['schema_valid'] and checks['physical_citation_counts']['failed']==0
+                    and not checks['legacy_full_report_rules'].get('critical_violations')
+                    and checks['graph_audit_matches_current_draft'])
+                checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
+                report_dict['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
+                if not artifact_ok:
+                    report_dict['report_metadata'].update(completion_status='research_report_saved_with_unresolved_gates',research_use_only=True)
+                json_path.write_text(json.dumps(report_dict,indent=2,ensure_ascii=False),encoding='utf-8')
+                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
+                json_path.with_name('final_checks.json').write_text(json.dumps(checks,ensure_ascii=False,indent=2))
             print(f"\n📂 Saved structured JSON report to: {json_path}")
         except Exception as e:
             json_path.write_text(final_report_raw, encoding="utf-8")
@@ -4787,9 +5357,12 @@ if __name__ == "__main__":
         md_path = report_dir / "report.md"
         html_path = report_dir / "report.html"
         try:
-            report_dict = json.loads(final_report_raw)
-            _apply_patient_identity(report_dict, vals)
-            _apply_report_metadata(report_dict, vals)
+            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
+                report_dict = json.loads(json_path.read_text())
+            else:
+                report_dict = json.loads(final_report_raw)
+                _apply_patient_identity(report_dict, vals)
+                _apply_report_metadata(report_dict, vals)
 
             # Retrieve clinical metrics from final state values
             sa_outputs_list = _latest_sa_outputs(vals.get("sa_outputs") or [])

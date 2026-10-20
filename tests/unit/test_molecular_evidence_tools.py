@@ -473,6 +473,7 @@ def test_drug_label_openfda_fallback(monkeypatch):
             "data": {
                 "results": [
                     {
+                        "openfda": {"generic_name": ["osimertinib"], "route": ["ORAL"]},
                         "warnings_and_precautions": ["QT prolongation and interstitial lung disease have been reported."],
                         "adverse_reactions": ["The most common adverse reactions were rash and diarrhea."],
                     }
@@ -483,7 +484,9 @@ def test_drug_label_openfda_fallback(monkeypatch):
 
     monkeypatch.setattr(api_tools, "_safe_get", fake_get)
     result = json.loads(drug_label_lookup_skill("osimertinib"))
-    assert result["status"] == "success"
+    assert result["status"] == "partial"
+    assert result["retrieval_status"] == "partial_content"
+    assert "dosage_administration" in result["missing_sections"]
     assert result["source"] == "openFDA drug label"
     assert "ECG/QTc and electrolytes" in result["monitoring_labs"]
     assert "pulmonary symptoms/ILD assessment" in result["monitoring_labs"]

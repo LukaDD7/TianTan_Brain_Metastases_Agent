@@ -31,6 +31,7 @@ class MDTState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
 
     # 1. Input Data & Ground Truth
+    run_contract_context: Optional[Dict[str, Any]]
     patient_input: str
     patient_id: Optional[str]
     patient_source_file: Optional[str]
@@ -51,6 +52,10 @@ class MDTState(TypedDict):
     # 4. Reducer Aggregation: Raw SA Outputs (Phase 1)
     # Safe parallel aggregation of JSON reports from Sub-Agents
     sa_outputs: Annotated[List[Dict[str, Any]], operator.add]
+    source_evidence_pool: List[Dict[str, Any]]
+    evidence_receipts: Annotated[List[Dict[str, Any]], operator.add]
+    workflow_validation: Optional[Dict[str, Any]]
+    pharmacy_context_sha256: Optional[str]
     sa_completion_passed: Optional[bool]
     sa_completion_errors: Optional[List[str]]
     sa_evidence_density_passed: Optional[bool]
@@ -61,6 +66,8 @@ class MDTState(TypedDict):
     sa_preflight_decision: Optional[Dict[str, Any]]
     sa_revision_requests: Optional[List[Dict[str, Any]]]
     sa_revision_count: Optional[int]
+    sa_preflight_revision_count: Optional[int]
+    sa_revision_tasks: Annotated[Dict[str, Any], merge_dict_state]
     failure_arbitration_decision: Optional[Dict[str, Any]]
     failure_arbitration_count: Optional[int]
     failure_arbitration_warning: Optional[str]
@@ -115,6 +122,8 @@ class AgentCallState(TypedDict, total=False):
     message history is recovered via stable-thread checkpoint resume in
     `call_specialist`, so it does NOT need its own prior output re-injected.
     """
+    run_contract_context: Dict[str, Any]
+    source_revision: int
     agent_name: str
     patient_input: str
     # Pass a slice of the global context if needed
@@ -122,3 +131,9 @@ class AgentCallState(TypedDict, total=False):
     is_revision: bool
     revision_reason: str
     revision_context: str
+    clinical_context: str
+    review_context_sha256: str
+    review_option_ids: List[str]
+    evidence_receipts: List[Dict[str, Any]]
+    revision_tasks: List[Dict[str, Any]]
+    prior_output: Dict[str, Any]
