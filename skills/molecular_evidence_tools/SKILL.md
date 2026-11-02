@@ -113,3 +113,4 @@ Do not build URLs, JSON strings, query dicts, encoded parameters, or alternate O
 - Bounded fanout:
   `pubmed_search_skill(queries=["ivonescimab colorectal cancer", "AK112 colorectal cancer", "ivonescimab brain metastases"], max_results_per_query=5)`.
 - The tool preserves PubMed's original `pmid_ranked_list` and adds deterministic local fields (`deterministic_relevance_score`, `match_reasons`) for transparent triage.
+- Search keeps a compact `abstract_snippet`; `abstract_snippet_truncated=true` means later results may be absent. Use `pubmed_fetch_pmids_skill` on selected PMIDs and read `articles[].abstract` and `abstract_sections` for the complete PubMed abstract, including labeled results/conclusions and inline text. This is not full article text. `abstract_available=false` with empty text means the record supplied no abstract, not a negative clinical result.

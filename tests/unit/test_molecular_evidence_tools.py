@@ -700,6 +700,69 @@ def test_pubmed_fetch_pmids_fetches_exact_records_and_reports_missing(monkeypatc
     assert "test-ncbi-key" not in json.dumps(result)
 
 
+def _long_structured_pubmed_response(monkeypatch):
+    """Synthetic results beyond the search preview, with NCBI inline XML."""
+    class FakeResponse:
+        text = f"""<PubmedArticleSet><PubmedArticle><MedlineCitation>
+          <PMID>123</PMID><Article>
+          <ArticleTitle>Trial of <i>Drug A</i> after prior therapy</ArticleTitle>
+          <Journal><Title>Synthetic Journal</Title></Journal>
+          <Abstract>
+            <AbstractText Label="METHODS" NlmCategory="METHODS">{'Eligibility and methods. ' * 90}</AbstractText>
+            <AbstractText Label="RESULTS" NlmCategory="RESULTS">Median <i>CNS-PFS</i> was 12.3 months (95% CI, 9.1–15.4); median DOR was <b>not reached</b>.</AbstractText>
+            <AbstractText Label="CONCLUSIONS" NlmCategory="CONCLUSIONS">Only stable asymptomatic brain metastases were eligible.</AbstractText>
+          </Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(api_tools.requests, "get", lambda *a, **kw: FakeResponse())
+
+
+def test_exact_pubmed_fetch_preserves_late_results_inline_text_and_population(monkeypatch):
+    _long_structured_pubmed_response(monkeypatch)
+    result = json.loads(pubmed_fetch_pmids_skill(["123"]))
+    article = result["articles"][0]
+    assert result["status"] == "success"
+    assert article["title"] == "Trial of Drug A after prior therapy"
+    assert article["abstract_available"] is True
+    assert article["abstract_snippet_truncated"] is True
+    assert "12.3 months" not in article["abstract_snippet"]
+    assert "CNS-PFS was 12.3 months (95% CI, 9.1–15.4)" in article["abstract"]
+    assert "median DOR was not reached" in article["abstract"]
+    assert article["abstract"].endswith("Only stable asymptomatic brain metastases were eligible.")
+    assert article["abstract_sections"][1] == {
+        "label": "RESULTS", "category": "RESULTS",
+        "text": "Median CNS-PFS was 12.3 months (95% CI, 9.1–15.4); median DOR was not reached.",
+    }
+
+
+def test_pubmed_search_remains_compact_and_signals_need_for_exact_read(monkeypatch):
+    _long_structured_pubmed_response(monkeypatch)
+    monkeypatch.setattr(api_tools, "_safe_get", lambda *a, **kw: {
+        "ok": True, "data": {"esearchresult": {"idlist": ["123"], "count": "1"}},
+    })
+    result = json.loads(pubmed_search_skill(["Drug A CNS-PFS"], max_results_per_query=1))
+    article = result["articles"][0]
+    assert article["abstract_available"] is True
+    assert article["abstract_snippet_truncated"] is True
+    assert len(article["abstract_snippet"]) == 1200
+    assert "12.3 months" not in article["abstract_snippet"]
+    assert "abstract" not in article and "abstract_sections" not in article
+
+
+@pytest.mark.parametrize("abstract_xml", ["", "<Abstract><AbstractText /></Abstract>"])
+def test_pubmed_missing_abstract_is_explicit_without_invented_text(abstract_xml):
+    xml = f"""<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>124</PMID>
+      <Article><ArticleTitle>No abstract supplied</ArticleTitle>{abstract_xml}</Article>
+      </MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+    article = api_tools._parse_pubmed_xml(xml, full_abstract=True)[0]
+    assert article["abstract_available"] is False
+    assert article["abstract_snippet_truncated"] is False
+    assert article["abstract"] == article["abstract_snippet"] == ""
+    assert not any(section["text"] for section in article["abstract_sections"])
+
+
 def test_clinical_trials_compacts_v2_response(monkeypatch):
     def fake_get(url, *, headers=None, params=None):
         return {

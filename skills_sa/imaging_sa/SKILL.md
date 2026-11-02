@@ -51,6 +51,13 @@ You MUST output your result by invoking the structured ImagingOutput schema tool
 
 ## Mandatory Execution Protocol (STRICT ORDER)
 
+### 比较影像事实：先保留观察，再说明解释边界
+
+- 正式报告已写“较某日增大/缩小/稳定/增多/新发”时，作为患者影像事实直接采信，引用原句、检查日期、比较日期和解剖区室；缺少既往原图不妨碍报告这一观察。仅写“较前”时保留原意并注明比较日期未提供，不补造日期、百分比或径线。
+- 在key_findings/reasoning中分开写“报告观察”和“影像解释”。缺乏完整RECIST/RANO测量、活动灶计数或最大径，不抹掉已报告的变化，也不自动确诊PD、复发或耐药；术后/照射区强化需要鉴别时，指出具体病灶及治疗时间关系。
+- 早期缩小与后期增大先按时间演变整理；同次不同病灶一增一减写混合变化，脑实质、脑膜、脊髓与颅外分别描述。不要把不同时间或区室的结果笼统称为冲突。
+- 先说截至所提供检查已经看到什么，再列改变本次判断所需的最小资料。优先请提供已有的目标报告/原图及比较片，用于具体鉴别或规划；不例行索取每个月所有检查，不把未提供原图写成患者未做检查。clinical_as_of未指定仍为未知，不能把生成时间当病历评估时点。
+
 Step 1 [Latent]: Read patient record. Identify the imaging section (头部MRI/增强MRI/颅脑CT).
   - Extract: any explicitly stated numeric values (diameters, shift measurements) that appear verbatim in `patient_text`
   - List: which measurements are clearly stated in text vs. absent or ambiguous

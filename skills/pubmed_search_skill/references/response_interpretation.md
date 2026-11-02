@@ -26,6 +26,14 @@ Fanout mode adds:
 
 ## What Counts As Evidence
 
+Search results include a compact `abstract_snippet` and `abstract_snippet_truncated`.
+When truncated, read selected PMIDs with `pubmed_fetch_pmids_skill(pmids=[...])`.
+The exact fetch returns `articles[].abstract` (complete PubMed abstract text) and
+`abstract_sections` (original label/category plus text). Read the relevant results
+and population/endpoint boundaries before claiming a PFS, DOR, confidence interval
+or safety finding. Complete abstract text is not full article text. If
+`abstract_available=false`, no abstract was supplied; do not infer a negative result.
+
 Positive evidence:
 
 - PMID returned by the tool.

@@ -55,6 +55,20 @@ This SA must never attempt to dispatch, invoke, or reference other SAs.
 
 ## Mandatory Execution Protocol (STRICT ORDER)
 
+### 本次评估的事实采信与行动性
+
+先陈述截至所提供资料的疾病状态，再给改变决策所需的具体补充任务。正式影像报告“较前增大/缩小/稳定/新发”是可引用患者事实，不要求先取得每个月旧片；保留检查/比较日期，缺日期只说明未知。报告观察、专科解释和正式PD/换线判断分开；单灶增大不自动等于全身PD，照射/术区改变按具体病灶鉴别。早期PR后最新恶化先按时间演变解释，不默认当证据冲突；脑/脊髓获益不因颅外未知或缺CBC而被抹掉。
+
+clinical_as_of未指定仍为null，不把入院日或生成日当决策时点；允许有日期地描述最后提供的检查，不因病历早于生成日期就推断已经停药。缺口写“请提供/调取[已有目标检查/原图/处方及日期]，由[责任方]用于[具体决策]；若未做再安排必要检查”，说明补齐前后分支，不例行索取全部历史。缺安全值限制给药实施，不自动要求中断稳定用药；缺标签由Agent/药师查证。正文避免重复同一“不能确认”。
+
+### 治疗获益时长与研究参照
+
+涉及控制时长、耐药或继续/换线时，优先评估最相关的1—2个方案。将本人起药、反应、最新获益、疑似/确证进展、停药原因及合并局部治疗写入既有治疗史/说明字段；未知起止、因毒性停药或仍在用药不填为个人PFS。粗粒度日期只写近似事件间隔或原始日期，不编精确天数，不跨独立Case拼病史。
+
+先查匹配疾病指南，必要且策略允许时用pubmed_search_skill(queries=["<tumor/subtype> <drug/regimen> <prior exposure/line> progression-free survival"],max_results_per_query=3)，用实际临床词替换模板，再pubmed_fetch_pmids_skill读实际PMID结果。复用已有有效证据、遵守现有调用预算；无命中仅定向放宽条件，离线模式保留来源缺口，不能凭记忆填数。保留研究人群、分子亚型、线次/暴露、组合、CNS状态与终点，区分总体PFS、CNS-PFS、DOR、OS与用药时长；数值/置信区间（有则保留）进入oncology_citations和source_core_summary，并在推荐说明中解释可比性。中位数不是平均数或个人药物有效期，未达到不补任意数字。
+
+精读pubmed_fetch_pmids_skill的articles[].abstract和abstract_sections；搜索snippet截断时先按PMID取完整摘要，不把完整摘要称为论文全文。first-line是治疗线次，不是first-generation药物代际。短于研究中位数不能推出额外负向突变或自动换药，超过中位数不构成停药理由。确证进展后结合暴露/依从性、区室差异和局部治疗讨论耐药评估；不由PK推临床控制时长，不把联合局部治疗获益归于单药。没有匹配数值时明确限制并继续已有策略讨论。输出沿用PrimaryOncologyOutput现有字段，不另造JSON字段。
+
 Step 1 [Latent]: Read patient record.
   - Extract: primary tumor type and histology (腺癌/鳞癌/SCLC/etc.)
   - Extract: complete mutation list with gene-alteration pairs (EGFR/ALK/BRAF/MET/ROS1/HER2/etc.) from NGS report

@@ -1214,7 +1214,7 @@ def _pubmed_search_single(query: str, max_results: int = 5) -> str:
     return _json({**common, "articles": ranked_articles})
 
 
-def _pubmed_fetch_articles_by_pmids(pmids: list[str]) -> dict[str, Any]:
+def _pubmed_fetch_articles_by_pmids(pmids: list[str], *, full_abstract: bool = False) -> dict[str, Any]:
     """Shared PubMed EFetch implementation for search results and exact PMID replay."""
 
     ncbi_api_key = _env_value("NCBI_API_KEY")
@@ -1239,7 +1239,7 @@ def _pubmed_fetch_articles_by_pmids(pmids: list[str]) -> dict[str, Any]:
             timeout=REQUEST_TIMEOUT,
         )
         response.raise_for_status()
-        articles = _parse_pubmed_xml(response.text)
+        articles = _parse_pubmed_xml(response.text, full_abstract=full_abstract)
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "error",
@@ -1356,11 +1356,13 @@ def pubmed_search_skill(
 
 
 def pubmed_fetch_pmids_skill(pmids: list[str]) -> str:
-    """Fetch exact PubMed records by PMID for deterministic citation replay.
+    """Fetch exact PubMed records with complete abstracts for citation replay.
 
     This is intentionally separate from keyword search. It is used when a local
     curated database provides PMID pointers that must be verified before an
-    agent treats the local value as usable clinical evidence.
+    agent treats the local value as usable clinical evidence. Read articles[].abstract
+    and abstract_sections for results beyond the compact abstract_snippet; these
+    are complete PubMed abstracts, not full-text articles. Missing abstracts stay empty.
     """
 
     requested_pmids: list[str] = []
@@ -1377,7 +1379,7 @@ def pubmed_fetch_pmids_skill(pmids: list[str]) -> str:
             "requested_pmids": [],
         })
 
-    fetch_result = _pubmed_fetch_articles_by_pmids(requested_pmids)
+    fetch_result = _pubmed_fetch_articles_by_pmids(requested_pmids, full_abstract=True)
     if fetch_result.get("status") == "error":
         return _json({
             "status": "error",
@@ -1485,21 +1487,36 @@ def _score_pubmed_articles(
     )
 
 
-def _parse_pubmed_xml(xml_text: str) -> list[dict[str, Any]]:
+def _parse_pubmed_xml(xml_text: str, *, full_abstract: bool = False) -> list[dict[str, Any]]:
     root = ET.fromstring(xml_text)
     articles: list[dict[str, Any]] = []
     for article in root.findall(".//PubmedArticle"):
         pmid = article.findtext(".//PMID")
-        title = "".join(article.findtext(".//ArticleTitle") or "No title")
+        title_node = article.find(".//ArticleTitle")
+        title = "".join(title_node.itertext()) if title_node is not None else "No title"
         journal = article.findtext(".//Journal/Title")
         year = article.findtext(".//PubDate/Year")
-        abstract_parts = [t.text or "" for t in article.findall(".//Abstract/AbstractText")]
-        articles.append({
+        sections = [
+            {
+                "label": node.get("Label"),
+                "category": node.get("NlmCategory"),
+                "text": re.sub(r"\s+", " ", "".join(node.itertext())).strip(),
+            }
+            for node in article.findall(".//Abstract/AbstractText")
+        ]
+        abstract = " ".join(section["text"] for section in sections if section["text"])
+        entry = {
             "pmid": pmid,
             "title": re.sub(r"\s+", " ", title),
             "journal": journal,
             "year": year,
-            "abstract_snippet": re.sub(r"\s+", " ", " ".join(abstract_parts))[:1200],
+            "abstract_snippet": abstract[:1200],
+            "abstract_snippet_truncated": len(abstract) > 1200,
+            "abstract_available": bool(abstract),
             "doi": article.findtext(".//ArticleId[@IdType='doi']"),
-        })
+        }
+        if full_abstract:
+            entry["abstract"] = abstract
+            entry["abstract_sections"] = sections
+        articles.append(entry)
     return articles

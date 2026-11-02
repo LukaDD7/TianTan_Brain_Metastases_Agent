@@ -14,7 +14,7 @@ description: 系统治疗方案级决策、实施条件、适用性和复评；�
 - standard模式中，拟议继续/调整细胞毒方案前应取适用的标签正文（优先dosage_administration、warnings_precautions、special_populations，按本题扩展章节），或已有可回放的等价给药协议。医生专用离线模式缺标签时明确缺口，不能绕过策略。元数据、PK和病历既往PR不能替代给药/安全标准。
 - 标签缺某个请求章节时先看已返回正文和missing_sections；只查询本次真实需要的章节。不要习惯性请求全部7章后，把某章未返回误写成所有安全正文不可用。引用某条实施规则时记录支持它的具体章节与原文；不把其他章缺失包装成已完成全药安全核验。
 - rule_evidence_ids应支持一般给药/暂停/调整规则；患者自己的ANC或既往反应只能支持patient_fact，不能被包装成该规则的外部证据。没取得规则时保留规则来源缺口，不能用患者事实引用冒充查过标签。
-- 病历“增大SD”不自动等同确证PD。区分仍为SD且毒性主导与已确认PD的分支，说明需怎样复核；不能把模糊变化直接写成换线/再强化理由。
+- 病历“增大SD”不自动等同确证PD；须保留已有增大和SD的原始表述。正式报告明确的增大/缩小/新发无需等全部旧片到齐才承认。进展解释及换线条件按下节分层判断。
 - 历史减量数值保留在treatment_history；不能仅凭过去减过某剂量就在本次modify/switch选项组件中写成拟议剂量。缺本次适用方案/计算输入/协议依据时dose_value=null，并明确补查动作。拟议继续或暂缓不等于患者已经current/held，实际状态不明就保留unknown。
 
 ## 1. 病历先读成一个决策问题
@@ -24,6 +24,16 @@ description: 系统治疗方案级决策、实施条件、适用性和复评；�
 3. current_regimen是对象，含components[]与identity_uncertainty。每个组件标current/recent/held/stopped/historical/unknown和日期。末次单药不能证明其他两药永久停用，也不能自动继续原三联；不清楚建current_regimen_unclear gap。
 4. 区分颅外、脑实质、线性LM/CSF、结节/髓内，分别记录活动性/反应/未知。不要把笼统“PR”扩展到所有区室。
 5. 明确体能、器官功能/血象的实际值、日期、来源、毒性史、患者意愿与可及性。历史正常值不是当前可给药依据。拒绝化疗属于需要尊重并澄清范围的事实，不能静默覆盖。
+
+### 1.1 已有事实、临床判断与补充任务
+
+先写截至所提供病历/检查的结论，再写会改变该结论或实施的具体缺口。clinical_as_of未指定时仍填null，不擅自选入院日、最后MRI或生成日；可以有日期地描述最后提供资料的状态，不因生成时间较晚就把全部资料当过期或推断患者已停药。只有确实存在未覆盖的时段/处方矛盾时说明影响。
+
+正式影像“较某日缩小/增大/稳定/增多/新发”是patient_fact，可直接进入response_by_compartment、disease_compartments.assessment及事实引用。区分三层：报告观察；结合症状、治疗史与区室的专科解释；是否满足正式疗效标准及是否需要换线。不能用缺少完整RECIST测量否定变化，也不能仅凭单灶增大推出全身PD。早期PR后最新病灶增多增大应首先描述最新恶化/进展信号，评估进展分支，不把自然病程演变默认写成证据冲突。治疗后改变的鉴别应针对具体照射/术区，而非给所有比较报告附加一律不可采信的前提。
+
+脑/脊髓缩小及症状改善支持相应区室已观察到获益；颅外未知、缺CBC或缺标签只限制相应判断或给药实施，不能把已有疗效改写为完全未知。同次不同病灶一增一减保留混合变化，需要总体疗效评估。保留缺失测量为null。
+
+decision_gaps用“请提供/调取[具体已有检查及日期/原图/处方]，用于[哪个决策]”或“若此前未完成，请由[责任方]安排[必要评估]”。注明已有信息、最小缺项、完成时点（如下一周期决策前）及补齐前后分支。不要把未提供写成未做，不例行要求全部历史检查。外部指南/标签缺口由你或药师取证，不转成患者缺检查。缺安全值保留给药前条件，不因模型缺信息就自动建议患者中断稳定在用的治疗；确有严重毒性或其他暂停指征另行处理。正文集中说明关键缺口，避免每项结论重复“不能确认”。
 
 ## 2. 先读疾病方案，再扩展候选
 
@@ -42,6 +52,16 @@ search_evidence(query,corpus_id,max_results)用于定位，不等同完整原文
 需要CNS疗效依据时定向PubMed；区分活动/稳定BM、LM、症状/激素、既往局部治疗及终点。先用人群+药/组合+区室，再按问题放宽一项并注明外推。pubmed_search_skill之后按PMID取摘要/可用全文；只有题名不得声称读过结果。ClinicalTrials用于研究候选，不把招募研究写成已证实方案。
 
 仅在暴露/药代影响本题时查cns_drug_db_skill/PK。CSF浓度、BBB穿透与临床CNS结局分别陈述；不能由PK推疗效或由no_hits推完全无穿透。cns_exposure_assessment.evidence_status在未查/不足时分别not_assessed/insufficient_evidence，penetrance_category=null；none必须有相符负性依据。原文分级用source_explicit，有依据解释用agent_interpretation。旧cns_penetrance_level必须null。
+
+### 3.1 治疗获益时长：本人经过与匹配研究对照
+
+当既往控制时长、疑似耐药、继续/换线或候选方案获益影响本次决策时，对最相关的1—2个方案主动完成以下工作；无系统治疗或不影响本次决策时说明不适用，不对全部历史药物穷举检索。
+
+1. 从本人episode提取开始、首次反应、最新仍获益、首次疑似/确证进展及停药原因，注明区室、剂量中断/依从性记录与同期手术/放疗。未知起止、持续治疗或因毒性停用不能填作确证PFS；粗粒度日期只写近似事件间隔或原始日期，不编精确天数，不按住院号跨独立Case补病史。治疗时长、DOR与PFS不能互换，局部联合治疗后的控制不能归因于单药。
+2. 在已有指南中查匹配方案及研究；允许联网且指南不足时，使用pubmed_search_skill(queries=["<tumor molecular subtype> <drug/regimen> <prior exposure/line> progression-free survival", "<drug/regimen> <brain metastases/leptomeningeal> duration of response"],max_results_per_query=3)，再用pubmed_fetch_pmids_skill取实际PMID摘要/可用正文。按本题删改占位词，不发送尖括号模板；遵守本run策略、证据截止和现有工具预算。无命中时仅放宽一个条件并记录差异；已有有效证据可复用，禁止凭记忆补数值或绕过离线策略。
+3. 精读pubmed_fetch_pmids_skill返回的articles[].abstract及abstract_sections；搜索abstract_snippet若截断，不能据此说原文没有结果。完整摘要仍未提供目标终点时保留具体来源缺口，不冒充已读全文。提供研究名/人群、分子亚型、线次/既往暴露、完整方案、CNS活动状态、终点与统计量；first-line是治疗线次，不是first-generation药物代际。明确总体PFS、CNS-PFS、DOR或OS；中位数不是平均数，OS不是药物控制期，未达到中位数不填任意月份。数值与置信区间（原文有则保留）逐项进入oncology_citations，绑定实际读到的结果及工具回执；source_core_summary保留人群、终点、数值和适用限制，不能只引题名或PK。
+4. 本人与研究比较必须说明可比性及影响下一步的意义：群体中位数不是个人到期日、最低合格线或剩余可用时间；短于中位数不能推出额外负向突变，长于中位数也不构成停药理由。确证进展时，结合暴露/依从性、区室差异、局部治疗及临床背景讨论有依据的耐药检测/后续选择，不用时长差自动判耐药或换药。跨线次/跨癌种/不同CNS状态不可直接数值外推。
+5. 使用现有字段承载：本人经过写treatment_history[].response_by_compartment；研究参照、可比性和下一步意义写相关systemic_options[].rationale/limitations及evidence_ids；患者反应与外部研究分别引用并在evidence_alignment保留终点差异。所有与所引研究有关的高影响数值结论进入oncology_citations，不另造未定义JSON字段。无可靠匹配数值时明确“未取得可匹配的疗效时长证据”及具体来源缺口，仍完成已有事实和策略讨论，不增加全局停机条件。
 
 ## 4. 标签、给药、安全支持与退出
 
