@@ -71,10 +71,9 @@ withdrawn_claim_ids表示源SA已删除该声明且无结构化悬空引用，�
 判断和解释，汇总EGR/SCR由Python计算，summary/revision_suggestions中不要自算或引用
 旧轮汇总分数。
 
-audit_findings必须逐条覆盖当前claim_citations中的确切claim_id，一条ID一条判断，不得用
-“surgical_summary”等聚合ID代替多条声明。遇到定向identity_repair，仅补指定ID的独立判断，
-不改已有其他判断；证据不足仍标partial/unsupported/uncertain。此补审只修审计覆盖格式，
-不等于源SA已修复临床缺陷。
+整体调用读取带 context_role 的终稿、患者记录、上游专科输出和未闭合返修任务；只有 CONTEXT 1 的 CURRENT FINAL REPORT 是当前审计对象。整体调用负责 clinical_findings、detected_violations 和 revision_resolutions；其 audit_findings 不是当前指标枚举来源。上游输出和返修任务只用于判断责任与闭环，绝不能把其中的 source_claim_id 混入终稿审计。
+
+小批次 active-claim 调用只返回 audit_findings。每批必须逐条覆盖批次输入中确切 claim_id，一条 ID 一条独立判断，保持给定顺序，不合并、不遗漏、不复用 ID。分别判断 physical_traceability、semantic_support_status、patient_applicability 和 support_consistency。遇到定向 identity repair，仅重做该批次，保持同样的身份约束；证据不足仍标 partial/unsupported/uncertain。这修的是审计覆盖格式，不等于源 SA 已修复临床缺陷。
 
 ## 决策规则 (Decision Rules) & 阈值
 
@@ -138,4 +137,4 @@ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/�
 5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
 6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
 
-独立审计v1：audit_findings必须逐条填写输入中真实claim_id，每个active claim一条，不遗漏、不复用ID。分别判断physical_traceability、semantic_support_status、patient_applicability和support_consistency。partial不冒充direct；如为有限外推要说明边界。程序统一计算EGR/SCR，不用自报总分替代逐项判断。独立补查的工具结果会另存审计回执，不能修改上游执行记录。没有外部证据时不能靠删光claim取得高分；还要核查决策问题覆盖和临床限制是否明确。
+独立审计v1：逐 claim 判断必须使用当前终稿 active claim 的确切 ID；按上述整体调用与小批次调用分别执行。partial不冒充direct；如为有限外推要说明边界。程序统一计算EGR/SCR，不用自报总分替代逐项判断。独立补查的工具结果会另存审计回执，不能修改上游执行记录。没有外部证据时不能靠删光claim取得高分；还要核查决策问题覆盖和临床限制是否明确。

@@ -23,7 +23,7 @@ def test_chair_removed_source_stays_out_but_pool_is_preserved(monkeypatch):
     assert '[REF-' not in result['final_report']
 
 
-def test_independent_auditor_appends_valid_own_scope_receipts(monkeypatch):
+def test_independent_auditor_receipt_scope_does_not_provide_claim_judgments(monkeypatch):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import current_context
     ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'audit-test'})
@@ -32,14 +32,52 @@ def test_independent_auditor_appends_valid_own_scope_receipts(monkeypatch):
             current_context()['_receipt_store'].record('search_evidence',{},'{"hits":[{"text":"audit evidence"}]}')
             yield {'structured_response':{'audit_findings':[{'claim_id':'c','physical_traceability':True,'support_consistency':True,'semantic_support_status':'direct','patient_applicability':'applicable'}],'pass_threshold':True,'detected_violations':[]}}
     monkeypatch.setattr(graph,'create_deep_agent',lambda **kwargs:Agent())
-    monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{})
+    monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{'model':MagicMock(),'system_prompt':'audit'})
     state={'run_contract_context':ctx,'patient_input':'source','evidence_receipts':[],
            'final_report':json.dumps({'claim_citations':[{'claim_id':'c','claim':'assertion','citation':'source','tool_name':'search_evidence','verified':True}]})}
     result=graph.node_evidence_audit(state)
     assert len(result['evidence_receipts'])==1
     assert result['evidence_receipts'][0]['scope_id']=='audit-test/evidence-auditor'
     assert validate_receipt(result['evidence_receipts'][0],ctx)
-    assert result['audit_result']['_python_metrics']['egr']==1
+    assert result['audit_result']['_python_metrics']['egr'] is None
+    assert result['audit_result']['audit_execution_status']=='incomplete'
+
+
+def test_bounded_claim_audit_preserves_holistic_clinical_and_safety_findings(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import current_context
+    from core.audit_identity import AuditBatchOutput
+    from skills.evidence_reliability.tests.unit.test_audit_identity import judgment
+    ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'audit-test'})
+    holistic={'audit_findings':[judgment('source_claim')],
+              'clinical_findings':[{'finding_id':'clinical_gap','status':'open'}],
+              'detected_violations':[{'rule_id':'SI-001','severity':'critical'}],
+              'revision_resolutions':[{'finding_id':'old','status':'resolved'}],
+              'summary':'Holistic findings remain authoritative for clinical/safety repair.'}
+    class Agent:
+        def stream(self,*args,**kwargs):
+            yield {'structured_response':holistic}
+    class BatchModel:
+        def with_structured_output(self,schema):
+            assert schema is AuditBatchOutput
+            class Batch:
+                def invoke(self,payload):
+                    text=payload[-1].content
+                    assert 'CURRENT FINAL REPORT' in text and 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in text
+                    return {'audit_findings':[judgment('c',True)]}
+            return Batch()
+    monkeypatch.setattr(graph,'create_deep_agent',lambda **kwargs:Agent())
+    monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{'model':BatchModel(),'system_prompt':'audit'})
+    state={'run_contract_context':ctx,'patient_input':'source','evidence_receipts':[],
+           'final_report':json.dumps({'claim_citations':[{'claim_id':'c','claim':'assertion','citation':'source','tool_name':'search_evidence','verified':True}]})}
+    result=graph.node_evidence_audit(state)
+    audit=result['audit_result']
+    assert audit['clinical_findings']==holistic['clinical_findings']
+    assert audit['detected_violations']==holistic['detected_violations']
+    assert audit['revision_resolutions']==holistic['revision_resolutions']
+    assert [row['claim_id'] for row in audit['audit_findings']]==['c']
+    assert audit['audit_coverage']['status']=='complete'
+    assert audit['_python_metrics']['egr']==1
 
 
 def test_missing_kps_does_not_overwrite_all_clinical_modules():

@@ -95,6 +95,26 @@ def test_update_patient_session_index_is_legacy_opt_in_helper(tmp_path):
     assert {s["thread_id"] for s in index["DEMO_PATIENT_003"]} == {"mdt_session_old", "mdt_session_new"}
 
 
+def test_gate_1_incomplete_execution_is_uninterpretable_not_zero_evidence():
+    out = node_gate_1({
+        "audit_result": {
+            "audit_execution_status": "incomplete",
+            "_python_metrics": {
+                "egr": None, "support_consistency_rate": None,
+                "metric_validity": "not_clinically_interpretable",
+                "egr_passed": False, "support_passed": False,
+                "auditor_passed": False, "passed": False,
+            },
+        },
+        "messages": [],
+    })
+    assert out["gate_1_passed"] is False
+    assert out["gate_1_metrics"]["egr"] is None
+    assert out["gate_1_metrics"]["support_consistency_rate"] is None
+    assert "unavailable" in out["messages"][0].content
+    assert "0.000" not in out["messages"][0].content
+
+
 def test_gate_1_recomputes_scr_from_audit_findings_instead_of_trusting_reported_one():
     out = node_gate_1({
         "audit_result": {

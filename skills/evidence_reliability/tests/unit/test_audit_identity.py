@@ -1,6 +1,16 @@
 from copy import deepcopy
 
-from core.audit_identity import repair_audit_identity
+from core.audit_identity import (
+    AuditBatchOutput,
+    active_claims,
+    audit_active_claims,
+    audit_claim_batch_prompt,
+    audit_context_manifest,
+    holistic_audit_input,
+    repair_audit_identity,
+    validate_batch_judgments,
+)
+import pytest
 from skills.evidence_reliability.scripts.report import (
     audit_findings_schema_errors,
     audit_metrics,
@@ -17,6 +27,93 @@ def judgment(cid, supported=False):
 
 def report():
     return {'claim_citations':[{'claim_id':cid,'claim':'Current assertion','tool_name':'search_evidence','verified':True} for cid in ('a','b')]}
+
+
+def test_active_claim_manifest_and_prompt_make_context_roles_explicit():
+    data = report()
+    data['patient_summary'] = {'primary_diagnosis': 'synthetic'}
+    manifest = audit_context_manifest(data, batch_size=1)
+    assert manifest['active_claim_count'] == 2
+    assert manifest['context_contract_version'] == '1.0.0'
+    assert [b['claim_ids'] for b in manifest['batches']] == [['a'], ['b']]
+    assert 'CURRENT_FINAL_REPORT_CLAIM_CITATIONS_ONLY' == manifest['active_claim_authority']
+    assert manifest['context_roles']['latest_source_outputs']
+    prompt = audit_claim_batch_prompt(data, data['claim_citations'][:1], 'deidentified record', 'cutoff')
+    assert 'CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH' in prompt
+    assert 'CONTEXT 2: CURRENT FINAL REPORT' in prompt
+    assert 'CONTEXT 3: PATIENT RECORD (facts only)' in prompt
+    assert '"context_role": "active_claims"' in prompt
+
+
+    holistic = holistic_audit_input(
+        data, 'deidentified record', 'cutoff',
+        latest_source_outputs=[{'agent': 'source-sa', 'output': {'source_claim_id': 'upstream'}}],
+        revision_tasks=[{'finding_id': 'repair-me'}],
+        supplemental_context='replay receipt summary')
+    assert 'CURRENT FINAL REPORT (this is the report under review)' in holistic
+    for role in ('final_report', 'patient_record', 'latest_source_outputs', 'revision_tasks'):
+        assert f'"context_role": "{role}"' in holistic
+    assert 'never an active-claim ID source' in holistic
+    assert 'replay receipt summary' in holistic
+
+
+def test_invalid_final_claim_identity_is_rejected_before_model_calls():
+    def unexpected(*args, **kwargs):
+        raise AssertionError('model must not be called')
+    with pytest.raises(ValueError, match='unique non-empty'):
+        audit_active_claims({'claim_citations': [{'claim_id': 'a'}, {'claim_id': 'a'}]},
+                            'record', '', unexpected)
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda rows: [rows[0]],
+    lambda rows: [rows[0], dict(rows[0], claim_id='upstream_sa_claim'), rows[1]],
+    lambda rows: [rows[1], rows[0]],
+])
+def test_wrong_batch_identity_is_not_accepted(mutate):
+    rows = [judgment('a'), judgment('b')]
+    with pytest.raises(ValueError, match='exact ordered claim IDs'):
+        validate_batch_judgments(report()['claim_citations'],
+                                 {'audit_findings': mutate(rows)})
+
+
+def test_batch_audit_retries_once_and_preserves_raw_responses():
+    calls = []
+    def request(targets, repair=False):
+        calls.append(([c['claim_id'] for c in targets], repair))
+        if not repair:
+            return {'audit_findings': [judgment('upstream_group')]}
+        return AuditBatchOutput.model_validate({'audit_findings': [judgment(c['claim_id'], True) for c in targets]})
+    result = audit_active_claims(report(), 'record', '', request)
+    assert calls == [(['a', 'b'], False), (['a', 'b'], True)]
+    assert result['audit_coverage']['status'] == 'complete'
+    assert result['audit_coverage']['batches'][0]['repair_attempted'] is True
+    assert result['audit_coverage']['batches'][0]['raw_response']['audit_findings'][0]['claim_id'] == 'upstream_group'
+    assert audit_metrics(report(), result)['support_consistency_rate'] == 1.0
+
+
+def test_failed_batch_stops_without_merging_unreviewed_claims():
+    calls = []
+    def request(targets, repair=False):
+        calls.append(repair)
+        return {'audit_findings': [judgment('wrong_source_id')]}
+    result = audit_active_claims(report(), 'record', '', request)
+    assert calls == [False, True]
+    assert result['audit_findings'] == []
+    assert result['audit_coverage']['status'] == 'incomplete'
+    assert result['audit_coverage']['completed_claim_ids'] == []
+    assert len(result['audit_coverage']['batches']) == 1
+
+
+def test_batch_boundary_preserves_case21_explicit_aliases_before_structured_validation():
+    raw = [judgment('a', True), judgment('b', True)]
+    raw[0]['physical_traceability'] = 'verified'
+    raw[0]['patient_applicability'] = 'conditionally_applicable'
+    raw[1]['patient_applicability'] = 'conditional_extrapolation_disclosed'
+    result = validate_batch_judgments(report()['claim_citations'], {'audit_findings': raw})
+    assert result[0]['physical_traceability'] is True
+    assert [r['patient_applicability'] for r in result] == ['applicable', 'extrapolated']
+    assert audit_metrics(report(), {'audit_findings': result})['egr'] == 1.0
 
 
 def test_missing_id_gets_one_focused_reaudit_without_changing_existing_judgment():

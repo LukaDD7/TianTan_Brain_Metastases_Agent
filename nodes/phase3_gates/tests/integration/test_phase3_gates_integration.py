@@ -71,6 +71,22 @@ REALISTIC_REPORT = json.dumps({
         "3. Repeat EGFR mutation testing (liquid biopsy) if CNS progression. "
         "4. Multidisciplinary review at 3 months."
     ),
+    "treatment_options": [
+        {
+            "option_id": "srs_plus_continued_tki",
+            "option_label": "SRS 后继续奥希替尼",
+            "description": "两枚小体积脑转移，先行 SRS；系统治疗耐受时维持原方案。",
+            "clinical_role": "preferred",
+            "evidence_citation_ids": [],
+        },
+        {
+            "option_id": "srs_then_systemic_reassessment",
+            "option_label": "SRS 后系统治疗再评估",
+            "description": "若当前方案不耐受或出现进展，MDT 复核后续系统方案。",
+            "clinical_role": "alternative",
+            "evidence_citation_ids": [],
+        }
+    ],
     "overall_confidence": (
         "HIGH — Level I evidence (FLAURA, RTOG 9005). MDT unanimous. EGR 0.92."
     ),
@@ -134,7 +150,7 @@ def test_integration_gate_1_passes():
 
 
 # ---------------------------------------------------------------------------
-# Test 2: Gate 2 passes with valid 4-key report
+# Test 2: Gate 2 passes with all current required report sections
 # ---------------------------------------------------------------------------
 
 def test_integration_gate_2_passes():
@@ -145,7 +161,7 @@ def test_integration_gate_2_passes():
     result = node_gate_2(state)
 
     assert result["gate_2_passed"] is True, (
-        f"Gate 2 should pass with all 4 keys present. Message: {result['messages'][0].content}"
+        f"Gate 2 should pass with the current report contract. Message: {result['messages'][0].content}"
     )
     assert len(result["messages"]) == 1
 

@@ -1,7 +1,8 @@
 """
 Integration test for node_evidence_audit.
 
-Requires a real LLM API key. Skipped automatically if no key is available.
+Requires explicit MDT_RUN_LIVE_LLM_TESTS=1 and configured provider access.
+The ordinary offline suite must not spend real model calls.
 Passes a short fake final_report with 2 medical claims to the real node.
 """
 import sys
@@ -24,7 +25,7 @@ import pytest
 
 
 # ---------------------------------------------------------------------------
-# Skip if no API key available
+# Live opt-in is separate from provider credentials in the environment.
 # ---------------------------------------------------------------------------
 
 def _has_api_key() -> bool:
@@ -36,8 +37,8 @@ def _has_api_key() -> bool:
 
 
 pytestmark = pytest.mark.skipif(
-    not _has_api_key(),
-    reason="No LLM API key found; skipping integration test",
+    os.environ.get("MDT_RUN_LIVE_LLM_TESTS") != "1",
+    reason="Live LLM tests are opt-in; use MDT_RUN_LIVE_LLM_TESTS=1 explicitly",
 )
 
 

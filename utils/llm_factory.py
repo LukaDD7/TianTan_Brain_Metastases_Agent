@@ -12,6 +12,7 @@ import config
 import httpx
 
 import threading
+from functools import lru_cache
 from langchain_core.callbacks import BaseCallbackHandler
 
 class RetryMonitorCallback(BaseCallbackHandler):
@@ -78,19 +79,25 @@ def _is_azure_openai(base_url: str) -> bool:
     return bool(base_url and "cognitiveservices.azure.com" in base_url)
 
 
-# 创建统一的底层 HTTP 客户端以增强稳定性
-_shared_client = httpx.Client(
-    http2=False,
-    timeout=httpx.Timeout(
-        1800.0,     # 总超时 (Azure: up to 29 mins for reasoning models)
-        connect=30.0, # 建立连接超时
-        read=1800.0,  # 读取响应超时
-        pool=10.0     # 连接池等待超时
-    ),
-    limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
-    verify=True,
-    trust_env=True, 
-)
+def _bounded_http_client(read_timeout):
+    """Keep the injected SDK client and LangChain timeout on the same bound."""
+    return httpx.Client(
+        http2=False,
+        timeout=httpx.Timeout(read_timeout, connect=30.0, read=read_timeout, pool=10.0),
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
+        verify=True,
+        trust_env=True,
+    )
+
+
+@lru_cache(maxsize=8)
+def _shared_client_for_timeout(read_timeout):
+    return _bounded_http_client(read_timeout)
+
+
+# Brain traffic preserves its long read allowance. Specialist traffic gets a
+# separate bounded client; a shared 1800s client must not override SDK settings.
+_shared_client = _shared_client_for_timeout(1800.0)
 
 
 def brain_transport_settings():
@@ -108,6 +115,24 @@ def brain_transport_settings():
         raise ValueError("BRAIN_MAX_RETRIES must be a non-negative integer") from None
     if retries < 0:
         raise ValueError("BRAIN_MAX_RETRIES must be a non-negative integer")
+    return {"request_timeout_seconds": timeout, "sdk_max_retries": retries}
+
+
+def subagent_transport_settings():
+    """Bound specialist transport; do not inherit the shared 1800s HTTP read."""
+    default_timeout = 300 if _is_azure_openai(config.SUBAGENT_BASE_URL) else 1800
+    try:
+        timeout = float(os.getenv("SUBAGENT_REQUEST_TIMEOUT_SECONDS", str(default_timeout)))
+    except ValueError:
+        raise ValueError("SUBAGENT_REQUEST_TIMEOUT_SECONDS must be a finite positive number") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("SUBAGENT_REQUEST_TIMEOUT_SECONDS must be a finite positive number")
+    try:
+        retries = int(os.getenv("SUBAGENT_MAX_RETRIES", "2"))
+    except ValueError:
+        raise ValueError("SUBAGENT_MAX_RETRIES must be a non-negative integer") from None
+    if retries < 0:
+        raise ValueError("SUBAGENT_MAX_RETRIES must be a non-negative integer")
     return {"request_timeout_seconds": timeout, "sdk_max_retries": retries}
 
 
@@ -187,14 +212,17 @@ def get_subagent_client_langchain():
     [SubAgent] SubAgent 专用 LangChain 对象
 
     路由规则:
-    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, timeout=120s
-    - Azure MaaS / DashScope → ChatOpenAI, timeout=1800s (DeepSeek silent buffering)
+    - Azure OpenAI (cognitiveservices.azure.com) → AzureChatOpenAI, default timeout=300s
+    - Azure MaaS / DashScope → ChatOpenAI, default timeout=1800s
+    Both paths use an HTTP client with the same effective read bound.
     """
     # v8.5.3 (F1, R1): SA 默认 streaming=False。LangChain AIMessageChunk 合并对带
     # tool_calls 的结构化输出是 O(N²) (参见 docs/ROOT_CAUSE_HANG_AND_CPU.md §R1)。
     # 调试需要时设 MDT_SA_STREAMING=1 临时打开。
     _sa_streaming = os.environ.get("MDT_SA_STREAMING", "0") == "1"
 
+    transport = subagent_transport_settings()
+    subagent_http_client = _shared_client_for_timeout(transport["request_timeout_seconds"])
     if _is_azure_openai(config.SUBAGENT_BASE_URL):
         return AzureChatOpenAI(
             azure_deployment=config.SUBAGENT_MODEL_NAME,
@@ -203,9 +231,9 @@ def get_subagent_client_langchain():
             api_key=config.SUBAGENT_API_KEY,
             temperature=0.3,
             streaming=_sa_streaming,
-            request_timeout=120,  # GPT 无 silent buffering，120s 充裕
-            max_retries=3,
-            http_client=_shared_client,
+            request_timeout=transport["request_timeout_seconds"],
+            max_retries=transport["sdk_max_retries"],
+            http_client=subagent_http_client,
             callbacks=[_retry_monitor],
             **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
         )
@@ -219,9 +247,8 @@ def get_subagent_client_langchain():
         base_url=config.SUBAGENT_BASE_URL,
         temperature=0.3,
         streaming=_sa_streaming,  # v8.5.3 (F1): 默认 False，避免 R1 O(N²) 合并
-        request_timeout=1800,  # DeepSeek reasoning silent buffering 需要长超时
-        max_retries=3,
-        http_client=_shared_client,
+        **subagent_transport_settings(),
+        http_client=subagent_http_client,
         callbacks=[_retry_monitor],
         **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
     )

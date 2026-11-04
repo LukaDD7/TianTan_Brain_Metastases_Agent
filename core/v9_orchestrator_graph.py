@@ -4051,8 +4051,16 @@ def node_orchestrator_review(state: MDTState):
     audit_result = state.get("audit_result")
     if audit_result:
         audit_label = "Previous audit failed" if state.get("gate_1_passed") is False else "Previous audit feedback"
+        audit_egr = state.get('egr_score')
+        audit_scr = audit_result.get('support_consistency_rate')
+        metric_text = (
+            'unavailable because active-claim audit execution was incomplete'
+            if audit_result.get('audit_execution_status') == 'incomplete'
+            else f"EGR={audit_egr if audit_egr is not None else 'N/A'}, "
+                 f"SCR={audit_scr if audit_scr is not None else 'N/A'}"
+        )
         remediation_block += (
-            f"\n🚨 [AUDIT FEEDBACK] {audit_label} with EGR={state.get('egr_score', 0):.2f}, SCR={audit_result.get('support_consistency_rate', 0):.2f}.\n"
+            f"\n🚨 [AUDIT FEEDBACK] {audit_label}: {metric_text}.\n"
             f"Revision Suggestions: {audit_result.get('revision_suggestions', '')}\n"
         )
         if current_context().get("pharmacy_review_v1"):
@@ -4304,24 +4312,33 @@ def node_evidence_audit(state: MDTState):
             "citation-label issues from clinically meaningful support gaps.\n"
         )
 
-    audit_input = (
-        temporal_context(state.get("run_contract_context")) + "\n"
-        "UNCLOSED REVISION TASKS: Review each finding_id against the latest source output and actual evidence. "
-        "Return revision_resolutions (owner, finding_id, status, rationale). Mechanical pass is not clinical closure.\n"
-        + json.dumps(open_tasks(state.get("sa_revision_tasks")), ensure_ascii=False)
-        + "\nLATEST SOURCE OUTPUTS (for source vs report responsibility):\n"
-        + json.dumps(_latest_sa_outputs(state.get("sa_outputs", [])), ensure_ascii=False)
-        + "\n"
-        f"PATIENT RECORD:\n{patient_input}\n\n"
-        "CITATION REPLAY CONTEXT:\n"
-        "node_citation_verify has already replayed structured tool calls before this audit. "
-        "For external citations with verified=true and a non-empty source_core_summary, treat physical_traceability as satisfied unless the source text is internally negative/no-hit or the claim clearly overstates the preserved source. "
-        "Your main job is support_consistency, EBM-level correctness, and safety semantic audit; do not fail physical traceability solely because you are not rerunning the upstream tool.\n\n"
-        f"DRAFT MDT REPORT TO AUDIT:\n{final_report}"
-        f"{citation_block}"
-        f"{support_boundary_context}"
-        f"{inline_context}"
-    )
+    if current_context().get('evidence_handoff_version'):
+        from core.audit_identity import holistic_audit_input
+        audit_input = holistic_audit_input(
+            report_dict, patient_input, temporal_context(current_context()),
+            latest_source_outputs=_latest_sa_outputs(state.get('sa_outputs', [])),
+            revision_tasks=open_tasks(state.get('sa_revision_tasks')),
+            supplemental_context=citation_block + support_boundary_context + inline_context,
+        )
+    else:
+        audit_input = (
+            temporal_context(state.get("run_contract_context")) + "\n"
+            "UNCLOSED REVISION TASKS: Review each finding_id against the latest source output and actual evidence. "
+            "Return revision_resolutions (owner, finding_id, status, rationale). Mechanical pass is not clinical closure.\n"
+            + json.dumps(open_tasks(state.get("sa_revision_tasks")), ensure_ascii=False)
+            + "\nLATEST SOURCE OUTPUTS (for source vs report responsibility):\n"
+            + json.dumps(_latest_sa_outputs(state.get("sa_outputs", [])), ensure_ascii=False)
+            + "\n"
+            f"PATIENT RECORD:\n{patient_input}\n\n"
+            "CITATION REPLAY CONTEXT:\n"
+            "node_citation_verify has already replayed structured tool calls before this audit. "
+            "For external citations with verified=true and a non-empty source_core_summary, treat physical_traceability as satisfied unless the source text is internally negative/no-hit or the claim clearly overstates the preserved source. "
+            "Your main job is support_consistency, EBM-level correctness, and safety semantic audit; do not fail physical traceability solely because you are not rerunning the upstream tool.\n\n"
+            f"DRAFT MDT REPORT TO AUDIT:\n{final_report}"
+            f"{citation_block}"
+            f"{support_boundary_context}"
+            f"{inline_context}"
+        )
 
     audit_output: dict = {}
 
@@ -4389,25 +4406,24 @@ def node_evidence_audit(state: MDTState):
             audit_output = {"_error": str(e)}
 
     if current_context().get('evidence_handoff_version'):
-        from core.audit_identity import ClaimAuditIdentityRepair, repair_audit_identity
-        def request_identity_repair(targets):
+        from core.audit_identity import AuditBatchOutput, audit_active_claims, audit_claim_batch_prompt
+        def request_claim_batch(targets, repair=False):
             auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
-            repair_llm = auditor_config["model"].with_structured_output(ClaimAuditIdentityRepair)
-            return _invoke_llm_with_retry(repair_llm.invoke, [
-                SystemMessage(content=auditor_config["system_prompt"] + "\n" + temporal_context(current_context())),
-                HumanMessage(content=(
-                    "Your per-claim audit omitted or duplicated the exact IDs below. This is one bounded "
-                    "auditor format/coverage repair, not a source-SA revision. Return one separate AuditFinding "
-                    "per requested claim_id, copying each exact ID. Judge the CURRENT report claim/grade "
-                    "against the preserved source and patient record. Do not use source_claim_id or create "
-                    "aggregate IDs. Preserve uncertainty; do not invent successful evidence. Receipt-backed "
-                    "verified citations already passed physical replay; distinguish that from semantic support.\n"
-                    f"REQUESTED CLAIMS:\n{json.dumps(targets, ensure_ascii=False)}\n"
-                    f"PATIENT RECORD:\n{patient_input}\n"
-                    f"CURRENT REPORT:\n{final_report}"
-                )),
-            ], node_label="node_evidence_audit:identity_repair")
-        audit_output = repair_audit_identity(report_dict, audit_output, request_identity_repair)
+            batch_llm = auditor_config["model"].with_structured_output(AuditBatchOutput)
+            prompt = audit_claim_batch_prompt(
+                report_dict, targets, patient_input,
+                temporal_context(current_context()), repair=repair,
+            )
+            return _invoke_llm_with_retry(batch_llm.invoke, [
+                SystemMessage(content=auditor_config["system_prompt"]),
+                HumanMessage(content=prompt),
+            ], node_label="node_evidence_audit:active_claim_batch")
+
+        # Holistic findings retain their clinical/safety role; only the bounded
+        # active-claim path may supply audit_findings and EGR/SCR judgments.
+        claim_audit = audit_active_claims(
+            report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
+        audit_output = {**audit_output, **claim_audit}
         from skills.evidence_reliability.scripts.report import (
             audit_metrics as compute_audit_metrics,
             normalize_audit_finding_enums,
@@ -4425,6 +4441,21 @@ def node_evidence_audit(state: MDTState):
         import hashlib
         audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
         audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
+        coverage = audit_output.get('audit_coverage') or {}
+        if coverage.get('status') != 'complete':
+            audit_output['audit_execution_status'] = 'incomplete'
+            audit_output['_python_metrics'].update({
+                'audit_execution_status': 'incomplete',
+                'metric_validity': 'not_clinically_interpretable',
+                'egr': None, 'support_consistency_rate': None,
+                'egr_passed': False, 'support_passed': False,
+                'auditor_passed': False, 'passed': False,
+                'incomplete_claim_ids': list(set(
+                    audit_output['_python_metrics'].get('missing_audit_claim_ids') or []
+                ) | set(audit_output['_python_metrics'].get('duplicate_audit_claim_ids') or [])),
+            })
+        else:
+            audit_output['audit_execution_status'] = 'complete'
         audit_output['evidence_grounding_rate'] = audit_output['_python_metrics']['egr']
         audit_output['support_consistency_rate'] = audit_output['_python_metrics']['support_consistency_rate']
     audit_metrics = _audit_quality_metrics(audit_output)
@@ -4432,7 +4463,7 @@ def node_evidence_audit(state: MDTState):
     passed = audit_metrics["passed"]
 
     msg = SystemMessage(content=(
-        f"[Phase 2 - Evidence Audit] EGR = {egr:.3f} "
+        f"[Phase 2 - Evidence Audit] EGR = {egr if egr is not None else 'N/A (audit incomplete)'} "
         f"SCR = {audit_metrics['support_consistency_rate'] if audit_metrics['support_consistency_rate'] is not None else 'N/A'} "
         f"({'PASS' if passed else 'FAIL — audit quality threshold not met'}). "
         f"Audit summary: {audit_output.get('summary', 'N/A')}"
@@ -4484,22 +4515,22 @@ def node_gate_1(state: MDTState):
     soft_warnings = soft_warnings[:8]
     reasons: list[str] = []
     if not metrics["egr_passed"]:
-        reasons.append(f"EGR<{EGR_THRESHOLD:.2f}")
+        reasons.append("EGR unavailable (audit incomplete)" if egr is None else f"EGR<{EGR_THRESHOLD:.2f}")
     if not metrics["support_passed"]:
-        reasons.append(f"SCR<{EGR_THRESHOLD:.2f}")
+        reasons.append("SCR unavailable (audit incomplete)" if support is None else f"SCR<{EGR_THRESHOLD:.2f}")
     if not metrics["auditor_passed"]:
         reasons.append("auditor pass_threshold=false")
     reason_text = f" ({'; '.join(reasons)})" if reasons else ""
 
     print(
-        f"🔒 [Gate 1] EGR = {egr:.3f}, "
+        f"🔒 [Gate 1] EGR = {egr if egr is not None else 'N/A'}, "
         f"SCR = {support if support is not None else 'N/A'} → "
         f"{'PASS' if passed else 'FAIL'}{reason_text}"
     )
     if passed and soft_warnings:
         print(f"  ⚠️ [Gate 1 Soft Audit] {len(soft_warnings)} weak-support warning(s) for Orchestrator revision.")
     msg = SystemMessage(content=(
-        f"[Gate 1 - Audit Marker] EGR={egr:.3f}, "
+        f"[Gate 1 - Audit Marker] EGR={egr if egr is not None else 'N/A'}, "
         f"SCR={support if support is not None else 'N/A'} "
         f"{'✅ PASS' if passed else '❌ FAIL'}{reason_text}"
         + (f"; soft_warnings={json.dumps(soft_warnings, ensure_ascii=False)}" if soft_warnings else "")

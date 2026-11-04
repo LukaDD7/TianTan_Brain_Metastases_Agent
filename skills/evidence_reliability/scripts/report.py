@@ -12,10 +12,14 @@ def normalize_audit_finding_enums(findings):
     """
     normalized = deepcopy(findings)
     changes = []
-    physical = {'satisfied': True, 'unsatisfied': False}
+    physical = {'satisfied': True, 'unsatisfied': False, 'verified': True,
+                'replayable': True, 'failed': False, 'not_traceable': False}
     applicability = {
         'direct': 'applicable', 'applicable': 'applicable',
+        'conditionally_applicable': 'applicable',
         'partial': 'extrapolated', 'extrapolated': 'extrapolated',
+        'conditional_extrapolation_disclosed': 'extrapolated',
+        'conditionally_extrapolated': 'extrapolated',
         'not_applicable': 'not_applicable', 'uncertain': 'uncertain',
     }
     for index, finding in enumerate(normalized):
@@ -40,10 +44,12 @@ def audit_findings_schema_errors(findings):
     values stay visible and fail closed rather than becoming model judgments.
     """
     errors = []
-    physical = {True, False, 'satisfied', 'unsatisfied'}
+    physical = {True, False, 'satisfied', 'unsatisfied', 'verified', 'replayable',
+                'failed', 'not_traceable'}
     semantics = {None, 'direct', 'partial', 'unsupported', 'uncertain'}
-    applicability = {None, 'direct', 'applicable', 'partial', 'extrapolated',
-                     'not_applicable', 'uncertain'}
+    applicability = {None, 'direct', 'applicable', 'conditionally_applicable',
+                     'partial', 'extrapolated', 'conditional_extrapolation_disclosed',
+                     'conditionally_extrapolated', 'not_applicable', 'uncertain'}
     for index, finding in enumerate(findings):
         if not isinstance(finding, dict):
             errors.append(f'audit_findings[{index}]: not_an_object')

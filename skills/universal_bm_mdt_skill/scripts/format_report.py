@@ -119,7 +119,7 @@ def _audit_display_metrics(
             else bool(audit_result.get("pass_threshold"))
         )
 
-    if audit_egr is None:
+    if audit_egr is None and audit_result.get("audit_execution_status") != "incomplete":
         audit_egr = 1.0 if gate_1_passed else 0.0
     return audit_egr, audit_scr, audit_status_passed
 
@@ -1062,7 +1062,7 @@ def generate_markdown_report(
         f"## Module 5: 证据质量评估 (Evidence Grounding Audit)",
         f"",
         f"{audit_intro}",
-        f"- **证据扎根率 (EGR)**: `{float(audit_egr):.3f}` (EBM 物理可验证引用验证通过比例)",
+        f"- **证据扎根率 (EGR)**: `{float(audit_egr):.3f}` (EBM 物理可验证引用验证通过比例)" if audit_egr is not None else "- **证据扎根率 (EGR)**: `N/A` (逐 claim 审计未完成，不可临床解释)",
         f"- **支持一致率 (SCR)**: `{float(audit_scr):.3f}` (引用文本真实支撑声明的比例)" if audit_scr is not None else f"- **支持一致率 (SCR)**: `N/A` (审计器未返回该指标)",
         f"- **核销状态**: {audit_status_text}",
         f"",
@@ -1560,7 +1560,7 @@ def generate_html_report(
   <section>
     <h2>Module 5: 证据质量评估</h2>
     {_html_kv_table([
-        ('证据扎根率 EGR', f'{float(audit_egr):.3f}'),
+        ('证据扎根率 EGR', f'{float(audit_egr):.3f}' if audit_egr is not None else 'N/A'),
         ('支持一致率 SCR', f'{float(audit_scr):.3f}' if audit_scr is not None else 'N/A'),
         ('核销状态', '审计通过' if audit_status_passed else '审计警报/失败'),
     ])}
