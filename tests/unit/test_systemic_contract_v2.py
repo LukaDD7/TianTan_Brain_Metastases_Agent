@@ -146,6 +146,19 @@ def test_render_only_displays_authored_fields_and_does_not_mutate():
     assert b == before
 
 
+def test_render_unknown_treatment_line_never_exposes_python_none():
+    b = bundle()
+    b["treatment_history"] = [{
+        "episode_id": "adjuvant_synthetic", "line_number": None,
+        "line_certainty": "unknown", "components": [],
+        "response_by_compartment": "疗效节点未提供",
+    }]
+    text = "\n".join(_render_systemic_contract({"systemic_assessment": b}))
+    assert "线次：未能精确判定（unknown）" in text
+    assert "线次：None" not in text
+    assert "revision：None" not in text
+
+
 def test_fixed_manifest_scope_hash_and_pdf_page(tmp_path):
     manifest, block, pdf = pinned_manifest(tmp_path)
     ctx = validate_context({"evidence_policy": "doctor_collection_only", "manifest_paths": [str(manifest)]})

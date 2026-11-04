@@ -412,7 +412,8 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
     def evidence(ids):
         return "；".join(f"{ref}: {citations.get(ref) or '引用未回填'}" for ref in ids)
     context = assessment.get("decision_context") or {}
-    lines += [f"- 来源：{assessment.get('source_sa_output_id') or '未提供'}；revision：{assessment.get('source_revision')}",
+    source_revision = assessment.get('source_revision')
+    lines += [f"- 来源：{assessment.get('source_sa_output_id') or '未提供'}；revision：{source_revision if source_revision is not None else '未提供'}",
               f"- 本次问题：{context.get('clinical_question', '')}；目标：{context.get('treatment_goal', '')}；临床时点：{context.get('clinical_as_of') or '未提供'}"]
     current = assessment.get("current_regimen") or {}
     for c in current.get("components", []):
@@ -423,7 +424,12 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
         date_span = f"{episode.get('start_date') or ''}—{episode.get('end_date') or ''}"
         if episode.get('end_date_basis') == 'last_recorded_administration':
             date_span += "（后者为末次记录给药，非确证停药）"
-        lines.append(f"- 治疗史 {episode.get('episode_id', '')}：{date_span}；线次：{episode.get('line_number')}（{episode.get('line_certainty')}）；{', '.join(c.get('drug_name', '') for c in episode.get('components', []))}；反应：{episode.get('response_by_compartment', '')}；变更原因：{episode.get('change_reason') or '未提供'}")
+        line_number = episode.get('line_number')
+        line_certainty = episode.get('line_certainty') or 'unknown'
+        line_text = (f"{line_number} 线" if line_certainty == 'exact' and line_number is not None
+                     else f"约 {line_number} 线" if line_certainty == 'approximate' and line_number is not None
+                     else "未能精确判定")
+        lines.append(f"- 治疗史 {episode.get('episode_id', '')}：{date_span}；线次：{line_text}（{line_certainty}）；{', '.join(c.get('drug_name', '') for c in episode.get('components', []))}；反应：{episode.get('response_by_compartment', '')}；变更原因：{episode.get('change_reason') or '未提供'}")
     for compartment in assessment.get("disease_compartments", []):
         lines.append(f"- 疾病区室 {compartment.get('compartment', '')}：{compartment.get('assessment', '')}")
     exposure = report.get("cns_exposure_assessment") or {}

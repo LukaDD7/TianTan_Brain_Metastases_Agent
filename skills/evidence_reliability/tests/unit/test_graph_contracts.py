@@ -77,6 +77,17 @@ def test_bounded_claim_audit_preserves_holistic_clinical_and_safety_findings(mon
     assert audit['revision_resolutions']==holistic['revision_resolutions']
     assert [row['claim_id'] for row in audit['audit_findings']]==['c']
     assert audit['audit_coverage']['status']=='complete'
+    request = audit['audit_request_receipts'][0]
+    assert request['batch_id']=='active_claims_001'
+    assert request['claim_ids']==['c'] and request['repair_attempt'] is False
+    assert request['output_contract']=='AuditBatchOutput'
+    assert [message['role'] for message in request['messages']]==['system','human']
+    human = request['messages'][1]
+    assert human['content'].startswith('cutoff') or 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in human['content']
+    assert '"context_role": "active_claims"' in human['content']
+    assert 'CONTEXT 2: CURRENT FINAL REPORT' in human['content']
+    assert 'CONTEXT 3: PATIENT RECORD (facts only)' in human['content']
+    assert hashlib.sha256(human['content'].encode()).hexdigest()==human['content_sha256']
     assert audit['_python_metrics']['egr']==1
 
 

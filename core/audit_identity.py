@@ -168,14 +168,14 @@ def audit_active_claims(report, patient_input, temporal, request_batch, batch_si
         receipt = {'batch_id': f'active_claims_{index + 1:03d}',
                    'claim_ids': [claim['claim_id'] for claim in batch], 'status': 'unresolved'}
         try:
-            raw = request_batch(deepcopy(batch), repair=False)
+            raw = request_batch(deepcopy(batch), repair=False, batch_id=receipt['batch_id'])
             raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
             receipt['raw_response'] = deepcopy(raw)
             batch_findings = validate_batch_judgments(batch, raw)
         except Exception as exc:
             receipt['initial_error'] = f'{type(exc).__name__}: {exc}'
             try:
-                raw = request_batch(deepcopy(batch), repair=True)
+                raw = request_batch(deepcopy(batch), repair=True, batch_id=receipt['batch_id'])
                 raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
                 receipt['repair_raw_response'] = deepcopy(raw)
                 batch_findings = validate_batch_judgments(batch, raw)

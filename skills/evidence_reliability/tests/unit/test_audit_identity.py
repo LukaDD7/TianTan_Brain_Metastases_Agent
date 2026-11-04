@@ -79,13 +79,13 @@ def test_wrong_batch_identity_is_not_accepted(mutate):
 
 def test_batch_audit_retries_once_and_preserves_raw_responses():
     calls = []
-    def request(targets, repair=False):
-        calls.append(([c['claim_id'] for c in targets], repair))
+    def request(targets, repair=False, batch_id=''):
+        calls.append(([c['claim_id'] for c in targets], repair, batch_id))
         if not repair:
             return {'audit_findings': [judgment('upstream_group')]}
         return AuditBatchOutput.model_validate({'audit_findings': [judgment(c['claim_id'], True) for c in targets]})
     result = audit_active_claims(report(), 'record', '', request)
-    assert calls == [(['a', 'b'], False), (['a', 'b'], True)]
+    assert calls == [(['a', 'b'], False, 'active_claims_001'), (['a', 'b'], True, 'active_claims_001')]
     assert result['audit_coverage']['status'] == 'complete'
     assert result['audit_coverage']['batches'][0]['repair_attempted'] is True
     assert result['audit_coverage']['batches'][0]['raw_response']['audit_findings'][0]['claim_id'] == 'upstream_group'
@@ -94,11 +94,11 @@ def test_batch_audit_retries_once_and_preserves_raw_responses():
 
 def test_failed_batch_stops_without_merging_unreviewed_claims():
     calls = []
-    def request(targets, repair=False):
-        calls.append(repair)
+    def request(targets, repair=False, batch_id=''):
+        calls.append((repair, batch_id))
         return {'audit_findings': [judgment('wrong_source_id')]}
     result = audit_active_claims(report(), 'record', '', request)
-    assert calls == [False, True]
+    assert calls == [(False, 'active_claims_001'), (True, 'active_claims_001')]
     assert result['audit_findings'] == []
     assert result['audit_coverage']['status'] == 'incomplete'
     assert result['audit_coverage']['completed_claim_ids'] == []

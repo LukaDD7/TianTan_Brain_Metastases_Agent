@@ -4407,17 +4407,35 @@ def node_evidence_audit(state: MDTState):
 
     if current_context().get('evidence_handoff_version'):
         from core.audit_identity import AuditBatchOutput, audit_active_claims, audit_claim_batch_prompt
-        def request_claim_batch(targets, repair=False):
+        def request_claim_batch(targets, repair=False, batch_id=''):
             auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
             batch_llm = auditor_config["model"].with_structured_output(AuditBatchOutput)
             prompt = audit_claim_batch_prompt(
                 report_dict, targets, patient_input,
                 temporal_context(current_context()), repair=repair,
             )
-            return _invoke_llm_with_retry(batch_llm.invoke, [
+            request_messages = [
                 SystemMessage(content=auditor_config["system_prompt"]),
                 HumanMessage(content=prompt),
-            ], node_label="node_evidence_audit:active_claim_batch")
+            ]
+            # Direct structured calls do not pass through the deepagent trace.
+            # Preserve the actual role-separated payloads before transport so
+            # both successful and failed batches can be reconstructed offline.
+            import hashlib
+            audit_output.setdefault('audit_request_receipts', []).append({
+                'receipt_version': '1.0.0',
+                'context_contract_version': '1.0.0',
+                'batch_id': batch_id,
+                'claim_ids': [claim['claim_id'] for claim in targets],
+                'repair_attempt': repair,
+                'output_contract': 'AuditBatchOutput',
+                'messages': [{'role': 'system' if isinstance(message, SystemMessage) else 'human',
+                              'content': message.content,
+                              'content_sha256': hashlib.sha256(message.content.encode()).hexdigest()}
+                             for message in request_messages],
+            })
+            return _invoke_llm_with_retry(batch_llm.invoke, request_messages,
+                                          node_label="node_evidence_audit:active_claim_batch")
 
         # Holistic findings retain their clinical/safety role; only the bounded
         # active-claim path may supply audit_findings and EGR/SCR judgments.
