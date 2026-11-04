@@ -70,6 +70,7 @@ class MDTState(TypedDict):
     sa_revision_tasks: Annotated[Dict[str, Any], merge_dict_state]
     failure_arbitration_decision: Optional[Dict[str, Any]]
     failure_arbitration_count: Optional[int]
+    failure_arbitration_stage_counts: Optional[Dict[str, int]]
     failure_arbitration_warning: Optional[str]
 
     # 5. Cross-Validation & Consistency Metrics (Phase 1.5)

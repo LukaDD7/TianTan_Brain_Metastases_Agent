@@ -1103,7 +1103,89 @@ def test_failure_arbitration_can_spend_one_override_report_revision():
     assert route == "node_orchestrator_review"
 
 
+def test_case20_new_stage_does_not_inherit_stale_sa_arbitration_budget(monkeypatch):
+    """A Gate 1-passed draft with an admitted SA failure still gets real Gate 2/3."""
+    from unittest.mock import MagicMock
+    from core.v9_orchestrator_graph import (
+        _infer_failure_stage, node_orchestrator_failure_arbitration,
+    )
+    decision = MagicMock()
+    decision.model_dump.return_value = {
+        "failure_stage": "gate_1", "action": "continue_with_warnings",
+        "rationale": "Current draft failure, not the admitted upstream SA failure.",
+        "warning_disclosure": "Review limitation.", "report_revision_instruction": "",
+        "revision_requests": [],
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value.invoke.return_value = decision
+    monkeypatch.setattr("core.v9_orchestrator_graph.get_brain_client_langchain", lambda: llm)
+    state = {
+        "final_report": json.dumps({"overall_confidence": "Conditional"}),
+        "sa_completion_passed": False,
+        "sa_completion_errors": ["primary-oncology-specialist: prior admitted failure"],
+        "inline_citation_audit_passed": True,
+        "gate_1_passed": False,  # Failure of a new draft; previous draft passed Gate 1.
+        "failure_arbitration_count": 1,
+        "failure_arbitration_decision": {"failure_stage": "sa_completion"},
+        "failure_arbitration_stage_counts": {"sa_completion": 1},
+        "revision_count": 3,
+        "sa_revision_count": 2,
+    }
+    assert _infer_failure_stage(state) == "gate_1"
+    result = node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "continue_with_warnings"
+    assert result["failure_arbitration_stage_counts"] == {"sa_completion": 1, "gate_1": 1}
+    assert route_after_failure_arbitration({**state, **result}) == "node_gate_2"
+
+
+def test_gate_1_passed_with_no_open_repairs_is_not_rerouted_by_old_sa_failure():
+    assert route_after_gate_1({
+        "gate_1_passed": True,
+        "sa_completion_passed": False,
+        "sa_revision_requests": [],
+        "sa_revision_tasks": {},
+        "audit_result": {"clinical_findings": []},
+        "duration_handoff_gaps": [],
+        "run_contract_context": {"pharmacy_review_v1": True},
+    }) == "node_gate_2"
+
+
+def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_not_discard_it(monkeypatch):
+    from core.v9_orchestrator_graph import _infer_failure_stage
+    state = {
+        "gate_1_passed": True,
+        "inline_citation_audit_passed": True,
+        "run_contract_context": {"pharmacy_review_v1": True},
+        "sa_revision_tasks": {"task": {
+            "finding_id": "wrong_link", "owner": "primary-oncology-specialist",
+            "status": "unresolved", "description": "Wrong disease evidence link",
+            "required_action": "Remove or replace it", "target_field": "oncology_citations",
+            "acceptance_checks": [],
+        }},
+    }
+    assert route_after_gate_1({**state, "sa_revision_count": 2}) == "node_orchestrator_failure_arbitration"
+    assert _infer_failure_stage(state) == "clinical_source_repair"
+    routed = {**state,
+              "failure_arbitration_decision": {
+                  "failure_stage": "clinical_source_repair", "action": "continue_with_warnings",
+              },
+              "failure_arbitration_stage_counts": {"clinical_source_repair": 1}}
+    assert route_after_failure_arbitration(routed) == "node_orchestrator_review"
+
+
+def test_arbitration_budget_still_closes_a_repeated_current_failure_stage():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_count": 3,
+        "failure_arbitration_stage_counts": {"sa_completion": 1, "gate_1": 2},
+        "failure_arbitration_decision": {
+            "failure_stage": "gate_1", "action": "revise_report",
+        },
+    })
+    assert route == END
+
+
 def test_failure_arbitration_blocks_override_loop_after_budget():
+    # Pre-stage-count checkpoint: two total arbitrations for this same stage.
     route = route_after_failure_arbitration({
         "failure_arbitration_count": 2,
         "failure_arbitration_decision": {

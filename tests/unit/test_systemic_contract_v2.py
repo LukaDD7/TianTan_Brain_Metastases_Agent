@@ -18,7 +18,7 @@ from core.evidence_policy import (
 )
 from schemas.systemic_therapy import (
     SystemicAssessmentV1, CnsExposureAssessmentV1, RegimenComponent,
-    systemic_gaps, validate_evidence_links,
+    TreatmentEpisode, systemic_gaps, validate_evidence_links,
 )
 from schemas.v6_expert_schemas import read_primary_oncology_output
 from skills.molecular_evidence_tools.scripts import api_tools as api
@@ -444,6 +444,33 @@ def test_last_recorded_administration_is_not_labeled_confirmed_stop():
                                     start_date_fact_ref="last_recorded_administration: first cycle")
     with pytest.raises(ValueError, match="start_date_basis"):
         SystemicAssessmentV1.model_validate(b)
+
+
+def test_case20_chinese_last_dose_distinction_does_not_require_english_marker():
+    """Observed SA wording was clinically explicit but rejected six times."""
+    b = bundle()
+    b["treatment_history"] = [{
+        "episode_id": "pc", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "2025-11-17仅为末次记录给药日，不是确证永久停药日；病历未记载明确停药日期。",
+        "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
+        "end_date_fact_ref": "last_recorded_administration: 现病史：行4周期PC方案化疗",
+    }]
+    assert SystemicAssessmentV1.model_validate(b).treatment_history[0].end_date_basis == "last_recorded_administration"
+
+
+@pytest.mark.parametrize("response", [
+    "2025-11-17是末次给药，需结合病程判断。",  # Does not distinguish a permanent stop.
+    "末次记录给药；后续情况待核实。",  # No explicit stop distinction.
+    "不是确证永久停药日。",  # Does not identify the recorded administration date.
+])
+def test_last_dose_schema_still_requires_the_actual_clinical_distinction(response):
+    with pytest.raises(ValueError, match="not a confirmed permanent stop"):
+        TreatmentEpisode.model_validate({
+            "episode_id": "pc", "line_certainty": "exact", "components": [],
+            "response_by_compartment": response,
+            "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
+            "end_date_fact_ref": "last_recorded_administration: record quote",
+        })
 
 
 def test_nested_spl_sections_preserve_child_headings_and_footnotes():

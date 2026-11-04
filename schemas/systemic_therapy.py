@@ -112,8 +112,18 @@ class TreatmentEpisode(BaseModel):
             if "last_recorded_administration:" in (reference or ""):
                 if basis != "last_recorded_administration":
                     raise ValueError("last_recorded_administration marker must match its explicit basis")
-                if "last_recorded_administration" not in getattr(self, "response_by_compartment", ""):
-                    raise ValueError("Explain the last-administration versus confirmed-stop distinction in the response")
+                response = getattr(self, "response_by_compartment", "")
+                records_last_dose = (
+                    "last_recorded_administration" in response or "末次记录给药" in response
+                )
+                denies_confirmed_stop = any(marker in response for marker in (
+                    "不是确证永久停药", "非确证永久停药", "不等于确证永久停药",
+                    "not a confirmed permanent stop", "not confirmed discontinuation",
+                ))
+                if not (records_last_dose and denies_confirmed_stop):
+                    raise ValueError(
+                        "Explain that the last-recorded administration is not a confirmed permanent stop"
+                    )
         return self
 
 

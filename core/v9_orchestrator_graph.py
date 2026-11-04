@@ -1247,6 +1247,17 @@ SA_PREFLIGHT_REVISION_BUDGET = 1
 FAILURE_ARBITRATION_OVERRIDE_BUDGET = 1
 
 
+def _arbitration_stage_counts(state: MDTState) -> Dict[str, int]:
+    """Recover per-stage budgets for checkpoints written before stage-scoped counts."""
+    counts = state.get("failure_arbitration_stage_counts")
+    if isinstance(counts, dict):
+        return {str(stage): int(count or 0) for stage, count in counts.items()}
+    previous = state.get("failure_arbitration_decision") or {}
+    stage = previous.get("failure_stage")
+    total = state.get("failure_arbitration_count", 0) or 0
+    return {str(stage): int(total)} if stage and total else {}
+
+
 def _latest_sa_outputs(sa_outputs: list) -> list[Dict[str, Any]]:
     """Return one record per SA, preserving the newest appended revision."""
     latest: dict[str, Dict[str, Any]] = {}
@@ -2349,16 +2360,24 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
 
 
 def _infer_failure_stage(state: MDTState) -> str:
-    if state.get("sa_completion_passed") is False:
-        return "sa_completion"
+    """Identify the current report failure, not an upstream failure already admitted.
+
+    Every report rewrite resets its downstream gate state. Source-clinical tasks
+    are checked before the numeric Gate 1 result and therefore take precedence.
+    A stale SA completion flag alone must not veto an audited final report.
+    """
+    if _duration_handoff_requests(state) or _source_repair_requests(state):
+        return "clinical_source_repair"
+    if state.get("inline_citation_audit_passed") is False:
+        return "inline_citation_audit"
     if state.get("gate_1_passed") is False:
         return "gate_1"
     if state.get("gate_2_passed") is False:
         return "gate_2"
     if state.get("gate_3_passed") is False:
         return "gate_3"
-    if state.get("inline_citation_audit_passed") is False:
-        return "inline_citation_audit"
+    if not state.get("final_report") and state.get("sa_completion_passed") is False:
+        return "sa_completion"
     return "unknown"
 
 
@@ -2366,8 +2385,15 @@ def node_orchestrator_failure_arbitration(state: MDTState):
     """Orchestrator arbitration after normal retry budgets are exhausted."""
     failure_stage = _infer_failure_stage(state)
     arbitration_count = (state.get("failure_arbitration_count", 0) or 0) + 1
+    stage_counts = _arbitration_stage_counts(state)
+    stage_count = stage_counts.get(failure_stage, 0) + 1
+    stage_counts[failure_stage] = stage_count
+    budget_metadata = {
+        "failure_arbitration_stage_counts": stage_counts,
+        "failure_arbitration_stage_count": stage_count,
+    }
 
-    if arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
+    if stage_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
         decision_dict = {
             "failure_stage": failure_stage,
             "action": "stop",
@@ -2382,6 +2408,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         print("🛑 [Failure Arbitration] Override budget exhausted.")
         return {
             "failure_arbitration_count": arbitration_count,
+            **budget_metadata,
             "failure_arbitration_decision": decision_dict,
             "failure_arbitration_warning": "",
             "sa_revision_requests": [],
@@ -2440,11 +2467,12 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         f"{skill_content}\n\n"
         "You are the MDT Orchestrator arbitrating a workflow failure after the normal "
         "retry budget has been exhausted. You have highest workflow authority, except "
-        "the system will enforce one override action maximum to prevent infinite loops.\n\n"
+        "the system will enforce one override action maximum per failure stage to prevent infinite loops.\n\n"
         "Choose the safest useful action. Do not stop merely because a deterministic "
         "checker failed if a useful report can continue with explicit limitations. Do "
         "stop if continuing would be clinically unsafe or meaningless.\n\n"
-        f"Override arbitration attempt: {arbitration_count} of {FAILURE_ARBITRATION_OVERRIDE_BUDGET}.\n\n"
+        f"Override arbitration attempt for {failure_stage}: {stage_count} of "
+        f"{FAILURE_ARBITRATION_OVERRIDE_BUDGET}. Total arbitration calls: {arbitration_count}.\n\n"
         f"{temporal_context(state.get('run_contract_context'))}\n"
         f"Unclosed repair tasks: {json.dumps(open_tasks(state.get('sa_revision_tasks')), ensure_ascii=False)}\n"
         f"Source repair candidates: {json.dumps(_source_repair_requests(state), ensure_ascii=False)}\n"
@@ -2509,6 +2537,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
     ))
     result = {
         "failure_arbitration_count": arbitration_count,
+        **budget_metadata,
         "failure_arbitration_decision": decision_dict,
         "failure_arbitration_warning": warning,
         "sa_revision_requests": revision_requests,
@@ -4232,6 +4261,17 @@ def node_orchestrator_review(state: MDTState):
         "actionability_warnings": actionability_warnings,
         "prognostic_context": prognostic_context,
         "duration_handoff_gaps": handoff_gaps,
+        # This is a new report identity. Old downstream results cannot veto it.
+        "gate_1_passed": None,
+        "gate_2_passed": None,
+        "gate_3_passed": None,
+        "gate_1_soft_warnings": [],
+        "inline_citation_audit_passed": None,
+        "inline_citation_audit_status": None,
+        "inline_citation_audit_errors": [],
+        "inline_citation_audit_structured_errors": [],
+        "inline_citation_patch_requests": [],
+        "inline_citation_patch_count": 0,
         "deterministic_skill_results": {"prognostic_context": prognostic_context},
     }
 
@@ -4975,7 +5015,7 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     decision = state.get("failure_arbitration_decision") or {}
     action = decision.get("action", "stop")
     stage = decision.get("failure_stage") or _infer_failure_stage(state)
-    arbitration_count = state.get("failure_arbitration_count", 0) or 0
+    arbitration_count = _arbitration_stage_counts(state).get(stage, 0)
 
     if action in {"revise_report", "revise_sa"} and arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
         return END
@@ -4992,6 +5032,9 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
 
     if stage == "sa_completion":
         return ["node_cross_validate", "node_conflict_calculate"]
+    if stage == "clinical_source_repair":
+        # Admission does not silently discard open clinical source tasks.
+        return "node_orchestrator_review"
     if stage == "inline_citation_audit":
         return "node_evidence_audit"
     if stage == "gate_1":
@@ -5313,6 +5356,7 @@ if __name__ == "__main__":
         "sa_preflight_decision": None,
         "failure_arbitration_decision": None,
         "failure_arbitration_count": 0,
+        "failure_arbitration_stage_counts": {},
         "failure_arbitration_warning": "",
         "gate_1_metrics": None,
         "gate_1_soft_warnings": [],

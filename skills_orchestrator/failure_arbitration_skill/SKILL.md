@@ -41,7 +41,10 @@ cannot be corrected within the remaining override budget.
 ## Budget
 
 Normal retry budgets are exhausted when this skill is used. The system provides
-only one override arbitration action to prevent infinite loops and runaway cost.
+only one override arbitration action per failure stage to prevent infinite loops
+and runaway cost. A stale upstream failure does not consume a later report gate's
+budget. Open source-repair and evidence-handoff tasks remain visible and are not
+cancelled by continuing with warnings.
 
 ## Output
 
