@@ -119,8 +119,8 @@ def _audit_display_metrics(
             else bool(audit_result.get("pass_threshold"))
         )
 
-    if audit_egr is None and audit_result.get("audit_execution_status") != "incomplete":
-        audit_egr = 1.0 if gate_1_passed else 0.0
+    # A failed gate is not an evidence score. If the audit did not supply a
+    # metric, its result is unavailable rather than zero successful claims.
     return audit_egr, audit_scr, audit_status_passed
 
 
@@ -768,20 +768,35 @@ def _agreement_warning(kendall_w: Optional[float], pairwise_kappa: Optional[floa
             "未生成结构化冲突记录，但一致性统计偏低；这通常提示 KDP 选项命名不一致、专科侧重点不同，"
             "或存在未被 conflict_records 捕获的临床分歧。请重点回看 Module 4.2 的专科投票。"
         )
+    if kendall_w is None or pairwise_kappa is None:
+        return "未生成结构化冲突记录；一致性统计未提供，不能据此推断专科意见一致。"
     return "未生成结构化冲突记录；一致性指标未提示明显跨专科分歧。"
 
 
-def _render_safety_invariant_summary(gate_3_passed: bool, safety_audit: Dict[str, Any]) -> List[str]:
+def _render_safety_invariant_summary(
+    gate_3_passed: Optional[bool], safety_audit: Optional[Dict[str, Any]],
+) -> List[str]:
+    safety_audit = safety_audit or {}
     critical = safety_audit.get("critical_violations") or []
     major = safety_audit.get("major_violations") or []
     minor = safety_audit.get("minor_violations") or []
+    executed = gate_3_passed is not None
+    gate_text = (
+        "⚠️ 未执行" if not executed
+        else "✅ 通过" if gate_3_passed and not critical
+        else "❌ 未通过"
+    )
+    warning_text = lambda items: (
+        "未评估" if not executed else "无" if not items else len(items)
+    )
     lines = [
         "本模块仅呈现安全门控的实际运行摘要，不再填充与当前病例无关的静态规则示例。",
         "| 项目 | 结果 | 说明 |",
         "| :--- | :--- | :--- |",
-        f"| Gate 3 Critical Safety Invariants | {'✅ 通过' if gate_3_passed and not critical else '❌ 未通过'} | critical violations: {len(critical)} |",
-        f"| Major warnings | {'无' if not major else len(major)} | 需人工关注但不一定阻断提交 |",
-        f"| Minor alerts | {'无' if not minor else len(minor)} | 信息性提示 |",
+        f"| Gate 3 Critical Safety Invariants | {gate_text} | "
+        f"{'未运行 Gate 3，不作安全通过/失败判断' if not executed else f'critical violations: {len(critical)}'} |",
+        f"| Major warnings | {warning_text(major)} | 需人工关注但不一定阻断提交 |",
+        f"| Minor alerts | {warning_text(minor)} | 信息性提示 |",
     ]
     for label, items in (("Critical", critical), ("Major", major), ("Minor", minor)):
         for item in items[:8]:
@@ -797,8 +812,8 @@ def _render_safety_invariant_summary(gate_3_passed: bool, safety_audit: Dict[str
 def generate_markdown_report(
     report_dict: Dict[str, Any],
     thread_id: str,
-    gate_3_passed: bool,
-    safety_audit: Dict[str, Any],
+    gate_3_passed: Optional[bool],
+    safety_audit: Optional[Dict[str, Any]],
     sa_outputs: List[Dict[str, Any]],
     conflict_records: List[Dict[str, Any]],
     kendall_w: Optional[float] = None,
@@ -1032,8 +1047,8 @@ def generate_markdown_report(
         f"| 冲突指标 (Metric) | 测量数值 | 临床定义 |",
         f"| :--- | :--- | :--- |",
         f"| **检测到冲突 KDP 点数** | {conflicts_detected} | 学科意见不一致并触发辩论的决策点数量 |",
-        f"| **Kendall's W 一致率近似值** | {f'{kendall_w:.3f}' if kendall_w is not None else '0.600'} | 多学科治疗方案排序协调度 (0-1，越高越一致) |",
-        f"| **平均配对 Cohen's Kappa** | {f'{pairwise_kappa:.3f}' if pairwise_kappa is not None else '0.389'} | 专科两两选择重合度 (修正随机相符率后) |",
+        f"| **Kendall's W 一致率近似值** | {f'{kendall_w:.3f}' if kendall_w is not None else 'N/A'} | 多学科治疗方案排序协调度 (0-1，越高越一致) |",
+        f"| **平均配对 Cohen's Kappa** | {f'{pairwise_kappa:.3f}' if pairwise_kappa is not None else 'N/A'} | 专科两两选择重合度 (修正随机相符率后) |",
         f""
     ])
 
@@ -1330,7 +1345,7 @@ def _html_specialist_section(agent: str, idx: int, title: str, output: Dict[str,
 def generate_html_report(
     report_dict: Dict[str, Any],
     thread_id: str = "unknown",
-    gate_3_passed: bool = True,
+    gate_3_passed: Optional[bool] = None,
     safety_audit: Optional[Dict[str, Any]] = None,
     sa_outputs: Optional[List[Dict[str, Any]]] = None,
     conflict_records: Optional[List[Dict[str, Any]]] = None,
@@ -1427,10 +1442,22 @@ def generate_html_report(
 
     safety_rows = []
     for line in _render_safety_invariant_summary(gate_3_passed, safety_audit):
-        if line.startswith("|") or not line.strip() or line.startswith("本模块"):
+        if not line.strip() or line.startswith("本模块"):
             continue
-        safety_rows.append(line.replace("**", "").strip())
+        if line.startswith("| Gate 3"):
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            safety_rows.append(f"{cells[0]} {cells[1]}：{cells[2]}")
+        elif line.startswith("| Major") or line.startswith("| Minor"):
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            safety_rows.append(f"{cells[0]} {cells[1]}：{cells[2]}")
+        elif not line.startswith("|"):
+            safety_rows.append(line.replace("**", "").strip())
 
+    gate_3_text = (
+        "未执行 (NOT RUN)" if gate_3_passed is None
+        else "通过 (PASSED)" if gate_3_passed
+        else "阻断 (Safety Violation)"
+    )
     html_doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1507,7 +1534,7 @@ def generate_html_report(
     <div class="meta">
       <span class="pill">报告编号: MDT-{_h(thread_id)}</span>
       <span class="pill">生成时间: {_h(generated_date)}</span>
-      <span class="pill">会诊状态: <span class="{'passed' if gate_3_passed else 'failed'}">{'通过 (PASSED)' if gate_3_passed else '阻断 (Safety Violation)'}</span></span>
+      <span class="pill">会诊状态: <span class="{'failed' if gate_3_passed is False else 'passed' if gate_3_passed else 'unknown'}">{gate_3_text}</span></span>
     </div>
     <h3>总体决策置信度</h3>
     {_html_text(report.get('overall_confidence', 'High'))}

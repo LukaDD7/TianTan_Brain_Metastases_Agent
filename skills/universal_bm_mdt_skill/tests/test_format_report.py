@@ -3,6 +3,47 @@ from datetime import date
 import pytest
 from skills.universal_bm_mdt_skill.scripts.format_report import generate_html_report, generate_markdown_report
 
+def test_unexecuted_safety_gate_and_missing_agreement_stay_unavailable():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "研究复核，未执行后续安全门。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+    }
+    kwargs = dict(
+        report_dict=report_dict,
+        thread_id="test_gate_not_executed",
+        gate_3_passed=None,
+        safety_audit=None,
+        sa_outputs=[],
+        conflict_records=[],
+        kendall_w=None,
+        pairwise_kappa=None,
+        gate_1_passed=False,
+    )
+    markdown = generate_markdown_report(**kwargs)
+    html = generate_html_report(**kwargs)
+
+    assert "Gate 3 Critical Safety Invariants | ⚠️ 未执行" in markdown
+    assert "Gate 3 Critical Safety Invariants | ❌ 未通过" not in markdown
+    assert "Major warnings | 未评估" in markdown
+    assert "| **Kendall's W 一致率近似值** | N/A |" in markdown
+    assert "| **平均配对 Cohen's Kappa** | N/A |" in markdown
+    assert "| 0.600 |" not in markdown
+    assert "| 0.389 |" not in markdown
+    assert "未执行 (NOT RUN)" in html
+    assert "阻断 (Safety Violation)" not in html
+    assert "Major warnings 未评估" in html
+    assert "未生成结构化冲突记录；一致性统计未提供" in markdown
+    assert "**证据扎根率 (EGR)**: `N/A`" in markdown
+    assert "**证据扎根率 (EGR)**: `0.000`" not in markdown
+
+
 def test_generate_markdown_report():
     report_dict = {
         "overall_confidence": "High",
