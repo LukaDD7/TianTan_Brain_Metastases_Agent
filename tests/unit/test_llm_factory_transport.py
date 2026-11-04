@@ -68,6 +68,18 @@ def test_invalid_specialist_retries_fails_clearly(azure, value):
         llm_factory.get_subagent_client_langchain()
 
 
+def test_non_azure_specialist_uses_sdk_names_not_model_kwargs(azure):
+    azure.setattr(llm_factory.config, "SUBAGENT_BASE_URL", "https://synthetic.example/v1")
+    azure.setenv("SUBAGENT_REQUEST_TIMEOUT_SECONDS", "240.5")
+    azure.setenv("SUBAGENT_MAX_RETRIES", "0")
+    sa = llm_factory.get_subagent_client_langchain()
+    assert sa.request_timeout == sa.root_client.timeout == 240.5
+    assert sa.root_client.max_retries == 0
+    assert sa.root_client._client.timeout.read == 240.5
+    assert "request_timeout_seconds" not in sa.model_kwargs
+    assert "sdk_max_retries" not in sa.model_kwargs
+
+
 def test_other_provider_keeps_original_default(azure):
     azure.setattr(llm_factory.config, "BRAIN_BASE_URL", "https://synthetic.example/v1")
     assert llm_factory.brain_transport_settings() == {"request_timeout_seconds": 1800.0, "sdk_max_retries": 3}

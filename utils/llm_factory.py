@@ -247,7 +247,8 @@ def get_subagent_client_langchain():
         base_url=config.SUBAGENT_BASE_URL,
         temperature=0.3,
         streaming=_sa_streaming,  # v8.5.3 (F1): 默认 False，避免 R1 O(N²) 合并
-        **subagent_transport_settings(),
+        request_timeout=transport["request_timeout_seconds"],
+        max_retries=transport["sdk_max_retries"],
         http_client=subagent_http_client,
         callbacks=[_retry_monitor],
         **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
