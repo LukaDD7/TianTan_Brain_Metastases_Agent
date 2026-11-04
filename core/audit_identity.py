@@ -22,6 +22,23 @@ class ClaimAuditIdentityRepair(BaseModel):
         description='One finding for every requested exact claim_id. Never group claims or invent IDs.')
 
 
+class RevisionResolutionAudit(BaseModel):
+    """Exact review receipt for a submitted source repair, never a metric claim."""
+    finding_id: str
+    owner: str
+    status: str
+    rationale: str
+
+
+class HolisticAuditOutput(BaseModel):
+    """Transport shape only; exact revision identities are validated separately."""
+    clinical_audit_version: str = '1.0.0'
+    clinical_findings: list[dict] = Field(default_factory=list)
+    detected_violations: list[dict] = Field(default_factory=list)
+    revision_resolutions: list[RevisionResolutionAudit] = Field(default_factory=list)
+    summary: str = ''
+
+
 class RawAuditFinding(BaseModel):
     """Transport shape: normalize explicit human aliases before metric use."""
     claim_id: str
@@ -47,6 +64,42 @@ class AuditBatchOutput(BaseModel):
         if any(not finding.claim_id for finding in findings):
             raise ValueError('Every audit finding must have an exact claim_id')
         return findings
+
+
+def validate_holistic_audit_output(response, tasks):
+    """Validate semantic findings and require one receipt per submitted task."""
+    from schemas.pharmacy import ClinicalAuditFinding, RevisionResolution
+    response = response.model_dump() if hasattr(response, 'model_dump') else response
+    output = dict(response)
+    output['clinical_findings'] = [
+        ClinicalAuditFinding.model_validate(row).model_dump()
+        for row in output.get('clinical_findings') or []
+    ]
+    resolutions = [
+        RevisionResolution.model_validate(row).model_dump()
+        for row in output.get('revision_resolutions') or []
+    ]
+    expected = {(task['owner'], task['finding_id']): task
+                for task in tasks or []
+                if task.get('status') == 'awaiting_clinical_review'}
+    seen = set()
+    for row in resolutions:
+        key = (row['owner'], row['finding_id'])
+        if key in seen:
+            raise ValueError(f'Duplicate revision resolution: {key}')
+        seen.add(key)
+        if key not in expected:
+            raise ValueError(f'Resolution does not identify a submitted revision task: {key}')
+        if row['status'] == 'blocked':
+            task = expected[key]
+            latest = task.get('checked_revision')
+            if latest is None or task.get('attempts', 0) < 1:
+                raise ValueError('Blocked requires a reviewed submitted Output, not an unexecuted repair')
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise ValueError(f'Missing exact revision resolutions for submitted tasks: {missing}')
+    output['revision_resolutions'] = resolutions
+    return output
 
 
 def active_claims(report):

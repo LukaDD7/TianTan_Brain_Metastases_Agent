@@ -44,7 +44,11 @@ Normal retry budgets are exhausted when this skill is used. The system provides
 only one override arbitration action per failure stage to prevent infinite loops
 and runaway cost. A stale upstream failure does not consume a later report gate's
 budget. Open source-repair and evidence-handoff tasks remain visible and are not
-cancelled by continuing with warnings.
+cancelled by continuing with warnings. `awaiting_clinical_review` is a submission,
+not a new unresolved defect: the auditor must return an explicit resolution for
+it. `blocked` means a persistent, disclosed clinical limitation; it must remain
+visible in warnings, but cannot be recycled into another automatic SA revision.
+A newly submitted revision must be checked and reviewed again before closure.
 
 ## Output
 

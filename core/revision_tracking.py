@@ -69,13 +69,24 @@ def _references_id(value, claim_id):
 
 
 def evaluate_tasks(ledger, latest):
-    """A new valid Output is a submission, never proof of a clinical repair."""
+    """A new valid Output is a submission, never proof of a clinical repair.
+
+    The auditor is the only authority that can reopen an admitted limitation.
+    A later Output evaluates only the revision submitted after that review;
+    replaying the already reviewed Output must not undo a blocked/resolved state.
+    """
     result = deepcopy(ledger or {})
     records = {r["agent"]: r for r in latest}
     for task in result.values():
         record = records.get(task["owner"], {})
         if task.get("status") == "resolved" or record.get("source_revision", -1) <= task.get("baseline_revision", -1):
             continue
+        reviewed_output_id = (task.get("clinical_review") or {}).get("checked_output_id")
+        if reviewed_output_id:
+            if task.get("status") == "blocked" and record.get("output_id") == reviewed_output_id:
+                continue
+            if record.get("output_id") != reviewed_output_id and task.get("status") != "pending":
+                continue
         if task.get("checked_output_id") == record.get("output_id") and record.get("output_id"):
             continue
         failures = []
@@ -126,7 +137,9 @@ def apply_audit_resolutions(ledger, resolutions):
         if status == "resolved" and task.get("status") != "awaiting_clinical_review":
             continue
         if status in {"resolved", "unresolved", "blocked"}:
-            task.update(status=status, clinical_review=deepcopy(resolution))
+            review = {**deepcopy(resolution), "checked_output_id": task.get("checked_output_id"),
+                      "checked_revision": task.get("checked_revision")}
+            task.update(status=status, clinical_review=review)
     return result
 
 

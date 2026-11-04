@@ -22,14 +22,14 @@ _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument(
     "--brain-model",
     type=str,
-    default=os.getenv("BRAIN_MODEL_NAME", "azure/gpt-6-sol"),
-    help="格式: provider/model_name",
+    default="boyue/deepseek-v4.1-flash",
+    help="Boyue provider/model_name; legacy BRAIN_MODEL_NAME is no longer a hidden runtime override",
 )
 _parser.add_argument(
     "--sa-model",
     type=str,
-    default=os.getenv("SUBAGENT_MODEL_NAME", "azure/gpt-6-luna"),
-    help="格式: provider/model_name",
+    default="boyue/deepseek-v4.1-flash",
+    help="Boyue provider/model_name; legacy SUBAGENT_MODEL_NAME is no longer a hidden runtime override",
 )
 _parser.add_argument(
     "--vlm-model",
@@ -84,6 +84,13 @@ def parse_model_string(model_str: str):
         else:
             api_key = os.getenv("OPENAI_API_KEY")
             base_url = os.getenv("OPENAI_API_BASE", "https://zzzj.services.ai.azure.com/models")
+    elif provider in {"boyue", "boyu"}:
+        # Same OpenAI-compatible gateway as VWF-ETHos; keep the provider root.
+        model_name = model_name.strip()
+        api_key = os.getenv("BOYU_API_KEY")
+        base_url = os.getenv("BOYU_API_BASE", "").rstrip("/")
+        if not base_url:
+            raise ValueError("Boyue requires BOYU_API_BASE; no network request was made")
     elif provider in ["dashscope", "bailian", "qwen", "aliyun"]:
         # 百炼/DashScope/Qwen 的模型名称官方规范全为小写
         model_name = model_name.lower()
@@ -95,7 +102,7 @@ def parse_model_string(model_str: str):
         api_key = os.getenv("DEEPSEEK_API_KEY")
         base_url = "https://api.deepseek.com"
     else:
-        raise ValueError(f"Unknown provider: {provider} (Supported: azure, dashscope, bailian, deepseek, qwen)")
+        raise ValueError(f"Unknown provider: {provider} (Supported: azure, boyue, boyu, dashscope, bailian, deepseek, qwen)")
         
     return model_name, api_key, base_url, api_version
 

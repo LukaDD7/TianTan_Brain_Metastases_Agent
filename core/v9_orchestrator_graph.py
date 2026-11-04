@@ -4353,14 +4353,62 @@ def node_evidence_audit(state: MDTState):
         )
 
     if current_context().get('evidence_handoff_version'):
-        from core.audit_identity import holistic_audit_input
+        from core.audit_identity import (
+            HolisticAuditOutput, holistic_audit_input, validate_holistic_audit_output,
+        )
         audit_input = holistic_audit_input(
             report_dict, patient_input, temporal_context(current_context()),
             latest_source_outputs=_latest_sa_outputs(state.get('sa_outputs', [])),
             revision_tasks=open_tasks(state.get('sa_revision_tasks')),
             supplemental_context=citation_block + support_boundary_context + inline_context,
         )
+        # Direct structured output avoids aggregate deepagent responses that omit task identities.
+        auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
+        holistic_llm = auditor_config["model"].with_structured_output(HolisticAuditOutput)
+        audit_receipt = {
+            'receipt_version': '1.0.0', 'batch_id': 'holistic_final_report',
+            'output_contract': 'HolisticAuditOutput',
+            'messages': [{'role': 'system', 'content_sha256': __import__('hashlib').sha256(auditor_config['system_prompt'].encode()).hexdigest()},
+                         {'role': 'human', 'content_sha256': __import__('hashlib').sha256(audit_input.encode()).hexdigest()}],
+        }
+        try:
+            try:
+                raw_holistic = _invoke_llm_with_retry(holistic_llm.invoke, [
+                    SystemMessage(content=auditor_config["system_prompt"]),
+                    HumanMessage(content=audit_input),
+                ], node_label="node_evidence_audit:holistic")
+                audit_output = validate_holistic_audit_output(
+                    raw_holistic, open_tasks(state.get('sa_revision_tasks')))
+            except (ValueError, TypeError, KeyError) as exc:
+                # One identity-only repair; never upgrade clinical support or invent closure.
+                audit_receipt['initial_identity_error'] = str(exc)
+                repair_prompt = (
+                    audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
+                    "The previous holistic response failed only the revision-resolution "
+                    f"identity/coverage contract: {exc}. Preserve all clinical judgments. "
+                    "Return exactly one resolved/unresolved/blocked resolution for each "
+                    "submitted task using its exact owner and finding_id. No holistic finding "
+                    "can substitute for a task resolution. Do not invent evidence."
+                )
+                raw_holistic = _invoke_llm_with_retry(holistic_llm.invoke, [
+                    SystemMessage(content=auditor_config["system_prompt"]),
+                    HumanMessage(content=repair_prompt),
+                ], node_label="node_evidence_audit:holistic_identity_repair")
+                audit_receipt['identity_repair_attempted'] = True
+                audit_output = validate_holistic_audit_output(
+                    raw_holistic, open_tasks(state.get('sa_revision_tasks')))
+            audit_receipt['status'] = 'complete'
+        except Exception as exc:
+            # Preserve an explicit unavailable audit rather than losing its execution state.
+            audit_receipt.update(status='incomplete', error=f'{type(exc).__name__}: {exc}')
+            audit_output = {
+                'clinical_findings': [], 'detected_violations': [],
+                'revision_resolutions': [], 'audit_execution_status': 'incomplete',
+                'holistic_audit_error': f'{type(exc).__name__}: {exc}',
+            }
+        audit_output['audit_request_receipts'] = [audit_receipt]
     else:
+        audit_output = {}
         audit_input = (
             temporal_context(state.get("run_contract_context")) + "\n"
             "UNCLOSED REVISION TASKS: Review each finding_id against the latest source output and actual evidence. "
@@ -4380,9 +4428,7 @@ def node_evidence_audit(state: MDTState):
             f"{inline_context}"
         )
 
-    audit_output: dict = {}
-
-    if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
+    if not current_context().get('evidence_handoff_version') and _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
         try:
             sa_config = get_sa_config("evidence-auditor", resolve_model=True)
             agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
@@ -4431,7 +4477,7 @@ def node_evidence_audit(state: MDTState):
         except Exception as e:
             audit_output = {"_error": str(e)}
 
-    if not audit_output:
+    if not current_context().get('evidence_handoff_version') and not audit_output:
         try:
             sa_config = get_sa_config("evidence-auditor", resolve_model=True)
             llm = sa_config["model"]
@@ -4500,7 +4546,8 @@ def node_evidence_audit(state: MDTState):
         audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
         audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
         coverage = audit_output.get('audit_coverage') or {}
-        if coverage.get('status') != 'complete':
+        if (coverage.get('status') != 'complete'
+                or audit_output.get('audit_execution_status') == 'incomplete'):
             audit_output['audit_execution_status'] = 'incomplete'
             audit_output['_python_metrics'].update({
                 'audit_execution_status': 'incomplete',
@@ -4927,6 +4974,11 @@ def route_after_inline_citation_audit(state: MDTState) -> str:
 
 
 def _source_repair_requests(state):
+    """Return actionable source defects, excluding admitted review states.
+
+    Awaiting review and blocked limitations remain visible in report warnings.
+    They are not silently marked resolved and cannot force repeated SA calls.
+    """
     if not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         return []
     try:
@@ -4935,9 +4987,15 @@ def _source_repair_requests(state):
         citations = []
     requests = source_repair_requests((state.get("audit_result") or {}).get("clinical_findings", []),
                                     citations, _latest_sa_outputs(state.get("sa_outputs", [])))
-    existing = {(r["agent"], r["finding_id"]) for r in requests}
+    # A clinical finding may be a persistent limitation rather than a new repair.
+    # The auditor must explicitly resolve each task against the submitted Output;
+    # the presence of a finding alone cannot recreate an already reviewed task.
+    existing = {(task["owner"], task["finding_id"])
+                for task in open_tasks(state.get("sa_revision_tasks"))}
+    requests = [request for request in requests
+                if (request["agent"], request["finding_id"]) not in existing]
     for task in open_tasks(state.get("sa_revision_tasks")):
-        if task["status"] == "unresolved" and task["owner"].endswith("-specialist") and (task["owner"], task["finding_id"]) not in existing:
+        if task["status"] == "unresolved" and task["owner"].endswith("-specialist"):
             requests.append({"agent":task["owner"], "finding_id":task["finding_id"], "reason":task["description"],
                              "instruction":task["required_action"], "target_field":task["target_field"],
                              "acceptance_checks":task["acceptance_checks"], "severity":"clinical_audit"})

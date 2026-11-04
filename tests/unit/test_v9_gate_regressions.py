@@ -1150,6 +1150,23 @@ def test_gate_1_passed_with_no_open_repairs_is_not_rerouted_by_old_sa_failure():
     }) == "node_gate_2"
 
 
+def test_source_repair_blocked_and_awaiting_review_do_not_force_new_revision():
+    from core.v9_orchestrator_graph import _source_repair_requests
+    base = {
+        "gate_1_passed": True, "final_report": json.dumps({"claim_citations": []}),
+        "audit_result": {"clinical_findings": []},
+        "run_contract_context": {"pharmacy_review_v1": True}, "sa_outputs": [],
+    }
+    for status in ("awaiting_clinical_review", "blocked"):
+        state = {**base, "sa_revision_tasks": {"task": {
+            "finding_id": "label_unavailable", "owner": "primary-oncology-specialist",
+            "status": status, "description": "Unavailable source remains a limitation",
+            "required_action": "Disclose and review clinically", "acceptance_checks": [],
+        }}}
+        assert _source_repair_requests(state) == []
+        assert route_after_gate_1(state) == "node_gate_2"
+
+
 def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_not_discard_it(monkeypatch):
     from core.v9_orchestrator_graph import _infer_failure_stage
     state = {

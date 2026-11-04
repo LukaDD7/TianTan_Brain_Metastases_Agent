@@ -15,6 +15,19 @@ import threading
 from functools import lru_cache
 from langchain_core.callbacks import BaseCallbackHandler
 
+class BoyueChatOpenAI(ChatOpenAI):
+    """Boyue supports function tools, not OpenAI json_schema response_format.
+
+    DeepAgents uses function tools directly. This class makes the independent
+    ``with_structured_output`` calls use the same compatible transport instead
+    of sending the provider's unsupported response_format payload.
+    """
+    def with_structured_output(self, schema=None, *, method="function_calling", **kwargs):
+        if method != "function_calling":
+            raise ValueError("Boyue structured output supports function_calling only")
+        return super().with_structured_output(schema, method=method, **kwargs)
+
+
 class RetryMonitorCallback(BaseCallbackHandler):
     """v8.5.3 (R6): 仅在真正的 LLM 错误事件触发，并发安全。
 
@@ -98,6 +111,10 @@ def _shared_client_for_timeout(read_timeout):
 # Brain traffic preserves its long read allowance. Specialist traffic gets a
 # separate bounded client; a shared 1800s client must not override SDK settings.
 _shared_client = _shared_client_for_timeout(1800.0)
+
+
+def _is_boyue(base_url: str) -> bool:
+    return "boyuerichdata.com" in (base_url or "")
 
 
 def brain_transport_settings():
@@ -204,7 +221,8 @@ def get_brain_client_langchain():
     elif "azure.com" in config.BRAIN_BASE_URL:
         kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
 
-    return ChatOpenAI(**kwargs)
+    model_class = BoyueChatOpenAI if _is_boyue(config.BRAIN_BASE_URL) else ChatOpenAI
+    return model_class(**kwargs)
 
 
 def get_subagent_client_langchain():
@@ -258,7 +276,8 @@ def get_subagent_client_langchain():
     elif "azure.com" in config.SUBAGENT_BASE_URL:
         kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
 
-    return ChatOpenAI(**kwargs)
+    model_class = BoyueChatOpenAI if _is_boyue(config.SUBAGENT_BASE_URL) else ChatOpenAI
+    return model_class(**kwargs)
 
 
 def get_vlm_client():
