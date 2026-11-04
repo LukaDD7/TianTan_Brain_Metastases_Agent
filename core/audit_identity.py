@@ -137,6 +137,12 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
         + ('This is a bounded identity repair for the active batch; do not re-audit unrelated IDs.\n' if repair else '')
         + 'Only audit_findings is returned by this call. Python merges batches and computes EGR/SCR. '
           'Judge physical replay, semantic support, patient applicability and evidence-level wording independently. '
+          'Use ONLY these exact enum values, even when adding limitations in audit_comments: '
+          'physical_traceability=true|false; semantic_support_status=direct|partial|unsupported|uncertain; '
+          'patient_applicability=applicable|extrapolated|not_applicable|uncertain. '
+          'For a directly verified patient fact, use applicable, not direct_patient_fact. '
+          'For a general source applied to this patient, use extrapolated; scope limits belong in '
+          'audit_comments, never in the enum value. '
           'Preserve uncertainty; never invent evidence or upgrade partial support to direct.'
     )
 

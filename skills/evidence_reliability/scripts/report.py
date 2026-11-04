@@ -14,10 +14,18 @@ def normalize_audit_finding_enums(findings):
     changes = []
     physical = {'satisfied': True, 'unsatisfied': False, 'verified': True,
                 'replayable': True, 'failed': False, 'not_traceable': False}
+    semantics = {
+        'direct': 'direct', 'direct_with_scope_limit': 'direct',
+        'partial': 'partial', 'unsupported': 'unsupported', 'uncertain': 'uncertain',
+    }
     applicability = {
         'direct': 'applicable', 'applicable': 'applicable',
+        'direct_patient_fact': 'applicable',
         'conditionally_applicable': 'applicable',
         'partial': 'extrapolated', 'extrapolated': 'extrapolated',
+        'limited_extrapolation_explicitly_disclosed': 'extrapolated',
+        'extrapolated_with_explicit_limits': 'extrapolated',
+        'direct_for_general_testing_recommendations_not_for_csf_strategy': 'extrapolated',
         'conditional_extrapolation_disclosed': 'extrapolated',
         'conditionally_extrapolated': 'extrapolated',
         'not_applicable': 'not_applicable', 'uncertain': 'uncertain',
@@ -26,6 +34,7 @@ def normalize_audit_finding_enums(findings):
         if not isinstance(finding, dict):
             continue
         for field, mapping in [('physical_traceability', physical),
+                               ('semantic_support_status', semantics),
                                ('patient_applicability', applicability)]:
             old = finding.get(field)
             if isinstance(old, str) and old.strip().lower() in mapping:
@@ -46,10 +55,17 @@ def audit_findings_schema_errors(findings):
     errors = []
     physical = {True, False, 'satisfied', 'unsatisfied', 'verified', 'replayable',
                 'failed', 'not_traceable'}
-    semantics = {None, 'direct', 'partial', 'unsupported', 'uncertain'}
-    applicability = {None, 'direct', 'applicable', 'conditionally_applicable',
-                     'partial', 'extrapolated', 'conditional_extrapolation_disclosed',
-                     'conditionally_extrapolated', 'not_applicable', 'uncertain'}
+    semantics = {None, 'direct', 'direct_with_scope_limit',
+                 'partial', 'unsupported', 'uncertain'}
+    applicability = {
+        None, 'direct', 'applicable', 'direct_patient_fact',
+        'conditionally_applicable', 'partial', 'extrapolated',
+        'limited_extrapolation_explicitly_disclosed',
+        'extrapolated_with_explicit_limits',
+        'direct_for_general_testing_recommendations_not_for_CSF_strategy',
+        'conditional_extrapolation_disclosed', 'conditionally_extrapolated',
+        'not_applicable', 'uncertain',
+    }
     for index, finding in enumerate(findings):
         if not isinstance(finding, dict):
             errors.append(f'audit_findings[{index}]: not_an_object')

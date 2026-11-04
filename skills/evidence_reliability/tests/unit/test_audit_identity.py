@@ -43,6 +43,9 @@ def test_active_claim_manifest_and_prompt_make_context_roles_explicit():
     assert 'CONTEXT 2: CURRENT FINAL REPORT' in prompt
     assert 'CONTEXT 3: PATIENT RECORD (facts only)' in prompt
     assert '"context_role": "active_claims"' in prompt
+    assert 'semantic_support_status=direct|partial|unsupported|uncertain' in prompt
+    assert 'patient_applicability=applicable|extrapolated|not_applicable|uncertain' in prompt
+    assert 'scope limits belong in' in prompt
 
 
     holistic = holistic_audit_input(
@@ -75,6 +78,31 @@ def test_wrong_batch_identity_is_not_accepted(mutate):
     with pytest.raises(ValueError, match='exact ordered claim IDs'):
         validate_batch_judgments(report()['claim_citations'],
                                  {'audit_findings': mutate(rows)})
+
+
+def test_case20_descriptive_enums_normalize_without_changing_clinical_judgment():
+    """Fresh Case20 failed before any batch completed on these exact labels."""
+    raw = [judgment(cid, True) for cid in ('a', 'b')]
+    raw[0]['patient_applicability'] = 'direct_patient_fact'
+    raw[1]['semantic_support_status'] = 'direct_with_scope_limit'
+    raw[1]['patient_applicability'] = 'limited_extrapolation_explicitly_disclosed'
+    assert audit_findings_schema_errors(raw) == []
+    result = validate_batch_judgments(report()['claim_citations'], {'audit_findings': raw})
+    assert result[0]['patient_applicability'] == 'applicable'
+    assert result[1]['semantic_support_status'] == 'direct'
+    assert result[1]['patient_applicability'] == 'extrapolated'
+    assert audit_metrics(report(), {'audit_findings': result})['support_consistency_rate'] == 1.0
+
+
+@pytest.mark.parametrize('label', [
+    'extrapolated_with_explicit_limits',
+    'direct_for_general_testing_recommendations_not_for_CSF_strategy',
+])
+def test_case20_repair_applicability_aliases_remain_extrapolated(label):
+    raw = [judgment('a', True), judgment('b', True)]
+    raw[0]['patient_applicability'] = label
+    result = validate_batch_judgments(report()['claim_citations'], {'audit_findings': raw})
+    assert result[0]['patient_applicability'] == 'extrapolated'
 
 
 def test_batch_audit_retries_once_and_preserves_raw_responses():
