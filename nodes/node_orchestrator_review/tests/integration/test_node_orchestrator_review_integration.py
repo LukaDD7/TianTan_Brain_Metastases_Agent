@@ -1,14 +1,11 @@
 """Integration tests for node_orchestrator_review.
 
-These tests make real LLM calls to Azure OpenAI and are skipped automatically
-when the Azure credentials are not configured in the environment.
+These tests make real LLM calls to Azure OpenAI and are opt-in.
 
 Run:
-    PYTHONPATH=. python -m pytest nodes/node_orchestrator_review/tests/integration/ -v
+    MDT_RUN_LIVE_LLM_TESTS=1 PYTHONPATH=. python -m pytest nodes/node_orchestrator_review/tests/integration/ -v
 
-Skip conditions (any one is sufficient to skip):
-  - AZURE_OPENAI_API_KEY not set in environment
-  - utils.llm_factory cannot be imported (dependency missing)
+The ordinary offline suite must not depend on provider credentials or network.
 """
 
 import json

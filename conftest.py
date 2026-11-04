@@ -11,6 +11,7 @@ import pytest
 LIVE_LLM_TEST_FILES = {
     'test_node_debate_integration.py',
     'test_node_evidence_audit_integration.py',
+    'test_node_orchestrator_review_integration.py',
     'test_evidence_auditor_sa_e2e.py',
     'test_imaging_sa_e2e.py',
     'test_molecular_pathology_sa_e2e.py',
