@@ -1,7 +1,11 @@
 from copy import deepcopy
 
 from core.audit_identity import repair_audit_identity
-from skills.evidence_reliability.scripts.report import audit_metrics
+from skills.evidence_reliability.scripts.report import (
+    audit_findings_schema_errors,
+    audit_metrics,
+    normalize_audit_finding_enums,
+)
 
 
 def judgment(cid, supported=False):
@@ -59,3 +63,33 @@ def test_complete_audit_and_invalid_report_identity_do_not_spend_a_repair_call()
     audit={'audit_findings':[judgment('a'),judgment('b')]}
     assert repair_audit_identity(report(),audit,unexpected)==audit
     assert repair_audit_identity({'claim_citations':[{'claim_id':None}]},{'audit_findings':[]},unexpected)=={'audit_findings':[]}
+
+
+def test_explicit_human_audit_labels_normalize_without_changing_support():
+    raw={'audit_findings':[judgment('a', True), judgment('b', True)]}
+    raw['audit_findings'][0]['physical_traceability']='satisfied'
+    raw['audit_findings'][0]['patient_applicability']='direct'
+    raw['audit_findings'][1]['patient_applicability']='partial'
+    assert audit_findings_schema_errors(raw['audit_findings'])==[]
+    normalized,changes=normalize_audit_finding_enums(raw['audit_findings'])
+    assert raw['audit_findings'][0]['physical_traceability']=='satisfied'
+    assert normalized[0]['physical_traceability'] is True
+    assert [f['patient_applicability'] for f in normalized]==['applicable','extrapolated']
+    assert audit_metrics(report(),raw)['egr']==1.0
+    assert audit_metrics(report(),raw)['support_consistency_rate']==1.0
+    assert len(changes)==3
+
+
+def test_enum_normalization_does_not_report_noop_repairs():
+    _, changes = normalize_audit_finding_enums([judgment('a', True)])
+    assert changes == []
+
+
+def test_partial_support_still_fails_and_unknown_enum_fails_closed():
+    raw={'audit_findings':[judgment('a', True),judgment('b', True)]}
+    raw['audit_findings'][0]['semantic_support_status']='partial'
+    assert audit_metrics(report(),raw)['support_consistency_rate']==0.5
+    assert not audit_metrics(report(),raw)['passed']
+    raw['audit_findings'][1]['patient_applicability']='direct/partial'
+    assert audit_findings_schema_errors(raw['audit_findings'])
+    assert not audit_metrics(report(),raw)['passed']

@@ -420,7 +420,10 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
     if current.get("identity_uncertainty"):
         lines.append(f"- 处方身份待确认：{current['identity_uncertainty']}")
     for episode in assessment.get("treatment_history", []):
-        lines.append(f"- 治疗史 {episode.get('episode_id', '')}：{episode.get('start_date') or ''}—{episode.get('end_date') or ''}；线次：{episode.get('line_number')}（{episode.get('line_certainty')}）；{', '.join(c.get('drug_name', '') for c in episode.get('components', []))}；反应：{episode.get('response_by_compartment', '')}；变更原因：{episode.get('change_reason') or '未提供'}")
+        date_span = f"{episode.get('start_date') or ''}—{episode.get('end_date') or ''}"
+        if episode.get('end_date_basis') == 'last_recorded_administration':
+            date_span += "（后者为末次记录给药，非确证停药）"
+        lines.append(f"- 治疗史 {episode.get('episode_id', '')}：{date_span}；线次：{episode.get('line_number')}（{episode.get('line_certainty')}）；{', '.join(c.get('drug_name', '') for c in episode.get('components', []))}；反应：{episode.get('response_by_compartment', '')}；变更原因：{episode.get('change_reason') or '未提供'}")
     for compartment in assessment.get("disease_compartments", []):
         lines.append(f"- 疾病区室 {compartment.get('compartment', '')}：{compartment.get('assessment', '')}")
     exposure = report.get("cns_exposure_assessment") or {}

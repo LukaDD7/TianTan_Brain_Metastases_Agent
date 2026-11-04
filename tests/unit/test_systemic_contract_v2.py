@@ -396,6 +396,43 @@ def test_sourced_historical_dose_stays_historical_and_current_identity_unknown()
     assert model.treatment_history[0].components[0].dose_value == 10
 
 
+def test_episode_dates_require_explicit_provenance_and_unknown_stop_stays_null():
+    b = bundle()
+    b["treatment_history"] = [{"episode_id": "old", "line_certainty": "ambiguous", "components": [],
+                               "response_by_compartment": "后续方案开始时未知上一方案确切停药日"}]
+    episode = SystemicAssessmentV1.model_validate(b).treatment_history[0]
+    assert episode.end_date is None and episode.end_date_basis == "unknown"
+    b["treatment_history"][0]["end_date"] = "2025-06-17"
+    with pytest.raises(ValueError, match="basis and fact reference"):
+        SystemicAssessmentV1.model_validate(b)
+    b["treatment_history"][0].update(end_date_basis="observed", end_date_fact_ref="record:unsupported_example")
+    assert SystemicAssessmentV1.model_validate(b).treatment_history[0].end_date_basis == "observed"
+
+
+def test_last_recorded_administration_is_not_labeled_confirmed_stop():
+    b = bundle()
+    b["treatment_history"] = [{
+        "episode_id": "pc", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "该日为计划第4周期给药，不是确证永久停药日期。last_recorded_administration仅记录末次给药。",
+        "end_date": "2025-01-21", "end_date_basis": "last_recorded_administration",
+        "end_date_fact_ref": "last_recorded_administration: 现病史：2024-10-23、2024-11-26、2024-12-20、2025-01-21接受4周期PC方案化疗",
+    }]
+    episode = SystemicAssessmentV1.model_validate(b).treatment_history[0]
+    assert episode.end_date_basis == "last_recorded_administration"
+    rendered = "\n".join(_render_systemic_contract({"systemic_assessment": b}))
+    assert "后者为末次记录给药，非确证停药" in rendered
+    b["treatment_history"][0]["end_date_basis"] = "observed"
+    with pytest.raises(ValueError, match="last_recorded_administration"):
+        SystemicAssessmentV1.model_validate(b)
+    b["treatment_history"][0].update(end_date_basis="last_recorded_administration", end_date_fact_ref="record:4周期给药")
+    with pytest.raises(ValueError, match="explicit provenance marker"):
+        SystemicAssessmentV1.model_validate(b)
+    b["treatment_history"][0].update(start_date="2024-10-23", start_date_basis="last_recorded_administration",
+                                    start_date_fact_ref="last_recorded_administration: first cycle")
+    with pytest.raises(ValueError, match="start_date_basis"):
+        SystemicAssessmentV1.model_validate(b)
+
+
 def test_nested_spl_sections_preserve_child_headings_and_footnotes():
     xml = '''<document xmlns="urn:hl7-org:v3"><effectiveTime value="20260921"/>
     <component><section><title>2 DOSAGE AND ADMINISTRATION</title>

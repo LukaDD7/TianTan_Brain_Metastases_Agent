@@ -16,6 +16,7 @@ from core.v9_orchestrator_graph import (
     _restore_ref_citations_and_substitute,
     _scan_sa_evidence_coverage,
     node_gate_1,
+    node_gate_3,
     node_inline_citation_audit,
     route_after_failure_arbitration,
     route_after_gate_1,
@@ -236,6 +237,17 @@ def test_chinese_failed_search_citations_are_not_positive_evidence():
     }
 
     assert _is_positive_evidence_citation(failed_claim) is False
+
+
+def test_limitation_wording_does_not_hide_a_bound_pubmed_result():
+    claim = {
+        "claim_id": "po_e02", "citation": "PMID:41949116",
+        "claim": "中位PFS 12.2个月；未提供活动性脑转移亚组，不能作为个人预期时限。",
+        "source_core_summary": "Median PFS was 12.2 months in the retrieved abstract.",
+        "tool_name": "pubmed_fetch_pmids_skill", "evidence_handle": "E-test-bound",
+        "verified": False,
+    }
+    assert _is_positive_evidence_citation(claim) is True
 
 
 def test_normalise_citation_converts_string_null_tool_name_to_none():
@@ -979,6 +991,35 @@ def test_orchestrator_sa_preflight_review_does_not_stop_when_orchestrator_says_n
     assert route == ["node_cross_validate", "node_conflict_calculate"]
 
 
+def test_gate_3_uses_structured_action_scope_instead_of_history():
+    report = {
+        "primary_tumor_assessment": "既往奥希替尼明确进展，既往伽马刀30 Gy。",
+        "proposed_actions": [
+            {"action": "确认进展后讨论下一线方案", "intent": "conditional"},
+            {"action": "记录既往奥希替尼失败", "intent": "historical"},
+        ],
+    }
+    result = node_gate_3({"final_report": json.dumps(report, ensure_ascii=False),
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert result["gate_3_passed"] is True
+    assert result["gate_3_critical_violations"] == []
+
+
+def test_gate_3_still_blocks_explicit_rechallenge_of_failed_drug():
+    report = {"proposed_actions": [{"intent": "proposed",
+                                    "action": "既往奥希替尼明确进展，仍拟议再次使用奥希替尼。"}]}
+    result = node_gate_3({"final_report": json.dumps(report, ensure_ascii=False),
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert result["gate_3_passed"] is False
+    assert any("SI-004" in v for v in result["gate_3_critical_violations"])
+
+
+def test_gate_3_without_structured_actions_keeps_conservative_full_text_fallback():
+    result = node_gate_3({"final_report": "Module 2 个体化治疗：既往奥希替尼明确进展，仍推荐再次使用奥希替尼。",
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert result["gate_3_passed"] is False
+
+
 def test_failure_arbitration_can_route_exhausted_gate_1_to_continue_with_warnings():
     route = route_after_failure_arbitration({
         "failure_arbitration_count": 1,
@@ -991,6 +1032,41 @@ def test_failure_arbitration_can_route_exhausted_gate_1_to_continue_with_warning
     })
 
     assert route == "node_gate_2"
+
+
+def test_continue_with_warnings_preserves_audited_report(monkeypatch):
+    from unittest.mock import MagicMock
+    from core.v9_orchestrator_graph import node_orchestrator_failure_arbitration
+
+    original = json.dumps({"overall_confidence": "Conditional", "quality_limitations": "Existing limitation"}, ensure_ascii=False, indent=2)
+    decision = MagicMock()
+    decision.model_dump.return_value = {
+        "failure_stage": "gate_1", "action": "continue_with_warnings",
+        "rationale": "Unresolved evidence remains visible.",
+        "warning_disclosure": "Needs clinician review.",
+        "report_revision_instruction": "", "revision_requests": [],
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value.invoke.return_value = decision
+    monkeypatch.setattr("core.v9_orchestrator_graph.get_brain_client_langchain", lambda: llm)
+
+    result = node_orchestrator_failure_arbitration({"final_report": original, "gate_1_passed": False})
+
+    assert "final_report" not in result
+    assert result["failure_arbitration_warning"] == "Needs clinician review."
+
+
+def test_continue_with_warnings_does_not_ignore_unresolved_duration_handoff():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_count": 1,
+        "failure_arbitration_decision": {
+            "failure_stage": "gate_1", "action": "continue_with_warnings",
+            "rationale": "The source claim still needs explicit use or rejection.",
+        },
+        "duration_handoff_gaps": [{"claim_id": "po_e07", "finding_id": "duration_handoff_po_e07"}],
+    })
+
+    assert route == "node_orchestrator_review"
 
 
 def test_failure_arbitration_can_spend_one_override_report_revision():

@@ -94,6 +94,7 @@ class MDTState(TypedDict):
     inline_citation_patch_count: Optional[int]
     citation_ref_map: Optional[Dict[str, Any]]
     citation_ref_postprocess_errors: Optional[List[str]]
+    duration_handoff_gaps: Optional[List[Dict[str, Any]]]
 
     # 8. Phase 3 Gate Results
     gate_1_passed: Optional[bool]

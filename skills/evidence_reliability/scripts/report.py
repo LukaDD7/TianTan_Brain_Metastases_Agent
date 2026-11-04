@@ -4,9 +4,61 @@ import hashlib
 import json
 
 
+def normalize_audit_finding_enums(findings):
+    """Normalize explicit legacy/model spellings without changing judgments.
+
+    This is a vocabulary boundary, not a relaxation of the direct-support gate.
+    Unknown values remain visible and therefore fail closed in audit_metrics.
+    """
+    normalized = deepcopy(findings)
+    changes = []
+    physical = {'satisfied': True, 'unsatisfied': False}
+    applicability = {
+        'direct': 'applicable', 'applicable': 'applicable',
+        'partial': 'extrapolated', 'extrapolated': 'extrapolated',
+        'not_applicable': 'not_applicable', 'uncertain': 'uncertain',
+    }
+    for index, finding in enumerate(normalized):
+        if not isinstance(finding, dict):
+            continue
+        for field, mapping in [('physical_traceability', physical),
+                               ('patient_applicability', applicability)]:
+            old = finding.get(field)
+            if isinstance(old, str) and old.strip().lower() in mapping:
+                new = mapping[old.strip().lower()]
+                finding[field] = new
+                if old != new:
+                    changes.append({'finding_index': index, 'field': field,
+                                    'from': old, 'to': new})
+    return normalized, changes
+
+
+def audit_findings_schema_errors(findings):
+    """Report unsupported values before vocabulary normalization.
+
+    This lightweight check runs at the raw structured-tool boundary. Unknown
+    values stay visible and fail closed rather than becoming model judgments.
+    """
+    errors = []
+    physical = {True, False, 'satisfied', 'unsatisfied'}
+    semantics = {None, 'direct', 'partial', 'unsupported', 'uncertain'}
+    applicability = {None, 'direct', 'applicable', 'partial', 'extrapolated',
+                     'not_applicable', 'uncertain'}
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict):
+            errors.append(f'audit_findings[{index}]: not_an_object')
+            continue
+        for field, allowed in [('physical_traceability', physical),
+                               ('semantic_support_status', semantics),
+                               ('patient_applicability', applicability)]:
+            if finding.get(field) not in allowed:
+                errors.append(f'audit_findings[{index}].{field}: invalid_value={finding.get(field)!r}')
+    return errors
+
+
 def audit_metrics(report, audit_output):
     claims = report.get('claim_citations') or []
-    findings = audit_output.get('audit_findings') or []
+    findings, _ = normalize_audit_finding_enums(audit_output.get('audit_findings') or [])
     table = {}
     duplicate_ids = set()
     for finding in findings:
@@ -77,8 +129,11 @@ def final_report_checks(report: dict, patient: str, outputs: list, receipts: lis
         schema_error = str(exc)
     with evidence_context(context):
         citations, n_good, n_bad, n_skipped = verify_citations(deepcopy(report.get('claim_citations') or []), evidence_receipts=receipts)
-    rules = run_safety_check(json.dumps(report,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
-    proposed = [a for a in report.get('proposed_actions') or [] if a.get('intent') in {'proposed','conditional'}]
+    actions = report.get('proposed_actions') or []
+    proposed = [a for a in actions if a.get('intent') in {'proposed','conditional'}]
+    # The typed action path is authoritative when the report supplies intents.
+    # Do not let historical prose in a JSON field masquerade as a new order.
+    rules = run_safety_check(json.dumps(proposed,ensure_ascii=False),{o['agent']:o['output'] for o in outputs}) if proposed else run_safety_check(json.dumps(report,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
     projected_rules = run_safety_check(json.dumps(proposed,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
     return {'check_version':'1.0.0','schema_valid':schema_error is None,'schema_error':schema_error,
             'physical_citation_counts':{'verified':n_good,'failed':n_bad,'skipped':n_skipped},

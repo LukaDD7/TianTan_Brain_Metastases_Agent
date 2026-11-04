@@ -83,13 +83,38 @@ def validate_evidence_links(assessment: dict, exposure: dict, citations: list[di
 class TreatmentEpisode(BaseModel):
     episode_id: str
     start_date: str | None = None
+    start_date_basis: Literal["observed", "inferred", "unknown"] = "unknown"
+    start_date_fact_ref: str | None = None
     end_date: str | None = None
+    end_date_basis: Literal["observed", "inferred", "last_recorded_administration", "unknown"] = "unknown"
+    end_date_fact_ref: str | None = None
     line_number: int | None = None
     line_certainty: Literal["exact", "approximate", "ambiguous", "unknown"]
     components: list[RegimenComponent]
     response_by_compartment: str
     change_reason: str | None = None
     toxicities: list[PatientFact] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def supported_dates(self):
+        for name in ("start", "end"):
+            value = getattr(self, name + "_date")
+            basis = getattr(self, name + "_date_basis")
+            reference = getattr(self, name + "_date_fact_ref")
+            if value is None and basis != "unknown":
+                raise ValueError(f"Missing {name} date must have unknown provenance")
+            if value is not None and (basis == "unknown" or not reference):
+                raise ValueError(f"A {name} date needs an observed/inferred basis and fact reference")
+            if name == "start" and basis == "last_recorded_administration":
+                raise ValueError("last_recorded_administration is an end-date provenance only")
+            if basis == "last_recorded_administration" and "last_recorded_administration:" not in (reference or ""):
+                raise ValueError("Last-administration date must have an explicit provenance marker and supporting quote")
+            if "last_recorded_administration:" in (reference or ""):
+                if basis != "last_recorded_administration":
+                    raise ValueError("last_recorded_administration marker must match its explicit basis")
+                if "last_recorded_administration" not in getattr(self, "response_by_compartment", ""):
+                    raise ValueError("Explain the last-administration versus confirmed-stop distinction in the response")
+        return self
 
 
 class CurrentRegimen(BaseModel):

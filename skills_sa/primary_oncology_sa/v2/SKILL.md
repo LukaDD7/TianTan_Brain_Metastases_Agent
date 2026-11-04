@@ -20,7 +20,7 @@ description: 系统治疗方案级决策、实施条件、适用性和复评；�
 ## 1. 病历先读成一个决策问题
 
 1. 说明本次需要解决什么：继续获益方案、因毒性暂缓/调整、确认进展再换线、CNS与颅外不同步或仅能条件讨论。记录clinical_as_of；无日期则null，不能把生成日期当患者资料日期。
-2. 逐段提取治疗episode：原始药名/标准名、组件、途径、起止、明确线次或null、不同部位反应、停药/减量原因和毒性及恢复。每个事实保留病历标题/段落/原句定位fact_ref。维持、再挑战、减量不自动算新线。
+2. 逐段提取治疗episode：原始药名/标准名、组件、途径、起止、明确线次或null、不同部位反应、停药/减量原因和毒性及恢复。每个事实保留病历标题/段落/原句定位fact_ref。维持、再挑战、减量不自动算新线。`start_date`/`end_date`只能填病历明确写出的日期，并分别填`observed`和对应`*_date_fact_ref`。没有原句时日期和basis均保持null/unknown；下一线开始、住院日、影像日或药物顺序不能机械推导精确停药日。确有原文明确支持近似推断时才标`inferred`，并在`response_by_compartment`写出推断依据和限制，绝不冒充原始停药记录。**同一疗程最后一剂/最后一个周期的日期不等于确证停药日期**：若原句明确是完整计划疗程的末次给药，且需要保留这个时间锚点，`end_date_basis`填`last_recorded_administration`，`end_date_fact_ref`必须以`last_recorded_administration:`开头并保留支持末次给药的完整原句，同时在`response_by_compartment`说明这不是已确证的永久停药日期；否则保持null/unknown。不得把该basis用于`start_date`。
 3. current_regimen是对象，含components[]与identity_uncertainty。每个组件标current/recent/held/stopped/historical/unknown和日期。末次单药不能证明其他两药永久停用，也不能自动继续原三联；不清楚建current_regimen_unclear gap。
 4. 区分颅外、脑实质、线性LM/CSF、结节/髓内，分别记录活动性/反应/未知。不要把笼统“PR”扩展到所有区室。
 5. 明确体能、器官功能/血象的实际值、日期、来源、毒性史、患者意愿与可及性。历史正常值不是当前可给药依据。拒绝化疗属于需要尊重并澄清范围的事实，不能静默覆盖。

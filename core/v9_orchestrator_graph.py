@@ -2448,6 +2448,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         f"{temporal_context(state.get('run_contract_context'))}\n"
         f"Unclosed repair tasks: {json.dumps(open_tasks(state.get('sa_revision_tasks')), ensure_ascii=False)}\n"
         f"Source repair candidates: {json.dumps(_source_repair_requests(state), ensure_ascii=False)}\n"
+        f"Duration handoff repair candidates: {json.dumps(_duration_handoff_requests(state), ensure_ascii=False)}\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
         f"Failure context:\n{json.dumps(failure_context, ensure_ascii=False, indent=2, default=str)}\n\n"
         f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2, default=str)}\n\n"
@@ -2498,18 +2499,9 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         f"stage={failure_stage}, action={decision_dict.get('action')}, "
         f"sa_revisions={len(revision_requests)}."
     )
-    updated_final_report = None
+    # Warnings are run metadata. Mutating the clinical report here would make
+    # the already audited draft different from the saved draft without re-audit.
     warning = decision_dict.get("warning_disclosure", "") or ""
-    if decision_dict.get("action") == "continue_with_warnings" and warning and state.get("final_report"):
-        try:
-            report_dict = json.loads(state.get("final_report", ""))
-            existing = report_dict.get("overall_confidence", "")
-            report_dict["overall_confidence"] = (str(existing).rstrip() + " " + warning).strip()
-            report_dict["quality_limitations"] = warning
-            updated_final_report = json.dumps(report_dict, ensure_ascii=False, indent=2)
-        except (json.JSONDecodeError, TypeError):
-            updated_final_report = None
-
     msg = SystemMessage(content=(
         "[Failure Arbitration] "
         f"stage={failure_stage}; action={decision_dict.get('action')}; "
@@ -2522,8 +2514,6 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "sa_revision_requests": revision_requests,
         "messages": [msg],
     }
-    if updated_final_report is not None:
-        result["final_report"] = updated_final_report
     return result
 
 
@@ -2628,6 +2618,10 @@ def _is_positive_evidence_citation(claim: Dict[str, Any]) -> bool:
     """
     if not isinstance(claim, dict) or not claim.get("citation"):
         return False
+    if claim.get("evidence_handle") and claim.get("claim_id"):
+        # A successfully read source can contain limitations or "not provided"
+        # subgroup details. Those belong to the claim, not retrieval status.
+        return True
 
     text = " ".join(
         str(claim.get(key, ""))
@@ -4076,6 +4070,18 @@ def node_orchestrator_review(state: MDTState):
             f"{warnings_str}\n"
         )
 
+    duration_gaps = state.get("duration_handoff_gaps") or []
+    if duration_gaps:
+        remediation_block += (
+            "\n⏱ [DURATION EVIDENCE HANDOFF]\n"
+            "The source SA supplied the following duration/outcome claims but the current "
+            "report did not carry them into active citations. Review each source in the "
+            "REF map; use it with its exact endpoint, value and applicability limits, or "
+            "explicitly explain why it is not applicable. Do not invent a matched study "
+            "when none exists, and do not turn a median into a personal deadline:\n"
+            f"{json.dumps(duration_gaps, ensure_ascii=False, indent=2)}\n"
+        )
+
     gate_3_violations = state.get("gate_3_critical_violations")
     if gate_3_violations:
         violations_str = "\n".join(f"  - {v}" for v in gate_3_violations)
@@ -4205,6 +4211,8 @@ def node_orchestrator_review(state: MDTState):
     _downgrade_actionable_language_for_missing_data(report_dict, actionability_warnings)
 
     report_json = json.dumps(report_dict, indent=2, ensure_ascii=False)
+    from core.duration_handoff import duration_handoff_gaps
+    handoff_gaps = duration_handoff_gaps(report_dict, citations, state.get("audit_result")) if current_context().get("evidence_handoff_version") else []
     msg = AIMessage(content=f"# MDT Draft Report\n{report_json}", name="orchestrator")
     return {
         "final_report": report_json,
@@ -4215,6 +4223,7 @@ def node_orchestrator_review(state: MDTState):
         "citation_ref_postprocess_errors": ref_errors,
         "actionability_warnings": actionability_warnings,
         "prognostic_context": prognostic_context,
+        "duration_handoff_gaps": handoff_gaps,
         "deterministic_skill_results": {"prognostic_context": prognostic_context},
     }
 
@@ -4399,7 +4408,20 @@ def node_evidence_audit(state: MDTState):
                 )),
             ], node_label="node_evidence_audit:identity_repair")
         audit_output = repair_audit_identity(report_dict, audit_output, request_identity_repair)
-        from skills.evidence_reliability.scripts.report import audit_metrics as compute_audit_metrics
+        from skills.evidence_reliability.scripts.report import (
+            audit_metrics as compute_audit_metrics,
+            normalize_audit_finding_enums,
+        )
+        # The LLM occasionally uses human labels at the structured-tool boundary.
+        # Normalize only explicitly mapped vocabulary; keep its support judgments.
+        normalized_findings, enum_repairs = normalize_audit_finding_enums(
+            audit_output.get('audit_findings') or [])
+        audit_output['audit_findings'] = normalized_findings
+        audit_output['audit_enum_normalization'] = {
+            'status': 'applied' if enum_repairs else 'not_needed',
+            'changes': enum_repairs,
+            'policy': 'vocabulary_only_no_support_relaxation',
+        }
         import hashlib
         audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
         audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
@@ -4543,7 +4565,19 @@ def node_gate_3(state: MDTState):
     # Retrieve auditor's structured output from graph state
     audit_result = state.get("audit_result") or {}
     detected_violations = audit_result.get("detected_violations")
-    rule_result = run_safety_check(final_report, sa_outputs_dict)
+    # Check the same structured action scope used by the independent final
+    # artifact audit. Full-report history must not become a proposed regimen.
+    # Reports without typed actions retain the conservative full-text fallback.
+    report_for_rules = final_report
+    try:
+        report_dict = json.loads(final_report)
+        actions = report_dict.get('proposed_actions') or []
+        scoped_actions = [a for a in actions if a.get('intent') in {'proposed', 'conditional'}]
+        if scoped_actions:
+            report_for_rules = json.dumps(scoped_actions, ensure_ascii=False)
+    except (ValueError, TypeError):
+        pass
+    rule_result = run_safety_check(report_for_rules, sa_outputs_dict)
 
     print("🔒 [Gate 3] Running 15 safety invariants...")
 
@@ -4826,7 +4860,18 @@ def node_prepare_quality_repair(state: MDTState):
             "messages": [SystemMessage(content="[Clinical Audit] Repair source SA before rewriting report.")]}
 
 
+def _duration_handoff_requests(state):
+    return [{"agent": "orchestrator", "finding_id": gap["finding_id"],
+             "reason": f"Source duration/outcome claim {gap['claim_id']} needs active citation and exact endpoint/value handoff.",
+             "instruction": gap["instruction"], "target_field": "treatment_options",
+             "severity": "evidence_handoff"}
+            for gap in state.get("duration_handoff_gaps") or []]
+
+
 def route_after_gate_1(state: MDTState) -> str:
+    handoff_requests = _duration_handoff_requests(state)
+    if handoff_requests:
+        return "node_orchestrator_review" if (state.get("revision_count", 0) or 0) <= 2 else "node_orchestrator_failure_arbitration"
     if _source_repair_requests(state):
         if (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET:
             return "node_prepare_quality_repair"
@@ -4891,6 +4936,10 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
         return "node_prepare_sa_revisions"
     if action == "stop":
         return END
+
+    if state.get("duration_handoff_gaps"):
+        # Any admitted clinical rewrite must re-enter citation and evidence audit.
+        return "node_orchestrator_review"
 
     if stage == "sa_completion":
         return ["node_cross_validate", "node_conflict_calculate"]
