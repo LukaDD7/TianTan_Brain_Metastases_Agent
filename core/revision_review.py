@@ -139,18 +139,35 @@ def _submission_identity(task):
 
 
 def merge_submission_reviews(audit_result, review):
-    """Accumulate exact generation receipts without resurrecting closed tasks."""
+    """Keep immutable generation judgments across complete and failed reviews."""
     previous = (audit_result or {}).get("submitted_revision_review") or {}
-    if review.get("status") != "complete":
-        return review
     resolutions = list(previous.get("revision_resolutions") or [])
     identities = list(previous.get("reviewed_submission_identities") or [])
-    seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
-             row.get("checked_revision")) for row in resolutions}
-    for row in review.get("revision_resolutions") or []:
-        key = (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
-               row.get("checked_revision"))
-        if key not in seen:
+    if review.get("status") == "complete":
+        rows = review.get("revision_resolutions") or []
+        if not rows:
+            # No empty event may inherit a previous clinical verdict and make
+            # itself current. A genuinely empty graph review is not_required.
+            return {
+                **review, "status": "incomplete",
+                "errors": list(review.get("errors") or [])
+                + ["Complete submitted review contains no resolutions"],
+                "revision_resolutions": resolutions,
+                "reviewed_submission_identities": identities,
+            }
+        seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+                 row.get("checked_revision")) for row in resolutions}
+        for row in rows:
+            key = (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+                   row.get("checked_revision"))
+            if key in seen:
+                return {
+                    **review, "status": "incomplete",
+                    "errors": list(review.get("errors") or [])
+                    + ["Submitted review repeats an already adjudicated exact generation"],
+                    "revision_resolutions": resolutions,
+                    "reviewed_submission_identities": identities,
+                }
             resolutions.append(row)
             identities.append(_submission_identity(row))
             seen.add(key)
@@ -178,20 +195,36 @@ def submitted_review_is_current(state):
          task.get("checked_revision")): task
         for task in (state.get("sa_revision_tasks") or {}).values()
     }
-    resolutions = {
-        (row["owner"], row["finding_id"], row.get("checked_output_id"),
-         row.get("checked_revision")): row.get("status")
-        for row in review.get("revision_resolutions") or []
-    }
+    resolution_rows = review.get("revision_resolutions") or []
+    if len(resolution_rows) != len(identities):
+        return False
+    resolutions = {}
+    for row in resolution_rows:
+        key = (row["owner"], row["finding_id"], row.get("checked_output_id"),
+               row.get("checked_revision"))
+        if key in resolutions:
+            return False
+        resolutions[key] = row.get("status")
     for identity in identities:
         key = (identity["owner"], identity["finding_id"],
                identity.get("checked_output_id"), identity.get("checked_revision"))
-        task = by_identity.get(key)
-        if task is None or resolutions.get(key) != "resolved" or task.get("status") != "resolved":
-            return False
-    reviewed_keys = {(row["owner"], row["finding_id"]) for row in identities}
+        # An older negative exact-generation receipt must stay in the audit
+        # history. Only the latest ledger row is the current submission.
+        if key in by_identity:
+            task = by_identity[key]
+            if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
+                return False
     ledger = state.get("sa_revision_tasks") or {}
-    if len(ledger) != len(identities) or len(reviewed_keys) != len(identities):
+    if not ledger or len(identities) < len(ledger):
+        return False
+    # Historical receipts remain append-only when the same finding is repaired
+    # again. The current ledger must be a subset of those exact identities;
+    # requiring equal counts would make a negative -> resolved retry unclosable.
+    receipt_keys = {
+        (row["owner"], row["finding_id"], row.get("checked_output_id"),
+         row.get("checked_revision")) for row in identities
+    }
+    if len(receipt_keys) != len(identities):
         return False
     for task in ledger.values():
         key = (task["owner"], task["finding_id"], task.get("checked_output_id"),

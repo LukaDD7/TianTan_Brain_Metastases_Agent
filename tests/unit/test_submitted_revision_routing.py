@@ -7,7 +7,7 @@ from core.audit_identity import RevisionResolutionBatchOutput
 from core.evidence_policy import validate_context
 from core.revision_review import (
     _reviewed_submission_identities, review_submitted_revisions, submitted_review_audit_update,
-    submitted_tasks,
+    submitted_review_is_current, submitted_tasks,
 )
 
 
@@ -176,6 +176,111 @@ def test_failed_review_cannot_continue_to_preflight_or_close_any_submission():
     assert graph.route_after_submitted_revision_review({
         **current, "audit_result": {"submitted_revision_review": result},
     }) == graph.END
+
+
+def test_incomplete_followup_preserves_historical_generation_judgments():
+    first = state()
+    negative = review_submitted_revisions(first, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(first), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, negative)
+    newer = {**task(), "checked_output_id": "output-3", "checked_revision": 3}
+    partial = {
+        "status": "incomplete", "reviewed_submission_identities": [newer],
+        "revision_resolutions": [], "errors": ["synthetic incomplete batch"],
+    }
+    merged = submitted_review_audit_update(audit, partial)["submitted_revision_review"]
+    assert merged["status"] == "incomplete"
+    assert merged["reviewed_submission_identities"] == negative["reviewed_submission_identities"]
+    assert merged["revision_resolutions"] == negative["revision_resolutions"]
+    assert not submitted_review_is_current({
+        "sa_revision_tasks": negative["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": merged},
+    })
+
+
+def test_duplicate_or_mismatched_resolution_receipts_cannot_close():
+    identity = submitted_tasks(state())[0]
+    current = {
+        "sa_revision_tasks": {f"{OWNER}:repair-0": {
+            **identity, "status": "resolved",
+            "clinical_review": {**identity, "status": "resolved"},
+        }},
+    }
+    receipt = {**identity, "status": "resolved"}
+    for resolutions_ in (
+        [{**identity, "status": "unresolved"}, receipt],
+        [receipt, receipt],
+        [receipt, {**identity, "finding_id": "unlisted", "status": "resolved"}],
+    ):
+        current["audit_result"] = {"submitted_revision_review": {
+            "status": "complete", "reviewed_submission_identities": [identity],
+            "revision_resolutions": resolutions_,
+        }}
+        assert not submitted_review_is_current(current)
+
+
+def test_complete_empty_or_repeated_generation_cannot_inherit_closure():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    first = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, first)
+    resolved_ledger = first["sa_revision_tasks"]
+    for replay in (
+        {"status": "complete", "reviewed_submission_identities": [],
+         "revision_resolutions": [], "expected_task_identities": [], "errors": []},
+        {"status": "complete", "reviewed_submission_identities": first["reviewed_submission_identities"],
+         "revision_resolutions": first["revision_resolutions"],
+         "expected_task_identities": first["expected_task_identities"], "errors": []},
+    ):
+        updated = submitted_review_audit_update(audit, replay)
+        review = updated["submitted_revision_review"]
+        assert review["status"] == "incomplete"
+        assert review["revision_resolutions"] == first["revision_resolutions"]
+        current.update(sa_revision_tasks=resolved_ledger, audit_result=updated)
+        assert not submitted_review_is_current(current)
+        assert graph.route_after_submitted_revision_review(current) == graph.END
+
+
+def test_same_finding_negative_then_resolved_closes_exact_latest_generation():
+    """Historical generations do not make a successfully repaired finding unclosable."""
+    from core.revision_tracking import evaluate_tasks, prepare_tasks
+    from core.run_artifacts import terminal_execution_reasons
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "sa_revision_count": 1, "sa_revision_requests": [],
+               "run_contract_context": {"pharmacy_review_v1": True,
+                                        "evidence_handoff_version": "1.0.0"}}
+    first = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    current.update(
+        sa_revision_tasks=first["sa_revision_tasks"],
+        audit_result=submitted_review_audit_update({}, first),
+        sa_revision_requests=[{"agent": OWNER, "finding_id": "repair-0",
+                               "instruction": "Repair the reviewed source output",
+                               "reason": "Negative exact-generation clinical review"}],
+    )
+    current["sa_revision_tasks"] = prepare_tasks(current, current["sa_outputs"])
+    current["sa_outputs"] = [{**current["sa_outputs"][0],
+                              "output_id": "output-3", "source_revision": 3}]
+    current["sa_revision_tasks"] = evaluate_tasks(
+        current["sa_revision_tasks"], current["sa_outputs"])
+    assert submitted_tasks(current)[0]["checked_revision"] == 3
+
+    second = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    current.update(
+        sa_revision_tasks=second["sa_revision_tasks"],
+        audit_result=submitted_review_audit_update(current["audit_result"], second))
+    review = current["audit_result"]["submitted_revision_review"]
+    assert len(review["reviewed_submission_identities"]) == 2
+    assert current["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "resolved"
+    assert submitted_review_is_current(current)
+    assert graph.route_after_submitted_revision_review(current) == "node_pharmacy_review"
+    assert terminal_execution_reasons(current) == ["no_final_report"]
 
 
 def test_second_generation_review_preserves_prior_resolved_identity():
