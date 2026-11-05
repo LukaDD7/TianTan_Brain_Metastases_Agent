@@ -786,5 +786,63 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         assert result["prognostic_context"]["scoring_result"]["normalized_tumor_type"] == "GI"
 
 
+class TestBoundedSynthesisContext(unittest.TestCase):
+    """Revision must not replay every old report and physical evidence payload."""
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_revision_prompt_uses_current_clinical_outputs_not_history_replay(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        replay_payload = "physical replay payload " * 1000
+        historical_report = "historical full report " * 1000
+        sa_outputs = [{
+            "agent": "imaging-specialist", "output_id": "current-output", "source_revision": 2,
+            "status": "success", "output": {
+                "reasoning": "Current comparison shows shrinkage; obtain prior images for confirmation.",
+                "imaging_citations": [{
+                    "claim_id": "image-current", "claim": "Current lesion is smaller.",
+                    "citation": "Patient MRI observation", "source_core_summary": replay_payload,
+                    "tool_args_json": replay_payload, "evidence_level": "N/A",
+                }],
+            },
+        }]
+        state = _make_minimal_state(sa_outputs=sa_outputs, messages=[
+            SystemMessage(content="[SYSTEM] Triage Resolver selected current specialists."),
+            AIMessage(content=historical_report, name="orchestrator"),
+        ])
+        state["patient_input"] = "synthetic current patient facts"
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        structured = MagicMock()
+        structured.invoke.return_value = mock_report
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        node_orchestrator_review(state)
+
+        prompt = structured.invoke.call_args.args[0][0].content
+        assert "Current comparison shows shrinkage" in prompt
+        assert "current-output" in prompt
+        assert historical_report not in prompt
+        assert replay_payload not in prompt
+        assert "LATEST CLINICAL SA OUTPUTS" in prompt
+        assert "SA CITATION REFERENCE MAP" in prompt
+        assert "Full SA Claim Citations" not in prompt
+        assert structured.invoke.call_count == 1
+
+    def test_citation_projection_preserves_semantics_and_read_identity(self):
+        from core.v9_orchestrator_graph import _synthesis_value_projection
+
+        projected = _synthesis_value_projection({
+            "claim_id": "c1", "claim": "Supported claim", "citation": "Source label",
+            "source_core_summary": "long physical text", "tool_args_json": "replay arguments",
+            "evidence_handle": "actual-handle", "source_agent": "imaging-specialist",
+        })
+        assert projected == {
+            "claim_id": "c1", "claim": "Supported claim", "citation": "Source label",
+            "evidence_level": None, "evidence_handle": "actual-handle",
+            "evidence_receipt_id": None, "citation_type": None, "claim_type": None,
+            "source_agent": "imaging-specialist",
+        }
+
+
 if __name__ == "__main__":
     unittest.main()

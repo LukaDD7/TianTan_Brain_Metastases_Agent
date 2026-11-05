@@ -4128,6 +4128,50 @@ def node_inline_citation_patch(state: MDTState):
     }
 
 
+def _synthesis_value_projection(value):
+    """Remove replay bodies from evidence objects, preserving clinical structure."""
+    if isinstance(value, list):
+        return [_synthesis_value_projection(item) for item in value]
+    if not isinstance(value, dict):
+        return deepcopy(value)
+    if "claim" in value and "citation" in value:
+        return {key: deepcopy(value.get(key)) for key in (
+            "claim_id", "claim", "citation", "evidence_level", "evidence_handle",
+            "evidence_receipt_id", "citation_type", "claim_type", "source_agent",
+        )}
+    return {key: _synthesis_value_projection(item) for key, item in value.items()}
+
+
+def _synthesis_clinical_outputs(sa_outputs):
+    """Latest clinical source bundle, without physical citation replay bodies.
+
+    Python restores the full citation from REF-X after the single structured
+    call. Full outputs and reports remain in MDTState and the execution trace.
+    """
+    return [{
+        "agent": row.get("agent"),
+        "output_id": row.get("output_id"),
+        "source_revision": row.get("source_revision", 0),
+        "status": row.get("status"),
+        "output": _synthesis_value_projection(row.get("output") or {}),
+    } for row in sa_outputs]
+
+
+def _synthesis_context(messages, sa_outputs):
+    """Role-labelled current inputs, never historical report/tool message replay."""
+    routing = [message.content for message in messages
+               if getattr(message, "type", "") == "system"
+               and str(message.content).startswith("[SYSTEM] Triage Resolver")]
+    return "\n\n".join((
+        "=== CONTEXT A: CURRENT TRIAGE ROUTING (execution metadata) ===\n"
+        + ("\n".join(routing) if routing else "No routing marker recorded."),
+        "=== CONTEXT B: LATEST CLINICAL SA OUTPUTS (current sources only) ===\n"
+        + json.dumps(_synthesis_clinical_outputs(sa_outputs), ensure_ascii=False, indent=2),
+        "Historical SA versions, draft report messages, tool calls and tool results are "
+        "excluded from this model context; their full content remains in MDTState and traces.",
+    ))
+
+
 @with_run_evidence
 def node_orchestrator_review(state: MDTState):
     """Draft MDT report — single LLM call + with_structured_output(MDTFinalReport).
@@ -4171,24 +4215,21 @@ def node_orchestrator_review(state: MDTState):
             "The runtime copies current pharmacy_assessment and workflow_validation. Use pharmacy claims for "
             "implementation rules and primary oncology claims for efficacy/strategy; do not substitute one for the other."
         )
-    context_text = "\n\n".join(
-        f"[{getattr(m, 'name', m.__class__.__name__)}] {m.content}"
-        for m in context_messages if hasattr(m, "content")
-    )
+    context_text = _synthesis_context(context_messages, sa_outputs)
 
     citation_block = ""
     if citations:
-        full_citation_json = json.dumps(citations, ensure_ascii=False, indent=2)
         citation_lines = "\n".join(
             f"  [REF-{i+1}] {c['source_agent']}: {c['claim'][:120]} — {c['citation']} ({c['evidence_level']})"
             for i, c in enumerate(citations)
         )
         citation_block = (
-            "\n\n--- SA Citation Map (use only these IDs in text as [REF-X]) ---\n"
+            "\n\n--- CONTEXT C: SA CITATION REFERENCE MAP (complete evidence index) ---\n"
+            "Use only these REF-X IDs. Python restores the complete physical citation, "
+            "source summary, read handle and replay metadata after structured output; "
+            "do not hand-copy provenance.\n"
             f"{citation_lines}\n"
-            "--- Full SA Claim Citations (read-only; do not hand-copy provenance) ---\n"
-            f"{full_citation_json}\n"
-            "--- End SA Citation Map ---\n"
+            "--- End SA Citation Reference Map ---\n"
         )
 
     revision_count = state.get("revision_count", 0) or 0
