@@ -65,7 +65,7 @@ class AuditModel:
         self.holistic = holistic
         self.claim = claim
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, include_raw=False):
         model = self
 
         class Call:
@@ -74,8 +74,23 @@ class AuditModel:
                     value = model.holistic.pop(0)
                     if isinstance(value, Exception):
                         raise value
-                    return value
-                return {"audit_findings": [model.claim]}
+                    parsed = value
+                    name = "HolisticAuditOutput"
+                else:
+                    parsed = {"audit_findings": [model.claim]}
+                    name = "AuditBatchOutput"
+                if not include_raw:
+                    return parsed
+                from langchain_core.messages import AIMessage
+                raw = AIMessage(content="", tool_calls=[{
+                    "name": name, "args": parsed, "id": "synthetic-call",
+                }])
+                raw.response_metadata = {
+                    "finish_reason": "tool_calls", "model_name": "synthetic-model",
+                    "id": "synthetic-response",
+                }
+                raw.usage_metadata = {"input_tokens": 10, "output_tokens": 20}
+                return {"raw": raw, "parsed": parsed, "parsing_error": None}
 
         return Call()
 
@@ -108,6 +123,18 @@ def test_missing_resolution_gets_one_identity_repair_then_applies_review(monkeyp
     assert audit["summary"] == "Exact review completed"
     assert audit["audit_request_receipts"][0]["identity_repair_attempted"] is True
     assert audit["audit_request_receipts"][0]["repair_scope"] == "clinical_finding_enums_and_revision_identity"
+    holistic_receipt = audit["audit_request_receipts"][0]
+    assert "direct structured-output call" in holistic_receipt["messages"][0]["content"]
+    assert "exact owner and finding_id" in holistic_receipt["messages"][0]["content"]
+    assert holistic_receipt["messages"][0]["content"] != "audit"
+    assert holistic_receipt["repair_response_metadata"]["finish_reason"] == "tool_calls"
+    batch_receipt = audit["audit_request_receipts"][1]
+    assert batch_receipt["messages"][0]["role"] == "system"
+    assert "one direct structured-output call" in batch_receipt["messages"][0]["content"]
+    assert batch_receipt["messages"][0]["content"] != "audit"
+    assert batch_receipt["response_metadata"]["finish_reason"] == "tool_calls"
+    assert batch_receipt["response_metadata"]["token_usage"]["output_tokens"] == 20
+    assert batch_receipt["response_metadata"]["tool_call_count"] == 1
     row = result["sa_revision_tasks"]["primary-oncology-specialist:duration"]
     assert row["status"] == "blocked"
     assert row["clinical_review"]["checked_output_id"] == "output-2"
@@ -120,6 +147,31 @@ def test_repeated_identity_failure_is_incomplete_not_lost_semantics(monkeypatch)
     assert audit["audit_execution_status"] == "incomplete"
     assert audit["_python_metrics"]["egr"] is None
     assert result["sa_revision_tasks"]["primary-oncology-specialist:duration"]["status"] == "awaiting_clinical_review"
+    assert "Missing exact revision resolutions" in audit["holistic_audit_error"]
+
+
+def test_repeated_identity_failure_keeps_valid_semantic_findings_incomplete(monkeypatch):
+    unsafe = {
+        "clinical_findings": [{
+            "finding_id": "unsafe-wording", "kind": "report_expression",
+            "owner": "orchestrator", "severity": "major", "location": "plan",
+            "description": "Submitted repair did not support the current statement.",
+            "repair_instruction": "Limit the statement to the source.",
+            "semantic_support": "partial", "patient_applicability": "extrapolated",
+        }],
+        "detected_violations": [{"rule_id": "SI-001", "severity": "critical"}],
+        "summary": "Unresolved revision; safety requires review.",
+    }
+    graph = install_auditor(monkeypatch, AuditModel([unsafe, unsafe], claim_judgment()))
+    result = graph.node_evidence_audit(audit_state())
+    audit = result["audit_result"]
+    assert audit["audit_execution_status"] == "incomplete"
+    assert audit["clinical_findings"][0]["finding_id"] == "unsafe-wording"
+    assert audit["detected_violations"][0]["rule_id"] == "SI-001"
+    assert audit["summary"] == unsafe["summary"]
+    assert audit["_python_metrics"]["egr"] is None
+    task = result["sa_revision_tasks"]["primary-oncology-specialist:duration"]
+    assert task["status"] == "awaiting_clinical_review"
     assert "Missing exact revision resolutions" in audit["holistic_audit_error"]
 
 

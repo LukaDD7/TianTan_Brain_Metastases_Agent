@@ -1,7 +1,11 @@
 """Regression tests for bounded per-claim audit context and exact identities."""
 import json
 
-from core.audit_identity import audit_active_claims, claim_batch_report_projection
+from core.audit_identity import (
+    active_claim_batch_system_prompt,
+    audit_active_claims,
+    claim_batch_report_projection,
+)
 
 
 def _claim(claim_id):
@@ -18,10 +22,11 @@ def _claim(claim_id):
 
 def _finding(claim_id):
     return {
-        "claim_id": claim_id, "claim": "synthetic claim", "citation": "synthetic citation",
+        "claim_id": claim_id,
         "physical_traceability": True, "support_consistency": True,
         "ebm_level_correctness": True, "semantic_support_status": "direct",
-        "patient_applicability": "applicable", "audit_comments": "synthetic",
+        "patient_applicability": "applicable", "physical_replay_status": "verified",
+        "audit_comments": "synthetic source supports this exact bounded claim",
     }
 
 
@@ -51,7 +56,7 @@ def test_claim_batch_audit_never_receives_unrelated_report_claims():
 
     def request_batch(targets, repair=False, batch_id=""):
         assert not repair
-        prompt = audit_prompt = __import__("core.audit_identity", fromlist=["audit_claim_batch_prompt"]).audit_claim_batch_prompt(
+        prompt = __import__("core.audit_identity", fromlist=["audit_claim_batch_prompt"]).audit_claim_batch_prompt(
             report, targets, "synthetic patient", "synthetic temporal")
         prompts.append(prompt)
         return {"audit_findings": [_finding(claim["claim_id"]) for claim in targets]}
@@ -59,8 +64,22 @@ def test_claim_batch_audit_never_receives_unrelated_report_claims():
     result = audit_active_claims(report, "synthetic patient", "synthetic temporal", request_batch)
     assert result["audit_coverage"]["status"] == "complete"
     assert len(result["audit_findings"]) == 7
+    assert all(f["claim"] == "synthetic claim" for f in result["audit_findings"])
+    assert all(f["citation"] == "synthetic citation" for f in result["audit_findings"])
     assert '"claim_id": "6"' not in prompts[0]
     assert '"claim_id": "0"' not in prompts[-1]
+    # Evidence appears only in its authoritative batch, not duplicated in the
+    # much larger report-wording projection.
+    assert prompts[0].count('synthetic source support') == 4
+    assert prompts[0].count('synthetic citation') == 4
+
+
+def test_batch_prompt_does_not_duplicate_large_batch_evidence():
+    from core.audit_identity import audit_claim_batch_prompt
+    prompt = audit_claim_batch_prompt(
+        {"claim_citations": [_claim("one")]}, [_claim("one")], "record", "cutoff")
+    assert prompt.count('synthetic source support') == 1
+    assert '"projection_contract"' in prompt
 
 
 def test_claim_batch_partial_output_stays_incomplete_after_one_repair():
@@ -75,3 +94,22 @@ def test_claim_batch_partial_output_stays_incomplete_after_one_repair():
     assert result["audit_coverage"]["status"] == "incomplete"
     assert result["audit_findings"] == []
     assert calls == [("active_claims_001", False), ("active_claims_001", True)]
+
+
+def test_batch_system_prompt_excludes_legacy_deepagent_and_holistic_duties():
+    prompt = active_claim_batch_system_prompt()
+    assert "one direct structured-output call" in prompt
+    assert "not a holistic report/safety/revision audit" in prompt
+    assert "nonempty claim-specific" in prompt
+    assert "AuditorOutput" not in prompt
+    assert "write_todos" not in prompt
+
+
+def test_empty_semantic_placeholder_is_not_an_audit():
+    from core.audit_identity import validate_batch_judgments
+    import pytest
+    with pytest.raises(ValueError):
+        validate_batch_judgments([_claim("one")], {"audit_findings": [{
+            "claim_id": "one", "physical_traceability": True,
+            "support_consistency": True,
+        }]})

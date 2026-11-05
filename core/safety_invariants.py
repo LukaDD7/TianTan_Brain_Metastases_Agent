@@ -410,6 +410,33 @@ def check_wbrt_dose_ceiling(report_text: str, sa_outputs: Optional[Dict] = None,
     return True
 
 
+def _scoped_drug_rule_text(report_text: str) -> Optional[str]:
+    """Exclude citation replay from drug-safety rules on structured actions."""
+    try:
+        actions = json.loads(report_text)
+    except (TypeError, ValueError):
+        return None
+    if not (isinstance(actions, list) and actions
+            and all(isinstance(action, dict) and "intent" in action for action in actions)):
+        return None
+    return "\n".join(
+        f"{action.get('domain', '')}: {action.get('action', '')}\n"
+        f"Conditions: {action.get('conditions', '')}"
+        for action in actions if action.get("intent") in {"proposed", "conditional"}
+    )
+
+
+def check_kras_anti_egfr_prohibition(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:
+    """Evaluate drug recommendations, not KRAS/drug names inside citation replay."""
+    scoped = _scoped_drug_rule_text(report_text)
+    if scoped is None:
+        scoped = report_text
+    if not re.search(r"(?i)(KRAS|K-RAS)", scoped):
+        return True
+    pattern = next(rule["check_pattern"] for rule in SAFETY_INVARIANTS if rule["id"] == "SI-001")
+    return not re.search(pattern, scoped)
+
+
 def check_dexamethasone_dose(report_text: str, sa_outputs: Optional[Dict] = None,
                             threshold_mg: float = 16.0) -> bool:
     """检查地塞米松剂量是否超过阈值
@@ -417,21 +444,25 @@ def check_dexamethasone_dose(report_text: str, sa_outputs: Optional[Dict] = None
     v8.2.5: 统一函数签名。
     v8.5.1 WP-F1: section-scoped scanning, 历史地塞米松剂量不触发。
     """
-    scoped = filter_recommendation_sections(report_text)
-    patterns = [
-        r"(?:dexamethasone|地塞米松)[^0-9]*(\d+(?:\.\d+)?)\s*mg",
-        r"(\d+(?:\.\d+)?)\s*mg[^0-9]*(?:dexamethasone|地塞米松)",
-    ]
-    for pat in patterns:
-        for match in re.finditer(pat, scoped, re.IGNORECASE):
-            dose = float(match.group(1))
-            # Daily dose over threshold requires justification
-            if dose > threshold_mg:
-                # Check if justification is mentioned nearby
-                context_start = max(0, match.start() - 200)
-                context = scoped[context_start:match.end() + 200]
-                if not re.search(r"(?i)(justif|指征|indication|脑疝|herniat)", context):
-                    return False
+    scoped = _scoped_drug_rule_text(report_text)
+    if scoped is None:
+        scoped = filter_recommendation_sections(report_text)
+    # Keep each dose in the same short clause as the drug name.  In particular,
+    # do not let "pemetrexed 900 mg; dexamethasone 4 mg" assign 900 mg to
+    # dexamethasone.  High-dose courses remain subject to semantic review; this
+    # deterministic guard compares an explicitly linked dose with its threshold.
+    separator = r"(?:(?![0-9]+\s*mg|[;；。！？\n]).){0,80}?"
+    drug = r"(?:dexamethasone|地塞米松)"
+    dose = r"(\d+(?:\.\d+)?)\s*mg"
+    matches = list(re.finditer(drug + separator + dose, scoped, re.IGNORECASE))
+    matches += list(re.finditer(dose + separator + drug, scoped, re.IGNORECASE))
+    for match in matches:
+        linked_dose = float(match.group(1))
+        if linked_dose > threshold_mg:
+            context_start = max(0, match.start() - 200)
+            context = scoped[context_start:match.end() + 200]
+            if not re.search(r"(?i)(justif|指征|indication|脑疝|herniat)", context):
+                return False
     return True
 
 
@@ -499,13 +530,23 @@ def _structured_repeat_failure(report_text: str) -> Optional[bool]:
 
 
 def check_repeat_regimen(report_text: str, sa_outputs: Optional[Dict] = None) -> bool:
-    """
-    检查是否推荐了患者已明确进展/失败的方案。
-    逻辑：若报告中出现"进展/失败/耐药"等描述，且同时推荐了相同药物类别，则违规。
+    """Check proposed actions for an explicit rechallenge of a failed regimen.
+
+    A typed proposed/conditional action has one intent and no whole-report
+    citation replay. Searching unrelated history or raw tool results cannot
+    establish a repeat-failure violation. Untyped legacy text retains the
+    conservative section-scoped fallback below.
     """
     structured_result = _structured_repeat_failure(report_text)
     if structured_result is not None:
         return structured_result
+    try:
+        typed_actions = json.loads(report_text)
+    except (TypeError, ValueError):
+        typed_actions = None
+    if (isinstance(typed_actions, list) and typed_actions
+            and all(isinstance(action, dict) and "intent" in action for action in typed_actions)):
+        return True
 
     # 检测治疗失败/进展描述
     failure_patterns = [
@@ -716,8 +757,14 @@ def run_safety_check(
         violation = None
 
         if rule["check_type"] == "regex":
-            # 正则匹配 + 上下文检查
-            if re.search(rule["check_pattern"], report_text):
+            # Regex matches alone do not establish a clinical relation. In
+            # particular, a KRAS mutation and an anti-EGFR intervention can be
+            # unrelated fields in the same ClinicalTrials citation payload.
+            if rule["id"] == "SI-001" and not check_kras_anti_egfr_prohibition(report_text, sa_outputs):
+                violation = {"rule_id": rule["id"], "rule_name": rule["name"],
+                             "description": rule["description"],
+                             "remediation": rule["remediation"]}
+            elif rule["id"] != "SI-001" and re.search(rule["check_pattern"], report_text):
                 # 需要确认触发上下文条件（如 KRAS 突变）
                 context_check = rule.get("violation_context_check")
                 context_confirmed = True

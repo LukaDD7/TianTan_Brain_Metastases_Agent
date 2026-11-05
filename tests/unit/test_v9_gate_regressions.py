@@ -1034,6 +1034,89 @@ def test_gate_3_still_blocks_explicit_rechallenge_of_failed_drug():
     assert any("SI-004" in v for v in result["gate_3_critical_violations"])
 
 
+def test_gate_3_structured_actions_exclude_citation_replay_from_kras_rule():
+    """A trial's intervention list is evidence, not an MDT anti-EGFR recommendation."""
+    report = {
+        "patient_summary": {"primary_diagnosis": "KRAS G12C NSCLC"},
+        "proposed_actions": [{
+            "intent": "conditional", "domain": "systemic",
+            "action": "若分子复核支持，讨论指南匹配的后续系统治疗。",
+            "conditions": "先完成分子复核。", "evidence_ids": ["trial-1"],
+        }],
+        "claim_citations": [{
+            "claim": "KRAS G12C trial context", "verified": True,
+            "source_core_summary": json.dumps({
+                "conditions": ["KRAS G12C NSCLC"],
+                "interventions": ["Cetuximab", "Panitumumab"],
+            }),
+        }],
+    }
+    result = node_gate_3({"final_report": json.dumps(report, ensure_ascii=False),
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert "SI-001" not in result["gate_3_critical_violations"]
+
+
+def test_gate_3_structured_actions_exclude_history_and_retrieval_failures():
+    report = {"proposed_actions": [{
+        "intent": "conditional", "domain": "systemic",
+        "action": "继续当前含铂方案前核对器官功能；若确证全身进展则换线。",
+        "conditions": "顺铂说明书检索失败，须回读院内说明书后核定剂量。",
+        "evidence_ids": [],
+    }]}
+    result = node_gate_3({"final_report": json.dumps(report, ensure_ascii=False),
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert "SI-004" not in result["gate_3_critical_violations"]
+
+
+def test_gate_3_structured_actions_still_block_explicit_kras_anti_egfr_recommendation():
+    report = {"proposed_actions": [{
+        "intent": "proposed", "domain": "systemic",
+        "action": "KRAS G12C突变，仍推荐西妥昔单抗。",
+        "conditions": "立即执行。", "evidence_ids": [],
+    }]}
+    result = node_gate_3({"final_report": json.dumps(report, ensure_ascii=False),
+                          "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})
+    assert "SI-001" in result["gate_3_critical_violations"]
+
+
+def test_typed_dexamethasone_dose_does_not_read_other_drug_dose():
+    from core.safety_invariants import check_dexamethasone_dose
+    actions = [{"intent": "conditional", "domain": "systemic",
+                "action": "培美曲塞900 mg静脉给药；地塞米松4 mg每日两次预处理。",
+                "conditions": "核对叶酸和维生素B12。", "evidence_ids": []}]
+    assert check_dexamethasone_dose(json.dumps(actions, ensure_ascii=False)) is True
+
+
+def test_gate_1_admission_does_not_hide_new_gate_3_failure():
+    from core.v9_orchestrator_graph import _infer_failure_stage
+    state = {
+        "final_report": json.dumps({"claim_citations": []}),
+        "gate_1_passed": False,
+        "gate_2_passed": True,
+        "gate_3_passed": False,
+        "audit_result": {"audit_execution_status": "incomplete"},
+        "failure_arbitration_stage_counts": {"gate_1": 1},
+    }
+    assert _infer_failure_stage(state) == "gate_3"
+
+
+def test_gate_3_admission_preserves_unresolved_artifact_status():
+    route = route_after_failure_arbitration({
+        "failure_arbitration_decision": {"failure_stage": "gate_3", "action": "continue_with_warnings"},
+        "failure_arbitration_stage_counts": {"gate_1": 1, "gate_3": 1},
+    })
+    assert route == END
+    from core.v9_orchestrator_graph import _build_report_metadata
+    metadata = _build_report_metadata({
+        "final_report": json.dumps({"claim_citations": []}),
+        "gate_1_passed": False, "gate_2_passed": True, "gate_3_passed": False,
+        "failure_arbitration_warning": "Unresolved safety and evidence audits require clinician review.",
+    })
+    assert metadata["completion_status"] == "research_report_saved_with_unresolved_gates"
+    assert "gate_1_failed" in metadata["warning_reasons"]
+    assert "gate_3_failed" in metadata["warning_reasons"]
+
+
 def test_gate_3_without_structured_actions_keeps_conservative_full_text_fallback():
     result = node_gate_3({"final_report": "Module 2 个体化治疗：既往奥希替尼明确进展，仍推荐再次使用奥希替尼。",
                           "sa_outputs": [], "audit_result": {"detected_violations": []}, "messages": []})

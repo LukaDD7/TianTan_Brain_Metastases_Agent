@@ -10,6 +10,11 @@ import json
 
 from pydantic import BaseModel, Field, field_validator
 
+from skills.evidence_reliability.scripts.report import (
+    audit_findings_schema_errors,
+    normalize_audit_finding_enums,
+)
+
 from schemas.v6_expert_schemas import AuditFinding
 
 
@@ -39,22 +44,58 @@ class HolisticAuditOutput(BaseModel):
     summary: str = ''
 
 
+def holistic_audit_system_prompt():
+    """Scope the direct holistic call; per-claim judgments have another contract."""
+    return """You are the final-report clinical and safety auditor for one direct structured-output call.
+Use only the supplied current report, patient record, latest submitted source outputs and repair ledger.
+Do not call tools, use TODO lists, enumerate per-claim audit findings or calculate EGR/SCR.
+Python separately audits every active claim and calculates the evidence metrics.
+
+Return HolisticAuditOutput, not AuditorOutput or AuditBatchOutput. In clinical_findings, report
+material clinical/evidence/expression limitations, not every stylistic issue. Use the exact enum
+values specified in the human context. In detected_violations, identify an actual current-recommendation
+safety violation with rule_id, severity and a patient-specific rationale. Citation replay, failed
+searches, prior therapy, excluded alternatives and absent typed actions are not themselves proposed
+therapy. Do not suppress a genuine contraindication merely because a deterministic rule also flags it.
+
+For every task whose status is awaiting_clinical_review, return exactly one revision_resolution
+with its exact owner and finding_id. Compare that task with the latest submitted Output for the same
+owner, including checked_revision and checked_output_id. Use resolved only when that submission
+addresses the repair; unresolved when it does not; blocked only when a submitted repair cannot be
+completed. Never omit a submitted task, invent a task, or equate mechanical submission with resolution.
+Preserve uncertainty in findings and summary; never fabricate closure or clinical approval."""
+
 class RawAuditFinding(BaseModel):
-    """Transport shape: normalize explicit human aliases before metric use."""
-    claim_id: str
-    claim: str = ''
-    citation: str = ''
-    physical_traceability: bool | str
-    support_consistency: bool
-    ebm_level_correctness: bool = False
-    semantic_support_status: str | None = None
-    patient_applicability: str | None = None
-    physical_replay_status: str | None = None
-    audit_comments: str = ''
+    """One semantic judgment; Python retains the active claim and citation.
+
+    Do not require the model to copy the long clinical text back into its
+    function-tool arguments. The required descriptions make every semantic
+    field an explicit task instead of an optional placeholder.
+    """
+    claim_id: str = Field(description='Exact active claim_id from this batch; never an upstream ID.')
+    physical_traceability: bool | str = Field(
+        description='Whether the preserved physical source is replayable and identifiable.')
+    support_consistency: bool = Field(
+        description='Whether the source substantively supports the claim without material overstatement.')
+    ebm_level_correctness: bool = Field(
+        description='Whether evidence_level fits the source design and role; patient facts are not trial evidence.')
+    semantic_support_status: str = Field(
+        description='Required: exactly one of direct, partial, unsupported, uncertain.')
+    patient_applicability: str = Field(
+        description='Required: exactly one of applicable, extrapolated, not_applicable, uncertain.')
+    physical_replay_status: str = Field(
+        description='Required: verified, failed, negative_result, not_applicable, or uncertain. '
+                    'This is independent of semantic support.')
+    audit_comments: str = Field(
+        min_length=1,
+        description='Required concise claim-specific comparison of the source and wording, '
+                    'including applicability limits. Never an empty placeholder.')
 
 
 class AuditBatchOutput(BaseModel):
-    audit_findings: list[RawAuditFinding]
+    audit_findings: list[RawAuditFinding] = Field(
+        description='Exactly one complete judgment per requested active claim, in batch order. '
+                    'Never stop after a prefix. Do not copy claim or citation text: Python retains it by ID.')
 
     @field_validator('audit_findings')
     @classmethod
@@ -64,6 +105,14 @@ class AuditBatchOutput(BaseModel):
         if any(not finding.claim_id for finding in findings):
             raise ValueError('Every audit finding must have an exact claim_id')
         return findings
+
+
+class HolisticAuditIdentityError(ValueError):
+    """Identity failure carrying only independently schema-valid semantics."""
+
+    def __init__(self, message, audit_output):
+        super().__init__(message)
+        self.audit_output = audit_output
 
 
 def validate_holistic_audit_output(response, tasks):
@@ -86,19 +135,39 @@ def validate_holistic_audit_output(response, tasks):
     for row in resolutions:
         key = (row['owner'], row['finding_id'])
         if key in seen:
-            raise ValueError(f'Duplicate revision resolution: {key}')
+            raise HolisticAuditIdentityError(
+                f'Duplicate revision resolution: {key}', dict(output))
         seen.add(key)
         if key not in expected:
-            raise ValueError(f'Resolution does not identify a submitted revision task: {key}')
+            raise HolisticAuditIdentityError(
+                f'Resolution does not identify a submitted revision task: {key}', dict(output))
         if row['status'] == 'blocked':
             task = expected[key]
             latest = task.get('checked_revision')
             if latest is None or task.get('attempts', 0) < 1:
-                raise ValueError('Blocked requires a reviewed submitted Output, not an unexecuted repair')
+                raise HolisticAuditIdentityError(
+                    'Blocked requires a reviewed submitted Output, not an unexecuted repair', dict(output))
     missing = sorted(set(expected) - seen)
     if missing:
-        raise ValueError(f'Missing exact revision resolutions for submitted tasks: {missing}')
+        raise HolisticAuditIdentityError(
+            f'Missing exact revision resolutions for submitted tasks: {missing}', output)
     output['revision_resolutions'] = resolutions
+    return output
+
+
+def validate_holistic_semantic_findings(response):
+    """Validate the semantic subset without claiming revision-task closure."""
+    from schemas.pharmacy import ClinicalAuditFinding, RevisionResolution
+    response = response.model_dump() if hasattr(response, 'model_dump') else response
+    output = dict(response)
+    output['clinical_findings'] = [
+        ClinicalAuditFinding.model_validate(row).model_dump()
+        for row in output.get('clinical_findings') or []
+    ]
+    output['revision_resolutions'] = [
+        RevisionResolution.model_validate(row).model_dump()
+        for row in output.get('revision_resolutions') or []
+    ]
     return output
 
 
@@ -211,6 +280,7 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
     manifest = audit_context_manifest(report)
     batch_ids = [claim['claim_id'] for claim in claims]
     report_projection = claim_batch_report_projection(report, claims)
+    batch_evidence = report_projection.pop('claim_citations')
     return (
         temporal + '\n\n'
         '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH (this is the final report claim subset) ===\n'
@@ -219,8 +289,8 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
                       'batch_claim_ids': batch_ids,
                       'instruction': 'Return EXACTLY one AuditFinding for each listed claim_id, in the same order. '
                                      'Do not output IDs from any other context. Do not merge or split claims.',
-                      'claims': claims}, ensure_ascii=False)
-        + '\n\n=== CONTEXT 2: CURRENT FINAL REPORT WORDING AND THIS BATCH EVIDENCE (clinical wording under review) ===\n'
+                      'claims': batch_evidence}, ensure_ascii=False)
+        + '\n\n=== CONTEXT 2: CURRENT FINAL REPORT WORDING (clinical wording under review) ===\n'
         + json.dumps(report_projection, ensure_ascii=False)
         + '\n\n=== CONTEXT 3: PATIENT RECORD (facts only) ===\n'
         + patient_input
@@ -240,21 +310,43 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
     )
 
 
+def active_claim_batch_system_prompt():
+    """Task-specific instructions for a direct, tool-free structured call.
+
+    The legacy evidence-auditor skill mixes this batch task with a deepagent,
+    tool retrieval, TODO management, holistic findings and safety invariants.
+    Those incompatible responsibilities must not be sent to the batch model.
+    """
+    return """You are the bounded active-claim evidence auditor for one direct structured-output call.
+Use only the supplied current report, this batch's preserved evidence and the patient record.
+Do not call tools, use TODO lists, run the 15-item safety checklist, resolve revision tasks,
+or enumerate upstream source IDs. This is not a holistic report/safety/revision audit.
+
+Return one complete AuditFinding for every requested active claim_id in the exact given order.
+Do not stop after a prefix. Do not copy claim or citation text: Python retains them by ID.
+For each claim, read its source_core_summary and compare it with the exact clinical wording.
+Independently judge physical replay, semantic support, patient applicability and evidence level.
+Fill every schema field, including all three semantic statuses and nonempty claim-specific
+audit_comments. An empty judgment, null status or copied prefix is not a completed audit.
+Preserve uncertainty; do not invent evidence or upgrade partial support to direct."""
+
+
 def validate_batch_judgments(claims, response):
     response = response.model_dump() if hasattr(response, 'model_dump') else response
-    from skills.evidence_reliability.scripts.report import (
-        audit_findings_schema_errors, normalize_audit_finding_enums,
-    )
     findings = normalize_audit_finding_enums(response['audit_findings'])[0]
+    expected = [claim['claim_id'] for claim in claims]
+    actual = [finding.get('claim_id') for finding in findings]
+    if actual != expected:
+        raise ValueError(f'Audit batch must return exact ordered claim IDs: expected={expected}, actual={actual}')
     errors = audit_findings_schema_errors(findings)
     if errors:
         raise ValueError(f'Audit batch has unsupported judgment vocabulary: {errors}')
     findings = AuditBatchOutput.model_validate({'audit_findings': findings}).model_dump()['audit_findings']
-    expected = [claim['claim_id'] for claim in claims]
-    actual = [finding['claim_id'] for finding in findings]
-    if actual != expected:
-        raise ValueError(f'Audit batch must return exact ordered claim IDs: expected={expected}, actual={actual}')
-    return findings
+    by_id = {claim['claim_id']: claim for claim in claims}
+    return [{**finding,
+             'claim': by_id[finding['claim_id']].get('claim', ''),
+             'citation': by_id[finding['claim_id']].get('citation', '')}
+            for finding in findings]
 
 
 def audit_active_claims(report, patient_input, temporal, request_batch, batch_size=AUDIT_BATCH_SIZE):

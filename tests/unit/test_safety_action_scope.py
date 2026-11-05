@@ -56,3 +56,20 @@ def test_full_report_historical_dose_does_not_override_clean_structured_actions(
     result = final_report_checks(report, "", [], [], {})
     critical = result["legacy_full_report_rules"]["critical_violations"]
     assert not any(row["rule_id"] == "SI-002" for row in critical)
+
+
+def test_missing_typed_actions_cannot_be_misread_as_structured_safety_coverage(monkeypatch):
+    monkeypatch.setattr("nodes.node_citation_verify.scripts.verify_citations.verify_citations", lambda *args, **kwargs: ([], 0, 0, 0))
+    report = {"patient_summary": {}, "claim_citations": [], "proposed_actions": []}
+    result = final_report_checks(report, "", [], [], {})
+    assert result["structured_action_count"] == 0
+    assert result["structured_action_coverage"] == "unavailable"
+    assert result["structured_action_scope"] == "unavailable_no_typed_actions_conservative_full_report_fallback"
+
+
+def test_typed_dexamethasone_dose_over_threshold_still_blocks_without_justification():
+    from core.safety_invariants import check_dexamethasone_dose
+    actions = [{"intent": "proposed", "action": "地塞米松20 mg每日一次。", "conditions": "开始治疗。"}]
+    assert check_dexamethasone_dose(json.dumps(actions, ensure_ascii=False)) is False
+    actions[0]["conditions"] = "脑疝风险，明确高剂量指征，尽快减停。"
+    assert check_dexamethasone_dose(json.dumps(actions, ensure_ascii=False)) is True

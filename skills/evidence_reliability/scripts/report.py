@@ -160,6 +160,10 @@ def final_report_checks(report: dict, patient: str, outputs: list, receipts: lis
     return {'check_version':'1.0.0','schema_valid':schema_error is None,'schema_error':schema_error,
             'physical_citation_counts':{'verified':n_good,'failed':n_bad,'skipped':n_skipped},
             'legacy_full_report_rules':rules,'structured_action_rules':projected_rules,
-            'structured_action_count':len(proposed),'rules_disagreement_requires_review':rules.get('passed')!=projected_rules.get('passed'),
+            'structured_action_count':len(proposed),
+            'structured_action_scope':('typed_proposed_and_conditional_actions' if proposed else
+                                       'unavailable_no_typed_actions_conservative_full_report_fallback'),
+            'structured_action_coverage':'available' if proposed else 'unavailable',
+            'rules_disagreement_requires_review':rules.get('passed')!=projected_rules.get('passed'),
             'patient_fact_ledger':fact_ledger(patient,report.get('pharmacy_assessment')),
             'clinical_approval':False,'graph_gate_result_unchanged':True}

@@ -2422,22 +2422,22 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
 
 
 def _infer_failure_stage(state: MDTState) -> str:
-    """Identify the current report failure, not an upstream failure already admitted.
+    """Identify the newest actionable failure, not an already admitted upstream one.
 
-    Every report rewrite resets its downstream gate state. Source-clinical tasks
-    are checked before the numeric Gate 1 result and therefore take precedence.
-    A stale SA completion flag alone must not veto an audited final report.
+    Once Gate 1 has been admitted, an unchanged incomplete audit cannot demote
+    a subsequent Gate 3 failure back to Gate 1. Its unresolved evidence status
+    remains in state and final artifact checks; it is not silently cleared.
     """
+    if state.get("gate_3_passed") is False:
+        return "gate_3"
     if _duration_handoff_requests(state) or _source_repair_requests(state):
         return "clinical_source_repair"
+    if state.get("gate_2_passed") is False:
+        return "gate_2"
     if state.get("inline_citation_audit_passed") is False:
         return "inline_citation_audit"
     if state.get("gate_1_passed") is False:
         return "gate_1"
-    if state.get("gate_2_passed") is False:
-        return "gate_2"
-    if state.get("gate_3_passed") is False:
-        return "gate_3"
     if not state.get("final_report") and state.get("sa_completion_passed") is False:
         return "sa_completion"
     return "unknown"
@@ -4213,7 +4213,11 @@ def node_orchestrator_review(state: MDTState):
             "belongs to oncology pharmacy. Do not rewrite either source bundle. Reconcile disagreements "
             "with explicit conditional options; do not declare pharmacy or workflow validation a clinical approval. "
             "The runtime copies current pharmacy_assessment and workflow_validation. Use pharmacy claims for "
-            "implementation rules and primary oncology claims for efficacy/strategy; do not substitute one for the other."
+            "implementation rules and primary oncology claims for efficacy/strategy; do not substitute one for the other. "
+            "Populate proposed_actions for every current or conditional recommendation using its actual intent, "
+            "conditions and linked option/evidence IDs. These typed actions are the deterministic safety-audit "
+            "scope; leaving them empty prevents a current recommendation from receiving that structured audit. "
+            "Do not turn history, withheld therapy or excluded alternatives into proposed actions."
         )
     context_text = _synthesis_context(context_messages, sa_outputs)
 
@@ -4511,7 +4515,8 @@ def node_evidence_audit(state: MDTState):
 
     if current_context().get('evidence_handoff_version'):
         from core.audit_identity import (
-            HolisticAuditOutput, holistic_audit_input, validate_holistic_audit_output,
+            HolisticAuditOutput, holistic_audit_input, holistic_audit_system_prompt,
+            validate_holistic_audit_output, validate_holistic_semantic_findings,
         )
         audit_input = holistic_audit_input(
             report_dict, patient_input, temporal_context(current_context()),
@@ -4521,19 +4526,39 @@ def node_evidence_audit(state: MDTState):
         )
         # Direct structured output avoids aggregate deepagent responses that omit task identities.
         auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
-        holistic_llm = auditor_config["model"].with_structured_output(HolisticAuditOutput)
+        holistic_llm = auditor_config["model"].with_structured_output(
+            HolisticAuditOutput, include_raw=True)
+        holistic_system = holistic_audit_system_prompt()
         audit_receipt = {
             'receipt_version': '1.0.0', 'batch_id': 'holistic_final_report',
             'output_contract': 'HolisticAuditOutput',
-            'messages': [{'role': 'system', 'content_sha256': __import__('hashlib').sha256(auditor_config['system_prompt'].encode()).hexdigest()},
+            'messages': [{'role': 'system', 'content': holistic_system,
+                          'content_sha256': __import__('hashlib').sha256(holistic_system.encode()).hexdigest()},
                          {'role': 'human', 'content_sha256': __import__('hashlib').sha256(audit_input.encode()).hexdigest()}],
         }
+
+        def capture_holistic_receipt(result, receipt_key):
+            raw = result.get('raw') if isinstance(result, dict) else None
+            metadata = getattr(raw, 'response_metadata', {}) or {}
+            usage = getattr(raw, 'usage_metadata', {}) or metadata.get('token_usage', {})
+            audit_receipt[receipt_key] = {
+                'finish_reason': metadata.get('finish_reason'),
+                'model_name': metadata.get('model_name'),
+                'response_id': metadata.get('id'),
+                'token_usage': usage,
+                'tool_call_count': len(getattr(raw, 'tool_calls', []) or []),
+                'invalid_tool_call_count': len(getattr(raw, 'invalid_tool_calls', []) or []),
+            }
+            if not isinstance(result, dict) or result.get('parsing_error') is not None:
+                raise ValueError(f"Structured holistic-audit parsing failed: {result.get('parsing_error')}")
+            return result['parsed']
         try:
             try:
-                raw_holistic = _invoke_llm_with_retry(holistic_llm.invoke, [
-                    SystemMessage(content=auditor_config["system_prompt"]),
+                result = _invoke_llm_with_retry(holistic_llm.invoke, [
+                    SystemMessage(content=holistic_system),
                     HumanMessage(content=audit_input),
                 ], node_label="node_evidence_audit:holistic")
+                raw_holistic = capture_holistic_receipt(result, 'response_metadata')
                 audit_output = validate_holistic_audit_output(
                     raw_holistic, open_tasks(state.get('sa_revision_tasks')))
             except (ValueError, TypeError, KeyError) as exc:
@@ -4552,23 +4577,33 @@ def node_evidence_audit(state: MDTState):
                     "patient_applicability=applicable|extrapolated|not_applicable|uncertain. "
                     "Prose belongs only in description, repair_instruction and rationale."
                 )
-                raw_holistic = _invoke_llm_with_retry(holistic_llm.invoke, [
-                    SystemMessage(content=auditor_config["system_prompt"]),
+                result = _invoke_llm_with_retry(holistic_llm.invoke, [
+                    SystemMessage(content=holistic_system),
                     HumanMessage(content=repair_prompt),
                 ], node_label="node_evidence_audit:holistic_identity_repair")
                 audit_receipt['identity_repair_attempted'] = True
                 audit_receipt['repair_scope'] = 'clinical_finding_enums_and_revision_identity'
+                raw_holistic = capture_holistic_receipt(result, 'repair_response_metadata')
                 audit_output = validate_holistic_audit_output(
                     raw_holistic, open_tasks(state.get('sa_revision_tasks')))
             audit_receipt['status'] = 'complete'
         except Exception as exc:
-            # Preserve an explicit unavailable audit rather than losing its execution state.
+            # A task-identity failure must not erase valid semantic safety
+            # findings. Preserve them only when their independent schema is
+            # valid, and leave all unreviewed tasks awaiting clinical review.
             audit_receipt.update(status='incomplete', error=f'{type(exc).__name__}: {exc}')
-            audit_output = {
-                'clinical_findings': [], 'detected_violations': [],
-                'revision_resolutions': [], 'audit_execution_status': 'incomplete',
-                'holistic_audit_error': f'{type(exc).__name__}: {exc}',
-            }
+            try:
+                audit_output = getattr(exc, 'audit_output', None)
+                if audit_output is None:
+                    audit_output = validate_holistic_semantic_findings(raw_holistic)
+                audit_receipt['preserved_semantic_findings_despite_identity_error'] = True
+            except Exception:
+                audit_output = {
+                    'clinical_findings': [], 'detected_violations': [],
+                    'revision_resolutions': [],
+                }
+            audit_output.update(audit_execution_status='incomplete',
+                                holistic_audit_error=f'{type(exc).__name__}: {exc}')
         audit_output['audit_request_receipts'] = [audit_receipt]
     else:
         audit_output = {}
@@ -4655,23 +4690,27 @@ def node_evidence_audit(state: MDTState):
             audit_output = {"_error": str(e)}
 
     if current_context().get('evidence_handoff_version'):
-        from core.audit_identity import AuditBatchOutput, audit_active_claims, audit_claim_batch_prompt
+        from core.audit_identity import (
+            AuditBatchOutput, active_claim_batch_system_prompt,
+            audit_active_claims, audit_claim_batch_prompt,
+        )
         def request_claim_batch(targets, repair=False, batch_id=''):
             auditor_config = get_sa_config("evidence-auditor", resolve_model=True)
-            batch_llm = auditor_config["model"].with_structured_output(AuditBatchOutput)
+            batch_llm = auditor_config["model"].with_structured_output(AuditBatchOutput, include_raw=True)
             prompt = audit_claim_batch_prompt(
                 report_dict, targets, patient_input,
                 temporal_context(current_context()), repair=repair,
             )
+            system_prompt = active_claim_batch_system_prompt()
             request_messages = [
-                SystemMessage(content=auditor_config["system_prompt"]),
+                SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),
             ]
             # Direct structured calls do not pass through the deepagent trace.
             # Preserve the actual role-separated payloads before transport so
             # both successful and failed batches can be reconstructed offline.
             import hashlib
-            audit_output.setdefault('audit_request_receipts', []).append({
+            receipt = {
                 'receipt_version': '1.0.0',
                 'context_contract_version': '1.0.0',
                 'batch_id': batch_id,
@@ -4682,9 +4721,27 @@ def node_evidence_audit(state: MDTState):
                               'content': message.content,
                               'content_sha256': hashlib.sha256(message.content.encode()).hexdigest()}
                              for message in request_messages],
-            })
-            return _invoke_llm_with_retry(batch_llm.invoke, request_messages,
-                                          node_label="node_evidence_audit:active_claim_batch")
+            }
+            audit_output.setdefault('audit_request_receipts', []).append(receipt)
+            result = _invoke_llm_with_retry(batch_llm.invoke, request_messages,
+                                            node_label="node_evidence_audit:active_claim_batch")
+            raw = result.get('raw') if isinstance(result, dict) else None
+            metadata = getattr(raw, 'response_metadata', {}) or {}
+            usage = getattr(raw, 'usage_metadata', {}) or metadata.get('token_usage', {})
+            receipt['response_metadata'] = {
+                'finish_reason': metadata.get('finish_reason'),
+                'model_name': metadata.get('model_name'),
+                'response_id': metadata.get('id'),
+                'token_usage': usage,
+                'tool_call_count': len(getattr(raw, 'tool_calls', []) or []),
+                'invalid_tool_call_count': len(getattr(raw, 'invalid_tool_calls', []) or []),
+                'tool_argument_chars': sum(len(json.dumps(call.get('args'), ensure_ascii=False))
+                                           for call in (getattr(raw, 'tool_calls', []) or [])),
+            }
+            if result.get('parsing_error') is not None:
+                receipt['parsing_error'] = str(result['parsing_error'])
+                raise ValueError(f"Structured claim-audit parsing failed: {result['parsing_error']}")
+            return result['parsed']
 
         # Holistic findings retain their clinical/safety role; only the bounded
         # active-claim path may supply audit_findings and EGR/SCR judgments.
@@ -4868,15 +4925,18 @@ def node_gate_3(state: MDTState):
     # artifact audit. Full-report history must not become a proposed regimen.
     # Reports without typed actions retain the conservative full-text fallback.
     report_for_rules = final_report
+    safety_action_scope = 'unavailable_no_typed_actions_conservative_full_report_fallback'
     try:
         report_dict = json.loads(final_report)
         actions = report_dict.get('proposed_actions') or []
         scoped_actions = [a for a in actions if a.get('intent') in {'proposed', 'conditional'}]
         if scoped_actions:
             report_for_rules = json.dumps(scoped_actions, ensure_ascii=False)
+            safety_action_scope = 'typed_proposed_and_conditional_actions'
     except (ValueError, TypeError):
         pass
     rule_result = run_safety_check(report_for_rules, sa_outputs_dict)
+    rule_result['action_scope'] = safety_action_scope
 
     print("🔒 [Gate 3] Running 15 safety invariants...")
 
@@ -4929,6 +4989,8 @@ def node_gate_3(state: MDTState):
             "total_violations": len(violations),
             "summary": " | ".join(summary_parts),
         }
+        result['action_scope'] = safety_action_scope
+        result['semantic_audit_status'] = audit_result.get('audit_execution_status', 'unavailable')
     else:
         print("  detected_violations not found in audit_result. Falling back to rule-based run_safety_check...")
         result = rule_result
@@ -5262,6 +5324,9 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
         return "node_gate_2"
     if stage == "gate_2":
         return "node_gate_3"
+    if stage == "gate_3":
+        # Admission never clears the failed safety audit or unfinished evidence audit.
+        return END
     return END
 
 
@@ -5713,7 +5778,9 @@ if __name__ == "__main__":
                 checks['graph_audit_matches_current_draft'] = checks['graph_audited_draft_sha256'] == checks['current_draft_sha256']
                 artifact_ok = (checks['schema_valid'] and checks['physical_citation_counts']['failed']==0
                     and not checks['legacy_full_report_rules'].get('critical_violations')
-                    and checks['graph_audit_matches_current_draft'])
+                    and checks['graph_audit_matches_current_draft']
+                    and checks['structured_action_coverage'] == 'available'
+                    and vals.get('audit_result', {}).get('audit_execution_status') == 'complete')
                 checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
                 report_dict['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
                 if not artifact_ok:

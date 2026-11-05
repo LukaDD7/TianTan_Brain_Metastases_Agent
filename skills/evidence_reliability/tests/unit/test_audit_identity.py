@@ -22,7 +22,8 @@ def judgment(cid, supported=False):
     return {'claim_id':cid,'claim':'Current assertion','citation':'Registered source',
             'physical_traceability':True,'support_consistency':supported,'ebm_level_correctness':False,
             'semantic_support_status':'direct' if supported else 'unsupported',
-            'patient_applicability':'applicable','audit_comments':'Independent test judgment.'}
+            'patient_applicability':'applicable','physical_replay_status':'verified',
+            'audit_comments':'Independent test judgment.'}
 
 
 def report():
