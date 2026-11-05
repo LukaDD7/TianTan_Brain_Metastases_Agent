@@ -38,7 +38,7 @@ from core.evidence_receipts import ReceiptStore, bind_claim_receipts
 from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
 from core.clinical_sa_middleware import clinical_middleware_stack
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
-    PHARMACY_AGENT, source_context as pharmacy_source_context, validate_review, current_review,
+    PHARMACY_AGENT, pharmacy_receipt_index, source_context as pharmacy_source_context, validate_review, current_review,
 )
 
 from langgraph.graph import StateGraph, START, END
@@ -2030,7 +2030,7 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
                 "messages": [SystemMessage(content="[Pharmacy] Unchanged upstream context; current review reused.")]}
     prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
     receipts = state.get("evidence_receipts", [])
-    receipt_index = [{k: r[k] for k in ("receipt_id", "tool_name", "tool_args_json")} for r in receipts]
+    receipt_index = pharmacy_receipt_index(receipts)
     clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
     revision_tasks = json.dumps(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT), ensure_ascii=False)
     # The current clinical_context is already in the new HumanMessage. Do not

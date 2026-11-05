@@ -10,7 +10,7 @@ from core.evidence_receipts import ReceiptStore, validate_receipt, fetch_evidenc
 from core.sa_configs import get_sa_config
 from schemas.v6_expert_schemas import OncologyPharmacyOutput
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_context, current_review, validate_review, fact_candidates
-from skills_sa.oncology_pharmacy_sa.tests.fixtures import records, pharmacy_output, final_report
+from skills_sa.oncology_pharmacy_sa.tests.fixtures import clinical_outputs, records, pharmacy_output, final_report
 from nodes.node_citation_verify.scripts.verify_citations import verify_citations
 from skills.universal_bm_mdt_skill.scripts.format_report import _render_pharmacy_contract
 
@@ -40,6 +40,78 @@ def test_pharmacy_registry_tools_policy_and_legacy_isolation():
         props = tools["pharmacy_label_lookup"].args_schema.model_json_schema()["properties"]
         assert props["required_sections"]["type"] == "string"
     assert "fetch_evidence_receipt" not in {t.name for t in get_sa_config("primary-oncology-specialist")["tools"]}
+
+
+def test_pharmacy_projection_preserves_decision_identity_but_not_replay_payload():
+    rows = clinical_outputs()
+    option = rows[0]["output"]["systemic_assessment"]["systemic_options"][0]
+    option.update({
+        "when_to_choose": "synthetic condition",
+        "limitations": "synthetic limitation",
+        "components": [{"drug_name": "synthetic-drug", "route": "IV", "status": "current", "fact_ref": "synthetic fact"}],
+        "evidence_ids": ["po_source"],
+    })
+    rows[0]["output"]["oncology_citations"] = [{
+        "claim_id": "po_source", "evidence_handle": "actual-handle",
+        "claim": "synthetic semantic statement", "citation": "synthetic citation",
+        "source_core_summary": "synthetic source text",
+        "tool_args": {"query": "large replay payload " * 1000},
+        "tool_args_json": "large replay payload" * 1000,
+        "verification_evidence": "large audit payload" * 1000,
+    }]
+    rows.append({"agent": "neurosurgery-specialist", "output_id": "test/surgery/0",
+                 "output": {"surgical_urgency": "elective", "medication_holding": ["synthetic anticoagulant"],
+                            "surgical_rationale": [{"claim": "synthetic plan", "citation": "synthetic citation",
+                                                     "tool_args": {"large": "x" * 10000}}]}})
+    full = source_context(rows)
+    projected = full["latest_clinical_outputs"]
+    primary = next(row for row in projected if row["agent"] == "primary-oncology-specialist")
+    assert primary["output"]["systemic_assessment"]["systemic_options"] == [option]
+    assert primary["output"]["oncology_citations"][0]["evidence_handle"] == "actual-handle"
+    assert "large replay payload" not in json.dumps(projected)
+    assert "large audit payload" not in json.dumps(projected)
+    surgery = next(row for row in projected if row["agent"] == "neurosurgery-specialist")
+    assert surgery["output"]["medication_holding"] == ["synthetic anticoagulant"]
+    assert surgery["output"]["surgical_rationale"][0]["claim"] == "synthetic plan"
+    assert "tool_args" not in surgery["output"]["surgical_rationale"][0]
+    # Full content still binds the cache/version hash even when only its digest
+    # is visible. An opaque replay argument change must invalidate the review.
+    rows[0]["output"]["oncology_citations"][0]["tool_args_json"] = "changed"
+    assert source_context(rows)["source_context_sha256"] != full["source_context_sha256"]
+
+
+def test_pharmacy_projection_preserves_citation_identity_for_cross_specialty_findings():
+    rows = clinical_outputs()
+    rows[0]["output"]["oncology_citations"] = [{
+        "claim_id": "po_source", "claim": "synthetic statement",
+        "source_core_summary": "large source text " * 1000,
+        "evidence_handle": "actual-handle",
+    }]
+    claim = source_context(rows)["latest_clinical_outputs"][0]["output"]["oncology_citations"][0]
+    assert claim["claim"] == "synthetic statement"
+    assert claim["evidence_handle"] == "actual-handle"
+    assert "large source text" not in json.dumps(claim)
+
+
+def test_pharmacy_projection_has_no_source_missing_placeholder():
+    rows = source_context(clinical_outputs())["latest_clinical_outputs"]
+    primary = next(row for row in rows if row["agent"] == "primary-oncology-specialist")
+    assert primary["status"] == "success"
+    assert primary["output"]["systemic_assessment"]["systemic_options"][0]["option_id"] == "o1"
+
+
+def test_pharmacy_receipt_index_preserves_identity_without_source_bodies():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_receipt_index
+    rows = [{"receipt_id": "er_test", "tool_name": "pharmacy_label_lookup",
+             "tool_args_json": json.dumps({"drug_name": "synthetic", "required_sections": "warnings_precautions"}),
+             "result_json": json.dumps({"status": "success", "retrieval_status": "content_available",
+                                        "identity": {"canonical_name": "synthetic", "route": "IV"},
+                                        "available_sections": ["warnings_precautions"],
+                                        "safety_sections": {"warnings_precautions": "large evidence body " * 1000}})}]
+    row = pharmacy_receipt_index(rows)[0]
+    assert row["identity"]["canonical_name"] == "synthetic"
+    assert row["available_sections"] == ["warnings_precautions"]
+    assert "large evidence body" not in json.dumps(row)
 
 
 @pytest.mark.parametrize("mutation", ["revision", "content", "local_plan"])

@@ -20,17 +20,123 @@ def pharmacy_label_lookup(drug_name: str, expected_route: str = "", required_sec
     return drug_label_lookup_skill(drug_name, expected_route or None, sections or None, jurisdiction or None)
 
 
+# These are the pharmacy decision inputs, not a second clinical summary. In
+# particular, do not replace source options, components, doses or fact_refs with
+# an LLM-written digest: their exact identities are checked by validate_review.
+_CLINICAL_PROJECTIONS = {
+    "imaging-specialist": (
+        "reasoning", "max_diameter_cm", "lesion_count", "location_details",
+        "hemorrhage_present", "local_rejected_alternatives",
+    ),
+    "molecular-pathology-specialist": (
+        "oncokb_evidence_level", "variant_details", "further_testing_required",
+        "testing_priority", "therapy_options", "drug_safety_disclosures",
+        "local_rejected_alternatives",
+    ),
+    "primary-oncology-specialist": (
+        "primary_tumor_type", "histology", "systemic_control_status", "kps_score",
+        "treatment_line", "treatment_line_certainty", "treatment_line_summary",
+        "candidate_drug_list", "local_rejected_alternatives", "systemic_assessment",
+        "cns_exposure_assessment",
+    ),
+    "neurosurgery-specialist": (
+        "surgical_urgency", "surgical_goal", "anesthesia_risk_asa",
+        "bleeding_risk_concern", "medication_holding", "local_rejected_alternatives",
+    ),
+    "radiation-oncology-specialist": (
+        "radiation_modality", "dose_fractionation", "recommended_regimens",
+        "historical_treatments", "local_rejected_alternatives",
+    ),
+}
+
+
+def _citation_digest(claim):
+    """Keep semantic claim text and read identity, not replay/audit payload bulk."""
+    if not isinstance(claim, dict):
+        return {"unexpected_citation_shape": str(claim)}
+    return {key: claim.get(key) for key in (
+        "claim_id", "evidence_handle", "evidence_receipt_id", "claim", "citation",
+        "evidence_level", "citation_type", "source_agent",
+    )}
+
+
+def _project_clinical_output(row):
+    agent = row.get("agent")
+    output = row.get("output") or {}
+    projected = {key: deepcopy(output[key]) for key in _CLINICAL_PROJECTIONS.get(agent, ())
+                 if key in output}
+    for key, value in output.items():
+        if key.endswith("_citations") and isinstance(value, list):
+            projected[key] = [_citation_digest(claim) for claim in value]
+    if agent == "primary-oncology-specialist":
+        assessment = projected.get("systemic_assessment") or {}
+        # These six strings repeat the linked source claims and applicability
+        # notes. The claims themselves remain available by evidence_handle;
+        # all actual options, safety conditions and decision gaps stay verbatim.
+        assessment.pop("evidence_alignment", None)
+        assessment.pop("coverage_review", None)
+    if agent == "neurosurgery-specialist":
+        projected["surgical_rationale"] = [_citation_digest(claim) for claim in output.get("surgical_rationale", [])]
+    return {
+        "agent": agent, "output_id": row.get("output_id"),
+        "revision": row.get("source_revision", 0), "status": row.get("status"),
+        "output": projected,
+    }
+
+
+def pharmacy_receipt_index(receipts):
+    """Compact discovery snapshot; use list_run_receipts for filtered handles.
+
+    The physical receipt rows retain full arguments/results for replay. Sending
+    every tool argument and all section aliases to the model duplicates that
+    audit store and has triggered whole-message history offload in live runs.
+    """
+    rows = []
+    for receipt in receipts:
+        try:
+            body = json.loads(receipt.get("result_json") or "{}")
+        except (TypeError, ValueError):
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        row = {key: deepcopy(receipt[key]) for key in (
+            "receipt_id", "tool_name", "scope_id", "attempt_ordinal",
+        ) if key in receipt}
+        for key in ("status", "retrieval_status", "available_sections", "body_chars"):
+            if key in body:
+                row[key] = deepcopy(body[key])
+        identity = body.get("identity") or {}
+        if isinstance(identity, dict):
+            row["identity"] = {key: identity[key] for key in (
+                "canonical_name", "route", "jurisdiction", "source_version",
+            ) if key in identity}
+        rows.append(row)
+    return rows
+
+
 def source_context(outputs, patient_input=""):
-    """Call with latest-per-agent records; binds all upstream content/revisions."""
+    """Bind full upstream content/revisions; expose a task-scoped model projection."""
     upstream = sorted((r for r in outputs if r.get("agent") != PHARMACY_AGENT), key=lambda r: r.get("agent", ""))
     rows = [{"agent": r.get("agent"), "output_id": r.get("output_id"),
              "revision": r.get("source_revision", 0), "status": r.get("status"),
              "output": r.get("output") or {}} for r in upstream]
     primary = next((r for r in rows if r["agent"] == "primary-oncology-specialist"), {})
     options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get("systemic_options", [])
-    return {"source_context_sha256": digest({"clinical_outputs": rows, "patient_input": patient_input}),
-            "source_option_ids": [o["option_id"] for o in options],
-            "latest_clinical_outputs": rows}
+    return {
+        "source_context_sha256": digest({"clinical_outputs": rows, "patient_input": patient_input}),
+        "source_option_ids": [o["option_id"] for o in options],
+        "projection_contract": {
+            "version": "1.0.0",
+            "scope": "pharmacy_decision_fields_citation_digests_and_receipt_directory",
+            "full_source_hash_includes": "all upstream outputs, identities, revisions and raw patient input",
+            "excluded_model_payloads": (
+                "citation replay arguments/results/verification metadata; evidence_alignment "
+                "duplicating source claim text; surgical citation tool payloads"
+            ),
+            "evidence_access": "Use list_run_receipts and fetch_evidence_receipt for full source text. Never invent missing options or handles.",
+        },
+        "latest_clinical_outputs": [_project_clinical_output(row) for row in rows],
+    }
 
 
 def fact_candidates(patient):

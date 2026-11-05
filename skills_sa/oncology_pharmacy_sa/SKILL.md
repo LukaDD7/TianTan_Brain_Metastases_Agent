@@ -11,6 +11,8 @@ description: 对脑转移MDT的最新临床方案做独立药学核对，覆盖�
 
 输入中patient_input是原始病历；DERIVED CLINICAL CONTEXT是其他SA的意见，不能当原始患者事实。source_context_sha256由执行器绑定本次实际输入，你可留null，不用手写哈希。逐一覆盖上下文给出的source_option_ids。若没有系统治疗option，仍核对病历实际用药，解释范围，不制造新方案。
 
+当前DERIVED CLINICAL CONTEXT是**药学必要投影**，不是缺失的上游输出：primary-oncology-specialist的systemic_assessment已包含每个source option的完整组件、途径、剂量/事实引用、选择条件、限制和安全监测字段；各SA claim保留claim_id、语义声明、来源标签及实际读取handle。projection_contract说明被省略的tool replay/audit元数据、上游证据长摘要和对齐复述。不得因为看不到这些工程元数据而声称“未见primary options”或“上游未提供方案”。直接用当前结构化option逐一审查；available_evidence_receipts只是紧凑的发现快照，不是全部正文。需要完整证据正文或section handle时，按实际claim evidence_handle读取，或用list_run_receipts(tool_name/drug_name/status)筛选，再由fetch_evidence_receipt读取返回的真实handle。不得读取/conversation_history/来重建本投影。
+
 1. 按原句、日期、途径和组件核对当前/近期/暂停/历史用药。末次单药不能证明其他药已停，也不能证明原三联继续。保留unknown。分清药品通用名、制剂、给药途径和别名。
 2. 读取全部临床SA最新意见，尤其病理/分子、局部治疗时间及既往毒性。原始病历与SA矛盾时列fact finding，不能默默选择较方便的值。
 3. fact_checks必须分别处理current_medications、neutrophils、platelets、renal_function、hepatic_function、prior_toxicity、patient_preferences。present需source_quote为原始病历中的准确子串。无偏好记录为missing/uncertain，不能当不适用。已有但不够近期用needs_recent_value，不能写完全未提供。

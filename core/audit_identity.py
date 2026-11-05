@@ -177,9 +177,40 @@ def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=
     )
 
 
+def claim_batch_report_projection(report, claims):
+    """Current report wording plus only this batch's evidence.
+
+    Full upstream bundle copies, every other claim, and tool replay metadata are
+    execution/audit context, not necessary model input for a four-claim batch.
+    The full report and all role-separated prompts remain in the graph/trace.
+    """
+    projected = {
+        key: deepcopy(value) for key, value in report.items()
+        if key not in {
+            'claim_citations', 'systemic_assessment', 'pharmacy_assessment',
+            'proposed_actions', 'workflow_validation', 'systemic_contract_warnings',
+            'evidence_policy_events',
+        }
+    }
+    projected['claim_citations'] = [{
+        key: deepcopy(claim.get(key)) for key in (
+            'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
+            'evidence_handle', 'evidence_receipt_id', 'verified',
+        )
+    } for claim in claims]
+    projected['projection_contract'] = {
+        'scope': 'current_report_wording_and_this_active_claim_batch_only',
+        'active_claim_ids': [claim['claim_id'] for claim in claims],
+        'full_report_remains_in': 'MDTState.final_report and audit_request_receipts',
+        'excluded': 'other claims, duplicate upstream bundles, action/workflow mirrors, tool replay arguments and execution metadata',
+    }
+    return projected
+
+
 def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=False):
     manifest = audit_context_manifest(report)
     batch_ids = [claim['claim_id'] for claim in claims]
+    report_projection = claim_batch_report_projection(report, claims)
     return (
         temporal + '\n\n'
         '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH (this is the final report claim subset) ===\n'
@@ -189,13 +220,15 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
                       'instruction': 'Return EXACTLY one AuditFinding for each listed claim_id, in the same order. '
                                      'Do not output IDs from any other context. Do not merge or split claims.',
                       'claims': claims}, ensure_ascii=False)
-        + '\n\n=== CONTEXT 2: CURRENT FINAL REPORT (clinical wording under review) ===\n'
-        + json.dumps(report, ensure_ascii=False)
+        + '\n\n=== CONTEXT 2: CURRENT FINAL REPORT WORDING AND THIS BATCH EVIDENCE (clinical wording under review) ===\n'
+        + json.dumps(report_projection, ensure_ascii=False)
         + '\n\n=== CONTEXT 3: PATIENT RECORD (facts only) ===\n'
         + patient_input
         + '\n\n=== OUTPUT BOUNDARY ===\n'
         + ('This is a bounded identity repair for the active batch; do not re-audit unrelated IDs.\n' if repair else '')
         + 'Only audit_findings is returned by this call. Python merges batches and computes EGR/SCR. '
+          'The previous attempt is not authoritative: you MUST include every requested claim_id, even if '
+          'you previously returned only a prefix. Empty findings are never a valid batch response. '
           'Judge physical replay, semantic support, patient applicability and evidence-level wording independently. '
           'Use ONLY these exact enum values, even when adding limitations in audit_comments: '
           'physical_traceability=true|false; semantic_support_status=direct|partial|unsupported|uncertain; '

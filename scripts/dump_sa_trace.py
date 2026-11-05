@@ -42,8 +42,15 @@ DEFAULT_AGENTS = [
 def _resolve_thread_id(db_path: Path, session: str, agent: str) -> str:
     """Resolve actual frozen-run IDs before applying the legacy prefix."""
     expected = f"/{agent}"
-    with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
-        threads = [row[0] for row in conn.execute("select distinct thread_id from writes where thread_id like ?", (f"%{expected}",))]
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
+            threads = [row[0] for row in conn.execute("select distinct thread_id from writes where thread_id like ?", (f"%{expected}",))]
+    except sqlite3.OperationalError as exc:
+        if "no such table: writes" not in str(exc):
+            raise
+        # A still-initializing SA may have a zero-byte/empty SQLite file.
+        # Let dump_agent return its ordinary read error instead of aborting all agents.
+        return f"{session}/{agent}"
     candidates = [f"{session}/{agent}"]
     if not session.startswith("mdt_session_"):
         candidates.append(f"mdt_session_{session}/{agent}")
