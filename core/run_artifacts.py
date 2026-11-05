@@ -91,6 +91,56 @@ def public_report_checks(checks):
     return projected
 
 
+def source_output_identities(outputs):
+    """Identify exact SA generations used by a synthesis or terminal state."""
+    latest = {}
+    for row in outputs or []:
+        if isinstance(row, dict) and row.get('agent'):
+            latest[row['agent']] = row
+    return sorted([{
+        'owner': agent,
+        'output_id': row.get('output_id') if isinstance(row.get('output_id'), str) else None,
+        'source_revision': row.get('source_revision')
+        if isinstance(row.get('source_revision'), int) else None,
+    } for agent, row in latest.items()], key=lambda row: row['owner'])
+
+
+def report_source_is_current(vals):
+    """A newer SA generation makes the old synthesis a historical draft."""
+    expected = (vals.get('report_execution_receipt') or {}).get('source_output_identities')
+    if expected is None:
+        # Preserve rendering of legacy drafts. Negative source reviews are still
+        # fail-closed; exact source freshness exists in all newly generated runs.
+        return True
+    return expected == source_output_identities(vals.get('sa_outputs'))
+
+
+def terminal_execution_reasons(vals):
+    """Bounded, machine-readable reasons a terminal draft is not a fresh final."""
+    audit = vals.get('audit_result') or {}
+    review = audit.get('submitted_revision_review') or {}
+    execution = vals.get('report_execution_receipt') or {}
+    reasons = []
+    if execution.get('status') == 'incomplete':
+        reasons.append('final_report_structured_execution_incomplete')
+    if review.get('status') == 'incomplete':
+        reasons.append('submitted_revision_clinical_review_incomplete')
+    if review.get('status') == 'complete' and vals.get('sa_revision_tasks'):
+        from core.revision_review import submitted_review_is_current
+        if not submitted_review_is_current(vals):
+            reasons.append('submitted_revision_unresolved')
+    if not report_source_is_current(vals):
+        reasons.append('stale_pre_repair_synthesis')
+    if ((vals.get('run_contract_context') or {}).get('evidence_handoff_version')
+            and vals.get('final_report') and audit.get('audit_execution_status') != 'complete'):
+        reasons.append('current_report_audit_incomplete')
+    if vals.get('final_report') and not reasons and vals.get('gate_3_passed') is not True:
+        reasons.append('pre_repair_synthesis_not_current_final')
+    if not vals.get('final_report') and not reasons:
+        reasons.append('no_final_report')
+    return reasons
+
+
 def artifact_checks_passed(report_checks, vals):
     """Only current source closure and a complete three-gate report can pass."""
     from core.revision_review import submitted_review_is_current
@@ -106,6 +156,7 @@ def artifact_checks_passed(report_checks, vals):
     reviewed_sha = audit.get('audited_report_sha256')
     return (
         source_review_closed
+        and report_source_is_current(vals)
         and reviewed_sha is not None
         and reviewed_sha == report_checks.get('current_draft_sha256')
         and report_checks.get('report_sha256') is not None
@@ -121,6 +172,118 @@ def artifact_checks_passed(report_checks, vals):
     )
 
 
+def write_terminal_artifacts(trace_dir, thread_id, vals, *, latest_checkpoint_id=None,
+                             write_patient_session_index=False):
+    """Publish a current report or a bounded stale-terminal receipt, never both.
+
+    A pre-repair synthesis remains in the checkpoint. It is not rendered with
+    newer SA Outputs into a superficially fresh JSON/Markdown/HTML artifact.
+    """
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_patient_identity, _apply_report_metadata, _latest_sa_outputs)
+
+    state = dict(vals)
+    if latest_checkpoint_id is not None:
+        state['_latest_checkpoint_config'] = {'configurable': {'checkpoint_id': latest_checkpoint_id}}
+    reasons = terminal_execution_reasons(state)
+    report_raw = state.get('final_report') or ''
+    publish = bool(report_raw) and not reasons
+    directory = Path(trace_dir) / thread_id
+    directory.mkdir(parents=True, exist_ok=True)
+    result = {
+        'published': publish, 'execution_reasons': reasons,
+        'completion_status': 'failed_or_incomplete', 'checks_path': None,
+        'report_json_path': None, 'report_md_path': None, 'report_html_path': None,
+    }
+    if not publish:
+        if report_raw:
+            print('⚠️ MDT ENDED WITH A STALE PRE-REPAIR DRAFT; NO CURRENT FINAL REPORT')
+            print(f'Terminal reasons: {reasons}')
+            print('⚠️ Retained the pre-repair synthesis only in the checkpoint; '
+                  'no report.json/report.md/report.html was published.')
+        # A fresh isolated run must not publish an old draft. If a caller reuses
+        # a thread directory, move prior report files out of the active names
+        # rather than deleting or presenting them as the current final report.
+        for name in ('report.json', 'report.md', 'report.html'):
+            artifact = directory / name
+            if not artifact.is_file():
+                continue
+            quarantine = directory / 'pre_repair_artifacts' / name
+            quarantine.parent.mkdir(exist_ok=True)
+            suffix = 1
+            while quarantine.exists():
+                quarantine = directory / 'pre_repair_artifacts' / f'{artifact.stem}_{suffix}{artifact.suffix}'
+                suffix += 1
+            artifact.replace(quarantine)
+            print(f'📦 Quarantined prior report artifact: {quarantine}')
+        result['completion_status'] = 'stale_pre_repair_draft' if report_raw else 'failed_or_incomplete'
+        result['checks_path'] = write_execution_checks(trace_dir, thread_id, state)
+        return result
+
+    from skills.evidence_reliability.scripts.report import final_report_checks
+    json_path = directory / 'report.json'
+    report = json.loads(report_raw)
+    _apply_patient_identity(report, state)
+    _apply_report_metadata(report, state)
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+    if (state.get('run_contract_context') or {}).get('evidence_handoff_version'):
+        checks = final_report_checks(
+            report, state.get('patient_input', ''),
+            _latest_sa_outputs(state.get('sa_outputs') or []),
+            state.get('evidence_receipts') or [], state['run_contract_context'])
+        checks['graph_gates'] = {key: state.get(key) for key in (
+            'gate_1_passed', 'gate_2_passed', 'gate_3_passed')}
+        checks['graph_audited_draft_sha256'] = (state.get('audit_result') or {}).get('audited_report_sha256')
+        checks['current_draft_sha256'] = hashlib.sha256(report_raw.encode()).hexdigest()
+        checks['graph_audit_matches_current_draft'] = (
+            checks['graph_audited_draft_sha256'] == checks['current_draft_sha256'])
+        checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
+        artifact_ok = artifact_checks_passed(checks, state)
+        checks = public_report_checks(checks)
+        checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
+        checks['execution_reasons'] = [] if artifact_ok else ['artifact_checks_failed']
+        report['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
+        if not artifact_ok:
+            report['report_metadata'].update(
+                completion_status='research_report_saved_with_unresolved_gates',
+                research_use_only=True)
+        json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+        checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
+        checks_path = write_execution_checks(trace_dir, thread_id, state)
+        public = json.loads(checks_path.read_text(encoding='utf-8'))
+        public.update(checks)
+        checks_path.write_text(json.dumps(public, ensure_ascii=False, indent=2), encoding='utf-8')
+        result['checks_path'] = checks_path
+    print(f'📂 Saved structured JSON report to: {json_path}')
+
+    sa_outputs = _latest_sa_outputs(state.get('sa_outputs') or [])
+    from skills.universal_bm_mdt_skill.scripts.format_report import (
+        generate_html_report, generate_markdown_report)
+    renderer_args = dict(
+        report_dict=report, thread_id=thread_id, gate_3_passed=state.get('gate_3_passed'),
+        safety_audit=json.loads(state.get('safety_audit_json') or '{}'),
+        sa_outputs=sa_outputs, conflict_records=state.get('conflict_records') or [],
+        kendall_w=state.get('kendall_w_approx'), pairwise_kappa=state.get('pairwise_kappa'),
+        conflicts_detected=state.get('conflicts_detected') or 0,
+        audit_result=state.get('audit_result'), gate_1_passed=state.get('gate_1_passed'),
+        gate_1_metrics=state.get('gate_1_metrics'), egr_score=state.get('egr_score'))
+    md_path = directory / 'report.md'
+    html_path = directory / 'report.html'
+    md_path.write_text(generate_markdown_report(**renderer_args), encoding='utf-8')
+    html_path.write_text(generate_html_report(**renderer_args), encoding='utf-8')
+    print(f'📄 Saved clinician HTML report to: {html_path}')
+    print(f'📄 Saved Markdown compatibility report to: {md_path}')
+    if write_patient_session_index:
+        from core.v9_orchestrator_graph import update_patient_session_index
+        update_patient_session_index(trace_dir, thread_id, report)
+    result.update(
+        completion_status=(report.get('report_metadata') or {}).get('completion_status'),
+        report_json_path=json_path, report_md_path=md_path, report_html_path=html_path)
+    return result
+
+
+
 def write_execution_checks(trace_dir, thread_id, vals):
     if not trace_dir or not thread_id:
         return None
@@ -129,6 +292,12 @@ def write_execution_checks(trace_dir, thread_id, vals):
     report_raw = vals.get('final_report') or ''
     execution = vals.get('report_execution_receipt') or {}
     review = (vals.get('audit_result') or {}).get('submitted_revision_review') or {}
+    tasks = list((vals.get('sa_revision_tasks') or {}).values())
+    task_counts = {}
+    for task in tasks:
+        status = task.get('status') if isinstance(task.get('status'), str) else 'unknown'
+        task_counts[status] = task_counts.get(status, 0) + 1
+    open_count = sum(count for status, count in task_counts.items() if status != 'resolved')
     report_requests = vals.get('report_request_receipts') or []
     requested_reviews = (vals.get('audit_result') or {}).get('submitted_revision_request_receipts') or []
     checks = {
@@ -137,9 +306,30 @@ def write_execution_checks(trace_dir, thread_id, vals):
         'graph_gates': {key: vals.get(key) for key in (
             'gate_1_passed', 'gate_2_passed', 'gate_3_passed')},
         'final_report_present': bool(report_raw),
+        'pre_repair_draft_sha256': hashlib.sha256(report_raw.encode()).hexdigest()
+        if report_raw and not report_source_is_current(vals) else None,
+        'pre_repair_draft_audited_sha256': (vals.get('audit_result') or {}).get('audited_report_sha256')
+        if report_raw else None,
         'final_report_execution_status': execution.get('status', 'not_recorded'),
         'submitted_revision_review_status': review.get('status', 'not_required'),
-        'execution_reasons': [],
+        'source_revision_task_counts': {
+            'total': len(tasks), 'open': open_count,
+            'resolved': task_counts.get('resolved', 0), 'by_status': task_counts,
+        },
+        'submitted_revision_unresolved_identities': sorted([{
+            'owner': task.get('owner'), 'finding_id': task.get('finding_id'),
+            'status': task.get('status'),
+            'checked_revision': task.get('checked_revision')
+            if isinstance(task.get('checked_revision'), int) else None,
+        } for task in tasks if task.get('status') != 'resolved'],
+            key=lambda row: (str(row.get('owner')), str(row.get('finding_id')))),
+        'report_source_snapshot_present': (execution.get('source_output_identities') is not None),
+        'report_source_snapshot_current': report_source_is_current(vals),
+        'report_source_output_identities': execution.get('source_output_identities'),
+        'current_source_output_identities': source_output_identities(vals.get('sa_outputs')),
+        'latest_checkpoint_id': ((vals.get('_latest_checkpoint_config') or {})
+                                 .get('configurable', {}) or {}).get('checkpoint_id'),
+        'execution_reasons': terminal_execution_reasons(vals),
         'report_request_receipts': [{
             'batch_id': row.get('batch_id'), 'status': row.get('status'),
             'output_contract': row.get('output_contract'),
@@ -155,12 +345,6 @@ def write_execution_checks(trace_dir, thread_id, vals):
             'error_diagnostic': diagnostic_reference(row.get('error')),
         } for row in requested_reviews],
     }
-    if execution.get('status') == 'incomplete':
-        checks['execution_reasons'].append('final_report_structured_execution_incomplete')
-    if review.get('status') == 'incomplete':
-        checks['execution_reasons'].append('submitted_revision_clinical_review_incomplete')
-    if not report_raw and not checks['execution_reasons']:
-        checks['execution_reasons'].append('no_final_report')
     directory = Path(trace_dir) / thread_id
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'final_checks.json'

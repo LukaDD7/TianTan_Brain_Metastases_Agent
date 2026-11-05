@@ -97,7 +97,7 @@ def build_fingerprint(root: Path) -> dict:
              "skills/molecular_evidence_tools/scripts/api_tools.py",
              "skills/molecular_evidence_tools/data/drug_name_aliases.json",
              "nodes/node_citation_verify/scripts/verify_citations.py",
-             "core/evidence_receipts.py", "core/structured_revision.py", "core/revision_tracking.py", "core/audit_identity.py", "schemas/pharmacy.py",
+             "core/evidence_receipts.py", "core/structured_revision.py", "core/revision_tracking.py", "core/revision_review.py", "core/run_artifacts.py", "core/audit_identity.py", "schemas/pharmacy.py",
              "skills_orchestrator/sa_preflight_review_skill/SKILL.md",
              "skills/safety_invariants_audit_skill/SKILL.md",
              "skills_sa/oncology_pharmacy_sa/SKILL.md", "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",

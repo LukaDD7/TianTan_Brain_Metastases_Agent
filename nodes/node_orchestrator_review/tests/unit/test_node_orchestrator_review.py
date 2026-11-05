@@ -565,6 +565,11 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         ))
         self.assertIn("PMID:29145322", {c["citation"] for c in final_citations})
         self.assertIn("PMID:31566091", {c["citation"] for c in final_citations})
+        receipt = result["report_request_receipts"][0]
+        self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(receipt["batch_id"], "orchestrator_final_report")
+        self.assertEqual(result["report_execution_receipt"]["request_receipt_batch_id"],
+                         receipt["batch_id"])
 
     def test_prognostic_context_extracts_age_and_extracranial_mets_from_record_text(self):
         from core.v9_orchestrator_graph import _derive_prognostic_context

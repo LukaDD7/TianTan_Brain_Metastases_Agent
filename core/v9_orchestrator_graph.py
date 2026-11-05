@@ -139,6 +139,10 @@ def _apply_patient_identity(report_dict: Dict[str, Any], state: Dict[str, Any]) 
 
 
 def _build_report_metadata(state: Dict[str, Any]) -> Dict[str, Any]:
+    from core.run_artifacts import terminal_execution_reasons
+    execution_reasons = (
+        terminal_execution_reasons(state)
+        if (state.get('run_contract_context') or {}).get('evidence_handoff_version') else [])
     gate_1 = state.get("gate_1_passed")
     gate_2 = state.get("gate_2_passed")
     gate_3 = state.get("gate_3_passed")
@@ -164,11 +168,14 @@ def _build_report_metadata(state: Dict[str, Any]) -> Dict[str, Any]:
     if gate_3 is False:
         warning_reasons.append("gate_3_failed")
 
-    all_gates_passed = gate_1 is True and gate_2 is True and gate_3 is True
+    all_gates_passed = (gate_1 is True and gate_2 is True and gate_3 is True
+                        and not execution_reasons)
     if all_gates_passed and inline_passed is not False and not warning_reasons:
         completion_status = "gates_passed"
-    elif gate_3 is True:
+    elif gate_3 is True and not execution_reasons:
         completion_status = "completed_with_warnings"
+    elif state.get("final_report") and execution_reasons:
+        completion_status = "stale_pre_repair_draft"
     elif state.get("final_report"):
         completion_status = "research_report_saved_with_unresolved_gates"
     else:
@@ -187,6 +194,7 @@ def _build_report_metadata(state: Dict[str, Any]) -> Dict[str, Any]:
         "gate_1_soft_warnings": state.get("gate_1_soft_warnings") or [],
         "actionability_warnings": state.get("actionability_warnings") or [],
         "failure_arbitration_warning": state.get("failure_arbitration_warning") or "",
+        "execution_reasons": execution_reasons,
         "warning_reasons": warning_reasons,
     }
 
@@ -4227,6 +4235,7 @@ def node_orchestrator_review(state: MDTState):
     Extracts all SA citations and includes them in claim_citations so the
     evidence auditor has real PMIDs/guideline refs to verify (EGR pipeline).
     """
+    from core.run_artifacts import source_output_identities as _source_output_identities
     context_messages = state.get("messages", [])
     sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
     citations = _extract_citations_from_sa_outputs(sa_outputs)
@@ -4564,6 +4573,7 @@ def node_orchestrator_review(state: MDTState):
         "report_execution_receipt": {
             "status": "complete", "stage": "node_orchestrator_review",
             "request_receipt_batch_id": "orchestrator_final_report",
+            "source_output_identities": _source_output_identities(sa_outputs),
         },
         "report_request_receipts": [report_request_receipt],
         "citation_ref_map": ref_map,
@@ -5447,8 +5457,17 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
     from core.revision_review import submitted_review_is_current
     if submitted_review_is_current(state):
         return "node_pharmacy_review"
-    # Unreviewed submissions are not clinical failures or admitted limitations.
-    # Stop instead of paying for another report/revision generation with no review.
+    review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
+    if review.get("status") != "complete":
+        # Awaited/partial reviews cannot authorize another paid repair generation.
+        return END
+    # A complete negative clinical review is actionable source feedback. Reuse
+    # the existing bounded repair/arbitration path instead of dropping it.
+    if _source_repair_requests(state):
+        if (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET:
+            return "node_prepare_quality_repair"
+        return "node_orchestrator_failure_arbitration"
+    # Blocked/admitted limitations are not automatically retried or closed.
     return END
 
 
@@ -5462,8 +5481,10 @@ def _source_repair_requests(state):
         return []
     if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
         audit = state.get("audit_result") or {}
-        if audit.get("audit_execution_status") != "complete":
-            # Partial diagnostic rows cannot authorize new source work.
+        if state.get("final_report") and audit.get("audit_execution_status") != "complete":
+            # A report repair needs a complete report audit. Submitted-revision
+            # review also runs before the first report, where its own complete
+            # exact-generation receipt is the authority for source feedback.
             return []
     try:
         citations = json.loads(state.get("final_report") or "{}").get("claim_citations", [])
@@ -5685,7 +5706,8 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     )
     builder.add_conditional_edges(
         "node_submitted_revision_review", route_after_submitted_revision_review,
-        ["node_pharmacy_review", END],
+        ["node_pharmacy_review", "node_prepare_quality_repair",
+         "node_orchestrator_failure_arbitration", END],
     )
     builder.add_edge("node_pharmacy_review", "node_workflow_validation")
     builder.add_edge("node_workflow_validation", "node_orchestrator_sa_preflight_review")
@@ -5965,17 +5987,19 @@ if __name__ == "__main__":
         print(f"  ▶ {node_name} completed successfully")
 
     final_state = app.get_state(config)
-    vals = final_state.values if final_state else {}
-    if not vals.get('final_report'):
-        from core.run_artifacts import write_execution_checks
-        checks_path = write_execution_checks(args.trace_dir, thread_id, vals)
-        if checks_path:
-            print(f"📂 Saved unresolved execution checks to: {checks_path}")
-    gate_3 = final_state.values.get("gate_3_passed")
-    final_report_raw = final_state.values.get("final_report", "")
-    safety_audit_json = final_state.values.get("safety_audit_json", "")
-    final_metadata = _build_report_metadata(final_state.values if final_state else {})
-    completion_status = final_metadata.get("completion_status")
+    vals = dict(final_state.values) if final_state else {}
+    from core.run_artifacts import write_terminal_artifacts
+    terminal_artifacts = write_terminal_artifacts(
+        args.trace_dir, thread_id, vals,
+        latest_checkpoint_id=((final_state.config or {}).get('configurable', {}) or {}).get('checkpoint_id'),
+        write_patient_session_index=args.write_patient_session_index)
+    checks_path = terminal_artifacts['checks_path']
+    if checks_path:
+        print(f"📂 Saved bounded terminal execution checks to: {checks_path}")
+    gate_3 = vals.get("gate_3_passed")
+    final_report_raw = vals.get("final_report", "")
+    safety_audit_json = vals.get("safety_audit_json", "")
+    completion_status = terminal_artifacts['completion_status']
     preflight_decision = final_state.values.get("sa_preflight_decision") or {}
     unresolved_preflight_warning = bool(
         final_state.values.get("sa_preflight_warnings")
@@ -6010,6 +6034,9 @@ if __name__ == "__main__":
         print("⚠️ MDT SESSION COMPLETE WITH ORCHESTRATOR WARNINGS")
         if final_state.values.get("failure_arbitration_warning"):
             print(f"⚠️ {final_state.values.get('failure_arbitration_warning')}")
+    elif completion_status == "stale_pre_repair_draft":
+        print("⚠️ MDT ENDED WITH A STALE PRE-REPAIR DRAFT; NO CURRENT FINAL REPORT")
+        print(f"Terminal reasons: {terminal_artifacts['execution_reasons']}")
     elif final_report_raw:
         print("⚠️ MDT RESEARCH REPORT SAVED: QUALITY GATES NOT FULLY RESOLVED")
     else:
@@ -6042,108 +6069,14 @@ if __name__ == "__main__":
         for v in safety_audit["minor_violations"]:
             print(f"  • [{v.get('rule_id')}] {v.get('rule_name')}: {v.get('description')}")
 
-    # Write report files to thread-specific directory
-    if final_report_raw:
+    # Publish only a report whose synthesis still matches the latest SA inputs.
+    if terminal_artifacts['published']:
         report_dir = Path(f"{args.trace_dir}/{thread_id}")
         report_dir.mkdir(parents=True, exist_ok=True)
 
         # Save JSON Report
-        json_path = report_dir / "report.json"
-        vals = final_state.values if final_state else {}
-        try:
-            report_dict = json.loads(final_report_raw)
-            _apply_patient_identity(report_dict, vals)
-            _apply_report_metadata(report_dict, vals)
-            json_path.write_text(json.dumps(report_dict, indent=2, ensure_ascii=False), encoding="utf-8")
-            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
-                import hashlib
-                from skills.evidence_reliability.scripts.report import final_report_checks
-                checks = final_report_checks(report_dict, vals.get('patient_input',''),
-                    _latest_sa_outputs(vals.get('sa_outputs') or []), vals.get('evidence_receipts') or [], vals['run_contract_context'])
-                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
-                checks['graph_gates'] = {key:vals.get(key) for key in ['gate_1_passed','gate_2_passed','gate_3_passed']}
-                checks['graph_audited_draft_sha256'] = (vals.get('audit_result') or {}).get('audited_report_sha256')
-                checks['current_draft_sha256'] = hashlib.sha256(final_report_raw.encode()).hexdigest()
-                checks['graph_audit_matches_current_draft'] = checks['graph_audited_draft_sha256'] == checks['current_draft_sha256']
-                from core.run_artifacts import artifact_checks_passed, public_report_checks
-                artifact_ok = artifact_checks_passed(checks, vals)
-                checks = public_report_checks(checks)
-                checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
-                report_dict['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
-                if not artifact_ok:
-                    report_dict['report_metadata'].update(completion_status='research_report_saved_with_unresolved_gates',research_use_only=True)
-                json_path.write_text(json.dumps(report_dict,indent=2,ensure_ascii=False),encoding='utf-8')
-                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
-                json_path.with_name('final_checks.json').write_text(json.dumps(checks,ensure_ascii=False,indent=2))
-            print(f"\n📂 Saved structured JSON report to: {json_path}")
-        except Exception as e:
-            json_path.write_text(final_report_raw, encoding="utf-8")
-            print(f"\n📂 Saved raw report to: {json_path} (Failed to format: {e})")
-
-        # Save rendered clinician reports (HTML primary, Markdown compatibility)
-        md_path = report_dir / "report.md"
-        html_path = report_dir / "report.html"
-        try:
-            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
-                report_dict = json.loads(json_path.read_text())
-            else:
-                report_dict = json.loads(final_report_raw)
-                _apply_patient_identity(report_dict, vals)
-                _apply_report_metadata(report_dict, vals)
-
-            # Retrieve clinical metrics from final state values
-            sa_outputs_list = _latest_sa_outputs(vals.get("sa_outputs") or [])
-            conflict_recs = vals.get("conflict_records") or []
-            k_w = vals.get("kendall_w_approx")
-            p_k = vals.get("pairwise_kappa")
-            c_det = vals.get("conflicts_detected") or 0
-
-            # Import formatting script from the universal_bm_mdt_skill
-            from skills.universal_bm_mdt_skill.scripts.format_report import (
-                generate_html_report,
-                generate_markdown_report,
-            )
-
-            md_content = generate_markdown_report(
-                report_dict=report_dict,
-                thread_id=thread_id,
-                gate_3_passed=gate_3,
-                safety_audit=safety_audit,
-                sa_outputs=sa_outputs_list,
-                conflict_records=conflict_recs,
-                kendall_w=k_w,
-                pairwise_kappa=p_k,
-                conflicts_detected=c_det,
-                audit_result=vals.get("audit_result"),
-                gate_1_passed=vals.get("gate_1_passed"),
-                gate_1_metrics=vals.get("gate_1_metrics"),
-                egr_score=vals.get("egr_score"),
-            )
-
-            md_path.write_text(md_content, encoding="utf-8")
-            html_content = generate_html_report(
-                report_dict=report_dict,
-                thread_id=thread_id,
-                gate_3_passed=gate_3,
-                safety_audit=safety_audit,
-                sa_outputs=sa_outputs_list,
-                conflict_records=conflict_recs,
-                kendall_w=k_w,
-                pairwise_kappa=p_k,
-                conflicts_detected=c_det,
-                audit_result=vals.get("audit_result"),
-                gate_1_passed=vals.get("gate_1_passed"),
-                gate_1_metrics=vals.get("gate_1_metrics"),
-                egr_score=vals.get("egr_score"),
-            )
-            html_path.write_text(html_content, encoding="utf-8")
-            print(f"📄 Saved clinician HTML report to: {html_path}")
-            print(f"📄 Saved Markdown compatibility report to: {md_path}")
-            if args.write_patient_session_index:
-                index_path = update_patient_session_index(args.trace_dir, thread_id, report_dict)
-                print(f"🗂️ Updated patient-session index: {index_path}")
-        except Exception as e:
-            print(f"⚠️ Failed to write rendered reports: {e}")
+        json_path = terminal_artifacts['report_json_path']
+        report_dict = json.loads(json_path.read_text(encoding='utf-8'))
 
         # Print screen summary/JSON
         try:
@@ -6172,4 +6105,7 @@ if __name__ == "__main__":
             print(f"⚠️ Failed to parse final report JSON: {e}")
             print(final_report_raw)
     else:
-        print("⚠️ No final report was generated. The graph might have exited early at a safety gate.")
+        if final_report_raw:
+            print("⚠️ Retained the pre-repair synthesis only in the checkpoint; no report.json/report.md/report.html was published.")
+        else:
+            print("⚠️ No final report was generated. The graph might have exited early at a safety gate.")

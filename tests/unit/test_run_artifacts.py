@@ -1,7 +1,15 @@
 """Terminal audit statuses must be inspectable without a report artifact."""
 import json
 
-from core.run_artifacts import artifact_checks_passed, public_report_checks, write_execution_checks
+from core.run_artifacts import (
+    artifact_checks_passed,
+    public_report_checks,
+    report_source_is_current,
+    source_output_identities,
+    terminal_execution_reasons,
+    write_execution_checks,
+    write_terminal_artifacts,
+)
 
 
 def test_missing_parsed_final_report_gets_bounded_unresolved_receipt(tmp_path):
@@ -40,6 +48,170 @@ def test_incomplete_source_review_has_status_even_without_report(tmp_path):
     assert checks['execution_reasons'] == ['submitted_revision_clinical_review_incomplete']
     assert checks['submitted_revision_review_status'] == 'incomplete'
     assert checks['graph_gates']['gate_3_passed'] is None
+
+
+def test_complete_negative_source_review_marks_old_synthesis_stale_without_patient_text(tmp_path):
+    identity = {'owner': 'primary-oncology-specialist', 'finding_id': 'repair-1',
+                'checked_output_id': 'new-output', 'checked_revision': 2}
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        '_latest_checkpoint_config': {'configurable': {'checkpoint_id': 'terminal-checkpoint'}},
+        'final_report': '{"mdt_consensus":"sensitive patient text"}',
+        'report_execution_receipt': {
+            'status': 'complete',
+            'source_output_identities': [{'owner': identity['owner'], 'output_id': 'old-output',
+                                           'source_revision': 1}],
+        },
+        'sa_outputs': [{'agent': identity['owner'], 'output_id': 'new-output', 'source_revision': 2}],
+        'sa_revision_tasks': {'primary-oncology-specialist:repair-1': {
+            **identity, 'status': 'unresolved', 'description': 'sensitive patient text'}},
+        'audit_result': {
+            'audit_execution_status': 'complete', 'audited_report_sha256': 'old-audit',
+            'submitted_revision_review': {'status': 'complete',
+                                          'reviewed_submission_identities': [identity]},
+        },
+        'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+    }
+    assert not report_source_is_current(vals)
+    reasons = terminal_execution_reasons(vals)
+    assert 'submitted_revision_unresolved' in reasons
+    assert 'stale_pre_repair_synthesis' in reasons
+    assert 'current_report_audit_incomplete' not in reasons
+    assert 'pre_repair_synthesis_not_current_final' not in reasons
+    text = write_execution_checks(tmp_path, 'stale-thread', vals).read_text()
+    assert 'sensitive patient text' not in text
+    checks = json.loads(text)
+    assert checks['latest_checkpoint_id'] == 'terminal-checkpoint'
+    assert checks['source_revision_task_counts'] == {
+        'total': 1, 'open': 1, 'resolved': 0, 'by_status': {'unresolved': 1}}
+    assert checks['submitted_revision_unresolved_identities'] == [{
+        'owner': identity['owner'], 'finding_id': 'repair-1',
+        'status': 'unresolved', 'checked_revision': 2}]
+    assert checks['report_source_snapshot_present'] is True
+    assert checks['report_source_snapshot_current'] is False
+    assert checks['pre_repair_draft_sha256']
+    assert checks['report_source_output_identities'] != checks['current_source_output_identities']
+    assert not artifact_checks_passed({'schema_valid': True,
+        'physical_citation_counts': {'failed': 0},
+        'legacy_full_report_rules': {'critical_violations': []},
+        'structured_action_coverage': 'available',
+        'graph_audit_matches_current_draft': True,
+        'current_draft_sha256': 'old-audit', 'report_sha256': 'old-artifact'}, vals)
+
+
+def test_current_source_identities_do_not_depend_on_parallel_output_order():
+    left = [{'agent': 'imaging-specialist', 'output_id': 'image-0', 'source_revision': 0},
+            {'agent': 'primary-oncology-specialist', 'output_id': 'onc-1', 'source_revision': 1}]
+    right = [{'agent': 'primary-oncology-specialist', 'output_id': 'onc-1', 'source_revision': 1},
+             {'agent': 'imaging-specialist', 'output_id': 'image-0', 'source_revision': 0}]
+    assert source_output_identities(left) == source_output_identities(right)
+
+
+def test_current_three_gate_report_metadata_is_not_downgraded_without_execution_defect():
+    from core.v9_orchestrator_graph import _build_report_metadata
+    from core.evidence_policy import evidence_context
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        'final_report': '{}', 'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
+        'inline_citation_audit_passed': True,
+        'report_execution_receipt': {'status': 'complete'},
+        'audit_result': {'audit_execution_status': 'complete'},
+    }
+    with evidence_context(vals['run_contract_context']):
+        assert _build_report_metadata(vals)['completion_status'] == 'gates_passed'
+
+
+def test_current_report_writer_preserves_bounded_checks_and_source_identity(tmp_path, monkeypatch):
+    import hashlib
+    import skills.evidence_reliability.scripts.report as report_checks_module
+    import skills.universal_bm_mdt_skill.scripts.format_report as formatter
+    source = [{'agent': 'primary-oncology-specialist', 'output_id': 'onc-1', 'source_revision': 1,
+               'status': 'success', 'output': {}}]
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        'final_report': json.dumps({'patient_summary': {}, 'claim_citations': []}),
+        'report_execution_receipt': {'status': 'complete',
+                                     'source_output_identities': source_output_identities(source)},
+        'sa_outputs': source, 'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
+        'inline_citation_audit_passed': True,
+        'audit_result': {'audit_execution_status': 'complete', 'audited_report_sha256': 'current'},
+    }
+    monkeypatch.setattr(report_checks_module, 'final_report_checks', lambda *args: {
+        'check_version': '1.0.0', 'schema_valid': True, 'physical_citation_counts': {'failed': 0},
+        'legacy_full_report_rules': {'critical_violations': []},
+        'structured_action_rules': {}, 'structured_action_coverage': 'available',
+        'patient_fact_ledger': {'facts': []},
+    })
+    monkeypatch.setattr(formatter, 'generate_markdown_report', lambda **kwargs: '# synthetic current report')
+    monkeypatch.setattr(formatter, 'generate_html_report', lambda **kwargs: '<html>synthetic current report</html>')
+    report_raw = json.loads(vals['final_report'])
+    report_raw['patient_summary'] = {'patient_id': 'synthetic', 'patient_visit_label': 'independent_case'}
+    vals['final_report'] = json.dumps(report_raw)
+    vals['audit_result']['audited_report_sha256'] = hashlib.sha256(vals['final_report'].encode()).hexdigest()
+    result = write_terminal_artifacts(tmp_path, 'current-thread', vals, latest_checkpoint_id='current-checkpoint')
+    assert result['published'] is True
+    assert result['completion_status'] == 'gates_passed'
+    assert result['report_md_path'].read_text() == '# synthetic current report'
+    checks = json.loads(result['checks_path'].read_text())
+    assert checks['final_artifact_status'] == 'checks_passed'
+    assert checks['latest_checkpoint_id'] == 'current-checkpoint'
+    assert checks['report_source_snapshot_current'] is True
+    assert checks['execution_reasons'] == []
+    assert checks['report_sha256'] == hashlib.sha256(result['report_json_path'].read_bytes()).hexdigest()
+    assert checks['schema_valid'] is True
+
+
+def test_legacy_complete_report_does_not_require_v1_audit_execution_field():
+    vals = {
+        'final_report': '{}', 'gate_1_passed': True, 'gate_2_passed': True,
+        'gate_3_passed': True, 'report_execution_receipt': {'status': 'complete'},
+        'audit_result': {'evidence_grounding_rate': 1.0, 'support_consistency_rate': 1.0},
+    }
+    assert terminal_execution_reasons(vals) == []
+
+
+def test_stale_synthesis_cli_does_not_publish_report_or_mix_new_sa_outputs(tmp_path, monkeypatch, capsys):
+    """Run the real terminal writer on a frozen state, without a graph/LLM call."""
+    report = {'patient_summary': {}, 'claim_citations': []}
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        'final_report': json.dumps(report), 'patient_input': 'synthetic record',
+        'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+        'report_execution_receipt': {'status': 'complete'},
+        'audit_result': {'audit_execution_status': 'complete',
+                         'submitted_revision_review': {'status': 'complete'}},
+    }
+    result = write_terminal_artifacts(
+        tmp_path, 'frozen-terminal', vals, latest_checkpoint_id='frozen-terminal')
+    assert result['published'] is False
+    assert result['completion_status'] == 'stale_pre_repair_draft'
+    assert result['checks_path'].is_file()
+    assert not (tmp_path / 'frozen-terminal' / 'report.json').exists()
+    assert not (tmp_path / 'frozen-terminal' / 'report.md').exists()
+    assert not (tmp_path / 'frozen-terminal' / 'report.html').exists()
+    checks = json.loads(result['checks_path'].read_text())
+    assert checks['latest_checkpoint_id'] == 'frozen-terminal'
+    assert checks['execution_reasons'] == ['pre_repair_synthesis_not_current_final']
+    output = capsys.readouterr().out
+    assert 'STALE PRE-REPAIR DRAFT' in output
+    assert 'Saved structured JSON report' not in output
+
+def test_blocked_terminal_quarantines_prior_report_artifacts(tmp_path):
+    directory = tmp_path / 'reused-thread'
+    directory.mkdir()
+    for name in ('report.json', 'report.md', 'report.html'):
+        (directory / name).write_text('prior synthetic report')
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        'final_report': '{}', 'report_execution_receipt': {'status': 'complete'},
+        'audit_result': {'audit_execution_status': 'complete'},
+        'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+    }
+    result = write_terminal_artifacts(tmp_path, 'reused-thread', vals)
+    assert result['published'] is False
+    assert not any((directory / name).exists() for name in ('report.json', 'report.md', 'report.html'))
+    for name in ('report.json', 'report.md', 'report.html'):
+        assert (directory / 'pre_repair_artifacts' / name).read_text() == 'prior synthetic report'
 
 
 def test_final_checks_do_not_copy_model_or_provider_patient_payloads(tmp_path):

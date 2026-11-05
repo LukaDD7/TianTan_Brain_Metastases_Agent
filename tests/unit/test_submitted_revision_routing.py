@@ -99,18 +99,49 @@ def test_completed_review_of_actual_resolved_ledger_advances_to_pharmacy():
     assert graph.route_after_submitted_revision_review(reviewed_state) == "node_pharmacy_review"
 
 
-def test_completed_negative_review_cannot_advance_awaiting_task_to_pharmacy():
+def test_completed_negative_review_uses_remaining_source_repair_budget():
     import core.v9_orchestrator_graph as graph
-    current = state()
+    current = {**state(), "sa_revision_count": 1,
+               "run_contract_context": {"pharmacy_review_v1": True,
+                                        "evidence_handoff_version": "1.0.0"}}
     review = review_submitted_revisions(current, auditor_config={
         "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
         invoke=lambda call, messages, **kwargs: call(messages))
     assert review["status"] == "complete"
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
     assert review["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "unresolved"
+    assert graph.route_after_submitted_revision_review(reviewed_state) == "node_prepare_quality_repair"
+    requests = graph.node_prepare_quality_repair(reviewed_state)["sa_revision_requests"]
+    assert [(row["agent"], row["finding_id"]) for row in requests] == [(OWNER, "repair-0")]
+
+
+def test_completed_negative_review_uses_arbitration_after_source_budget():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "sa_revision_count": graph.SA_REVISION_BUDGET,
+               "run_contract_context": {"pharmacy_review_v1": True,
+                                        "evidence_handoff_version": "1.0.0"}}
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
     assert graph.route_after_submitted_revision_review({
         **current, "sa_revision_tasks": review["sa_revision_tasks"],
         "audit_result": {"submitted_revision_review": review},
-    }) == graph.END
+    }) == "node_orchestrator_failure_arbitration"
+
+
+def test_blocked_review_is_not_an_automatic_retry():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="blocked"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {**current, "sa_revision_tasks": review["sa_revision_tasks"],
+                      "audit_result": {"submitted_revision_review": review}}
+    assert graph._source_repair_requests(reviewed_state) == []
+    assert graph.route_after_submitted_revision_review(reviewed_state) == graph.END
 
 
 def test_new_submissions_close_only_after_exact_ordered_clinical_review():
