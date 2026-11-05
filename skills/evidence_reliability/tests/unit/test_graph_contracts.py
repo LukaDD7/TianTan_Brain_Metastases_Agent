@@ -27,10 +27,11 @@ def test_direct_claim_auditor_without_tool_receipt_has_no_metric_authority(monke
     import core.v9_orchestrator_graph as graph
     ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'audit-test'})
     class Model:
-        def with_structured_output(self,schema):
+        def with_structured_output(self,schema,include_raw=False):
             class Call:
                 def invoke(self,*args,**kwargs):
-                    return {}
+                    return {} if not include_raw else {'raw': MagicMock(response_metadata={}, usage_metadata={}),
+                                                      'parsed': {}, 'parsing_error': None}
             return Call()
     monkeypatch.setattr(graph,'create_deep_agent',lambda **kwargs:(_ for _ in ()).throw(AssertionError('No deepagent tool audit')))
     monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{'model':Model(),'system_prompt':'audit'})
@@ -52,16 +53,24 @@ def test_bounded_claim_audit_preserves_holistic_clinical_and_safety_findings(mon
               'detected_violations':[{'rule_id':'SI-001','severity':'critical'}],
               'revision_resolutions':[]}
     class BatchModel:
-        def with_structured_output(self,schema):
+        def with_structured_output(self,schema,include_raw=False):
             assert schema in {AuditBatchOutput,HolisticAuditOutput}
             class Batch:
                 def invoke(self,payload):
                     text=payload[-1].content
                     if schema is HolisticAuditOutput:
                         assert 'CURRENT FINAL REPORT' in text
-                        return holistic
-                    assert 'CURRENT FINAL REPORT' in text and 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in text
-                    return {'audit_findings':[judgment('c',True)]}
+                        parsed = holistic
+                    else:
+                        assert 'CURRENT FINAL REPORT' in text and 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in text
+                        parsed = {'audit_findings':[judgment('c',True)]}
+                    if not include_raw:
+                        return parsed
+                    from langchain_core.messages import AIMessage
+                    raw = AIMessage(content='', tool_calls=[{'name':schema.__name__,'args':parsed,'id':'test'}])
+                    raw.response_metadata = {'finish_reason':'tool_calls','model_name':'test','id':'test'}
+                    raw.usage_metadata = {'input_tokens':1,'output_tokens':1}
+                    return {'raw':raw,'parsed':parsed,'parsing_error':None}
             return Batch()
     monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{'model':BatchModel(),'system_prompt':'audit'})
     state={'run_contract_context':ctx,'patient_input':'source','evidence_receipts':[],

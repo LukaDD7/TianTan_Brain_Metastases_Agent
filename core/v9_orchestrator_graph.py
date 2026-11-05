@@ -4439,10 +4439,12 @@ def node_orchestrator_review(state: MDTState):
 
 @with_run_evidence
 def node_evidence_audit(state: MDTState):
-    """Phase 2: Evidence Audit — evidence-auditor SA.
+    """Phase 2: three bounded audit paths for the current report and submissions.
 
-    Invokes the evidence-auditor deep agent to verify physical citations,
-    support consistency, and EBM-level grading (EGR ≥ 0.85).
+    Direct structured calls separately produce holistic clinical/safety findings,
+    ordered active-claim judgments, and exact submitted-revision resolutions.
+    Python computes metrics and never closes a task after incomplete coverage.
+    Legacy profiles retain their separate deep-agent compatibility path below.
     """
     print("🔬 [Evidence Audit] Auditing citations in draft MDT report...")
     final_report = state.get("final_report", "")
@@ -4518,10 +4520,13 @@ def node_evidence_audit(state: MDTState):
             HolisticAuditOutput, holistic_audit_input, holistic_audit_system_prompt,
             validate_holistic_audit_output, validate_holistic_semantic_findings,
         )
+        submitted_tasks = [task for task in open_tasks(state.get('sa_revision_tasks'))
+                           if task.get('status') == 'awaiting_clinical_review']
+        latest_audit_outputs = _latest_sa_outputs(state.get('sa_outputs', []))
         audit_input = holistic_audit_input(
             report_dict, patient_input, temporal_context(current_context()),
-            latest_source_outputs=_latest_sa_outputs(state.get('sa_outputs', [])),
-            revision_tasks=open_tasks(state.get('sa_revision_tasks')),
+            latest_source_outputs=latest_audit_outputs,
+            revision_tasks=submitted_tasks,
             supplemental_context=citation_block + support_boundary_context + inline_context,
         )
         # Direct structured output avoids aggregate deepagent responses that omit task identities.
@@ -4534,7 +4539,8 @@ def node_evidence_audit(state: MDTState):
             'output_contract': 'HolisticAuditOutput',
             'messages': [{'role': 'system', 'content': holistic_system,
                           'content_sha256': __import__('hashlib').sha256(holistic_system.encode()).hexdigest()},
-                         {'role': 'human', 'content_sha256': __import__('hashlib').sha256(audit_input.encode()).hexdigest()}],
+                         {'role': 'human', 'content': audit_input,
+                          'content_sha256': __import__('hashlib').sha256(audit_input.encode()).hexdigest()}],
         }
 
         def capture_holistic_receipt(result, receipt_key):
@@ -4560,17 +4566,17 @@ def node_evidence_audit(state: MDTState):
                 ], node_label="node_evidence_audit:holistic")
                 raw_holistic = capture_holistic_receipt(result, 'response_metadata')
                 audit_output = validate_holistic_audit_output(
-                    raw_holistic, open_tasks(state.get('sa_revision_tasks')))
+                    raw_holistic, submitted_tasks)
             except (ValueError, TypeError, KeyError) as exc:
                 # One identity-only repair; never upgrade clinical support or invent closure.
                 audit_receipt['initial_identity_error'] = str(exc)
                 repair_prompt = (
                     audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
-                    "The previous holistic response failed its structured clinical-finding or "
-                    f"revision-identity/coverage contract: {exc}. Preserve all valid clinical judgments. "
-                    "Return exactly one resolved/unresolved/blocked resolution for each "
-                    "submitted task using its exact owner and finding_id. No holistic finding "
-                    "can substitute for a task resolution. Do not invent evidence. Every "
+                    "The previous holistic response failed its structured clinical-finding "
+                    f"contract: {exc}. Preserve all valid clinical judgments. "
+                    "Return material clinical_findings, actual current-action detected_violations "
+                    "and a concise summary. Do not return revision_resolutions: Python obtains "
+                    "those from separate bounded exact-submission review calls. Every "
                     "clinical_finding must use kind=patient_fact|missing_evidence|source_plan|"
                     "report_expression|citation_display|execution|stale_review; "
                     "semantic_support=direct|partial|unsupported|uncertain; "
@@ -4582,10 +4588,10 @@ def node_evidence_audit(state: MDTState):
                     HumanMessage(content=repair_prompt),
                 ], node_label="node_evidence_audit:holistic_identity_repair")
                 audit_receipt['identity_repair_attempted'] = True
-                audit_receipt['repair_scope'] = 'clinical_finding_enums_and_revision_identity'
+                audit_receipt['repair_scope'] = 'clinical_finding_enums'
                 raw_holistic = capture_holistic_receipt(result, 'repair_response_metadata')
                 audit_output = validate_holistic_audit_output(
-                    raw_holistic, open_tasks(state.get('sa_revision_tasks')))
+                    raw_holistic, submitted_tasks)
             audit_receipt['status'] = 'complete'
         except Exception as exc:
             # A task-identity failure must not erase valid semantic safety
@@ -4605,6 +4611,81 @@ def node_evidence_audit(state: MDTState):
             audit_output.update(audit_execution_status='incomplete',
                                 holistic_audit_error=f'{type(exc).__name__}: {exc}')
         audit_output['audit_request_receipts'] = [audit_receipt]
+        if audit_receipt['status'] == 'incomplete' and not audit_output.get('holistic_audit_error'):
+            audit_output['audit_execution_status'] = 'incomplete'
+            audit_output['holistic_audit_error'] = audit_receipt.get('error')
+        audit_output['revision_resolutions'] = []
+        if submitted_tasks:
+            # A report-wide call cannot reliably double as ten different source
+            # review receipts. Give a focused reviewer the exact submitted
+            # projection, never a synthetic resolved/closed status from Python.
+            from core.audit_identity import (
+                RevisionResolutionBatchOutput, revision_review_input,
+                revision_review_system_prompt, validate_revision_review_batch,
+            )
+            batch_prompts = revision_review_input(latest_audit_outputs, submitted_tasks)
+            for batch_index, prompt in enumerate(batch_prompts):
+                tasks = submitted_tasks[batch_index * 2:batch_index * 2 + 2]
+                expected = [(task['owner'], task['finding_id']) for task in tasks]
+                receipt = {
+                    'receipt_version': '1.0.0', 'batch_id': f'submitted_revision_review_{batch_index + 1:03d}',
+                    'output_contract': 'RevisionResolutionBatchOutput', 'status': 'incomplete',
+                    'expected_task_identities': expected,
+                }
+
+                def request_revision_review(repair=False):
+                    system_prompt = revision_review_system_prompt()
+                    human_prompt = prompt
+                    if repair:
+                        human_prompt += (
+                            '\n\nBOUNDED IDENTITY REPAIR: The previous response omitted or changed '
+                            'the exact requested owner/finding_id pairs. Return every pair in request '
+                            'order; do not audit other tasks or invent closure.')
+                    messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
+                    import hashlib
+                    receipt['messages'] = [{
+                        'role': 'system' if isinstance(message, SystemMessage) else 'human',
+                        'content': message.content,
+                        'content_sha256': hashlib.sha256(message.content.encode()).hexdigest(),
+                    } for message in messages]
+                    result = _invoke_llm_with_retry(
+                        auditor_config['model'].with_structured_output(
+                            RevisionResolutionBatchOutput, include_raw=True).invoke,
+                        messages, node_label='node_evidence_audit:submitted_revision_review')
+                    raw = result.get('raw') if isinstance(result, dict) else None
+                    metadata = getattr(raw, 'response_metadata', {}) or {}
+                    receipt['repair_response_metadata' if repair else 'response_metadata'] = {
+                        'finish_reason': metadata.get('finish_reason'),
+                        'model_name': metadata.get('model_name'),
+                        'response_id': metadata.get('id'),
+                        'token_usage': getattr(raw, 'usage_metadata', {}) or metadata.get('token_usage', {}),
+                        'tool_call_count': len(getattr(raw, 'tool_calls', []) or []),
+                        'invalid_tool_call_count': len(getattr(raw, 'invalid_tool_calls', []) or []),
+                    }
+                    if not isinstance(result, dict) or result.get('parsing_error') is not None:
+                        raise ValueError(f"Structured revision-review parsing failed: {result.get('parsing_error')}")
+                    return result['parsed']
+
+                try:
+                    try:
+                        resolutions = validate_revision_review_batch(request_revision_review(), tasks)
+                    except (ValueError, TypeError, KeyError) as exc:
+                        receipt['initial_identity_error'] = str(exc)
+                        receipt['identity_repair_attempted'] = True
+                        resolutions = validate_revision_review_batch(request_revision_review(repair=True), tasks)
+                    actual = {(row['owner'], row['finding_id']) for row in resolutions}
+                    if actual != {key for key in expected} or len(resolutions) != len(expected):
+                        raise ValueError(f'Incomplete submitted-revision review: expected={expected}')
+                    audit_output['revision_resolutions'].extend(resolutions)
+                    receipt['status'] = 'complete'
+                except Exception as exc:
+                    receipt['error'] = f'{type(exc).__name__}: {exc}'
+                    audit_output.update(
+                        audit_execution_status='incomplete',
+                        holistic_audit_error=(
+                            f'Submitted-revision review incomplete for {expected}: '
+                            f'{type(exc).__name__}: {exc}'))
+                audit_output['audit_request_receipts'].append(receipt)
     else:
         audit_output = {}
         audit_input = (
@@ -4691,7 +4772,7 @@ def node_evidence_audit(state: MDTState):
 
     if current_context().get('evidence_handoff_version'):
         from core.audit_identity import (
-            AuditBatchOutput, active_claim_batch_system_prompt,
+            AuditBatchOutput, active_claims, active_claim_batch_system_prompt,
             audit_active_claims, audit_claim_batch_prompt,
         )
         def request_claim_batch(targets, repair=False, batch_id=''):
@@ -4743,11 +4824,17 @@ def node_evidence_audit(state: MDTState):
                 raise ValueError(f"Structured claim-audit parsing failed: {result['parsing_error']}")
             return result['parsed']
 
-        # Holistic findings retain their clinical/safety role; only the bounded
-        # active-claim path may supply audit_findings and EGR/SCR judgments.
-        claim_audit = audit_active_claims(
-            report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
-        audit_output = {**audit_output, **claim_audit}
+        if not active_claims(report_dict):
+            audit_output['audit_coverage'] = {
+                'status': 'incomplete', 'reason': 'no_active_claims_for_egr_scr',
+                'active_claim_count': 0, 'completed_claim_ids': [], 'batches': [],
+            }
+        else:
+            # Holistic findings retain their clinical/safety role; only the bounded
+            # active-claim path may supply audit_findings and EGR/SCR judgments.
+            claim_audit = audit_active_claims(
+                report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
+            audit_output = {**audit_output, **claim_audit}
         from skills.evidence_reliability.scripts.report import (
             audit_metrics as compute_audit_metrics,
             normalize_audit_finding_enums,
@@ -4796,7 +4883,11 @@ def node_evidence_audit(state: MDTState):
     return {
         **({'evidence_receipts':current_context()['_receipt_store'].new_rows()} if current_context().get('evidence_handoff_version') and current_context().get('_receipt_store') else {}),
         "audit_result": audit_output,
-        "sa_revision_tasks": apply_audit_resolutions(state.get("sa_revision_tasks"), audit_output.get("revision_resolutions")),
+        # A failed report-wide/claim audit invalidates all review receipts from
+        # this draft. Do not close source tasks on an otherwise incomplete audit.
+        "sa_revision_tasks": (apply_audit_resolutions(state.get("sa_revision_tasks"), audit_output.get("revision_resolutions"))
+                              if audit_output.get('audit_execution_status') != 'incomplete'
+                              else state.get("sa_revision_tasks")),
         "egr_score": egr,
         "audit_passed": passed,
         "messages": [msg],

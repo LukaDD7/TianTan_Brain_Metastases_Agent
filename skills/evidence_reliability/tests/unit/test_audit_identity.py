@@ -1,5 +1,7 @@
 from copy import deepcopy
 
+from tests.unit.test_holistic_audit_contract import resolution, task
+
 from core.audit_identity import (
     AuditBatchOutput,
     active_claims,
@@ -61,7 +63,84 @@ def test_active_claim_manifest_and_prompt_make_context_roles_explicit():
     assert 'replay receipt summary' in holistic
 
 
-def test_invalid_final_claim_identity_is_rejected_before_model_calls():
+def test_source_revision_prompts_are_bounded_and_keep_exact_evidence():
+    from core.audit_identity import revision_review_input
+    giant_source = 'x' * 300_000
+    giant_unrelated_claim = 'y' * 300_000
+    tasks = [{
+        'owner': 'source-sa', 'finding_id': 'binding_e1', 'target_field': 'e1',
+        'status': 'awaiting_clinical_review', 'checked_revision': 2,
+        'checked_output_id': 'output-2', 'required_action': 'Read the source and bind e1.',
+        'acceptance_checks': [{'kind': 'bound_claims', 'path': '', 'claim_ids': ['e1']}],
+    }]
+    latest = [{'agent': 'source-sa', 'output_id': 'output-2', 'source_revision': 2,
+               'output': {'reasoning': giant_source,
+                          'oncology_citations': [
+                              {'claim_id': 'e1', 'claim': 'Target claim', 'source_core_summary': 'Source passage',
+                               'evidence_handle': 'read-e1', 'tool_args_json': giant_source},
+                              {'claim_id': 'other', 'claim': giant_unrelated_claim},
+                          ]}}]
+    batches = revision_review_input(latest, tasks)
+    assert len(batches) == 1
+    assert 'binding_e1' in batches[0] and 'output-2' in batches[0]
+    assert 'Target claim' in batches[0] and 'Source passage' in batches[0]
+    assert giant_source not in batches[0] and giant_unrelated_claim not in batches[0]
+    assert len(batches[0]) < 5_000
+
+
+def test_compound_pharmacy_repair_projects_every_explicit_path_and_existing_claim():
+    """Frozen Case21 ph_f02 shape: shrinking input must not remove review evidence."""
+    from core.audit_identity import _task_source_projection
+    giant = 'x' * 300_000
+    task = {
+        'target_field': (
+            'systemic_assessment.current_regimen.identity_uncertainty; '
+            'systemic_assessment.systemic_options; oncology_citations; '
+            'candidate_drug_list; recommended_systemic_drug caveat text only'
+        ),
+        'required_action': (
+            'Re-cite po_e01, po_e02, po_e05, po_e06, po_e07 and po_e16 with '
+            'the read handle; preserve gaps and bind the new label to po_01/po_05.'
+        ),
+        'description': 'po_e17 and po_e18 are explicitly named; po_e199 is not an existing ID.',
+        'acceptance_checks': [],
+    }
+    claims = [{'claim_id': f'po_e{i:02d}', 'claim': f'clinical assertion {i}',
+               'source_core_summary': f'read source {i}', 'evidence_handle': f'read-{i}',
+               'tool_args_json': giant} for i in range(1, 20)]
+    output = {
+        'reasoning': giant,
+        'candidate_drug_list': [{'drug': 'recorded agent'}],
+        'recommended_systemic_drug': 'Conditional strategy, not a verified prescription.',
+        'oncology_citations': claims,
+        'systemic_assessment': {
+            'current_regimen': {'identity_uncertainty': 'Schedule and dose basis remain unresolved.'},
+            'systemic_options': [{'option_id': 'po_01', 'limitations': ['Attending confirmation required.']}],
+            'evidence_alignment': [{'evidence_id': 'po_e17', 'binding': 'partial'}],
+            'unrelated_history': giant,
+        },
+    }
+    projected = _task_source_projection(output, task)
+    expected = {'po_e01', 'po_e02', 'po_e05', 'po_e06', 'po_e07', 'po_e16', 'po_e17', 'po_e18'}
+    assert {row['claim_id'] for row in projected['oncology_citations']} == expected
+    assert projected['candidate_drug_list'] == output['candidate_drug_list']
+    assert projected['recommended_systemic_drug'] == output['recommended_systemic_drug']
+    assert set(projected['systemic_assessment']) == {'current_regimen', 'systemic_options', 'evidence_alignment'}
+    assert all('tool_args_json' not in row for row in projected['oncology_citations'])
+    serialized = str(projected)
+    assert giant not in serialized and 'po_e199' not in {row['claim_id'] for row in projected['oncology_citations']}
+    assert len(serialized) < 10_000
+
+
+def test_revision_review_never_promotes_missing_or_empty_output_to_resolution():
+    from core.audit_identity import validate_revision_review_batch
+    with pytest.raises(ValueError, match='exact ordered task identities'):
+        validate_revision_review_batch({'revision_resolutions': []}, [task()])
+    with pytest.raises(ValueError, match='reviewed submitted Output'):
+        validate_revision_review_batch({'revision_resolutions': [resolution()]},
+                                       [{**task(), 'checked_revision': None}])
+
+
     def unexpected(*args, **kwargs):
         raise AssertionError('model must not be called')
     with pytest.raises(ValueError, match='unique non-empty'):

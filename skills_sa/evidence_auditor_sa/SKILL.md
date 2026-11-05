@@ -54,13 +54,16 @@ V2报告含systemic_assessment.evidence_alignment、decision_gaps及coverage_rev
 
 clinical_findings逐项写finding_id、kind、owner、severity、location、description、repair_instruction、option_ids/evidence_ids、semantic_support和patient_applicability。对需要改源方案/补查/重核患者事实的实质问题，owner写实际负责的专科名称；给出可执行修复动作。药学条款错回oncology-pharmacy-specialist，疾病策略错回primary-oncology-specialist，报告误述回orchestrator，纯引用显示回python。没有新患者数据不能靠重复工具调用解决，owner=patient_data并保留条件讨论。不要把每个缺口都要求停机。允许uncertain，不能为输出通过阈值编造结论。
 
-修订闭环：读取UNCLOSED REVISION TASKS及最新源输出，对每个owner/finding_id填写
-revision_resolutions：resolved/unresolved/blocked及具体rationale。机械检查通过仅表示
-已提交，不表示临床修复。缺少矩阵、未读正文或仍有等级错误时保持unresolved；真实
-外部阻塞写blocked及下一步。不要因本轮未再列同一问题就默认为解决。证据等级和主张
-适用性错误属于source_plan，使用确切evidence_ids，核对source_agent；不要归python。
-若report_claim_author=orchestrator，比较source_claim/source_evidence_level与改写结果，
-报告改写造成的问题归report_expression/orchestrator。
+修订闭环：源SA提交并通过机械检查后，任务进入awaiting_clinical_review，但这不等于临床修复。
+独立的小批次submitted-revision review每次接收至多2个任务；只比较该任务checked_output_id
+对应的submitted_output、required_action和acceptance_checks，逐项返回revision_resolutions：
+resolved/unresolved/blocked及具体rationale，严格保持owner/finding_id及请求顺序，不输出临床
+总结、逐claim判断或安全违规。机械检查通过仅表示已提交，不表示临床修复。缺少矩阵、未读
+正文或仍有等级错误时保持unresolved；已提交但真实外部阻塞时写blocked及下一步。整体调用
+和小批次逐claim调用均不得伪造revision_resolutions；未返回、错ID或传输失败时保持任务待审，
+不得默认为解决。证据等级和主张适用性错误属于source_plan，使用确切evidence_ids，核对
+source_agent；不要归python。若report_claim_author=orchestrator，比较source_claim/
+source_evidence_level与改写结果，报告改写造成的问题归report_expression/orchestrator。
 
 claim_id保持稳定，用于本轮audit_findings和各option链接；report_claim_revision_id单独记录
 主席改写版本。审计当前报告的claim/等级，不把source_claim中的旧表述当作当前结论。
@@ -71,7 +74,7 @@ withdrawn_claim_ids表示源SA已删除该声明且无结构化悬空引用，�
 判断和解释，汇总EGR/SCR由Python计算，summary/revision_suggestions中不要自算或引用
 旧轮汇总分数。
 
-整体调用读取带 context_role 的终稿、患者记录、上游专科输出和未闭合返修任务；只有 CONTEXT 1 的 CURRENT FINAL REPORT 是当前审计对象。整体调用负责 clinical_findings、detected_violations 和 revision_resolutions；其 audit_findings 不是当前指标枚举来源。上游输出和返修任务只用于判断责任与闭环，绝不能把其中的 source_claim_id 混入终稿审计。
+整体调用读取带 context_role 的终稿、患者记录、上游专科输出和未闭合返修任务；只有 CONTEXT 1 的 CURRENT FINAL REPORT 是当前审计对象。整体调用负责 clinical_findings、detected_violations 和 summary；其 audit_findings 不是当前指标枚举来源。源返修回执由独立的小批次 submitted-revision review 生成，整体调用不得返回 revision_resolutions。上游输出和返修任务只用于判断责任与闭环，绝不能把其中的 source_claim_id 混入终稿审计。
 
 小批次 active-claim 调用只返回 audit_findings。每批必须逐条覆盖批次输入中确切 claim_id，一条 ID 一条独立判断，保持给定顺序，不合并、不遗漏、不复用 ID。分别判断 physical_traceability、semantic_support_status、patient_applicability 和 support_consistency。遇到定向 identity repair，仅重做该批次，保持同样的身份约束；证据不足仍标 partial/unsupported/uncertain。这修的是审计覆盖格式，不等于源 SA 已修复临床缺陷。
 

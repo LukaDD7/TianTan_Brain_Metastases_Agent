@@ -7,6 +7,7 @@ from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
+import re
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -40,7 +41,10 @@ class HolisticAuditOutput(BaseModel):
     clinical_audit_version: str = '1.0.0'
     clinical_findings: list[dict] = Field(default_factory=list)
     detected_violations: list[dict] = Field(default_factory=list)
-    revision_resolutions: list[RevisionResolutionAudit] = Field(default_factory=list)
+    revision_resolutions: list[RevisionResolutionAudit] = Field(
+        default_factory=list,
+        description='Internal assembly channel; leave empty. Python obtains exact receipts in bounded repair calls.')
+
     summary: str = ''
 
 
@@ -58,12 +62,159 @@ safety violation with rule_id, severity and a patient-specific rationale. Citati
 searches, prior therapy, excluded alternatives and absent typed actions are not themselves proposed
 therapy. Do not suppress a genuine contraindication merely because a deterministic rule also flags it.
 
-For every task whose status is awaiting_clinical_review, return exactly one revision_resolution
-with its exact owner and finding_id. Compare that task with the latest submitted Output for the same
-owner, including checked_revision and checked_output_id. Use resolved only when that submission
-addresses the repair; unresolved when it does not; blocked only when a submitted repair cannot be
-completed. Never omit a submitted task, invent a task, or equate mechanical submission with resolution.
+For every task whose status is awaiting_clinical_review, Python makes a separate bounded call
+with the exact submitted Output and required_action. Do not invent revision_resolutions in this
+report-wide call. Its only responsibilities are material clinical findings, actual current-recommendation
+safety violations, and a concise summary; missing task receipts remain incomplete in Python.
 Preserve uncertainty in findings and summary; never fabricate closure or clinical approval."""
+
+class RevisionResolutionBatchOutput(BaseModel):
+    """Transport shape for a bounded source-repair review; no clinical summary."""
+    revision_resolutions: list[RevisionResolutionAudit] = Field(
+        description='Exactly one resolution per requested task, in request order, with exact owner/finding_id.')
+
+
+def revision_review_system_prompt():
+    return """You are reviewing a small batch of source-repair submissions in one direct structured-output call.
+Do not call tools, write a clinical summary, enumerate claim findings, or calculate EGR/SCR.
+For every task in REVIEW BATCH, return exactly one revision_resolution with its exact owner and
+finding_id, in request order. Compare the submitted_output, not a later or earlier draft, with the
+required_action and acceptance checks. Mechanical submission alone is not clinical resolution.
+Use resolved only when the submission addresses the repair; unresolved when it does not; blocked
+only when a submitted repair cannot be completed. Never omit a task, copy an unrelated task ID,
+or fabricate evidence/closure. Put your comparison in rationale."""
+
+
+def _compact_evidence(claim):
+    """Retain semantic support and physical identity without replay/tool noise."""
+    if not isinstance(claim, dict):
+        return claim
+    return {key: deepcopy(claim.get(key)) for key in (
+        'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
+        'evidence_handle', 'evidence_receipt_id', 'source_provenance',
+        'uncertainty_type', 'verification_method',
+    ) if claim.get(key) is not None}
+
+
+def _contains_identity(value, identities):
+    """Find explicitly requested fields/claims; unrelated giant bundles stay out."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in identities or _contains_identity(item, identities):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_contains_identity(item, identities) for item in value)
+    return value in identities
+
+
+def _task_source_projection(output, task):
+    """Project declared paths and actual IDs, without interpreting clinical prose."""
+    simple_target = bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', task.get('target_field') or ''))
+    target = (task.get('target_field') or '') if simple_target else ''
+    contract_text = '\n'.join(str(task.get(key) or '') for key in (
+        'target_field', 'required_action', 'description', 'acceptance_checks'))
+    claim_ids = set(task.get('withdrawn_claim_ids') or [])
+    for check in task.get('acceptance_checks') or []:
+        claim_ids.update(check.get('claim_ids') or [])
+    if simple_target:
+        claim_ids.update({target, target.removeprefix('binding_')})
+
+    # The target can be a compound sentence, as in the real ph_f02 repair. Match
+    # only exact IDs already carried by this exact submitted Output. Never invent
+    # a claim from an arbitrary prose token or include an unrelated source agent.
+    for key, value in (output or {}).items():
+        if key.endswith('_citations') and isinstance(value, list):
+            claim_ids.update(
+                claim.get('claim_id') for claim in value
+                if isinstance(claim, dict) and claim.get('claim_id')
+                and re.search(rf'(?<![A-Za-z0-9_]){re.escape(claim["claim_id"])}(?![A-Za-z0-9_])', contract_text)
+            )
+    claim_ids.discard('')
+    identities = {target, target.removeprefix('binding_'), *claim_ids}
+    declared_paths = [target, *(c.get('path', '') for c in task.get('acceptance_checks') or [])]
+    declared_paths.extend(re.findall(
+        r'(?<![A-Za-z0-9_])(?:systemic_assessment|pharmacy_assessment)'
+        r'\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?', contract_text))
+    fields = {key.split('.')[0] for key in declared_paths if key}
+    for key in (output or {}):
+        if re.search(rf'(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])', contract_text):
+            fields.add(key)
+    projected = {}
+    for key, value in (output or {}).items():
+        if key.endswith('_citations') and isinstance(value, list):
+            claims = [_compact_evidence(claim) for claim in value
+                      if _contains_identity(claim, identities)
+                      or (not identities and len(value) == 1)]
+            if claims:
+                projected[key] = claims
+        elif key in fields:
+            if isinstance(value, dict) and key in {'systemic_assessment', 'pharmacy_assessment'}:
+                nested_fields = {
+                    part.split('.')[1] for part in declared_paths
+                    if part.startswith(key + '.') and len(part.split('.')) > 1
+                }
+                projected[key] = {k: deepcopy(v) for k, v in value.items() if k in nested_fields}
+            else:
+                projected[key] = deepcopy(value)
+    # An evidence-alignment/limitations reference can be the actual repair even
+    # when the target names only the claim. Include those narrow references.
+    for assessment_name in ('systemic_assessment', 'pharmacy_assessment'):
+        assessment = output.get(assessment_name) or {}
+        if isinstance(assessment, dict):
+            for key, value in assessment.items():
+                if _contains_identity(value, identities) and key not in projected.get(assessment_name, {}):
+                    projected.setdefault(assessment_name, {})[key] = deepcopy(value)
+    return projected
+
+
+def revision_review_input(latest_source_outputs, tasks):
+    records = {record.get('agent'): record for record in latest_source_outputs or []}
+    batches = []
+    for index in range(0, len(tasks), 2):
+        rows = []
+        for task in tasks[index:index + 2]:
+            record = records.get(task.get('owner'), {})
+            if record.get('output_id') != task.get('checked_output_id'):
+                raise ValueError(
+                    f"Submitted revision identity changed before clinical review: {task.get('owner')}:{task.get('finding_id')}")
+            rows.append({
+                'owner': task['owner'], 'finding_id': task['finding_id'],
+                'checked_revision': task.get('checked_revision'),
+                'checked_output_id': task.get('checked_output_id'),
+                'target_field': task.get('target_field'), 'required_action': task.get('required_action'),
+                'description': task.get('description'), 'acceptance_checks': task.get('acceptance_checks'),
+                'mechanical_failures': task.get('mechanical_failures'),
+                'submitted_output': _task_source_projection(record.get('output') or {}, task),
+            })
+        batches.append(rows)
+    return [
+        '=== REVIEW BATCH (exact submitted revisions; not a full-report audit) ===\n'
+        + json.dumps({'tasks': rows}, ensure_ascii=False)
+        + '\n=== OUTPUT BOUNDARY ===\nReturn revision_resolutions only; exact ordered owner/finding_id pairs; '
+          'resolved, unresolved, or blocked. No clinical_findings, detected_violations, summary, or claim audit.'
+        for rows in batches
+    ]
+
+
+def validate_revision_review_batch(response, tasks):
+    expected = [(task['owner'], task['finding_id']) for task in tasks]
+    rows = response.model_dump() if hasattr(response, 'model_dump') else response
+    resolutions = rows.get('revision_resolutions') or []
+    actual = [(row.get('owner'), row.get('finding_id')) for row in resolutions]
+    if actual != expected:
+        raise HolisticAuditIdentityError(
+            f'Revision review must return exact ordered task identities: expected={expected}, actual={actual}',
+            {'clinical_findings': [], 'detected_violations': [], 'revision_resolutions': []})
+    from schemas.pharmacy import RevisionResolution
+    result = [RevisionResolution.model_validate(row).model_dump() for row in resolutions]
+    for task, row in zip(tasks, result):
+        if row['status'] == 'blocked' and (task.get('checked_revision') is None or task.get('attempts', 0) < 1):
+            raise HolisticAuditIdentityError(
+                'Blocked requires a reviewed submitted Output, not an unexecuted repair',
+                {'clinical_findings': [], 'detected_violations': [], 'revision_resolutions': []})
+    return result
+
 
 class RawAuditFinding(BaseModel):
     """One semantic judgment; Python retains the active claim and citation.
@@ -107,6 +258,21 @@ class AuditBatchOutput(BaseModel):
         return findings
 
 
+class RevisionResolutionBatchOutput(BaseModel):
+    """Transport shape for a bounded source-repair review; no clinical summary."""
+    revision_resolutions: list[RevisionResolutionAudit] = Field(
+        description='Exactly one resolution per requested task, in request order, with exact owner/finding_id.')
+
+    @field_validator('revision_resolutions')
+    @classmethod
+    def require_complete_nonempty_judgment(cls, rows):
+        if not rows:
+            raise ValueError('A revision-review batch must not be empty')
+        if any(not row.owner or not row.finding_id or not row.rationale.strip() for row in rows):
+            raise ValueError('Every resolution requires exact identity and a task-specific rationale')
+        return rows
+
+
 class HolisticAuditIdentityError(ValueError):
     """Identity failure carrying only independently schema-valid semantics."""
 
@@ -116,10 +282,17 @@ class HolisticAuditIdentityError(ValueError):
 
 
 def validate_holistic_audit_output(response, tasks):
-    """Validate semantic findings and require one receipt per submitted task."""
+    """Validate report-wide findings; separate calls own exact repair receipts.
+
+    An invalid receipt in this output is never executed.  It therefore cannot
+    close a task or masquerade as a valid receipt from the bounded review path.
+    """
     from schemas.pharmacy import ClinicalAuditFinding, RevisionResolution
     response = response.model_dump() if hasattr(response, 'model_dump') else response
     output = dict(response)
+    output.setdefault('clinical_findings', [])
+    output.setdefault('detected_violations', [])
+    output.setdefault('summary', '')
     output['clinical_findings'] = [
         ClinicalAuditFinding.model_validate(row).model_dump()
         for row in output.get('clinical_findings') or []
@@ -128,30 +301,11 @@ def validate_holistic_audit_output(response, tasks):
         RevisionResolution.model_validate(row).model_dump()
         for row in output.get('revision_resolutions') or []
     ]
-    expected = {(task['owner'], task['finding_id']): task
-                for task in tasks or []
-                if task.get('status') == 'awaiting_clinical_review'}
-    seen = set()
-    for row in resolutions:
-        key = (row['owner'], row['finding_id'])
-        if key in seen:
-            raise HolisticAuditIdentityError(
-                f'Duplicate revision resolution: {key}', dict(output))
-        seen.add(key)
-        if key not in expected:
-            raise HolisticAuditIdentityError(
-                f'Resolution does not identify a submitted revision task: {key}', dict(output))
-        if row['status'] == 'blocked':
-            task = expected[key]
-            latest = task.get('checked_revision')
-            if latest is None or task.get('attempts', 0) < 1:
-                raise HolisticAuditIdentityError(
-                    'Blocked requires a reviewed submitted Output, not an unexecuted repair', dict(output))
-    missing = sorted(set(expected) - seen)
-    if missing:
+    if resolutions:
         raise HolisticAuditIdentityError(
-            f'Missing exact revision resolutions for submitted tasks: {missing}', output)
-    output['revision_resolutions'] = resolutions
+            'Holistic output must not return revision resolutions; use the bounded submitted-revision reviewer.',
+            output)
+    output['revision_resolutions'] = []
     return output
 
 
@@ -203,18 +357,55 @@ def audit_context_manifest(report, batch_size=AUDIT_BATCH_SIZE):
     }
 
 
+def _audit_claim_projection(claim):
+    """One source excerpt for report-wide support and applicability review."""
+    return {key: deepcopy(claim.get(key)) for key in (
+        'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
+        'evidence_handle', 'evidence_receipt_id', 'verified', 'source_agent', 'source_claim_id',
+    )}
+
+
+def holistic_report_projection(report):
+    """Clinical report wording, current typed actions, and no duplicated bundles."""
+    projected = claim_batch_report_projection(report, [])
+    projected['current_actions'] = deepcopy(report.get('proposed_actions') or [])
+    return projected
+def _source_audit_projection(record):
+    output = record.get('output') or {}
+    return {
+        'agent': record.get('agent'), 'output_id': record.get('output_id'),
+        'source_revision': record.get('source_revision'), 'status': record.get('status'),
+        'output': {key: ([_compact_evidence(claim) for claim in value]
+                         if key.endswith('_citations') and isinstance(value, list)
+                         else deepcopy(value))
+                   for key, value in output.items()
+                   if key.endswith('_citations') or key in {
+                       'systemic_assessment', 'pharmacy_assessment', 'candidate_drug_list',
+                       'recommended_systemic_drug', 'recommended_regimens', 'historical_treatments',
+                       'surgical_rationale', 'surgical_urgency', 'surgical_goal',
+                       'location_details', 'local_rejected_alternatives',
+                   }},
+    }
+
+
 def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=None,
                          revision_tasks=None, supplemental_context=''):
-    """Label every material role instead of concatenating anonymous payloads."""
+    """Bounded report/safety context; exact repair receipts use separate calls."""
+    tasks = [task for task in revision_tasks or [] if task.get('status') == 'awaiting_clinical_review']
     contexts = [
         ('CONTEXT 1: CURRENT FINAL REPORT (this is the report under review)',
-         {'context_role': 'final_report', 'report': report}),
+         {'context_role': 'final_report', 'report': holistic_report_projection(report),
+          'bounded_source_excerpts': [_audit_claim_projection(claim) for claim in report.get('claim_citations') or []]}),
         ('CONTEXT 2: PATIENT RECORD (deidentified facts only)',
          {'context_role': 'patient_record', 'record': patient_input}),
         ('CONTEXT 3: LATEST SOURCE OUTPUTS (background; not active-claim IDs)',
-         {'context_role': 'latest_source_outputs', 'outputs': latest_source_outputs or []}),
-        ('CONTEXT 4: OPEN REVISION TASKS (repair context; not active-claim IDs)',
-         {'context_role': 'revision_tasks', 'tasks': revision_tasks or []}),
+         {'context_role': 'latest_source_outputs',
+          'outputs': [_source_audit_projection(record) for record in latest_source_outputs or []]}),
+        ('CONTEXT 4: SUBMITTED REVISION TASK LEDGER (reviewed by separate bounded calls)',
+         {'context_role': 'revision_tasks',
+          'instruction': 'Do not return revision_resolutions from this call. Python asks a bounded '
+                         'source-repair reviewer to compare the exact submitted Output for each task.',
+          'tasks': tasks}),
     ]
     manifest = audit_context_manifest(report)
     return (
@@ -223,8 +414,8 @@ def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=
                       'active_claim_authority': manifest['active_claim_authority'],
                       'instruction': 'Audit the CURRENT FINAL REPORT only. Source outputs and revision tasks '
                                      'are background, never an active-claim ID source. Return holistic '
-                                     'clinical/safety findings and revision resolutions; Python separately '
-                                     'owns bounded per-claim audit_findings and EGR/SCR.'}, ensure_ascii=False)
+                                     'clinical/safety findings only; Python separately owns bounded per-claim audit_findings and '
+          'EGR/SCR plus exact submitted-revision review receipts.'}, ensure_ascii=False)
         + '\n\n' + '\n\n'.join(
             f'=== {title} ===\n{json.dumps(body, ensure_ascii=False)}'
             for title, body in contexts)
