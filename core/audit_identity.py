@@ -166,7 +166,14 @@ def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=
           'Distinguish physical replay from semantic support.\n'
         + supplemental_context
         + '\n\n=== OUTPUT BOUNDARY ===\n'
-        + 'Only the current final report is being audited. Do not enumerate upstream source IDs.'
+        + 'Only the current final report is being audited. Do not enumerate upstream source IDs.\n'
+        + 'For every clinical_finding, kind MUST be exactly one of: patient_fact, missing_evidence, '
+          'source_plan, report_expression, citation_display, execution, stale_review. '
+          'semantic_support MUST be exactly one of: direct, partial, unsupported, uncertain. '
+          'patient_applicability MUST be exactly one of: applicable, extrapolated, not_applicable, uncertain. '
+          'Put prose explanations only in description and repair_instruction. '
+          'Every revision_resolution needs the exact submitted owner/finding_id and status '
+          'resolved, unresolved, or blocked. Never use free text in these enum fields.'
     )
 
 

@@ -16,6 +16,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 from core.evidence_policy import build_fingerprint
 from skills.full_pdf_evidence.scripts.runtime import resolve_profile
@@ -86,9 +87,19 @@ def run_case(python: str, case: Path, run_dir: Path, number: int,
             command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True)
         try:
-            returncode = process.wait(timeout=timeout_seconds)
+            # subprocess.wait uses CLOCK_MONOTONIC, which pauses during macOS
+            # sleep. A deadline computed from UTC makes sleep time count too:
+            # resume waiting only for the remainder, never a fresh two hours.
+            deadline = started.timestamp() + timeout_seconds
+            while True:
+                remaining = deadline - dt.datetime.now(dt.timezone.utc).timestamp()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
+                returncode = process.wait(timeout=remaining)
+                break
         except subprocess.TimeoutExpired:
             timed_out = True
+            print(f"  Wall-clock timeout after {timeout_seconds}s; stopping case process group", flush=True)
             os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=15)

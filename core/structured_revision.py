@@ -2,12 +2,19 @@
 from copy import deepcopy
 
 
-def fresh_structured_output(messages, prior_output_ids):
+def confirmed_structured_outputs(messages):
+    """Return schema Output arguments with a successful tool acknowledgement.
+
+    ``stream_mode='values'`` may emit the model turn before the ToolStrategy
+    tool has executed. Arguments alone are therefore not validated output,
+    even for an initial pass. Reuse the same identity and error checks as the
+    revision path rather than treating raw tool arguments as a fresh repair.
+    """
     calls = {}
     order = []
     for message in messages:
         for call in getattr(message, "tool_calls", []) or []:
-            if "Output" in call.get("name", "") and call.get("id") not in prior_output_ids:
+            if "Output" in call.get("name", ""):
                 calls[call["id"]] = call.get("args")
                 order.append(call["id"])
     confirmed = set()
@@ -22,7 +29,12 @@ def fresh_structured_output(messages, prior_output_ids):
         # but an Error: content prefix. They must not validate a cached result.
         if not str(content).lstrip().lower().startswith("error:"):
             confirmed.add(call_id)
-    for call_id in reversed(order):
-        if call_id in confirmed and isinstance(calls[call_id], dict):
-            return deepcopy(calls[call_id])
+    return [(call_id, deepcopy(calls[call_id])) for call_id in order
+            if call_id in confirmed and isinstance(calls[call_id], dict)]
+
+
+def fresh_structured_output(messages, prior_output_ids):
+    for call_id, arguments in reversed(confirmed_structured_outputs(messages)):
+        if call_id not in prior_output_ids:
+            return arguments
     return None

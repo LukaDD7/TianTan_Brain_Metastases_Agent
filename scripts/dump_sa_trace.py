@@ -39,6 +39,22 @@ DEFAULT_AGENTS = [
 ]
 
 
+def _resolve_thread_id(db_path: Path, session: str, agent: str) -> str:
+    """Resolve actual frozen-run IDs before applying the legacy prefix."""
+    expected = f"/{agent}"
+    with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
+        threads = [row[0] for row in conn.execute("select distinct thread_id from writes where thread_id like ?", (f"%{expected}",))]
+    candidates = [f"{session}/{agent}"]
+    if not session.startswith("mdt_session_"):
+        candidates.append(f"mdt_session_{session}/{agent}")
+    for candidate in candidates:
+        if candidate in threads:
+            return candidate
+    if len(threads) == 1:
+        return threads[0]
+    raise ValueError(f"Could not resolve thread for {session}/{agent}; available: {sorted(threads)}")
+
+
 def _thread_id(session: str, agent: str) -> str:
     session_id = session if session.startswith("mdt_session_") else f"mdt_session_{session}"
     return f"{session_id}/{agent}"
@@ -99,7 +115,7 @@ def dump_agent(session: str, agent: str, trace_dir: Path) -> dict[str, Any]:
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     db_path = _db_path(trace_dir, agent)
-    thread_id = _thread_id(session, agent)
+    thread_id = _resolve_thread_id(db_path, session, agent) if db_path.exists() else f"{session}/{agent}"
     result: dict[str, Any] = {
         "agent": agent,
         "thread_id": thread_id,
@@ -119,8 +135,10 @@ def dump_agent(session: str, agent: str, trace_dir: Path) -> dict[str, Any]:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
         saver = SqliteSaver(conn)
         rows = _load_rows(db_path, thread_id)
+        if not rows:
+            result["errors"].append(f"no writes for resolved thread_id: {thread_id}")
     except Exception as exc:
-        result["errors"].append(f"failed to open/read db: {exc}")
+        result["errors"].append(f"failed to resolve/open/read db: {exc}")
         return result
 
     result["writes_summary"] = dict(Counter(str(row["channel"]) for row in rows))

@@ -35,7 +35,8 @@ from core.revision_tracking import prepare_tasks, evaluate_tasks, open_tasks, ap
 from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, systemic_gaps, validate_evidence_links
 from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
 from core.evidence_receipts import ReceiptStore, bind_claim_receipts
-from core.structured_revision import fresh_structured_output
+from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
+from core.clinical_sa_middleware import clinical_middleware_stack
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
     PHARMACY_AGENT, source_context as pharmacy_source_context, validate_review, current_review,
 )
@@ -843,6 +844,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 if sa_checkpointer is not None:
                     agent_kwargs["checkpointer"] = sa_checkpointer
 
+                from deepagents.backends import StateBackend
+                agent_kwargs["middleware"] = clinical_middleware_stack(
+                    sa_config["model"], StateBackend(), agent_kwargs.get("middleware"))
+
                 agent_instance = create_deep_agent(**agent_kwargs)
                 # Use stable, unique thread_id per SA during the entire run to allow context resume in revisions
                 sa_thread_config = {"configurable": {"thread_id": f"{run_id}/{agent_name}"}}
@@ -885,26 +890,24 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # Revision pass → a single targeted message; the prior history
                 # comes back automatically via the checkpoint.
                 if effective_revision:
-                    revision_msg_parts = [
-                        "[ORCHESTRATOR REVISION REQUEST]",
-                        "Your prior assessment in this thread was rejected.",
-                        f"Reason: {revision_reason or 'unspecified quality issue'}",
-                        "",
-                        "Instructions:",
-                        "  1. Re-read your own prior messages above — they contain the tool",
-                        "     calls you already made and their results. DO NOT re-call any",
-                        "     tool you have already called with the same arguments.",
-                        "  2. Address ONLY the specific defect named in the Reason above.",
-                        "  3. Emit a CORRECTED structured output via the Output schema tool.",
-                        "     Do not start a new analysis from scratch.",
-                    ]
-                    if revision_context.strip():
-                        revision_msg_parts += [
-                            "",
-                            "=== Additional cross-SA context (other specialists' outputs) ===",
-                            revision_context.strip(),
-                        ]
-                    stream_input = {"messages": [HumanMessage(content="\n".join(revision_msg_parts))]}
+                    # Current clinical_context and open tasks belong in the
+                    # resumed thread exactly once, with explicit roles. In
+                    # particular, pharmacy revisions must not rely on a
+                    # summarized checkpoint to reconstruct their changed
+                    # source options and evidence handles.
+                    resumed_input = (
+                        "[ORCHESTRATOR REVISION REQUEST]\n"
+                        "Your prior assessment in this thread was rejected.\n"
+                        "This is a bounded continuation of your existing SA thread.\n"
+                        "Do not read /conversation_history/ or restart retrieval. "
+                        "Use existing tool results and the current inputs below, then submit a fresh, "
+                        "corrected structured Output; do not start a new analysis from scratch.\n\n"
+                        f"=== CURRENT PATIENT RECORD (facts only) ===\n{patient_input}\n\n"
+                        f"=== CURRENT CLINICAL CONTEXT (not patient facts) ===\n{state.get('clinical_context', '')}\n\n"
+                        f"=== TARGETED REVISION REQUEST ===\n{revision_reason or 'unspecified quality issue'}\n\n"
+                        f"=== OPEN REPAIR TASKS AND ADDITIONAL CONTEXT ===\n{revision_context.strip()}"
+                    )
+                    stream_input = {"messages": [HumanMessage(content=resumed_input)]}
                 else:
                     clinical_context = state.get("clinical_context", "")
                     suffix = f"\n\nDERIVED CLINICAL CONTEXT (not raw patient facts):\n{clinical_context}" if clinical_context else ""
@@ -934,6 +937,8 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 _dup_calls = 0
                 _dup_threshold = 3
                 _loop_aborted = False
+                _stopped_early = False
+                _pending_tool_call_ids: set[str] = set()
                 # If a previous attempt of this same call_specialist already
                 # progressed the checkpoint, resume rather than re-adding the
                 # HumanMessage. Otherwise pass the full stream_input.
@@ -960,6 +965,11 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         if latest_msgs:
                             last_msg = latest_msgs[-1]
                             tool_calls = getattr(last_msg, "tool_calls", None) or []
+                            if tool_calls:
+                                _pending_tool_call_ids.update(tc.get("id") for tc in tool_calls if tc.get("id"))
+                            last_tool_id = getattr(last_msg, "tool_call_id", None)
+                            if last_tool_id:
+                                _pending_tool_call_ids.discard(last_tool_id)
                             for tc in tool_calls:
                                 name = tc.get("name", "")
                                 if "Output" in name:
@@ -978,21 +988,37 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                     if preview not in _duplicate_tool_previews:
                                         _duplicate_tool_previews.append(preview)
 
+                        if _pending_tool_call_ids:
+                            # Values-stream snapshots can precede the tool node.
+                            # Never close a values iterator with Output pending;
+                            # it discards its validated ToolMessage and can leave
+                            # the checkpoint waiting for an unfinished tool.
+                            continue
+
                         if _dup_calls >= _dup_threshold:
                             print(
                                 f"  ⚠️ [{agent_name}] Tool-call loop detected "
                                 f"({_dup_calls} duplicates ≥ {_dup_threshold}); aborting stream."
                             )
                             _loop_aborted = True
+                            _stopped_early = True
                             break
 
                         if _steps >= SA_MAX_STEPS:
                             print(f"  ⚠️ [{agent_name}] Hard stop at {SA_MAX_STEPS} steps to prevent loop.")
+                            _stopped_early = True
                             break
                 finally:
                     exit_dedup_session(_dedup_token)
 
                 response = _last_state
+                if _stopped_early:
+                    try:
+                        checkpoint = agent_instance.get_state(sa_thread_config)
+                        response = checkpoint.values or response
+                        print(f"  ↩ [{agent_name}] Read final SA checkpoint after bounded stream stop.")
+                    except Exception as _e:
+                        print(f"  ⚠️ [{agent_name}] Could not read final SA checkpoint: {_e}")
                 all_messages = response.get("messages", [])
                 internal_message_count = len(all_messages)
                 path_taken = "deepagent"
@@ -1042,17 +1068,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # 2. Reverse-scan messages for the AIMessage carrying the *Output tool_call.
                 #    messages[-1] is always a ToolMessage with no tool_calls attribute.
                 if not final_output:
-                    for msg in reversed(all_messages):
-                        if hasattr(msg, "tool_calls") and msg.tool_calls:
-                            for tc in msg.tool_calls:
-                                if "Output" in tc.get("name", ""):
-                                    final_output = tc["args"]
-                                    extraction_method = "tool_calls"
-                                    break
-                        if final_output:
-                            break
+                    confirmed = confirmed_structured_outputs(all_messages)
+                    if confirmed:
+                        final_output = confirmed[-1][1]
+                        extraction_method = "tool_calls"
 
-                # 3. Fallback: parse JSON from the last message's text content.
+                # 3. Preserve bounded execution diagnostics before the optional
+                #    one-call schema-aware completion attempt. A raw_text dict
+                #    is not a clinical assessment and must not bypass fallback.
                 if not final_output:
                     last = all_messages[-1] if all_messages else None
                     content = (last.content if last and hasattr(last, "content") else "") or ""
@@ -1078,6 +1101,40 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                 "duplicate_threshold": _dup_threshold,
                                 "duplicate_tool_calls": _duplicate_tool_previews[:5],
                             }
+                if final_output and extraction_method in {"raw_text", "error"}:
+                    try:
+                        schema = getattr(sa_config.get("response_format"), "schema", None)
+                        if schema is None:
+                            raise ValueError("SA has no structured-output schema")
+                        structured_llm = sa_config["model"].with_structured_output(schema)
+                        fallback_context = json.dumps({
+                            "patient_record": patient_input,
+                            "derived_clinical_context": state.get("clinical_context", ""),
+                            "revision_request": revision_reason if effective_revision else "",
+                            "targeted_additional_context": revision_context if effective_revision else "",
+                            "prior_output_requiring_correction": (state.get("prior_output") or {}) if is_revision else {},
+                            "execution_limit": "The agent exhausted its bounded execution without a valid Output. Do not claim unexecuted evidence retrieval.",
+                            "incomplete_agent_result": final_output,
+                        }, ensure_ascii=False)
+                        fallback = _invoke_llm_with_retry(structured_llm.invoke, [
+                            SystemMessage(content=sa_config["system_prompt"]),
+                            HumanMessage(content=(
+                                "Complete the requested specialist structured Output now. "
+                                "Use only facts and evidence present below; explicitly disclose missing evidence. "
+                                "Do not call tools or reconstruct conversation-history artifacts.\n\n"
+                                + fallback_context
+                            )),
+                        ], node_label=f"{agent_name}:structured_completion")
+                        final_output = fallback.model_dump() if hasattr(fallback, "model_dump") else dict(fallback)
+                        extraction_method = "direct_structured_completion"
+                        path_taken = "deepagent+direct_structured_completion"
+                        error_type = None
+                        error_message = None
+                    except Exception as _e:
+                        print(f"  ⚠️ [{agent_name}] Bounded structured completion failed: {_e}")
+                        if not error_type:
+                            error_type = _e.__class__.__name__
+                            error_message = str(_e)
                 break
 
             except KeyError:
@@ -1152,7 +1209,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         f"  ✅ [{agent_name}] path={path_taken} extraction={extraction_method} "
         f"tools={len(tool_calls_made)} msgs={internal_message_count} tokens={total_tokens}"
     )
-    status = "success" if extraction_method in {"structured_response", "tool_calls"} else "degraded"
+    status = "success" if extraction_method in {"structured_response", "tool_calls", "direct_structured_completion"} else "degraded"
     if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
         status = "failed"
 
@@ -1205,7 +1262,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         "path": path_taken,
         "extraction_method": extraction_method,
         "status": status,
-        "structured_response_present": extraction_method in {"structured_response", "tool_calls"},
+        "structured_response_present": extraction_method in {"structured_response", "tool_calls", "direct_structured_completion"},
         "error_type": error_type,
         "error_message": error_message,
         "loop_diagnostics": (
@@ -1923,7 +1980,7 @@ def node_sa_completion_gate(state: MDTState):
             continue
         status = record.get("status")
         extraction = record.get("extraction_method")
-        if status != "success" or extraction not in {"structured_response", "tool_calls"}:
+        if status != "success" or extraction not in {"structured_response", "tool_calls", "direct_structured_completion"}:
             detail = record.get("error_type") or record.get("error_message") or extraction or status
             err = f"{agent}: non-structured SA output ({detail})"
             errors.append(err)
@@ -1975,6 +2032,11 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
     receipts = state.get("evidence_receipts", [])
     receipt_index = [{k: r[k] for k in ("receipt_id", "tool_name", "tool_args_json")} for r in receipts]
     clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
+    revision_tasks = json.dumps(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT), ensure_ascii=False)
+    # The current clinical_context is already in the new HumanMessage. Do not
+    # append an identical second copy to a resumed checkpoint: long upstream
+    # records otherwise trigger summarization and history-recovery loops.
+    revision_context = "Unclosed repair tasks:\n" + revision_tasks
     result = call_specialist({
         "agent_name": PHARMACY_AGENT, "patient_input": state.get("patient_input", ""),
         "clinical_context": clinical_context, "evidence_receipts": receipts,
@@ -1983,7 +2045,7 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         "run_contract_context": state.get("run_contract_context") or {},
         "is_revision": bool(prior), "source_revision": (prior.get("source_revision", 0) + 1) if prior else 0,
         "revision_reason": "Clinical source context changed or prior pharmacy review was invalid; replace the entire review using the new context hash. Preserve and address every unresolved repair task.",
-        "revision_context": clinical_context + "\nUnclosed repair tasks:\n" + json.dumps(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT), ensure_ascii=False),
+        "revision_context": revision_context,
         "prior_output": (prior or {}).get("output") or {},
     }, config)
     result["pharmacy_context_sha256"] = context["source_context_sha256"]
@@ -2381,6 +2443,60 @@ def _infer_failure_stage(state: MDTState) -> str:
     return "unknown"
 
 
+def _bounded_arbitration_value(value, *, max_chars=1600, max_items=30):
+    """Project audit/gate context without replaying full prompts or reports.
+
+    Full audit request receipts stay in their trace for physical replay. The
+    arbitrator needs exact errors and task identities, not another copy of the
+    patient record and report embedded in every per-claim prompt.
+    """
+    if isinstance(value, dict):
+        return {str(key): _bounded_arbitration_value(item, max_chars=max_chars, max_items=max_items)
+                for key, item in list(value.items())[:max_items]}
+    if isinstance(value, (list, tuple)):
+        return [_bounded_arbitration_value(item, max_chars=max_chars, max_items=max_items)
+                for item in list(value)[:max_items]]
+    if isinstance(value, str):
+        return value if len(value) <= max_chars else value[:max_chars] + "…[truncated; full value remains in trace]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:max_chars]
+
+
+def _bounded_arbitration_audit(audit):
+    if not isinstance(audit, dict):
+        return _bounded_arbitration_value(audit)
+    projected = {key: _bounded_arbitration_value(value)
+                 for key, value in audit.items() if key != 'audit_request_receipts'}
+    receipts = audit.get('audit_request_receipts') or []
+    projected['audit_request_receipts'] = [{
+        key: _bounded_arbitration_value(receipt.get(key))
+        for key in ('batch_id', 'status', 'error', 'claim_ids', 'repair_attempt',
+                    'identity_repair_attempted', 'repair_scope', 'initial_identity_error',
+                    'output_contract')
+        if key in receipt
+    } for receipt in receipts if isinstance(receipt, dict)]
+    projected['audit_request_receipt_storage'] = 'Full role-separated prompts remain only in the audit trace.'
+    return projected
+
+
+def _bounded_report_for_arbitration(report_json):
+    """Give the arbitrator report claims/structure, not full citation bodies."""
+    try:
+        report = json.loads(report_json or '{}')
+    except (ValueError, TypeError):
+        return {'available': False, 'parse_error': 'final_report is not valid JSON'}
+    if not report:
+        return {'available': False}
+    summary = {key: _bounded_arbitration_value(value, max_chars=800, max_items=20)
+               for key, value in report.items() if key != 'claim_citations'}
+    summary['claim_citations'] = [{
+        key: _bounded_arbitration_value(claim.get(key), max_chars=500)
+        for key in ('claim_id', 'claim', 'citation', 'evidence_level', 'verified')
+    } for claim in report.get('claim_citations') or [] if isinstance(claim, dict)]
+    return summary
+
+
 def node_orchestrator_failure_arbitration(state: MDTState):
     """Orchestrator arbitration after normal retry budgets are exhausted."""
     failure_stage = _infer_failure_stage(state)
@@ -2424,7 +2540,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
             "error_type": record.get("error_type"),
             "error_message": record.get("error_message"),
             "tool_calls_made": record.get("tool_calls_made", []),
-            "output": record.get("output", {}),
+            "output": _bounded_arbitration_value(record.get("output", {}), max_chars=400, max_items=40),
         }
         for record in latest_outputs
         if isinstance(record, dict)
@@ -2443,7 +2559,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "inline_citation_patch_count": state.get("inline_citation_patch_count"),
         "inline_citation_patch_requests": state.get("inline_citation_patch_requests"),
         "revision_count": state.get("revision_count"),
-        "audit_result": state.get("audit_result"),
+        "audit_result": _bounded_arbitration_audit(state.get("audit_result")),
         "egr_score": state.get("egr_score"),
         "gate_1_passed": state.get("gate_1_passed"),
         "gate_2_passed": state.get("gate_2_passed"),
@@ -2480,7 +2596,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
         f"Failure context:\n{json.dumps(failure_context, ensure_ascii=False, indent=2, default=str)}\n\n"
         f"Latest SA outputs:\n{json.dumps(compact_outputs, ensure_ascii=False, indent=2, default=str)}\n\n"
-        f"Current final report JSON, if any:\n{state.get('final_report', '')}"
+        f"Current final report bounded summary (not full evidence prompts):\n{json.dumps(_bounded_report_for_arbitration(state.get('final_report', '')), ensure_ascii=False, indent=2)}"
     )
 
     try:
@@ -4384,17 +4500,23 @@ def node_evidence_audit(state: MDTState):
                 audit_receipt['initial_identity_error'] = str(exc)
                 repair_prompt = (
                     audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
-                    "The previous holistic response failed only the revision-resolution "
-                    f"identity/coverage contract: {exc}. Preserve all clinical judgments. "
+                    "The previous holistic response failed its structured clinical-finding or "
+                    f"revision-identity/coverage contract: {exc}. Preserve all valid clinical judgments. "
                     "Return exactly one resolved/unresolved/blocked resolution for each "
                     "submitted task using its exact owner and finding_id. No holistic finding "
-                    "can substitute for a task resolution. Do not invent evidence."
+                    "can substitute for a task resolution. Do not invent evidence. Every "
+                    "clinical_finding must use kind=patient_fact|missing_evidence|source_plan|"
+                    "report_expression|citation_display|execution|stale_review; "
+                    "semantic_support=direct|partial|unsupported|uncertain; "
+                    "patient_applicability=applicable|extrapolated|not_applicable|uncertain. "
+                    "Prose belongs only in description, repair_instruction and rationale."
                 )
                 raw_holistic = _invoke_llm_with_retry(holistic_llm.invoke, [
                     SystemMessage(content=auditor_config["system_prompt"]),
                     HumanMessage(content=repair_prompt),
                 ], node_label="node_evidence_audit:holistic_identity_repair")
                 audit_receipt['identity_repair_attempted'] = True
+                audit_receipt['repair_scope'] = 'clinical_finding_enums_and_revision_identity'
                 audit_output = validate_holistic_audit_output(
                     raw_holistic, open_tasks(state.get('sa_revision_tasks')))
             audit_receipt['status'] = 'complete'
@@ -4886,7 +5008,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             pharmacy_fields = {"review_context_sha256": pharmacy_context["source_context_sha256"],
                                "review_option_ids": pharmacy_context["source_option_ids"],
                                "clinical_context": json.dumps(pharmacy_context, ensure_ascii=False)}
-            revision_context += "\n\nCURRENT PHARMACY INPUT CONTEXT:\n" + pharmacy_fields["clinical_context"]
+            revision_context += "\n\nOther SA context is available in the CURRENT CLINICAL CONTEXT; do not duplicate it here."
 
         sends.append(Send("call_specialist_revision", {
             "agent_name": agent,
@@ -5496,7 +5618,17 @@ if __name__ == "__main__":
     elif final_report_raw:
         print("⚠️ MDT RESEARCH REPORT SAVED: QUALITY GATES NOT FULLY RESOLVED")
     else:
-        print("❌ MDT SESSION BLOCKED: CRITICAL SAFETY VIOLATION")
+        if gate_3 is False:
+            print("❌ MDT SESSION BLOCKED: CRITICAL SAFETY VIOLATION")
+        else:
+            print("❌ MDT SESSION ENDED WITHOUT A FINAL REPORT")
+            print(f"Failure stage: {_infer_failure_stage(final_state.values)}")
+            for error in final_state.values.get('sa_completion_errors') or []:
+                print(f"  • SA completion: {error}")
+            arbitration = final_state.values.get('failure_arbitration_decision') or {}
+            if arbitration:
+                print(f"  • Arbitration: {arbitration.get('action')}; {arbitration.get('rationale')}")
+            print("Gate 3 did not execute; this is not a demonstrated safety-rule violation.")
         if safety_audit.get("critical_violations"):
             print("\n🚨 CRITICAL VIOLATIONS BLOCKING SUBMISSION:")
             for v in safety_audit["critical_violations"]:

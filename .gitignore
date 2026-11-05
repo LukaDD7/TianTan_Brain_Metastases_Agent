@@ -91,8 +91,10 @@ logs/
 tmp/
 temp/
 
-# 测试脚本（临时）
+# 测试脚本（仅根目录临时文件忽略；回归测试必须默认入库）
 test_*.py
+!tests/unit/test_*.py
+!tests/e2e/test_*.py
 !tests/unit/test_systemic_contract_v2.py
 !tests/unit/test_llm_factory_transport.py
 !skills_sa/oncology_pharmacy_sa/tests/**/test_*.py

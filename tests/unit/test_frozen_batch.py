@@ -1,3 +1,4 @@
+import datetime as dt
 import subprocess
 from unittest.mock import patch
 
@@ -61,3 +62,60 @@ def test_process_exit_is_not_misreported_as_quality_validation(tmp_path, code, e
         result = run_case("/python", case_path(19), tmp_path, 19, "frozen", 30)
     assert result["execution_status"] == expected
     assert result["clinical_quality_validated"] is False
+
+
+def test_sleep_can_delay_but_cannot_bypass_wall_clock_deadline(tmp_path):
+    """CLOCK_MONOTONIC pauses in macOS sleep; the case budget must not."""
+    times = iter([100.0] * 10)
+    with patch("scripts.run_frozen_field_packet_batch.subprocess.Popen") as popen, \
+         patch("scripts.run_frozen_field_packet_batch.os.killpg") as killpg, \
+         patch("scripts.run_frozen_field_packet_batch.time.monotonic", side_effect=lambda: next(times)), \
+         patch("scripts.run_frozen_field_packet_batch.time.sleep"), \
+         patch("scripts.run_frozen_field_packet_batch.dt.datetime", wraps=dt.datetime) as clock:
+        clock.now.side_effect = [
+            dt.datetime(2026, 11, 5, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 11, 5, 7, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 11, 5, 7, tzinfo=dt.timezone.utc),
+        ]
+        process = popen.return_value
+        process.pid = 12345
+        def wait(timeout=None):
+            if timeout == 30:
+                raise subprocess.TimeoutExpired("cmd", timeout)
+            return -15
+        process.wait.side_effect = wait
+        process.returncode = -15
+        result = run_case("/python", case_path(19), tmp_path, 19, "frozen", 30)
+    assert result["timed_out"] is True
+    assert result["execution_status"] == "timeout"
+    assert result["duration_seconds"] > 30
+    killpg.assert_called_once_with(12345, 15)
+
+
+def test_resume_after_sleep_before_timeout_uses_remaining_not_new_budget(tmp_path):
+    times = iter([100.0, 100.01, 100.02, 100.03, 100.04])
+    with patch("scripts.run_frozen_field_packet_batch.subprocess.Popen") as popen, \
+         patch("scripts.run_frozen_field_packet_batch.os.killpg") as killpg, \
+         patch("scripts.run_frozen_field_packet_batch.time.monotonic", side_effect=lambda: next(times)), \
+         patch("scripts.run_frozen_field_packet_batch.time.sleep") as sleep, \
+         patch("scripts.run_frozen_field_packet_batch.dt.datetime", wraps=dt.datetime) as clock:
+        clock.now.side_effect = [
+            dt.datetime(2026, 11, 5, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 11, 5, 0, 0, 0, microsecond=10000, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 11, 5, 0, 0, 0, microsecond=10000, tzinfo=dt.timezone.utc),
+        ]
+        popen.return_value.wait.return_value = 0
+        popen.return_value.returncode = 0
+        result = run_case("/python", case_path(19), tmp_path, 19, "frozen", 30)
+    assert result["returncode"] == 0
+    assert result["timed_out"] is False
+    assert popen.return_value.wait.call_args.kwargs["timeout"] == pytest.approx(29.99, abs=0.001)
+    killpg.assert_not_called()
+
+
+def test_real_subprocess_wall_clock_timeout_terminates_process_group(tmp_path):
+    result = run_case("/opt/anaconda3/envs/tiantan_mac/bin/python", case_path(19),
+                      tmp_path, 19, "real-timeout", 0.2)
+    assert result["timed_out"] is True
+    assert result["returncode"] != 0
+    assert result["duration_seconds"] < 15

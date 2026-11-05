@@ -107,6 +107,7 @@ def test_missing_resolution_gets_one_identity_repair_then_applies_review(monkeyp
     assert audit["audit_execution_status"] == "complete"
     assert audit["summary"] == "Exact review completed"
     assert audit["audit_request_receipts"][0]["identity_repair_attempted"] is True
+    assert audit["audit_request_receipts"][0]["repair_scope"] == "clinical_finding_enums_and_revision_identity"
     row = result["sa_revision_tasks"]["primary-oncology-specialist:duration"]
     assert row["status"] == "blocked"
     assert row["clinical_review"]["checked_output_id"] == "output-2"

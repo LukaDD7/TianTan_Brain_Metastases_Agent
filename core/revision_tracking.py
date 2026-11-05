@@ -91,7 +91,7 @@ def evaluate_tasks(ledger, latest):
             continue
         failures = []
         withdrawn = []
-        if record.get("status") != "success" or record.get("extraction_method") not in {"structured_response", "tool_calls"}:
+        if record.get("status") != "success" or record.get("extraction_method") not in {"structured_response", "tool_calls", "direct_structured_completion"}:
             failures.append("No new successful structured output")
         output = record.get("output") or {}
         for check in task.get("acceptance_checks", []):
