@@ -123,7 +123,151 @@ def claim_judgment():
     return judgment("duration", True)
 
 
-def test_missing_holistic_findings_get_one_bounded_semantic_repair(monkeypatch):
+def valid_finding(**updates):
+    row = {
+        "finding_id": "duration-limit", "kind": "report_expression",
+        "owner": "orchestrator", "severity": "major",
+        "location": "primary_tumor_assessment.duration_comparison",
+        "description": "Population median is not an individual stopping date.",
+        "repair_instruction": "Keep the individual observation separate from PFS and DOR.",
+        "semantic_support": "partial", "patient_applicability": "extrapolated",
+        "option_ids": [], "evidence_ids": [],
+    }
+    return {**row, **updates}
+
+
+def valid_violation():
+    return {
+        "rule_id": "SI-001", "rule_name": "KRAS_anti_EGFR_prohibition",
+        "severity": "critical", "description": "Current action violates the invariant.",
+        "remediation": "Remove the contraindicated action.",
+        "clinical_reason": "The current recommendation conflicts with this patient's record.",
+    }
+
+
+def test_transport_schema_exposes_complete_holistic_contract():
+    schema = HolisticAuditOutput.model_json_schema()
+    finding = schema["$defs"]["ClinicalAuditFinding"]
+    assert set(("finding_id", "kind", "owner", "location", "description",
+                "repair_instruction", "semantic_support", "patient_applicability")
+               ).issubset(finding["required"])
+    assert schema["$defs"]["HolisticSafetyViolation"]["required"] == [
+        "rule_id", "rule_name", "severity", "description", "remediation", "clinical_reason"]
+    assert set(schema["$defs"]["HolisticSafetyViolation"]["properties"]["severity"]["enum"]) == {
+        "critical", "major", "minor"}
+
+
+def test_incomplete_audit_cannot_authorize_source_or_report_repair():
+    from core.v9_orchestrator_graph import (
+        _infer_failure_stage, _source_repair_requests, route_after_gate_1,
+    )
+    state = {
+        'run_contract_context': {'pharmacy_review_v1': True,
+                                 'evidence_handoff_version': '1.0.0'},
+        'final_report': json.dumps({'claim_citations': []}),
+        'audit_result': {
+            'audit_execution_status': 'incomplete',
+            'clinical_findings': [valid_finding()],
+        },
+        'gate_1_passed': False,
+    }
+    assert _source_repair_requests(state) == []
+    assert _infer_failure_stage(state) == 'gate_1'
+    assert route_after_gate_1(state) == 'node_orchestrator_failure_arbitration'
+
+
+def test_no_report_execution_failure_cannot_be_relabelled_as_inline_or_gate_3():
+    from core.v9_orchestrator_graph import _infer_failure_stage, route_after_inline_citation_audit
+    state = {
+        'final_report': None,
+        'report_execution_receipt': {'status': 'incomplete'},
+        'gate_1_passed': False, 'gate_3_passed': False,
+        'inline_citation_audit_passed': False,
+        'inline_citation_audit_status': 'fatal_structure_issue',
+    }
+    assert _infer_failure_stage(state) == 'gate_1'
+    assert route_after_inline_citation_audit(state) == 'node_orchestrator_failure_arbitration'
+
+
+def test_blank_findings_and_unknown_safety_severity_cannot_mark_audit_complete():
+    from pydantic import ValidationError
+    for field in ("finding_id", "location", "description", "repair_instruction"):
+        with pytest.raises(ValidationError):
+            HolisticAuditOutput(clinical_findings=[valid_finding(**{field: ""})])
+    with pytest.raises(ValidationError):
+        HolisticAuditOutput(detected_violations=[valid_violation() | {"severity": "not-critical"}])
+
+
+def test_legacy_auditor_transport_keeps_its_existing_safety_contract():
+    from schemas.v6_expert_schemas import AuditorOutput
+    output = AuditorOutput.model_validate({
+        "reasoning": "Legacy direct audit",
+        "evidence_grounding_rate": 0.0,
+        "support_consistency_rate": 0.0,
+        "audit_findings": [], "pass_threshold": False,
+        "revision_suggestions": "Complete safety review",
+        "detected_violations": [{
+            "rule_id": "SI-001", "rule_name": "legacy", "severity": "critical",
+            "description": "legacy", "remediation": "legacy", "clinical_reason": "",
+        }],
+    })
+    assert output.detected_violations[0].clinical_reason == ""
+
+
+def test_repeated_blank_location_preserves_sibling_but_never_the_blank_row(monkeypatch):
+    bad = {"clinical_findings": [valid_finding(location=""), valid_finding(finding_id="valid")],
+           "detected_violations": [], "summary": "Blank location is not a valid finding."}
+    graph = install_auditor(monkeypatch, AuditModel([bad, bad], claim_judgment()))
+    result = graph.node_evidence_audit(audit_state())
+    assert result["audit_result"]["audit_execution_status"] == "incomplete"
+    assert [row["finding_id"] for row in result["audit_result"]["clinical_findings"]] == ["valid"]
+
+
+def test_missing_location_repair_restates_every_required_field(monkeypatch):
+    bad = {"clinical_findings": [{key: value for key, value in valid_finding().items()
+                                  if key != "location"}],
+           "detected_violations": [], "summary": "Location missing"}
+    fixed = {"clinical_findings": [valid_finding()], "detected_violations": [],
+             "summary": "Complete finding location"}
+    graph = install_auditor(monkeypatch, AuditModel([bad, fixed], claim_judgment()))
+    result = graph.node_evidence_audit(audit_state())
+    audit = result["audit_result"]
+    assert audit["audit_execution_status"] == "complete"
+    assert audit["clinical_findings"][0]["location"].startswith("primary_tumor_assessment")
+    receipt = audit["audit_request_receipts"][0]
+    repair = receipt["repair_messages"][0]["content"]
+    assert "BOUNDED REVISION-IDENTITY REPAIR" in repair
+    for field in ("finding_id", "kind", "owner", "severity", "location", "description",
+                  "repair_instruction", "semantic_support", "patient_applicability"):
+        assert field in repair
+    assert "exact current-report module, field, option ID or claim ID" in repair
+    assert receipt["identity_repair_attempted"] is True
+
+
+def test_repeated_missing_location_preserves_valid_siblings_without_closure(monkeypatch):
+    response = {
+        "clinical_findings": [
+            {key: value for key, value in valid_finding(finding_id="missing-location").items()
+             if key != "location"},
+            valid_finding(finding_id="valid-sibling"),
+        ],
+        "detected_violations": [valid_violation()],
+        "summary": "One malformed finding does not erase the valid safety evidence.",
+    }
+    graph = install_auditor(monkeypatch, AuditModel([response, response], claim_judgment()))
+    result = graph.node_evidence_audit(audit_state())
+    audit = result["audit_result"]
+    assert audit["audit_execution_status"] == "incomplete"
+    assert [row["finding_id"] for row in audit["clinical_findings"]] == ["valid-sibling"]
+    assert audit["detected_violations"][0]["rule_id"] == "SI-001"
+    assert audit["summary"] == response["summary"]
+    assert audit["_python_metrics"]["egr"] is None
+    assert result["sa_revision_tasks"]["primary-oncology-specialist:duration"]["status"] == "awaiting_clinical_review"
+    errors = audit["audit_request_receipts"][0]["preserved_semantic_row_errors"]
+    assert errors[0]["index"] == 0 and "location" in errors[0]["error"]
+
+
+
     valid = {
         "clinical_findings": [], "detected_violations": [],
         "summary": "Exact review completed",
@@ -135,7 +279,7 @@ def test_missing_holistic_findings_get_one_bounded_semantic_repair(monkeypatch):
     assert audit["audit_execution_status"] == "complete"
     assert audit["summary"] == "Exact review completed"
     assert audit["audit_request_receipts"][0]["identity_repair_attempted"] is True
-    assert audit["audit_request_receipts"][0]["repair_scope"] == "clinical_finding_enums"
+    assert audit["audit_request_receipts"][0]["repair_scope"] == "complete_clinical_and_safety_contract"
     holistic_receipt = audit["audit_request_receipts"][0]
     assert "direct structured-output call" in holistic_receipt["messages"][0]["content"]
     assert "Do not invent revision_resolutions" in holistic_receipt["messages"][0]["content"]
@@ -178,7 +322,7 @@ def test_repeated_holistic_failure_keeps_valid_semantic_findings_incomplete(monk
             "repair_instruction": "Limit the statement to the source.",
             "semantic_support": "partial", "patient_applicability": "extrapolated",
         }],
-        "detected_violations": [{"rule_id": "SI-001", "severity": "critical"}],
+        "detected_violations": [valid_violation()],
         "summary": "Unresolved revision; safety requires review.",
     }
     graph = install_auditor(monkeypatch, AuditModel([{

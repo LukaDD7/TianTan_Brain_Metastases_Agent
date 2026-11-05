@@ -110,6 +110,8 @@ class MDTState(TypedDict):
     # 9. Final Artifacts
     final_report: Optional[str]
     revision_count: Optional[int]
+    report_execution_receipt: Optional[Dict[str, Any]]
+    report_request_receipts: Optional[List[Dict[str, Any]]]
 
 class AgentCallState(TypedDict, total=False):
     """

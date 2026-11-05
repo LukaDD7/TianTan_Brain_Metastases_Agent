@@ -23,12 +23,21 @@ def submitted_tasks(state):
             if task.get("status") == "awaiting_clinical_review"]
 
 
+def _reviewed_submission_identities(tasks):
+    return [{
+        "owner": task["owner"], "finding_id": task["finding_id"],
+        "checked_output_id": task.get("checked_output_id"),
+        "checked_revision": task.get("checked_revision"),
+    } for task in tasks]
+
+
 def review_submitted_revisions(state, *, auditor_config, invoke):
     """Return a fail-closed ledger update and full request/transport receipts."""
     tasks = submitted_tasks(state)
     result = {
         "status": "not_required" if not tasks else "incomplete",
         "expected_task_identities": [(task["owner"], task["finding_id"]) for task in tasks],
+        "reviewed_submission_identities": _reviewed_submission_identities(tasks),
         "revision_resolutions": [],
         "audit_request_receipts": [],
         "errors": [],
@@ -56,6 +65,7 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
             "output_contract": "RevisionResolutionBatchOutput",
             "status": "incomplete",
             "expected_task_identities": expected,
+            "reviewed_submission_identities": _reviewed_submission_identities(batch_tasks),
         }
         result["audit_request_receipts"].append(receipt)
 
@@ -102,7 +112,11 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
                 resolutions = validate_revision_review_batch(request(repair=True), batch_tasks)
             if len(resolutions) != len(expected):
                 raise ValueError(f"Incomplete submitted-revision review: expected={expected}")
-            result["revision_resolutions"].extend(resolutions)
+            result["revision_resolutions"].extend([
+                {**resolution, **identity}
+                for resolution, identity in zip(
+                    resolutions, _reviewed_submission_identities(batch_tasks))
+            ])
             receipt["status"] = "complete"
         except Exception as exc:
             complete = False
@@ -116,14 +130,93 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
     return result
 
 
+def _submission_identity(task):
+    return {
+        "owner": task["owner"], "finding_id": task["finding_id"],
+        "checked_output_id": task.get("checked_output_id"),
+        "checked_revision": task.get("checked_revision"),
+    }
+
+
+def merge_submission_reviews(audit_result, review):
+    """Accumulate exact generation receipts without resurrecting closed tasks."""
+    previous = (audit_result or {}).get("submitted_revision_review") or {}
+    if review.get("status") != "complete":
+        return review
+    resolutions = list(previous.get("revision_resolutions") or [])
+    identities = list(previous.get("reviewed_submission_identities") or [])
+    seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+             row.get("checked_revision")) for row in resolutions}
+    for row in review.get("revision_resolutions") or []:
+        key = (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+               row.get("checked_revision"))
+        if key not in seen:
+            resolutions.append(row)
+            identities.append(_submission_identity(row))
+            seen.add(key)
+    return {
+        **review, "revision_resolutions": resolutions,
+        "reviewed_submission_identities": identities,
+    }
+
+
+def submitted_review_is_current(state):
+    """The receipt covers exactly the submissions evaluated in this review.
+
+    Resolutions are applied to the returned ledger only after every batch is
+    complete. Closed tasks therefore disappear from ``submitted_tasks``; an
+    explicitly negative review stays open and must not advance to pharmacy.
+    """
+    review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
+    if review.get("status") != "complete":
+        return False
+    identities = review.get("reviewed_submission_identities")
+    if not identities:
+        return False
+    by_identity = {
+        (task["owner"], task["finding_id"], task.get("checked_output_id"),
+         task.get("checked_revision")): task
+        for task in (state.get("sa_revision_tasks") or {}).values()
+    }
+    resolutions = {
+        (row["owner"], row["finding_id"], row.get("checked_output_id"),
+         row.get("checked_revision")): row.get("status")
+        for row in review.get("revision_resolutions") or []
+    }
+    for identity in identities:
+        key = (identity["owner"], identity["finding_id"],
+               identity.get("checked_output_id"), identity.get("checked_revision"))
+        task = by_identity.get(key)
+        if task is None or resolutions.get(key) != "resolved" or task.get("status") != "resolved":
+            return False
+    reviewed_keys = {(row["owner"], row["finding_id"]) for row in identities}
+    ledger = state.get("sa_revision_tasks") or {}
+    if len(ledger) != len(identities) or len(reviewed_keys) != len(identities):
+        return False
+    for task in ledger.values():
+        key = (task["owner"], task["finding_id"], task.get("checked_output_id"),
+               task.get("checked_revision"))
+        if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
+            return False
+        clinical_review = task.get("clinical_review") or {}
+        if (clinical_review.get("checked_output_id") != task.get("checked_output_id")
+                or clinical_review.get("checked_revision") != task.get("checked_revision")
+                or clinical_review.get("status") != "resolved"):
+            return False
+    return not submitted_tasks(state)
+
+
 def submitted_review_audit_update(audit_result, review):
     """Keep source-review receipts distinct from report-wide/claim audit receipts."""
+    merged = merge_submission_reviews(audit_result, review)
     return {
         **(audit_result or {}),
         "submitted_revision_review": {
-            key: value for key, value in review.items() if key != "sa_revision_tasks"
+            key: value for key, value in merged.items() if key != "sa_revision_tasks"
         },
-        "submitted_revision_request_receipts": review.get("audit_request_receipts") or [],
+        "submitted_revision_request_receipts": (
+            ((audit_result or {}).get("submitted_revision_request_receipts") or [])
+            + (review.get("audit_request_receipts") or [])),
     }
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -189,6 +190,7 @@ def _classify_case_output(output: str, returncode: int) -> dict:
         "override_budget_exhausted": override_exhausted,
         "inline_citation_fail_count": text.count("[Inline Citation Audit] FAIL"),
         "traceback_detected": "Traceback" in text,
+        "returncode": returncode,
     }
     _apply_report_metadata_classification(result)
     return result
@@ -197,23 +199,38 @@ def _classify_case_output(output: str, returncode: int) -> dict:
 def _apply_report_metadata_classification(result: dict) -> None:
     report_json = result.get("report_json_path")
     if not report_json:
+        if result.get("all_gates_passed") or result.get("completed_with_warnings"):
+            result["quality_passed"] = False
+            result["report_metadata_completion_status"] = "missing_report_json"
         return
     report_path = Path(str(report_json))
     if not report_path.is_absolute():
         report_path = REPO_ROOT / report_path
     if not report_path.exists():
+        result["quality_passed"] = False
+        result["report_metadata_completion_status"] = "missing_report_json"
         return
+    checks_path = report_path.with_name("final_checks.json")
+    checks = {}
+    try:
+        checks = json.loads(checks_path.read_text(encoding="utf-8"))
+        result["final_artifact_status"] = checks.get("final_artifact_status")
+        result["graph_gates"] = checks.get("graph_gates")
+    except Exception:
+        result["final_artifact_status"] = "unreadable_or_missing_final_checks"
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
+        metadata = report.get("report_metadata") or {}
+        if not isinstance(metadata, dict):
+            raise ValueError("report_metadata is not an object")
     except Exception:
-        return
-    metadata = report.get("report_metadata") or {}
-    if not isinstance(metadata, dict):
+        result["completion_status"] = "failed_or_incomplete"
+        result["quality_passed"] = False
+        result["report_metadata_completion_status"] = "unreadable_report_json"
         return
     status = metadata.get("completion_status")
     if status:
         result["completion_status"] = str(status)
-    result["quality_passed"] = result.get("completion_status") == "gates_passed"
     result["report_metadata_completion_status"] = metadata.get("completion_status")
     result["research_use_only"] = metadata.get("research_use_only")
     result["gate_1_passed"] = metadata.get("gate_1_passed")
@@ -223,6 +240,30 @@ def _apply_report_metadata_classification(result: dict) -> None:
     result["warning_reasons"] = metadata.get("warning_reasons") or []
     result["gate_1_soft_warning_count"] = len(metadata.get("gate_1_soft_warnings") or [])
     result["actionability_warning_count"] = len(metadata.get("actionability_warnings") or [])
+    actual_report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    html_path = Path(str(result.get("report_html_path") or ""))
+    if not html_path.is_absolute():
+        html_path = REPO_ROOT / html_path
+    result["clinician_html_exists"] = bool(
+        result.get("report_html_path") and html_path.is_file() and html_path.stat().st_size > 0)
+    result["report_sha256_matches_final_checks"] = checks.get("report_sha256") == actual_report_sha
+    metadata_gates = {
+        key: metadata.get(key) for key in ("gate_1_passed", "gate_2_passed", "gate_3_passed")
+    }
+    graph_gates = result.get("graph_gates") or {}
+    result["quality_passed"] = (
+        result.get("returncode") == 0
+        and result.get("all_gates_passed") is True
+        and result.get("completion_status") == "gates_passed"
+        and metadata.get("completion_status") == "gates_passed"
+        and metadata.get("research_use_only") is False
+        and result.get("final_artifact_status") == "checks_passed"
+        and metadata.get("final_artifact_status") == "checks_passed"
+        and result["clinician_html_exists"]
+        and result["report_sha256_matches_final_checks"]
+        and all(metadata_gates[key] is True and graph_gates.get(key) is True
+                for key in metadata_gates)
+    )
 
 
 def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, stream: bool) -> dict:

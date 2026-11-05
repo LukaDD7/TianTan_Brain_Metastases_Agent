@@ -260,7 +260,7 @@ def test_chair_node_keeps_repair_after_full_postprocessing(monkeypatch):
     context=ctx();state=_make_minimal_state();state['run_contract_context']=context
     report=_mock_mdt_final_report(claim_citations=[{'citation':'REF-1','claim':'Revised claim','evidence_level':'Revised grade'}])
     data=report.model_dump();data['mdt_consensus']='Conditional [REF-1]';report.model_dump.return_value=data
-    llm=MagicMock();llm.with_structured_output.return_value.invoke.return_value=report
+    llm=MagicMock();llm.with_structured_output.return_value.invoke.return_value={'parsed': report, 'raw': MagicMock(), 'parsing_error': None}
     monkeypatch.setattr(graph,'get_brain_client_langchain',lambda:llm)
     result=graph.node_orchestrator_review(state)
     claim=json.loads(result['final_report'])['claim_citations'][0]

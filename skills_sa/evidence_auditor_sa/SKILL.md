@@ -75,7 +75,7 @@ withdrawn_claim_ids表示源SA已删除该声明且无结构化悬空引用，�
 判断和解释，汇总EGR/SCR由Python计算，summary/revision_suggestions中不要自算或引用
 旧轮汇总分数。
 
-整体调用读取带 context_role 的终稿、患者记录、上游专科输出和未闭合返修任务；只有 CONTEXT 1 的 CURRENT FINAL REPORT 是当前审计对象。整体调用负责 clinical_findings、detected_violations 和 summary；其 audit_findings 不是当前指标枚举来源。源返修回执由独立的小批次 submitted-revision review 生成，整体调用不得返回 revision_resolutions。上游输出和返修任务只用于判断责任与闭环，绝不能把其中的 source_claim_id 混入终稿审计。
+整体调用读取带 context_role 的终稿、患者记录、上游专科输出和未闭合返修任务；只有 CONTEXT 1 的 CURRENT FINAL REPORT 是当前审计对象。整体调用负责 clinical_findings、detected_violations 和 summary；其 audit_findings 不是当前指标枚举来源。直接结构化调用的 schema 必须逐项暴露 ClinicalAuditFinding 和 SafetyViolation 全部必填字段；提示词同样明确 location 必须指向当前报告的具体模块、字段、option ID 或 claim ID，不能省略或由 Python 编造。定向修复必须重述完整字段合同，并保存实际 repair prompt；某一行无效时，可保留其他独立有效的 finding/violation 作为诊断证据，但整体仍 incomplete，不能关闭源任务或计算最终通过率。源返修回执由独立的小批次 submitted-revision review 生成，整体调用不得返回 revision_resolutions。上游输出和返修任务只用于判断责任与闭环，绝不能把其中的 source_claim_id 混入终稿审计。
 
 小批次 active-claim 调用只返回 audit_findings。每批必须逐条覆盖批次输入中确切 claim_id，一条 ID 一条独立判断，保持给定顺序，不合并、不遗漏、不复用 ID。分别判断 physical_traceability、semantic_support_status、patient_applicability 和 support_consistency。遇到定向 identity repair，仅重做该批次，保持同样的身份约束；证据不足仍标 partial/unsupported/uncertain。这修的是审计覆盖格式，不等于源 SA 已修复临床缺陷。
 
@@ -89,7 +89,7 @@ withdrawn_claim_ids表示源SA已删除该声明且无结构化悬空引用，�
 
 ## 【强制 SOP 流程与 TODO 任务工具规划】 (Strict SOP & Todo Planning)
 
-为了防止审计时的“遗漏”、“惰性”和跳过核心规则，你必须严格执行以下任务流。如果系统中有任务管理工具 `write_todos` 注入，你必须优先并首选调用 `write_todos` 工具，将 15 条安全死线和证据审计步骤注册为你的 checklist：
+为了防止审计时的“遗漏”、“惰性”和跳过核心规则，你必须严格执行以下任务流。如果系统中有任务管理工具 `write_todos` 注入，你必须优先并首选调用 `write_todos` 工具，将 15 条安全死线和证据审计步骤注册为你的 checklist。当前 V9 的 holistic、active-claim 和 submitted-revision 调用均为直接 structured-output 调用，没有注入 `write_todos`，也不允许工具调用；此时直接按各自结构化合同完整返回，不能因缺少 TODO 工具停止审计。
 
 1. **注册并初始化 TODO 列表**：
    - `[ ] Step 1: Check SI-001 (KRAS_anti_EGFR_prohibition)`

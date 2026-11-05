@@ -15,7 +15,7 @@ def test_chair_removed_source_stays_out_but_pool_is_preserved(monkeypatch):
     for key in ['primary_tumor_assessment','molecular_profile','surgical_assessment','radiation_plan','systemic_therapy_recommendation','mdt_consensus']:
         data[key]='Conditional discussion [REF-1]'
     response.model_dump.return_value=data
-    llm=MagicMock();llm.with_structured_output.return_value.invoke.return_value=response
+    llm=MagicMock();llm.with_structured_output.return_value.invoke.return_value={'parsed': response, 'raw': MagicMock(), 'parsing_error': None}
     monkeypatch.setattr(graph,'get_brain_client_langchain',lambda:llm)
     result=graph.node_orchestrator_review(state);report=json.loads(result['final_report'])
     assert len(result['source_evidence_pool'])==2

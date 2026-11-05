@@ -8,6 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -16,7 +17,25 @@ from skills.evidence_reliability.scripts.report import (
     normalize_audit_finding_enums,
 )
 
+from schemas.pharmacy import ClinicalAuditFinding
 from schemas.v6_expert_schemas import AuditFinding
+
+
+class HolisticSafetyViolation(BaseModel):
+    """Strict transport only for the direct holistic audit, not legacy agents."""
+    rule_id: str = Field(min_length=1)
+    rule_name: str = Field(min_length=1)
+    severity: Literal['critical', 'major', 'minor']
+    description: str = Field(min_length=1)
+    remediation: str = Field(min_length=1)
+    clinical_reason: str = Field(min_length=1)
+
+    @field_validator('rule_id', 'rule_name', 'description', 'remediation', 'clinical_reason')
+    @classmethod
+    def nonempty(cls, value):
+        if not value.strip():
+            raise ValueError('Safety violation identity and repair text must not be blank')
+        return value
 
 
 AUDIT_CONTEXT_VERSION = '1.0.0'
@@ -37,10 +56,10 @@ class RevisionResolutionAudit(BaseModel):
 
 
 class HolisticAuditOutput(BaseModel):
-    """Transport shape only; exact revision identities are validated separately."""
+    """Model-facing schema must expose the full clinical and safety contract."""
     clinical_audit_version: str = '1.0.0'
-    clinical_findings: list[dict] = Field(default_factory=list)
-    detected_violations: list[dict] = Field(default_factory=list)
+    clinical_findings: list[ClinicalAuditFinding] = Field(default_factory=list)
+    detected_violations: list[HolisticSafetyViolation] = Field(default_factory=list)
     revision_resolutions: list[RevisionResolutionAudit] = Field(
         default_factory=list,
         description='Internal assembly channel; leave empty. Python obtains exact receipts in bounded repair calls.')
@@ -57,8 +76,13 @@ Python separately audits every active claim and calculates the evidence metrics.
 
 Return HolisticAuditOutput, not AuditorOutput or AuditBatchOutput. In clinical_findings, report
 material clinical/evidence/expression limitations, not every stylistic issue. Use the exact enum
-values specified in the human context. In detected_violations, identify an actual current-recommendation
-safety violation with rule_id, severity and a patient-specific rationale. Citation replay, failed
+values specified in the human context. Every clinical_finding must include nonempty finding_id,
+kind, owner, severity, location, description, repair_instruction, semantic_support and
+patient_applicability. The location must identify the exact current-report module, field,
+option ID or claim ID being criticized. Use option_ids=[] and evidence_ids=[] when none apply.
+In detected_violations, identify an actual current-recommendation
+safety violation with rule_id, rule_name, severity, description, remediation and clinical_reason.
+Citation replay, failed
 searches, prior therapy, excluded alternatives and absent typed actions are not themselves proposed
 therapy. Do not suppress a genuine contraindication merely because a deterministic rule also flags it.
 
@@ -309,6 +333,47 @@ def validate_holistic_audit_output(response, tasks):
     return output
 
 
+def holistic_finding_contract_instruction():
+    return (
+        'Every clinical_finding must include nonempty finding_id, kind, owner, severity, '
+        'location, description, repair_instruction, semantic_support and patient_applicability. '
+        'location MUST identify the exact current-report module, field, option ID or claim ID '
+        'being criticized; never omit it or copy an upstream source location. '
+        'Use option_ids=[] and evidence_ids=[] when none apply. '
+        'Every detected_violation must include rule_id, rule_name, severity, description, '
+        'remediation and clinical_reason.'
+    )
+
+
+def preserve_valid_holistic_semantics(response):
+    """Retain only independently valid rows after an incomplete holistic call.
+
+    Partial preservation is diagnostic evidence, never audit completion or a
+    license to close source tasks. Invalid row indices stay visible in receipts.
+    """
+    response = response.model_dump() if hasattr(response, 'model_dump') else response
+    response = response if isinstance(response, dict) else {}
+    findings, violations, errors = [], [], []
+    for index, row in enumerate(response.get('clinical_findings') or []):
+        try:
+            findings.append(ClinicalAuditFinding.model_validate(row).model_dump())
+        except Exception as exc:
+            errors.append({'collection': 'clinical_findings', 'index': index, 'error': str(exc)})
+    for index, row in enumerate(response.get('detected_violations') or []):
+        try:
+            violations.append(HolisticSafetyViolation.model_validate(row).model_dump())
+        except Exception as exc:
+            errors.append({'collection': 'detected_violations', 'index': index, 'error': str(exc)})
+    output = {
+        'clinical_findings': findings,
+        'detected_violations': violations,
+        'revision_resolutions': [],
+        'summary': response.get('summary') if isinstance(response.get('summary'), str) else '',
+        'preserved_semantic_row_errors': errors,
+    }
+    return output
+
+
 def validate_holistic_semantic_findings(response):
     """Validate the semantic subset without claiming revision-task closure."""
     from schemas.pharmacy import ClinicalAuditFinding, RevisionResolution
@@ -431,9 +496,10 @@ def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=
           'source_plan, report_expression, citation_display, execution, stale_review. '
           'semantic_support MUST be exactly one of: direct, partial, unsupported, uncertain. '
           'patient_applicability MUST be exactly one of: applicable, extrapolated, not_applicable, uncertain. '
-          'Put prose explanations only in description and repair_instruction. '
-          'Every revision_resolution needs the exact submitted owner/finding_id and status '
-          'resolved, unresolved, or blocked. Never use free text in these enum fields.'
+        + holistic_finding_contract_instruction() + ' '
+        + 'Put prose explanations only in description, repair_instruction, summary and clinical_reason. '
+          'Do not return revision_resolutions from this holistic call; Python owns the separate '
+          'exact-submission review receipts. Never use free text in enum fields.'
     )
 
 

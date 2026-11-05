@@ -686,7 +686,7 @@ class AuditFinding(BaseModel):
 
 
 class SafetyViolation(BaseModel):
-    """安全不变量违反"""
+    """Legacy deep-agent safety output; the strict holistic contract is separate."""
     rule_id: str = Field(description="违反的规则ID (例如: SI-001)")
     rule_name: str = Field(description="违反的规则名称 (例如: KRAS_anti_EGFR_prohibition)")
     severity: str = Field(description="严重等级: 'critical' / 'major' / 'minor'")

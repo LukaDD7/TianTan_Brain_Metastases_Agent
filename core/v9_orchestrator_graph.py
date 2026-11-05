@@ -23,6 +23,7 @@ Phase flow:
 """
 
 import json
+import hashlib
 import os
 import re
 import time
@@ -153,6 +154,9 @@ def _build_report_metadata(state: Dict[str, Any]) -> Dict[str, Any]:
         warning_reasons.append("actionability_limited")
     if inline_passed is False:
         warning_reasons.append("inline_citation_audit_unresolved")
+    execution = state.get("report_execution_receipt") or {}
+    if execution and execution.get("status") != "complete":
+        warning_reasons.append("report_execution_incomplete")
     if gate_1 is False:
         warning_reasons.append("gate_1_failed")
     if gate_2 is False:
@@ -2428,6 +2432,9 @@ def _infer_failure_stage(state: MDTState) -> str:
     a subsequent Gate 3 failure back to Gate 1. Its unresolved evidence status
     remains in state and final artifact checks; it is not silently cleared.
     """
+    execution = state.get("report_execution_receipt") or {}
+    if not state.get("final_report") and execution.get("status") == "incomplete":
+        return "gate_1"
     if state.get("gate_3_passed") is False:
         return "gate_3"
     if _duration_handoff_requests(state) or _source_repair_requests(state):
@@ -2508,6 +2515,26 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "failure_arbitration_stage_counts": stage_counts,
         "failure_arbitration_stage_count": stage_count,
     }
+
+    execution = state.get('report_execution_receipt') or {}
+    if (not state.get('final_report') and execution.get('status') == 'incomplete'
+            and stage_count > 1):
+        # An absent report has no semantic defect to arbitrate or rewrite.
+        # Keep the actual transport receipt and stop without another LLM call.
+        return {
+            'failure_arbitration_count': arbitration_count,
+            **budget_metadata,
+            'failure_arbitration_decision': {
+                'failure_stage': 'gate_1', 'action': 'stop',
+                'rationale': 'Structured report execution is incomplete; no current report exists for clinical arbitration.',
+                'warning_disclosure': '', 'report_revision_instruction': '',
+                'revision_requests': [],
+            },
+            'failure_arbitration_warning': '',
+            'sa_revision_requests': [],
+            'messages': [SystemMessage(content=(
+                '[Failure Arbitration] Stop: no current report; inspect the execution receipt.'))],
+        }
 
     if stage_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
         decision_dict = {
@@ -4217,7 +4244,7 @@ def node_orchestrator_review(state: MDTState):
 
     llm = get_brain_client_langchain()
     report_schema = MDTFinalReportV31 if current_context().get("evidence_handoff_version") else MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
-    structured_llm = llm.with_structured_output(report_schema)
+    structured_llm = llm.with_structured_output(report_schema, include_raw=True)
 
     if current_context().get("systemic_contract_v2"):
         skill_content += (
@@ -4392,17 +4419,114 @@ def node_orchestrator_review(state: MDTState):
         f"--- MDT Session Context ---\n{context_text}{citation_block}\n--- End Context ---"
     )
 
-    report = _invoke_llm_with_retry(structured_llm.invoke, [
-        SystemMessage(content=synthesis_prompt),
-        HumanMessage(content=(
+    synthesis_human = (
         "Generate the final 9-module MDT report in Chinese. "
         "Populate every module from the SA outputs above and include inline citations using exactly [REF-X]. "
         "Populate treatment_options and missing_data_that_changes_decision. "
         "Populate prognostic_assessment from Deterministic Prognostic Context; if numeric scoring is impossible, explain the missing factors instead of leaving it null. "
         "Populate and refine claim_citations using the REF-X format. You MUST correct any EBM evidence levels or claims that were flagged as incorrect or inconsistent by the previous audit."
-    )),
-    ], node_label="node_orchestrator_review")
-
+    )
+    report_request_receipt = {
+        'receipt_version': '1.0.0',
+        'batch_id': 'orchestrator_final_report',
+        'output_contract': report_schema.__name__,
+        'messages': [
+            {'role': 'system', 'content': synthesis_prompt,
+             'content_sha256': hashlib.sha256(synthesis_prompt.encode()).hexdigest()},
+            {'role': 'human', 'content': synthesis_human,
+             'content_sha256': hashlib.sha256(synthesis_human.encode()).hexdigest()},
+        ],
+    }
+    try:
+        response = _invoke_llm_with_retry(structured_llm.invoke, [
+            SystemMessage(content=synthesis_prompt),
+            HumanMessage(content=synthesis_human),
+        ], node_label="node_orchestrator_review")
+    except Exception as exc:
+        response = None
+        report_request_receipt.update(
+            status='incomplete', error_kind='structured_report_transport_failure',
+            error_type=type(exc).__name__, error=str(exc))
+    raw_report = response.get('raw') if isinstance(response, dict) else None
+    raw_metadata = getattr(raw_report, 'response_metadata', {}) or {}
+    report_request_receipt['response_metadata'] = {
+        'finish_reason': raw_metadata.get('finish_reason'),
+        'model_name': raw_metadata.get('model_name'),
+        'response_id': raw_metadata.get('id'),
+        'token_usage': getattr(raw_report, 'usage_metadata', {}) or raw_metadata.get('token_usage', {}),
+        'tool_call_count': len(getattr(raw_report, 'tool_calls', []) or []),
+        'invalid_tool_call_count': len(getattr(raw_report, 'invalid_tool_calls', []) or []),
+    }
+    if not isinstance(response, dict) or response.get('parsing_error') is not None:
+        report_request_receipt['status'] = 'incomplete'
+        report_request_receipt['error_kind'] = (
+            report_request_receipt.get('error_kind')
+            or ('structured_report_parse_failure' if isinstance(response, dict)
+                else 'unexpected_structured_response_shape'))
+        parsing_error = response.get('parsing_error') if isinstance(response, dict) else response
+        report_request_receipt.setdefault('error_type', type(parsing_error).__name__)
+        if parsing_error is not None:
+            report_request_receipt.setdefault('error', str(parsing_error))
+        return {
+            'final_report': None,
+            'revision_count': revision_count + 1,
+            'report_execution_receipt': {
+                'status': 'incomplete', 'stage': 'node_orchestrator_review',
+                'error_kind': report_request_receipt['error_kind'],
+                'error_type': report_request_receipt['error_type'],
+                'request_receipt_batch_id': 'orchestrator_final_report',
+            },
+            'report_request_receipts': [report_request_receipt],
+            'audit_result': {},
+            'egr_score': None,
+            'audit_passed': None,
+            'failure_arbitration_decision': None,
+            'failure_arbitration_warning': '',
+            'gate_1_metrics': None,
+            'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+            'gate_3_critical_violations': [], 'safety_audit_json': None,
+            'inline_citation_audit_passed': None,
+            'inline_citation_audit_status': None,
+            'inline_citation_audit_errors': [],
+            'inline_citation_audit_structured_errors': [],
+            'inline_citation_patch_requests': [],
+            'messages': [SystemMessage(content=(
+                '[Final Report Execution] Incomplete: structured report parsing failed. '
+                'The previous draft and audit were invalidated; no new clinical report '
+                'or approval was generated.'))],
+        }
+    report = response.get('parsed')
+    if not hasattr(report, 'model_dump'):
+        report_request_receipt['status'] = 'incomplete'
+        report_request_receipt['error_kind'] = 'missing_structured_report'
+        return {
+            'final_report': None,
+            'revision_count': revision_count + 1,
+            'report_execution_receipt': {
+                'status': 'incomplete', 'stage': 'node_orchestrator_review',
+                'error_kind': 'missing_structured_report',
+                'request_receipt_batch_id': 'orchestrator_final_report',
+            },
+            'report_request_receipts': [report_request_receipt],
+            'audit_result': {},
+            'egr_score': None,
+            'audit_passed': None,
+            'failure_arbitration_decision': None,
+            'failure_arbitration_warning': '',
+            'gate_1_metrics': None,
+            'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+            'gate_3_critical_violations': [], 'safety_audit_json': None,
+            'inline_citation_audit_passed': None,
+            'inline_citation_audit_status': None,
+            'inline_citation_audit_errors': [],
+            'inline_citation_audit_structured_errors': [],
+            'inline_citation_patch_requests': [],
+            'messages': [SystemMessage(content=(
+                '[Final Report Execution] Incomplete: no parsed report. '
+                'The previous draft and audit were invalidated; no new clinical report '
+                'or approval was generated.'))],
+        }
+    report_request_receipt['status'] = 'complete'
     report_dict = report.model_dump()
     report_dict, ref_errors, ref_map = _restore_ref_citations_and_substitute(report_dict, citations)
     if not current_context().get('evidence_handoff_version'):
@@ -4437,15 +4561,42 @@ def node_orchestrator_review(state: MDTState):
         "messages": [msg],
         "revision_count": revision_count + 1,
         "source_evidence_pool": evidence_pool,
+        "report_execution_receipt": {
+            "status": "complete", "stage": "node_orchestrator_review",
+            "request_receipt_batch_id": "orchestrator_final_report",
+        },
+        "report_request_receipts": [report_request_receipt],
         "citation_ref_map": ref_map,
         "citation_ref_postprocess_errors": ref_errors,
         "actionability_warnings": actionability_warnings,
         "prognostic_context": prognostic_context,
+        "audit_result": {
+            **(state.get("audit_result") or {}),
+            "audit_execution_status": "incomplete",
+            "clinical_findings": [],
+            "detected_violations": [],
+            "summary": "",
+            "revision_resolutions": [],
+            "audit_findings": [],
+            "audit_coverage": {},
+            "audit_request_receipts": [],
+            "audited_report_sha256": None,
+            "evidence_grounding_rate": None,
+            "support_consistency_rate": None,
+            "_python_metrics": {},
+        },
+        "egr_score": None,
+        "audit_passed": None,
+        "failure_arbitration_decision": None,
+        "failure_arbitration_warning": "",
         "duration_handoff_gaps": handoff_gaps,
         # This is a new report identity. Old downstream results cannot veto it.
         "gate_1_passed": None,
+        "gate_1_metrics": None,
         "gate_2_passed": None,
         "gate_3_passed": None,
+        "gate_3_critical_violations": [],
+        "safety_audit_json": None,
         "gate_1_soft_warnings": [],
         "inline_citation_audit_passed": None,
         "inline_citation_audit_status": None,
@@ -4473,12 +4624,31 @@ def node_evidence_audit(state: MDTState):
         audit_scope = f"{current_context().get('receipt_run_id', 'unknown')}/evidence-auditor" if current_context().get('evidence_handoff_version') else "auditor/read-only"
         current_context()["_receipt_store"] = ReceiptStore(current_context(), audit_scope, state.get("evidence_receipts", []))
 
+    if current_context().get('evidence_handoff_version') and not final_report:
+        # No report identity exists after a failed structured synthesis. Never
+        # run a report-wide model call on None or replay an invalidated draft.
+        return {
+            'audit_result': {
+                **(state.get('audit_result') or {}),
+                'audit_execution_status': 'incomplete',
+                'clinical_findings': [], 'detected_violations': [],
+                'audit_findings': [], 'audit_coverage': {},
+                'audit_request_receipts': [], 'audited_report_sha256': None,
+                'evidence_grounding_rate': None, 'support_consistency_rate': None,
+                '_python_metrics': {}, 'holistic_audit_error': 'missing_current_final_report',
+            },
+            'egr_score': None, 'audit_passed': False,
+            'messages': [SystemMessage(content=(
+                '[Evidence Audit] Incomplete: no current final report. '
+                'No clinical findings, metrics or approvals were generated.'))],
+        }
+
     # Extract structured citations from the report for the auditor
     report_citations: list = []
     try:
         report_dict = json.loads(final_report)
         report_citations = report_dict.get("claim_citations", [])
-    except (json.JSONDecodeError, AttributeError):
+    except (json.JSONDecodeError, AttributeError, TypeError):
         pass
 
     citation_block = ""
@@ -4538,7 +4708,8 @@ def node_evidence_audit(state: MDTState):
     if current_context().get('evidence_handoff_version'):
         from core.audit_identity import (
             HolisticAuditOutput, holistic_audit_input, holistic_audit_system_prompt,
-            validate_holistic_audit_output, validate_holistic_semantic_findings,
+            holistic_finding_contract_instruction, preserve_valid_holistic_semantics,
+            validate_holistic_audit_output,
         )
         # Submitted-source clinical review has its own graph node before pharmacy
         # and preflight. Report auditing must never spend a duplicate review call.
@@ -4594,7 +4765,9 @@ def node_evidence_audit(state: MDTState):
                 repair_prompt = (
                     audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
                     "The previous holistic response failed its structured clinical-finding "
-                    f"contract: {exc}. Preserve all valid clinical judgments. "
+                    f"contract: {exc}. Re-audit the supplied current report and preserve every "
+                    "clinically valid judgment in the new complete response; the previous tool "
+                    "arguments are not available for Python to patch. "
                     "Return material clinical_findings, actual current-action detected_violations "
                     "and a concise summary. Do not return revision_resolutions: Python obtains "
                     "those from separate bounded exact-submission review calls. Every "
@@ -4602,14 +4775,18 @@ def node_evidence_audit(state: MDTState):
                     "report_expression|citation_display|execution|stale_review; "
                     "semantic_support=direct|partial|unsupported|uncertain; "
                     "patient_applicability=applicable|extrapolated|not_applicable|uncertain. "
-                    "Prose belongs only in description, repair_instruction and rationale."
+                    + holistic_finding_contract_instruction()
                 )
+                audit_receipt['repair_messages'] = [{
+                    'role': 'human', 'content': repair_prompt,
+                    'content_sha256': __import__('hashlib').sha256(repair_prompt.encode()).hexdigest(),
+                }]
                 result = _invoke_llm_with_retry(holistic_llm.invoke, [
                     SystemMessage(content=holistic_system),
                     HumanMessage(content=repair_prompt),
                 ], node_label="node_evidence_audit:holistic_identity_repair")
                 audit_receipt['identity_repair_attempted'] = True
-                audit_receipt['repair_scope'] = 'clinical_finding_enums'
+                audit_receipt['repair_scope'] = 'complete_clinical_and_safety_contract'
                 raw_holistic = capture_holistic_receipt(result, 'repair_response_metadata')
                 audit_output = validate_holistic_audit_output(
                     raw_holistic, submitted_tasks)
@@ -4622,16 +4799,29 @@ def node_evidence_audit(state: MDTState):
             try:
                 audit_output = getattr(exc, 'audit_output', None)
                 if audit_output is None:
-                    audit_output = validate_holistic_semantic_findings(raw_holistic)
+                    audit_output = preserve_valid_holistic_semantics(raw_holistic)
+                else:
+                    # Identity errors carry Python-validated semantics. Validate
+                    # defensively, but do not accidentally discard their summary.
+                    audit_output = preserve_valid_holistic_semantics(audit_output)
                 audit_receipt['preserved_semantic_findings_despite_identity_error'] = True
-            except Exception:
+                audit_receipt['preserved_semantic_row_errors'] = audit_output.get(
+                    'preserved_semantic_row_errors') or []
+            except Exception as preserve_exc:
+                audit_receipt['semantic_preservation_error'] = (
+                    f'{type(preserve_exc).__name__}: {preserve_exc}')
                 audit_output = {
                     'clinical_findings': [], 'detected_violations': [],
-                    'revision_resolutions': [],
+                    'revision_resolutions': [], 'summary': '',
                 }
             audit_output.update(audit_execution_status='incomplete',
                                 holistic_audit_error=f'{type(exc).__name__}: {exc}')
         audit_output['audit_request_receipts'] = [audit_receipt]
+        for key in ('submitted_revision_review', 'submitted_revision_request_receipts'):
+            if key in (state.get('audit_result') or {}):
+                # Source-submission receipts belong to their exact Output IDs,
+                # not this draft; preserve them across subsequent report audits.
+                audit_output[key] = deepcopy(state['audit_result'][key])
         if audit_receipt['status'] == 'incomplete' and not audit_output.get('holistic_audit_error'):
             audit_output['audit_execution_status'] = 'incomplete'
             audit_output['holistic_audit_error'] = audit_receipt.get('error')
@@ -5223,6 +5413,9 @@ def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[
 def route_after_inline_citation_audit(state: MDTState) -> str:
     if state.get("inline_citation_audit_passed"):
         return "node_evidence_audit"
+    if not state.get("final_report"):
+        # Citation patches and fresh evidence audits need an actual new report.
+        return "node_orchestrator_failure_arbitration"
     audit_status = state.get("inline_citation_audit_status")
     patch_requests = state.get("inline_citation_patch_requests") or []
     patch_count = state.get("inline_citation_patch_count", 0) or 0
@@ -5251,8 +5444,8 @@ def route_after_inline_citation_audit(state: MDTState) -> str:
 
 
 def route_after_submitted_revision_review(state: MDTState) -> str:
-    review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
-    if review.get("status") == "complete":
+    from core.revision_review import submitted_review_is_current
+    if submitted_review_is_current(state):
         return "node_pharmacy_review"
     # Unreviewed submissions are not clinical failures or admitted limitations.
     # Stop instead of paying for another report/revision generation with no review.
@@ -5267,6 +5460,11 @@ def _source_repair_requests(state):
     """
     if not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         return []
+    if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
+        audit = state.get("audit_result") or {}
+        if audit.get("audit_execution_status") != "complete":
+            # Partial diagnostic rows cannot authorize new source work.
+            return []
     try:
         citations = json.loads(state.get("final_report") or "{}").get("claim_citations", [])
     except (ValueError, TypeError):
@@ -5302,6 +5500,12 @@ def _duration_handoff_requests(state):
 
 
 def route_after_gate_1(state: MDTState) -> str:
+    if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
+        audit = state.get("audit_result") or {}
+        if audit.get("audit_execution_status") != "complete":
+            # Diagnostics from an incomplete call never trigger source repair,
+            # report rewriting or downstream gate admission.
+            return "node_orchestrator_failure_arbitration"
     handoff_requests = _duration_handoff_requests(state)
     if handoff_requests:
         return "node_orchestrator_review" if (state.get("revision_count", 0) or 0) <= 2 else "node_orchestrator_failure_arbitration"
@@ -5382,7 +5586,20 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     if stage == "inline_citation_audit":
         return "node_evidence_audit"
     if stage == "gate_1":
-        return "node_gate_2"
+        audit = state.get("audit_result") or {}
+        execution_complete = (
+            (state.get("report_execution_receipt") or {}).get("status") == "complete")
+        if (state.get("final_report") and execution_complete
+                and audit.get("audit_execution_status") == "complete"
+                and audit.get("audited_report_sha256") == hashlib.sha256(
+                    (state.get("final_report") or "").encode()).hexdigest()):
+            return "node_gate_2"
+        if arbitration_count > 0:
+            # Admission cannot clear an incomplete audit. Do not spend another
+            # full audit cycle after the stage's only override is exhausted.
+            return END
+        # Before the override budget is spent, retry the same exact draft once.
+        return "node_evidence_audit"
     if stage == "gate_2":
         return "node_gate_3"
     if stage == "gate_3":
@@ -5748,6 +5965,12 @@ if __name__ == "__main__":
         print(f"  ▶ {node_name} completed successfully")
 
     final_state = app.get_state(config)
+    vals = final_state.values if final_state else {}
+    if not vals.get('final_report'):
+        from core.run_artifacts import write_execution_checks
+        checks_path = write_execution_checks(args.trace_dir, thread_id, vals)
+        if checks_path:
+            print(f"📂 Saved unresolved execution checks to: {checks_path}")
     gate_3 = final_state.values.get("gate_3_passed")
     final_report_raw = final_state.values.get("final_report", "")
     safety_audit_json = final_state.values.get("safety_audit_json", "")
@@ -5774,7 +5997,7 @@ if __name__ == "__main__":
 
     # Parse safety audit details
     safety_audit = {}
-    if safety_audit_json:
+    if safety_audit_json and final_report_raw:
         try:
             safety_audit = json.loads(safety_audit_json)
         except Exception:
@@ -5842,11 +6065,9 @@ if __name__ == "__main__":
                 checks['graph_audited_draft_sha256'] = (vals.get('audit_result') or {}).get('audited_report_sha256')
                 checks['current_draft_sha256'] = hashlib.sha256(final_report_raw.encode()).hexdigest()
                 checks['graph_audit_matches_current_draft'] = checks['graph_audited_draft_sha256'] == checks['current_draft_sha256']
-                artifact_ok = (checks['schema_valid'] and checks['physical_citation_counts']['failed']==0
-                    and not checks['legacy_full_report_rules'].get('critical_violations')
-                    and checks['graph_audit_matches_current_draft']
-                    and checks['structured_action_coverage'] == 'available'
-                    and vals.get('audit_result', {}).get('audit_execution_status') == 'complete')
+                from core.run_artifacts import artifact_checks_passed, public_report_checks
+                artifact_ok = artifact_checks_passed(checks, vals)
+                checks = public_report_checks(checks)
                 checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
                 report_dict['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
                 if not artifact_ok:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from schemas.systemic_therapy import RegimenComponent, SafetyCondition, Reassessment
 
 
@@ -16,6 +16,13 @@ class ReviewFinding(BaseModel):
     repair_instruction: str
     option_ids: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("finding_id", "location", "description", "repair_instruction")
+    @classmethod
+    def actionable_nonempty_fields(cls, value):
+        if not value.strip():
+            raise ValueError("Clinical finding identity, location and repair text must not be blank")
+        return value
 
 
 class PharmacyOptionReview(BaseModel):

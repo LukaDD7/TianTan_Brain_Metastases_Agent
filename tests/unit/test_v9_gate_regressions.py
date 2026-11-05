@@ -1123,18 +1123,39 @@ def test_gate_3_without_structured_actions_keeps_conservative_full_text_fallback
     assert result["gate_3_passed"] is False
 
 
-def test_failure_arbitration_can_route_exhausted_gate_1_to_continue_with_warnings():
-    route = route_after_failure_arbitration({
-        "failure_arbitration_count": 1,
-        "failure_arbitration_decision": {
-            "failure_stage": "gate_1",
-            "action": "continue_with_warnings",
-            "rationale": "Useful report remains possible.",
-            "revision_requests": [],
-        },
-    })
+def test_failure_arbitration_admission_requires_current_complete_audit():
+    report = json.dumps({"claim_citations": []})
+    import hashlib
+    current_audit = {
+        "audit_execution_status": "complete",
+        "audited_report_sha256": hashlib.sha256(report.encode()).hexdigest(),
+    }
+    for audit, expected in (
+        (current_audit, "node_gate_2"),
+        ({**current_audit, "audit_execution_status": "incomplete"}, "node_evidence_audit"),
+        ({**current_audit, "audited_report_sha256": "old-report"}, "node_evidence_audit"),
+        ({}, "node_evidence_audit"),
+    ):
+        route = route_after_failure_arbitration({
+            "final_report": report,
+            "report_execution_receipt": {"status": "complete"},
+            "audit_result": audit,
+            "failure_arbitration_decision": {
+                "failure_stage": "gate_1", "action": "continue_with_warnings",
+            },
+        })
+        assert route == expected
+    assert route == "node_evidence_audit"
 
-    assert route == "node_gate_2"
+
+def test_failure_arbitration_cannot_reaudit_after_exhausting_gate_1_override():
+    route = route_after_failure_arbitration({
+        "final_report": json.dumps({"claim_citations": []}),
+        "audit_result": {"audit_execution_status": "incomplete", "audited_report_sha256": "current"},
+        "failure_arbitration_decision": {"failure_stage": "gate_1", "action": "continue_with_warnings"},
+        "failure_arbitration_stage_counts": {"gate_1": 1},
+    })
+    assert route == END
 
 
 def test_continue_with_warnings_preserves_audited_report(monkeypatch):
@@ -1204,6 +1225,7 @@ def test_case20_new_stage_does_not_inherit_stale_sa_arbitration_budget(monkeypat
     monkeypatch.setattr("core.v9_orchestrator_graph.get_brain_client_langchain", lambda: llm)
     state = {
         "final_report": json.dumps({"overall_confidence": "Conditional"}),
+        "audit_result": {"audit_execution_status": "incomplete"},
         "sa_completion_passed": False,
         "sa_completion_errors": ["primary-oncology-specialist: prior admitted failure"],
         "inline_citation_audit_passed": True,
@@ -1218,7 +1240,8 @@ def test_case20_new_stage_does_not_inherit_stale_sa_arbitration_budget(monkeypat
     result = node_orchestrator_failure_arbitration(state)
     assert result["failure_arbitration_decision"]["action"] == "continue_with_warnings"
     assert result["failure_arbitration_stage_counts"] == {"sa_completion": 1, "gate_1": 1}
-    assert route_after_failure_arbitration({**state, **result}) == "node_gate_2"
+    # This is the one gate_1 override, not an unlimited admission/re-audit loop.
+    assert route_after_failure_arbitration({**state, **result}) == END
 
 
 def test_gate_1_passed_with_no_open_repairs_is_not_rerouted_by_old_sa_failure():

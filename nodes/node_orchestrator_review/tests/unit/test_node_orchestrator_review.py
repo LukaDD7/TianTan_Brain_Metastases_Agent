@@ -109,6 +109,7 @@ def _mock_mdt_final_report(claim_citations=None) -> MagicMock:
     }
     mock_report = MagicMock()
     mock_report.model_dump.return_value = report_data
+    mock_report.__class__ = type("MDTFinalReportV31", (), {})
     return mock_report
 
 
@@ -435,6 +436,7 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         from core.v9_orchestrator_graph import route_after_inline_citation_audit
 
         route = route_after_inline_citation_audit({
+            "final_report": json.dumps({"claim_citations": []}),
             "inline_citation_audit_passed": False,
             "inline_citation_audit_status": "semantic_review_required",
             "inline_citation_patch_requests": [],
@@ -448,6 +450,7 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         from core.v9_orchestrator_graph import route_after_inline_citation_audit
 
         route = route_after_inline_citation_audit({
+            "final_report": json.dumps({"claim_citations": []}),
             "inline_citation_audit_passed": False,
             "inline_citation_audit_status": "fatal_structure_issue",
             "inline_citation_patch_requests": [],
@@ -546,7 +549,7 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
         ]
 
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -600,7 +603,7 @@ class TestCitationReinjectWhenLlmDrops(unittest.TestCase):
         # LLM returns a report with empty claim_citations
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -629,7 +632,7 @@ class TestCitationReinjectWhenLlmDrops(unittest.TestCase):
         ]
         mock_report = _mock_mdt_final_report(claim_citations=llm_citations)
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -656,7 +659,7 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         # LLM returns a minimal valid report
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -688,7 +691,7 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
 
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -718,7 +721,7 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
 
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -735,7 +738,7 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
 
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -755,7 +758,7 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
 
         mock_report = _mock_mdt_final_report(claim_citations=[])
         mock_structured_llm = MagicMock()
-        mock_structured_llm.invoke.return_value = mock_report
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm = MagicMock()
         mock_llm.with_structured_output.return_value = mock_structured_llm
         mock_llm_factory.return_value = mock_llm
@@ -786,6 +789,94 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         assert result["prognostic_context"]["scoring_result"]["normalized_tumor_type"] == "GI"
 
 
+class TestMissingStructuredReport(unittest.TestCase):
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_missing_parsed_report_preserves_raw_transport_receipt(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        raw = AIMessage(content="", response_metadata={
+            "finish_reason": "stop", "id": "empty-tool-response", "model_name": "test",
+        })
+        raw.usage_metadata = {"input_tokens": 123, "output_tokens": 45}
+        structured = MagicMock()
+        structured.invoke.return_value = {"parsed": None,
+                                          "parsing_error": ValueError("synthetic parser details"),
+                                          "raw": raw}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(_make_minimal_state())
+        assert result["final_report"] is None
+        assert result["gate_1_passed"] is False
+        assert result["audit_result"] == {}
+        assert result["failure_arbitration_decision"] is None
+        assert result["report_execution_receipt"]["error_kind"] == "structured_report_parse_failure"
+        receipt = result["report_request_receipts"][0]
+        assert receipt["status"] == "incomplete"
+        assert receipt["response_metadata"]["finish_reason"] == "stop"
+        assert receipt["response_metadata"]["tool_call_count"] == 0
+        assert receipt["error_type"] == "ValueError"
+        assert receipt["error"] == "synthetic parser details"
+        assert len(receipt["messages"]) == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_failed_rewrite_cannot_route_to_gate_2_after_old_admission(self, mock_llm_factory):
+        import hashlib
+        from core.v9_orchestrator_graph import node_orchestrator_review, route_after_failure_arbitration, END
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": None, "parsing_error": None, "raw": AIMessage(content="")}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        old_report = json.dumps({"claim_citations": []})
+        state = _make_minimal_state()
+        state["final_report"] = old_report
+        state["revision_count"] = 2
+        state["audit_result"] = {
+            "audit_execution_status": "complete",
+            "audited_report_sha256": hashlib.sha256(old_report.encode()).hexdigest(),
+        }
+        state["safety_audit_json"] = '{"critical_violations": [{"rule_id": "SI-old"}]}'
+        state["gate_3_critical_violations"] = ["SI-old"]
+        result = node_orchestrator_review(state)
+        assert result["final_report"] is None
+        assert result["audit_result"] == {}
+        assert result["failure_arbitration_warning"] == ""
+        assert result["safety_audit_json"] is None
+        assert result["gate_3_critical_violations"] == []
+        merged = {**state, **result}
+        assert route_after_failure_arbitration({
+            **merged,
+            "failure_arbitration_decision": {
+                "failure_stage": "gate_1", "action": "continue_with_warnings"},
+        }) == "node_evidence_audit"
+        assert route_after_failure_arbitration({
+            **merged,
+            "failure_arbitration_decision": {
+                "failure_stage": "gate_1", "action": "continue_with_warnings"},
+            "failure_arbitration_stage_counts": {"gate_1": 1},
+        }) == END
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_transport_exception_invalidates_prior_report_and_safety(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        structured = MagicMock()
+        structured.invoke.side_effect = RuntimeError("synthetic provider failure")
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_minimal_state()
+        state.update(final_report="stale prior report", gate_1_passed=True,
+                     gate_3_passed=False, gate_3_critical_violations=["SI-old"],
+                     safety_audit_json='{"critical_violations": [{"rule_id": "SI-old"}]}')
+        result = node_orchestrator_review(state)
+        assert result["final_report"] is None
+        assert result["gate_1_passed"] is False
+        assert result["gate_3_passed"] is None
+        assert result["gate_3_critical_violations"] == []
+        assert result["safety_audit_json"] is None
+        assert result["report_execution_receipt"]["error_kind"] == "structured_report_transport_failure"
+        assert result["report_execution_receipt"]["error_type"] == "RuntimeError"
+        receipt = result["report_request_receipts"][0]
+        assert receipt["status"] == "incomplete"
+        assert receipt["error_type"] == "RuntimeError"
+        assert len(receipt["messages"]) == 2
+
+
 class TestBoundedSynthesisContext(unittest.TestCase):
     """Revision must not replay every old report and physical evidence payload."""
 
@@ -813,7 +904,7 @@ class TestBoundedSynthesisContext(unittest.TestCase):
         state["patient_input"] = "synthetic current patient facts"
         mock_report = _mock_mdt_final_report(claim_citations=[])
         structured = MagicMock()
-        structured.invoke.return_value = mock_report
+        structured.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
         mock_llm_factory.return_value.with_structured_output.return_value = structured
 
         node_orchestrator_review(state)

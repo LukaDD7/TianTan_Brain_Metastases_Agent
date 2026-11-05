@@ -5,7 +5,10 @@ import pytest
 
 from core.audit_identity import RevisionResolutionBatchOutput
 from core.evidence_policy import validate_context
-from core.revision_review import review_submitted_revisions, submitted_tasks
+from core.revision_review import (
+    _reviewed_submission_identities, review_submitted_revisions, submitted_review_audit_update,
+    submitted_tasks,
+)
 
 
 OWNER = "primary-oncology-specialist"
@@ -81,9 +84,33 @@ def test_frozen_route_shape_reviews_before_pharmacy_and_preflight():
         **current, "sa_completion_passed": True,
         "run_contract_context": {"pharmacy_review_v1": True},
     }) == "node_submitted_revision_review"
+
+
+def test_completed_review_of_actual_resolved_ledger_advances_to_pharmacy():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert graph.route_after_submitted_revision_review(reviewed_state) == "node_pharmacy_review"
+
+
+def test_completed_negative_review_cannot_advance_awaiting_task_to_pharmacy():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "complete"
+    assert review["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "unresolved"
     assert graph.route_after_submitted_revision_review({
-        **current, "audit_result": {"submitted_revision_review": {"status": "complete"}},
-    }) == "node_pharmacy_review"
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }) == graph.END
 
 
 def test_new_submissions_close_only_after_exact_ordered_clinical_review():
@@ -95,6 +122,12 @@ def test_new_submissions_close_only_after_exact_ordered_clinical_review():
     assert len(auditor.calls) == 1
     assert all(row["status"] == "resolved" for row in result["sa_revision_tasks"].values())
     receipt = result["audit_request_receipts"][0]
+    assert receipt["reviewed_submission_identities"][0] == {
+        "owner": OWNER, "finding_id": "repair-0",
+        "checked_output_id": "output-2", "checked_revision": 2,
+    }
+    assert result["revision_resolutions"][0]["checked_output_id"] == "output-2"
+    assert result["revision_resolutions"][0]["checked_revision"] == 2
     assert receipt["response_metadata"]["finish_reason"] == "tool_calls"
     assert len(receipt["messages"][1]["content"]) < 10_000
 
@@ -114,6 +147,73 @@ def test_failed_review_cannot_continue_to_preflight_or_close_any_submission():
     }) == graph.END
 
 
+def test_second_generation_review_preserves_prior_resolved_identity():
+    import core.v9_orchestrator_graph as graph
+    first = state()
+    first_review = review_submitted_revisions(first, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(first)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, first_review)
+    second_task = task("new-repair")
+    second_task.update(checked_output_id="output-3", checked_revision=3)
+    second = {
+        **first, "sa_revision_tasks": {
+            **first_review["sa_revision_tasks"], f"{OWNER}:new-repair": second_task},
+        "sa_outputs": [{
+            **first["sa_outputs"][0], "output_id": "output-3", "source_revision": 3,
+        }],
+    }
+    second_review = review_submitted_revisions(second, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(second)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update(audit, second_review)
+    assert len(audit["submitted_revision_review"]["reviewed_submission_identities"]) == 2
+    assert len(audit["submitted_revision_request_receipts"]) == 2
+    assert graph.route_after_submitted_revision_review({
+        **second, "sa_revision_tasks": second_review["sa_revision_tasks"],
+        "audit_result": audit,
+    }) == "node_pharmacy_review"
+
+
+def test_new_unreviewed_ledger_row_cannot_reuse_previous_complete_review():
+    import core.v9_orchestrator_graph as graph
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert graph.route_after_submitted_revision_review(reviewed_state) == "node_pharmacy_review"
+    reviewed_state["sa_revision_tasks"][f"{OWNER}:new-task"] = task("new-task")
+    assert graph.route_after_submitted_revision_review(reviewed_state) == graph.END
+
+
+def test_stale_complete_receipt_cannot_review_a_different_submission():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    review = {"status": "complete",
+              "reviewed_submission_identities": _reviewed_submission_identities(submitted_tasks(current))}
+    for changed_task in (
+        {**submitted_tasks(current)[0], "checked_output_id": "output-3"},
+        {**submitted_tasks(current)[0], "checked_revision": 3},
+        {**submitted_tasks(current)[0], "finding_id": "new-repair"},
+    ):
+        changed = {**current, "sa_revision_tasks": {f"{OWNER}:repair-0": changed_task}}
+        assert graph.route_after_submitted_revision_review({
+            **changed, "audit_result": {"submitted_revision_review": review},
+        }) == graph.END
+
+
+def test_missing_reviewed_identity_cannot_bypass_pending_submission():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    assert graph.route_after_submitted_revision_review({
+        **current, "audit_result": {"submitted_revision_review": {"status": "complete"}},
+    }) == graph.END
+
+
 def test_unsubmitted_defects_still_go_to_source_repair_not_fake_clinical_review():
     import core.v9_orchestrator_graph as graph
     current = state(("unresolved",))
@@ -130,18 +230,39 @@ def test_graph_compiles_with_explicit_submitted_review_transition():
     assert "node_submitted_revision_review" in compiled.nodes
 
 
+def test_parallel_sa_writes_join_before_one_exact_submission_review():
+    """Model the reducer join; SA workers never write the clinical ledger concurrently."""
+    from core.v9_state import merge_dict_state
+    from core.v9_orchestrator_graph import route_after_sa_completion
+    left = {f"{OWNER}:repair-0": task("repair-0")}
+    right = {"radiation-oncology-specialist:repair-1": {
+        **task("repair-1"), "owner": "radiation-oncology-specialist"}}
+    ledger = merge_dict_state(left, right)
+    current = {"sa_revision_tasks": ledger, "sa_completion_passed": True,
+               "run_contract_context": {"pharmacy_review_v1": True}}
+    # Parallel SA output fragments append first; the single completion gate then
+    # sees both tasks instead of two whole-ledger writes racing each other.
+    assert len(ledger) == 2
+    assert route_after_sa_completion(current) == "node_submitted_revision_review"
+
+
 def test_full_report_audit_does_not_duplicate_completed_submission_review(monkeypatch):
     from tests.unit.test_holistic_audit_contract import AuditModel, audit_state, claim_judgment, install_auditor
     current = audit_state()
     current["run_contract_context"] = validate_context({
         "pharmacy_review_v1": True, "evidence_handoff_version": "1.0.0", "receipt_run_id": "test",
     })
-    current["audit_result"] = {"submitted_revision_review": {"status": "complete"}}
+    current["audit_result"] = {
+        "submitted_revision_review": {"status": "complete"},
+        "submitted_revision_request_receipts": [{"batch_id": "submitted_revision_review_001"}],
+    }
     graph = install_auditor(monkeypatch, AuditModel([
         {"clinical_findings": [], "detected_violations": [], "summary": "Current report only"},
     ], claim_judgment()))
     result = graph.node_evidence_audit(current)
     assert result["audit_result"]["audit_execution_status"] == "complete"
+    assert result["audit_result"]["submitted_revision_review"]["status"] == "complete"
+    assert result["audit_result"]["submitted_revision_request_receipts"][0]["batch_id"] == "submitted_revision_review_001"
     assert not any(row.get("batch_id", "").startswith("submitted_revision_review")
                    for row in result["audit_result"]["audit_request_receipts"])
     assert result["sa_revision_tasks"][f"{OWNER}:duration"]["status"] == "awaiting_clinical_review"
