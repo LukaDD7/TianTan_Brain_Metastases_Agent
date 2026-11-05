@@ -18,9 +18,12 @@ class ClinicalOutputBoundaryMiddleware(AgentMiddleware):
             "subagent merely to reconstruct the transcript. If required evidence is absent, disclose "
             "that limitation in the structured Output and submit it now. Do not claim unexecuted tools."
         )
+        # Other deepagent middleware converts system content to content blocks.
+        # Concatenating a string with that list raises before the model call.
         original = request.system_message
-        content = ((original.content if original is not None else "") + "\n\n" + instruction)
-        return handler(request.override(system_message=SystemMessage(content=content)))
+        content = [*original.content_blocks] if original is not None else []
+        content.append({"type": "text", "text": instruction})
+        return handler(request.override(system_message=SystemMessage(content_blocks=content)))
 
 
 def clinical_middleware_stack(model, backend, extra):

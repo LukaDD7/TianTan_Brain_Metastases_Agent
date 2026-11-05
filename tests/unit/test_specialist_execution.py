@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import sqlite3
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
 from core.v9_orchestrator_graph import _bounded_arbitration_audit, _bounded_report_for_arbitration, call_specialist
@@ -183,15 +183,16 @@ def test_clinical_completion_boundary_does_not_add_a_second_summarizer():
     # Installed deepagents always supplies its own SummarizationMiddleware.
     # A second instance has the same middleware name and prevents graph construction.
     class Request:
-        system_message = None
+        system_message = SystemMessage(content=[{"type": "text", "text": "skills"}])
         def override(self, **kwargs):
             return type("Request", (), kwargs)()
     seen = []
     stack = clinical_middleware_stack(None, None, [])
     assert [type(item) for item in stack] == [ClinicalOutputBoundaryMiddleware]
-    stack[0].wrap_model_call(Request(), lambda request: seen.append(request.system_message.content))
+    stack[0].wrap_model_call(Request(), lambda request: seen.append(request.system_message.text))
     assert "Do not read /conversation_history/" in seen[0]
     assert "submit it now" in seen[0]
+    assert seen[0].startswith("skills")
 
 
 def test_real_deepagent_accepts_clinical_boundary_with_default_summarizer():
