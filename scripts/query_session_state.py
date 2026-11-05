@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 # Enforce project root on PATH
@@ -24,6 +25,19 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from core.v9_orchestrator_graph import build_v9_mdt_graph, infer_patient_identity
+
+
+def resolve_session_thread_id(db_path: str, session_id: str) -> str:
+    """Resolve frozen-run IDs before applying the legacy session prefix."""
+    expected = session_id if session_id.startswith("mdt_session_") else f"mdt_session_{session_id}"
+    with sqlite3.connect(f"file:{Path(db_path)}?mode=ro&immutable=1", uri=True) as conn:
+        threads = [row[0] for row in conn.execute("select distinct thread_id from checkpoints")]
+    for candidate in (session_id, expected):
+        if candidate in threads:
+            return candidate
+    if len(threads) == 1:
+        return threads[0]
+    raise ValueError(f"Could not resolve {session_id}; available threads: {sorted(threads)}")
 
 
 def format_separator(title: str, char: str = "=", width: int = 80) -> str:
@@ -49,10 +63,8 @@ def _find_matching_patient_file(patient_input: str) -> str:
 
 
 def query_and_print_session(session_id: str, db_path: str):
-    # Ensure standard thread ID format
-    thread_id = session_id
-    if not thread_id.startswith("mdt_session_"):
-        thread_id = f"mdt_session_{session_id}"
+    # Resolve the actual frozen-run ID before applying the legacy prefix.
+    thread_id = resolve_session_thread_id(db_path, session_id)
 
     print(f"🔍 Loading session '{thread_id}' from SQLite: {db_path}...")
 
@@ -217,7 +229,7 @@ def main():
     )
     args = parser.parse_args()
 
-    thread_id = args.session if args.session.startswith("mdt_session_") else f"mdt_session_{args.session}"
+    thread_id = resolve_session_thread_id(args.db, args.session)
     out_path = Path(args.out) if args.out else Path("workspace/traces") / thread_id / "session_state.md"
 
     buf = io.StringIO()

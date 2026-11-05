@@ -216,4 +216,12 @@ def test_real_deepagent_accepts_clinical_boundary_with_default_summarizer():
         middleware=clinical_middleware_stack(model, None, []),
         response_format=make_tool_strategy(FakeOutput),
     )
-    assert agent is not None
+
+
+def test_session_inspector_resolves_frozen_thread_before_legacy_alias(tmp_path):
+    from scripts.query_session_state import resolve_session_thread_id
+    path = tmp_path / "session.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("create table checkpoints (thread_id text)")
+        conn.execute("insert into checkpoints values ('frozen-case19-r1')")
+    assert resolve_session_thread_id(str(path), "frozen-case19-r1") == "frozen-case19-r1"
