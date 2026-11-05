@@ -2662,7 +2662,27 @@ def node_orchestrator_failure_arbitration(state: MDTState):
     return result
 
 
+def node_submitted_revision_review(state: MDTState):
+    """Clinically review exact source submissions before pharmacy/preflight."""
+    from core.revision_review import (
+        review_message, review_submitted_revisions, submitted_review_audit_update,
+    )
+    review = review_submitted_revisions(
+        state,
+        auditor_config=get_sa_config("evidence-auditor", resolve_model=True),
+        invoke=_invoke_llm_with_retry,
+    )
+    print(f"🔎 [Submitted Revision Review] {review['status']}: "
+          f"{len(review['revision_resolutions'])}/{len(review['expected_task_identities'])}")
+    return {
+        "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": submitted_review_audit_update(state.get("audit_result"), review),
+        "messages": [SystemMessage(content=review_message(review))],
+    }
+
+
 def node_prepare_sa_revisions(state: MDTState):
+
     requests = state.get("sa_revision_requests") or []
     revision_count = (state.get("sa_revision_count", 0) or 0) + 1
     request_lines = "\n".join(
@@ -4520,8 +4540,9 @@ def node_evidence_audit(state: MDTState):
             HolisticAuditOutput, holistic_audit_input, holistic_audit_system_prompt,
             validate_holistic_audit_output, validate_holistic_semantic_findings,
         )
-        submitted_tasks = [task for task in open_tasks(state.get('sa_revision_tasks'))
-                           if task.get('status') == 'awaiting_clinical_review']
+        # Submitted-source clinical review has its own graph node before pharmacy
+        # and preflight. Report auditing must never spend a duplicate review call.
+        submitted_tasks = []
         latest_audit_outputs = _latest_sa_outputs(state.get('sa_outputs', []))
         audit_input = holistic_audit_input(
             report_dict, patient_input, temporal_context(current_context()),
@@ -4616,76 +4637,13 @@ def node_evidence_audit(state: MDTState):
             audit_output['holistic_audit_error'] = audit_receipt.get('error')
         audit_output['revision_resolutions'] = []
         if submitted_tasks:
-            # A report-wide call cannot reliably double as ten different source
-            # review receipts. Give a focused reviewer the exact submitted
-            # projection, never a synthetic resolved/closed status from Python.
-            from core.audit_identity import (
-                RevisionResolutionBatchOutput, revision_review_input,
-                revision_review_system_prompt, validate_revision_review_batch,
-            )
-            batch_prompts = revision_review_input(latest_audit_outputs, submitted_tasks)
-            for batch_index, prompt in enumerate(batch_prompts):
-                tasks = submitted_tasks[batch_index * 2:batch_index * 2 + 2]
-                expected = [(task['owner'], task['finding_id']) for task in tasks]
-                receipt = {
-                    'receipt_version': '1.0.0', 'batch_id': f'submitted_revision_review_{batch_index + 1:03d}',
-                    'output_contract': 'RevisionResolutionBatchOutput', 'status': 'incomplete',
-                    'expected_task_identities': expected,
-                }
-
-                def request_revision_review(repair=False):
-                    system_prompt = revision_review_system_prompt()
-                    human_prompt = prompt
-                    if repair:
-                        human_prompt += (
-                            '\n\nBOUNDED IDENTITY REPAIR: The previous response omitted or changed '
-                            'the exact requested owner/finding_id pairs. Return every pair in request '
-                            'order; do not audit other tasks or invent closure.')
-                    messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
-                    import hashlib
-                    receipt['messages'] = [{
-                        'role': 'system' if isinstance(message, SystemMessage) else 'human',
-                        'content': message.content,
-                        'content_sha256': hashlib.sha256(message.content.encode()).hexdigest(),
-                    } for message in messages]
-                    result = _invoke_llm_with_retry(
-                        auditor_config['model'].with_structured_output(
-                            RevisionResolutionBatchOutput, include_raw=True).invoke,
-                        messages, node_label='node_evidence_audit:submitted_revision_review')
-                    raw = result.get('raw') if isinstance(result, dict) else None
-                    metadata = getattr(raw, 'response_metadata', {}) or {}
-                    receipt['repair_response_metadata' if repair else 'response_metadata'] = {
-                        'finish_reason': metadata.get('finish_reason'),
-                        'model_name': metadata.get('model_name'),
-                        'response_id': metadata.get('id'),
-                        'token_usage': getattr(raw, 'usage_metadata', {}) or metadata.get('token_usage', {}),
-                        'tool_call_count': len(getattr(raw, 'tool_calls', []) or []),
-                        'invalid_tool_call_count': len(getattr(raw, 'invalid_tool_calls', []) or []),
-                    }
-                    if not isinstance(result, dict) or result.get('parsing_error') is not None:
-                        raise ValueError(f"Structured revision-review parsing failed: {result.get('parsing_error')}")
-                    return result['parsed']
-
-                try:
-                    try:
-                        resolutions = validate_revision_review_batch(request_revision_review(), tasks)
-                    except (ValueError, TypeError, KeyError) as exc:
-                        receipt['initial_identity_error'] = str(exc)
-                        receipt['identity_repair_attempted'] = True
-                        resolutions = validate_revision_review_batch(request_revision_review(repair=True), tasks)
-                    actual = {(row['owner'], row['finding_id']) for row in resolutions}
-                    if actual != {key for key in expected} or len(resolutions) != len(expected):
-                        raise ValueError(f'Incomplete submitted-revision review: expected={expected}')
-                    audit_output['revision_resolutions'].extend(resolutions)
-                    receipt['status'] = 'complete'
-                except Exception as exc:
-                    receipt['error'] = f'{type(exc).__name__}: {exc}'
-                    audit_output.update(
-                        audit_execution_status='incomplete',
-                        holistic_audit_error=(
-                            f'Submitted-revision review incomplete for {expected}: '
-                            f'{type(exc).__name__}: {exc}'))
-                audit_output['audit_request_receipts'].append(receipt)
+            # Unreachable in the compiled V9 graph: its independent node owns
+            # source-review receipts before pharmacy/preflight. Keep an explicit
+            # fail-closed error for a hand-built legacy state that bypasses it.
+            audit_output['audit_execution_status'] = 'incomplete'
+            audit_output['holistic_audit_error'] = (
+                'Submitted source revisions require node_submitted_revision_review '
+                'before final-report evidence audit; no clinical closure was inferred.')
     else:
         audit_output = {}
         audit_input = (
@@ -5235,6 +5193,9 @@ def _can_redelegate_sa(state: MDTState) -> bool:
 
 def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
     if state.get("sa_completion_passed"):
+        from core.revision_review import submitted_tasks
+        if (state.get("run_contract_context") or {}).get("pharmacy_review_v1") and submitted_tasks(state):
+            return "node_submitted_revision_review"
         if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
             return "node_pharmacy_review"
         return "node_orchestrator_sa_preflight_review"
@@ -5287,6 +5248,15 @@ def route_after_inline_citation_audit(state: MDTState) -> str:
         "for semantic support review."
     )
     return "node_evidence_audit"
+
+
+def route_after_submitted_revision_review(state: MDTState) -> str:
+    review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
+    if review.get("status") == "complete":
+        return "node_pharmacy_review"
+    # Unreviewed submissions are not clinical failures or admitted limitations.
+    # Stop instead of paying for another report/revision generation with no review.
+    return END
 
 
 def _source_repair_requests(state):
@@ -5450,6 +5420,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_node("node_prepare_quality_repair", node_prepare_quality_repair)
     builder.add_node("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review)
     builder.add_node("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration)
+    builder.add_node("node_submitted_revision_review", node_submitted_revision_review)
     builder.add_node("node_prepare_sa_revisions", node_prepare_sa_revisions)
     builder.add_node("call_specialist_revision", call_specialist)
     builder.add_node("aggregate_sa_revisions", lambda state: None)
@@ -5493,7 +5464,11 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_conditional_edges(
         "node_sa_completion_gate",
         route_after_sa_completion,
-        ["node_orchestrator_sa_preflight_review", "node_pharmacy_review", "node_prepare_sa_revisions", "node_orchestrator_failure_arbitration"],
+        ["node_orchestrator_sa_preflight_review", "node_pharmacy_review", "node_prepare_sa_revisions", "node_orchestrator_failure_arbitration", "node_submitted_revision_review"],
+    )
+    builder.add_conditional_edges(
+        "node_submitted_revision_review", route_after_submitted_revision_review,
+        ["node_pharmacy_review", END],
     )
     builder.add_edge("node_pharmacy_review", "node_workflow_validation")
     builder.add_edge("node_workflow_validation", "node_orchestrator_sa_preflight_review")

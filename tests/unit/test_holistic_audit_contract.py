@@ -142,19 +142,17 @@ def test_missing_holistic_findings_get_one_bounded_semantic_repair(monkeypatch):
     assert holistic_receipt["messages"][0]["content"] != "audit"
     assert holistic_receipt["repair_response_metadata"]["finish_reason"] == "tool_calls"
     repair_receipt = audit["audit_request_receipts"][1]
-    assert repair_receipt["batch_id"] == "submitted_revision_review_001"
-    assert repair_receipt["status"] == "complete"
-    assert "REVIEW BATCH" in repair_receipt["messages"][1]["content"]
-    batch_receipt = audit["audit_request_receipts"][2]
-    assert batch_receipt["messages"][0]["role"] == "system"
-    assert "one direct structured-output call" in batch_receipt["messages"][0]["content"]
-    assert batch_receipt["messages"][0]["content"] != "audit"
-    assert batch_receipt["response_metadata"]["finish_reason"] == "tool_calls"
-    assert batch_receipt["response_metadata"]["token_usage"]["output_tokens"] == 20
-    assert batch_receipt["response_metadata"]["tool_call_count"] == 1
+    assert repair_receipt["batch_id"] == "active_claims_001"
+    assert "AUTHORITATIVE ACTIVE-CLAIM BATCH" in repair_receipt["messages"][1]["content"]
+    assert repair_receipt["response_metadata"]["finish_reason"] == "tool_calls"
+    assert repair_receipt["response_metadata"]["token_usage"]["output_tokens"] == 20
+    assert repair_receipt["response_metadata"]["tool_call_count"] == 1
+    # Source submissions have their own graph node, not a duplicate report-audit call.
+    assert not any(row.get('batch_id', '').startswith('submitted_revision_review')
+                   for row in audit['audit_request_receipts'])
     row = result["sa_revision_tasks"]["primary-oncology-specialist:duration"]
-    assert row["status"] == "blocked"
-    assert row["clinical_review"]["checked_output_id"] == "output-2"
+    assert row["status"] == "awaiting_clinical_review"
+    assert row.get("clinical_review") is None
 
 
 def test_repeated_holistic_failure_is_incomplete_not_lost_semantics(monkeypatch):
@@ -228,12 +226,13 @@ def test_revision_review_failure_keeps_valid_holistic_findings_and_unreviewed_ta
     graph = install_auditor(monkeypatch, model)
     result = graph.node_evidence_audit(audit_state())
     audit = result['audit_result']
-    assert audit['audit_execution_status'] == 'incomplete'
-    assert 'duration' in audit['holistic_audit_error']
+    assert audit['audit_execution_status'] == 'complete'
+    assert 'holistic_audit_error' not in audit
     assert audit['revision_resolutions'] == []
     assert audit['summary'] == 'Reviewed report'
     assert result['sa_revision_tasks']['primary-oncology-specialist:duration']['status'] == 'awaiting_clinical_review'
-    assert audit['audit_request_receipts'][1]['identity_repair_attempted'] is True
+    assert not any(row.get('batch_id', '').startswith('submitted_revision_review')
+                   for row in audit['audit_request_receipts'])
 
 
 def test_transport_failure_does_not_fall_back_to_unstructured_json(monkeypatch):
