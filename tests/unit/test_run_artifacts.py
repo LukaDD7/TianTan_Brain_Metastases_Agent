@@ -16,7 +16,9 @@ def test_missing_parsed_final_report_gets_bounded_unresolved_receipt(tmp_path):
     vals = {
         'run_contract_context': {'evidence_handoff_version': '1.0.0'},
         'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
-        'report_execution_receipt': {'status': 'incomplete'},
+        'report_execution_receipt': {
+            'status': 'incomplete', 'request_id': 'orchestrator_final_report:2',
+            'transport_retry_attempt': 1},
         'report_request_receipts': [{
             'batch_id': 'orchestrator_final_report', 'status': 'incomplete',
             'response_metadata': {'finish_reason': 'stop', 'tool_call_count': 0},
@@ -29,6 +31,8 @@ def test_missing_parsed_final_report_gets_bounded_unresolved_receipt(tmp_path):
     assert checks['clinical_approval'] is False
     assert checks['final_report_present'] is False
     assert checks['execution_reasons'] == ['final_report_structured_execution_incomplete']
+    assert checks['final_report_request_id'] == 'orchestrator_final_report:2'
+    assert checks['report_transport_retry_attempts'] == 1
     assert checks['report_request_receipts'][0]['response_metadata']['tool_call_count'] == 0
     assert 'messages' not in checks['report_request_receipts'][0]
 
@@ -249,6 +253,7 @@ def test_final_artifact_requires_current_execution_and_all_graph_gates():
         'structured_action_coverage': 'available',
     }
     vals = {
+        'final_report': '{"synthetic": "current report"}',
         'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
         'report_execution_receipt': {'status': 'complete'},
         'audit_result': {'audit_execution_status': 'complete',
@@ -261,6 +266,7 @@ def test_final_artifact_requires_current_execution_and_all_graph_gates():
         {'gate_1_passed': False}, {'gate_2_passed': None}, {'gate_3_passed': False},
         {'report_execution_receipt': {'status': 'incomplete'}},
         {'audit_result': {'audit_execution_status': 'incomplete'}},
+        {'final_report': None},
     ):
         assert not artifact_checks_passed(report_checks, {**vals, **change})
 
@@ -275,6 +281,7 @@ def test_final_artifact_requires_current_submitted_source_review():
     identity = {'owner': 'primary-oncology-specialist', 'finding_id': 'f',
                 'checked_output_id': 'new', 'checked_revision': 2}
     vals = {
+        'final_report': '{"synthetic": "current report"}',
         'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
         'report_execution_receipt': {'status': 'complete'},
         'sa_revision_tasks': {'primary-oncology-specialist:f': {
@@ -307,6 +314,7 @@ def test_final_artifact_requires_real_current_audit_and_artifact_identity():
         'report_sha256': 'artifact',
     }
     vals = {
+        'final_report': '{"synthetic": "current report"}',
         'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
         'report_execution_receipt': {'status': 'complete'},
         'audit_result': {'audit_execution_status': 'complete'},

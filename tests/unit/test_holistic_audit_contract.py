@@ -1,7 +1,10 @@
 """Holistic audit has exact repair identities, not just syntactically valid JSON."""
 import json
+from unittest.mock import Mock
 
 import pytest
+
+from langgraph.graph import END
 
 from core.audit_identity import (
     HolisticAuditOutput, validate_holistic_audit_output,
@@ -185,8 +188,160 @@ def test_no_report_execution_failure_cannot_be_relabelled_as_inline_or_gate_3():
         'inline_citation_audit_passed': False,
         'inline_citation_audit_status': 'fatal_structure_issue',
     }
-    assert _infer_failure_stage(state) == 'gate_1'
+    assert _infer_failure_stage(state) == 'report_execution'
     assert route_after_inline_citation_audit(state) == 'node_orchestrator_failure_arbitration'
+
+
+def test_retryable_missing_report_retries_once_without_an_arbitration_llm(monkeypatch):
+    from core.v9_orchestrator_graph import (
+        node_orchestrator_failure_arbitration, route_after_failure_arbitration,
+    )
+    llm = Mock()
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', llm)
+    state = {
+        'final_report': None,
+        'report_execution_receipt': {
+            'status': 'incomplete', 'error_kind': 'structured_report_transport_failure',
+            'error_type': 'RuntimeError', 'retryable': True,
+            'request_id': 'orchestrator_final_report:1', 'transport_retry_attempt': 0,
+        },
+        'gate_1_passed': False,
+    }
+    first = node_orchestrator_failure_arbitration(state)
+    assert first['failure_arbitration_decision'] == {
+        'failure_stage': 'report_execution', 'action': 'revise_report',
+        'request_id': 'orchestrator_final_report:1', 'transport_retry_attempt': 1,
+        'rationale': 'Retry structured report execution once after a transient transport failure.',
+        'warning_disclosure': '', 'report_revision_instruction': '', 'revision_requests': [],
+    }
+    assert route_after_failure_arbitration({**state, **first}) == 'node_orchestrator_review'
+    llm.assert_not_called()
+
+    second = node_orchestrator_failure_arbitration({**state, **first})
+    assert second['failure_arbitration_decision']['action'] == 'stop'
+    assert second['failure_arbitration_stage_counts'] == {'report_execution': 2}
+    assert route_after_failure_arbitration({**state, **second}) == END
+    assert route_after_failure_arbitration({
+        **state, **first,
+        'failure_arbitration_decision': {**first['failure_arbitration_decision'],
+                                         'request_id': 'orchestrator_final_report:other'},
+    }) == END
+    llm.assert_not_called()
+
+
+@pytest.mark.parametrize('receipt', [
+    {'error_kind': 'structured_report_parse_failure', 'error_type': 'ValueError'},
+    {'error_kind': 'structured_report_transport_failure', 'error_type': 'AuthenticationError'},
+    {'error_kind': 'missing_structured_report', 'error_type': 'OutputParserException'},
+])
+def test_nonretryable_or_stopped_missing_report_never_continues_without_content(monkeypatch, receipt):
+    from core.v9_orchestrator_graph import (
+        node_orchestrator_failure_arbitration, route_after_failure_arbitration,
+    )
+    state = {'final_report': None, 'gate_1_passed': False,
+             'report_execution_receipt': {'status': 'incomplete', **receipt}}
+    llm = Mock(side_effect=AssertionError('No report means no clinical arbitration LLM'))
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', llm)
+    decision = node_orchestrator_failure_arbitration(state)
+    assert decision['failure_arbitration_decision']['action'] == 'stop'
+    assert decision['failure_arbitration_decision']['failure_stage'] == 'report_execution'
+    assert route_after_failure_arbitration({**state, **decision}) == END
+    llm.assert_not_called()
+
+    for decision in (
+        {'failure_stage': 'gate_1', 'action': 'stop'},
+        {'failure_stage': 'gate_1', 'action': 'continue_with_warnings'},
+        {'failure_stage': 'gate_1', 'action': 'revise_report'},
+        {'failure_stage': 'gate_3', 'action': 'continue_with_warnings'},
+    ):
+        assert route_after_failure_arbitration({
+            **state, 'failure_arbitration_decision': decision}) == END
+
+
+def test_arbitration_transport_failure_cannot_continue_a_missing_report(monkeypatch):
+    from core.v9_orchestrator_graph import node_orchestrator_failure_arbitration
+    llm = Mock()
+    llm.with_structured_output.return_value.invoke.side_effect = RuntimeError(
+        'APIConnectionError: Connection error.')
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', lambda: llm)
+    monkeypatch.setattr('core.v9_orchestrator_graph.time.sleep', lambda _: None)
+    result = node_orchestrator_failure_arbitration({
+        'final_report': None, 'gate_1_passed': False,
+        'report_execution_receipt': {'status': 'incomplete',
+                                     'error_kind': 'missing_structured_report'},
+    })
+    assert result['failure_arbitration_decision']['action'] == 'stop'
+    assert result['failure_arbitration_warning'] == ''
+
+
+def test_failed_rewrite_can_retry_after_an_unrelated_new_failure():
+    from core.v9_orchestrator_graph import node_orchestrator_failure_arbitration
+    result = node_orchestrator_failure_arbitration({
+        'final_report': None, 'gate_1_passed': False,
+        'report_execution_receipt': {'status': 'incomplete',
+                                     'error_kind': 'structured_report_transport_failure',
+                                     'error_type': 'RuntimeError', 'retryable': True,
+                                     'request_id': 'orchestrator_final_report:1'},
+        'failure_arbitration_stage_counts': {'inline_citation_audit': 1},
+    })
+    assert result['failure_arbitration_decision']['action'] == 'revise_report'
+
+
+def test_legacy_or_forged_missing_request_id_cannot_authorize_retry(monkeypatch):
+    from core.v9_orchestrator_graph import (
+        _report_execution_retry_authorized, node_orchestrator_failure_arbitration,
+        route_after_failure_arbitration,
+    )
+    llm = Mock(side_effect=AssertionError('No clinical arbitration for legacy execution'))
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', llm)
+    state = {
+        'final_report': None, 'gate_1_passed': False,
+        'report_execution_receipt': {
+            'status': 'incomplete', 'error_kind': 'structured_report_transport_failure',
+            'error_type': 'RuntimeError', 'retryable': True,
+        },
+    }
+    decision = node_orchestrator_failure_arbitration(state)
+    assert decision['failure_arbitration_decision']['action'] == 'stop'
+    assert route_after_failure_arbitration({**state, **decision}) == END
+    for request_id in (None, '', 1):
+        forged = {'failure_stage': 'report_execution', 'action': 'revise_report',
+                  'request_id': request_id, 'transport_retry_attempt': 1}
+        injected = {**state, 'failure_arbitration_decision': forged}
+        assert _report_execution_retry_authorized(injected, injected['report_execution_receipt']) is False
+        assert route_after_failure_arbitration(injected) == END
+    llm.assert_not_called()
+
+
+def test_consumed_transport_authorization_cannot_rewrite_successful_report():
+    from core.v9_orchestrator_graph import (
+        _report_execution_retry_pending, route_after_failure_arbitration,
+    )
+    execution = {'status': 'complete', 'request_id': 'orchestrator_final_report:2',
+                 'transport_retry_attempt': 1}
+    state = {
+        'final_report': json.dumps({'claim_citations': []}),
+        'report_execution_receipt': execution,
+        'failure_arbitration_decision': {
+            'failure_stage': 'report_execution', 'action': 'revise_report',
+            'request_id': execution['request_id'], 'transport_retry_attempt': 1,
+        },
+    }
+    assert _report_execution_retry_pending(state, execution) is False
+    assert route_after_failure_arbitration(state) == END
+
+
+@pytest.mark.parametrize('final_report,execution,decision', [
+    (None, {'status': 'complete'}, {'failure_stage': 'gate_2', 'action': 'continue_with_warnings'}),
+    ('stale prior report', None, {'failure_stage': 'gate_2', 'action': 'continue_with_warnings'}),
+])
+def test_missing_current_report_cannot_follow_stale_gate_admission(final_report, execution, decision):
+    from core.v9_orchestrator_graph import route_after_failure_arbitration
+    state = {'final_report': final_report, 'gate_2_passed': False,
+             'failure_arbitration_decision': decision}
+    if execution is not None:
+        state['report_execution_receipt'] = execution
+    assert route_after_failure_arbitration(state) == END
 
 
 def test_blank_findings_and_unknown_safety_severity_cannot_mark_audit_complete():

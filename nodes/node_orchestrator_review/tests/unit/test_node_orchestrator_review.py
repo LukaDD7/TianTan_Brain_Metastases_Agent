@@ -823,7 +823,7 @@ class TestMissingStructuredReport(unittest.TestCase):
         assert len(receipt["messages"]) == 2
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
-    def test_failed_rewrite_cannot_route_to_gate_2_after_old_admission(self, mock_llm_factory):
+    def test_failed_rewrite_cannot_reaudit_an_incomplete_report(self, mock_llm_factory):
         import hashlib
         from core.v9_orchestrator_graph import node_orchestrator_review, route_after_failure_arbitration, END
         structured = MagicMock()
@@ -847,22 +847,120 @@ class TestMissingStructuredReport(unittest.TestCase):
         assert result["safety_audit_json"] is None
         assert result["gate_3_critical_violations"] == []
         merged = {**state, **result}
+        # The prior audit belongs to a report identity that no longer exists.
+        # It cannot buy another audit or clinical admission for a missing report.
+        for decision in (
+            {"failure_stage": "gate_1", "action": "continue_with_warnings"},
+            {"failure_stage": "gate_1", "action": "revise_report"},
+        ):
+            assert route_after_failure_arbitration({
+                **merged, "failure_arbitration_decision": decision}) == END
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_message_only_transport_failure_preserves_bounded_retry_classification(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration, END,
+        )
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            RuntimeError("HTTP 503: service temporarily unavailable"),
+            RuntimeError("HTTP 503: service temporarily unavailable"),
+            RuntimeError("HTTP 503: service temporarily unavailable"),
+            RuntimeError("AuthenticationError: invalid credentials"),
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_minimal_state()
+        first = node_orchestrator_review(state)
+        assert structured.invoke.call_count == 3
+        assert first["report_execution_receipt"]["retryable"] is True
+        assert "error" not in first["report_execution_receipt"]
+
+        retry = node_orchestrator_failure_arbitration({**state, **first})
+        assert retry["failure_arbitration_decision"]["action"] == "revise_report"
+        assert route_after_failure_arbitration({**state, **first, **retry}) == "node_orchestrator_review"
+        mock_llm_factory.return_value.with_structured_output.assert_called_once()
+
+        changed = node_orchestrator_review({**state, **first, **retry})
+        assert structured.invoke.call_count == 4
+        assert "ORCHESTRATOR FAILURE ARBITRATION" not in structured.invoke.call_args.args[0][0].content
+        assert changed["report_execution_receipt"]["retryable"] is False
+        stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **changed})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+        assert route_after_failure_arbitration({**state, **first, **retry, **changed, **stopped}) == END
+        # Two structured-report constructions, and no clinical arbitration LLM.
+        assert mock_llm_factory.return_value.with_structured_output.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_new_transient_after_successful_recovery_gets_its_own_bounded_retry(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration,
+        )
+        structured = MagicMock()
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        report = {"parsed": _mock_mdt_final_report(), "parsing_error": None,
+                  "raw": AIMessage(content="")}
+        state = _make_minimal_state()
+
+        structured.invoke.side_effect = RuntimeError("APIConnectionError: Connection error.")
+        with patch("core.v9_orchestrator_graph.time.sleep", return_value=None):
+            first_failure = node_orchestrator_review(state)
+        first_retry = node_orchestrator_failure_arbitration({**state, **first_failure})
+        assert first_retry["failure_arbitration_decision"]["action"] == "revise_report"
+        structured.invoke.side_effect = None
+        structured.invoke.return_value = report
+        recovered = node_orchestrator_review({**state, **first_failure, **first_retry})
+        assert recovered["final_report"]
+        assert recovered["report_execution_receipt"]["transport_retry_attempt"] == 1
+
+        structured.invoke.side_effect = RuntimeError("HTTP 503: service temporarily unavailable")
+        with patch("core.v9_orchestrator_graph.time.sleep", return_value=None):
+            later_failure = node_orchestrator_review({**state, **first_failure, **first_retry, **recovered})
+        second_retry = node_orchestrator_failure_arbitration({
+            **state, **first_failure, **first_retry, **recovered, **later_failure})
+        assert second_retry["failure_arbitration_decision"]["action"] == "revise_report"
+        assert second_retry["failure_arbitration_stage_counts"] == {"report_execution": 2}
         assert route_after_failure_arbitration({
-            **merged,
-            "failure_arbitration_decision": {
-                "failure_stage": "gate_1", "action": "continue_with_warnings"},
-        }) == "node_evidence_audit"
-        assert route_after_failure_arbitration({
-            **merged,
-            "failure_arbitration_decision": {
-                "failure_stage": "gate_1", "action": "continue_with_warnings"},
-            "failure_arbitration_stage_counts": {"gate_1": 1},
-        }) == END
+            **state, **first_failure, **first_retry, **recovered, **later_failure,
+            **second_retry}) == "node_orchestrator_review"
+
+        structured.invoke.side_effect = None
+        structured.invoke.return_value = report
+        second_recovery = node_orchestrator_review({
+            **state, **first_failure, **first_retry, **recovered, **later_failure, **second_retry})
+        assert second_recovery["final_report"]
+        assert second_recovery["report_execution_receipt"]["transport_retry_attempt"] == 2
+        assert [receipt["request_id"] for receipt in second_recovery["report_request_receipts"]] == [
+            "orchestrator_final_report:1", "orchestrator_final_report:2",
+            "orchestrator_final_report:3", "orchestrator_final_report:4"]
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_transport_receipts_survive_successful_retry_without_prompt_payloads(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        structured = MagicMock()
+        structured.invoke.side_effect = RuntimeError("APIConnectionError: Connection error.")
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        with patch("core.v9_orchestrator_graph.time.sleep", return_value=None):
+            failed = node_orchestrator_review(_make_minimal_state())
+        structured.invoke.side_effect = None
+        structured.invoke.return_value = {
+            "parsed": _mock_mdt_final_report(), "parsing_error": None,
+            "raw": AIMessage(content=""),
+        }
+        recovered = node_orchestrator_review({**_make_minimal_state(), **failed})
+        receipts = recovered["report_request_receipts"]
+        assert len(receipts) == 2
+        assert [receipt["status"] for receipt in receipts] == ["incomplete", "complete"]
+        assert [receipt["request_id"] for receipt in receipts] == [
+            "orchestrator_final_report:1", "orchestrator_final_report:2"]
+        assert all(len(receipt["messages"]) == 2 for receipt in receipts)
+
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_transport_exception_invalidates_prior_report_and_safety(self, mock_llm_factory):
         from core.v9_orchestrator_graph import node_orchestrator_review
         structured = MagicMock()
-        structured.invoke.side_effect = RuntimeError("synthetic provider failure")
+        structured.invoke.side_effect = RuntimeError("AuthenticationError: invalid credentials")
         mock_llm_factory.return_value.with_structured_output.return_value = structured
         state = _make_minimal_state()
         state.update(final_report="stale prior report", gate_1_passed=True,

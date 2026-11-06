@@ -1182,6 +1182,8 @@ def test_continue_with_warnings_preserves_audited_report(monkeypatch):
 
 def test_continue_with_warnings_does_not_ignore_unresolved_duration_handoff():
     route = route_after_failure_arbitration({
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
         "failure_arbitration_count": 1,
         "failure_arbitration_decision": {
             "failure_stage": "gate_1", "action": "continue_with_warnings",
@@ -1195,6 +1197,8 @@ def test_continue_with_warnings_does_not_ignore_unresolved_duration_handoff():
 
 def test_failure_arbitration_can_spend_one_override_report_revision():
     route = route_after_failure_arbitration({
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
         "failure_arbitration_count": 1,
         "failure_arbitration_decision": {
             "failure_stage": "inline_citation_audit",
@@ -1276,6 +1280,8 @@ def test_source_repair_blocked_and_awaiting_review_do_not_force_new_revision():
 def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_not_discard_it(monkeypatch):
     from core.v9_orchestrator_graph import _infer_failure_stage
     state = {
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
         "gate_1_passed": True,
         "inline_citation_audit_passed": True,
         "run_contract_context": {"pharmacy_review_v1": True},

@@ -155,7 +155,8 @@ def artifact_checks_passed(report_checks, vals):
         source_review_closed = False
     reviewed_sha = audit.get('audited_report_sha256')
     return (
-        source_review_closed
+        bool(vals.get('final_report'))
+        and source_review_closed
         and report_source_is_current(vals)
         and reviewed_sha is not None
         and reviewed_sha == report_checks.get('current_draft_sha256')
@@ -311,6 +312,8 @@ def write_execution_checks(trace_dir, thread_id, vals):
         'pre_repair_draft_audited_sha256': (vals.get('audit_result') or {}).get('audited_report_sha256')
         if report_raw else None,
         'final_report_execution_status': execution.get('status', 'not_recorded'),
+        'final_report_request_id': execution.get('request_id'),
+        'report_transport_retry_attempts': execution.get('transport_retry_attempt'),
         'submitted_revision_review_status': review.get('status', 'not_required'),
         'source_revision_task_counts': {
             'total': len(tasks), 'open': open_count,
@@ -331,7 +334,8 @@ def write_execution_checks(trace_dir, thread_id, vals):
                                  .get('configurable', {}) or {}).get('checkpoint_id'),
         'execution_reasons': terminal_execution_reasons(vals),
         'report_request_receipts': [{
-            'batch_id': row.get('batch_id'), 'status': row.get('status'),
+            'batch_id': row.get('batch_id'), 'request_id': row.get('request_id'),
+            'status': row.get('status'),
             'output_contract': row.get('output_contract'),
             'response_metadata': transport_metadata(row),
             'error_type': row.get('error_type'),

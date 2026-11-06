@@ -2434,6 +2434,64 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
     }
 
 
+def _report_execution_retryable(execution: Dict[str, Any]) -> bool:
+    """Use the original exception classification, not a redacted error receipt."""
+    return (
+        execution.get('error_kind') == 'structured_report_transport_failure'
+        and execution.get('retryable') is True
+    )
+
+
+def _report_execution_retry_authorized(
+    state: MDTState, execution: Dict[str, Any],
+) -> bool:
+    """Accept one authorization bound to this exact incomplete request."""
+    decision = state.get('failure_arbitration_decision') or {}
+    return (
+        execution.get('status') == 'incomplete'
+        and decision.get('failure_stage') == 'report_execution'
+        and decision.get('action') == 'revise_report'
+        and isinstance(execution.get('request_id'), str)
+        and bool(execution.get('request_id'))
+        and decision.get('request_id') == execution.get('request_id')
+        and decision.get('transport_retry_attempt')
+            == int(execution.get('transport_retry_attempt') or 0) + 1
+    )
+
+
+def _report_execution_retry_pending(
+    state: MDTState, execution: Dict[str, Any],
+) -> bool:
+    """Keep an authorization until its next report execution receipt."""
+    decision = state.get('failure_arbitration_decision') or {}
+    return (
+        execution.get('status') == 'incomplete'
+        and decision.get('failure_stage') == 'report_execution'
+        and decision.get('action') == 'revise_report'
+        and isinstance(execution.get('request_id'), str)
+        and bool(execution.get('request_id'))
+        and decision.get('request_id') == execution.get('request_id')
+        and decision.get('transport_retry_attempt')
+            == execution.get('transport_retry_attempt')
+    )
+
+
+def _report_execution_failure_receipt(
+    report_request_receipt: Dict[str, Any], *, retryable: bool = False,
+    transport_retry_attempt: int = 0,
+) -> Dict[str, Any]:
+    """Keep routing classification separate from sensitive provider diagnostics."""
+    return {
+        'status': 'incomplete', 'stage': 'node_orchestrator_review',
+        'error_kind': report_request_receipt['error_kind'],
+        'error_type': report_request_receipt.get('error_type'),
+        'retryable': retryable,
+        'request_id': report_request_receipt['request_id'],
+        'transport_retry_attempt': transport_retry_attempt,
+        'request_receipt_batch_id': 'orchestrator_final_report',
+    }
+
+
 def _infer_failure_stage(state: MDTState) -> str:
     """Identify the newest actionable failure, not an already admitted upstream one.
 
@@ -2443,7 +2501,9 @@ def _infer_failure_stage(state: MDTState) -> str:
     """
     execution = state.get("report_execution_receipt") or {}
     if not state.get("final_report") and execution.get("status") == "incomplete":
-        return "gate_1"
+        # This is a transport/structured-output execution failure, not a
+        # clinical Gate 1 judgment. Only a fresh transient receipt can retry.
+        return "report_execution"
     if state.get("gate_3_passed") is False:
         return "gate_3"
     if _duration_handoff_requests(state) or _source_repair_requests(state):
@@ -2526,22 +2586,39 @@ def node_orchestrator_failure_arbitration(state: MDTState):
     }
 
     execution = state.get('report_execution_receipt') or {}
-    if (not state.get('final_report') and execution.get('status') == 'incomplete'
-            and stage_count > 1):
-        # An absent report has no semantic defect to arbitrate or rewrite.
-        # Keep the actual transport receipt and stop without another LLM call.
+    if not state.get('final_report') and execution.get('status') == 'incomplete':
+        # A missing report is never a clinical quality decision. Retry only an
+        # explicitly transient transport failure once; parser/auth/shape errors
+        # stop deterministically without purchasing a clinical arbitration call.
+        transport_retry = (
+            isinstance(execution.get('request_id'), str)
+            and bool(execution.get('request_id'))
+            and not _report_execution_retry_authorized(state, execution)
+            and not _report_execution_retry_pending(state, execution)
+            and _report_execution_retryable(execution))
+        action = 'revise_report' if transport_retry else 'stop'
+        rationale = (
+            'Retry structured report execution once after a transient transport failure.'
+            if transport_retry else
+            'Structured report execution is incomplete; no current report exists for clinical arbitration.'
+        )
+        print(f"🧭 [Failure Arbitration] stage={failure_stage}, action={action}, sa_revisions=0.")
         return {
             'failure_arbitration_count': arbitration_count,
             **budget_metadata,
             'failure_arbitration_decision': {
-                'failure_stage': 'gate_1', 'action': 'stop',
-                'rationale': 'Structured report execution is incomplete; no current report exists for clinical arbitration.',
+                'failure_stage': 'report_execution', 'action': action,
+                'request_id': execution.get('request_id'),
+                'transport_retry_attempt': int(execution.get('transport_retry_attempt') or 0) + int(transport_retry),
+                'rationale': rationale,
                 'warning_disclosure': '', 'report_revision_instruction': '',
                 'revision_requests': [],
             },
             'failure_arbitration_warning': '',
             'sa_revision_requests': [],
             'messages': [SystemMessage(content=(
+                '[Failure Arbitration] Retry: transient structured report transport failure.'
+                if transport_retry else
                 '[Failure Arbitration] Stop: no current report; inspect the execution receipt.'))],
         }
 
@@ -2645,7 +2722,9 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         ], node_label="node_orchestrator_failure_arbitration")
         decision_dict = decision.model_dump() if hasattr(decision, "model_dump") else dict(decision)
     except Exception as e:
-        fallback_action = "stop" if failure_stage == "sa_completion" and not state.get("final_report") else "continue_with_warnings"
+        fallback_action = (
+            "stop" if not state.get("final_report") else "continue_with_warnings"
+        )
         decision_dict = {
             "failure_stage": failure_stage,
             "action": fallback_action,
@@ -4294,6 +4373,10 @@ def node_orchestrator_review(state: MDTState):
         )
 
     revision_count = state.get("revision_count", 0) or 0
+    previous_execution = state.get('report_execution_receipt') or {}
+    transport_retry_attempt = int(previous_execution.get('transport_retry_attempt') or 0) + int(
+        _report_execution_retry_authorized(state, previous_execution)
+        or _report_execution_retry_pending(state, previous_execution))
     remediation_block = ""
     audit_result = state.get("audit_result")
     if audit_result:
@@ -4361,7 +4444,7 @@ def node_orchestrator_review(state: MDTState):
         )
 
     arbitration = state.get("failure_arbitration_decision") or {}
-    if arbitration:
+    if arbitration and arbitration.get('failure_stage') != 'report_execution':
         arbitration_text = json.dumps(arbitration, ensure_ascii=False, indent=2)
         remediation_block += (
             "\n🧭 [ORCHESTRATOR FAILURE ARBITRATION]\n"
@@ -4438,6 +4521,7 @@ def node_orchestrator_review(state: MDTState):
     )
     report_request_receipt = {
         'receipt_version': '1.0.0',
+        'request_id': f"orchestrator_final_report:{len(state.get('report_request_receipts') or []) + 1}",
         'batch_id': 'orchestrator_final_report',
         'output_contract': report_schema.__name__,
         'messages': [
@@ -4452,8 +4536,10 @@ def node_orchestrator_review(state: MDTState):
             SystemMessage(content=synthesis_prompt),
             HumanMessage(content=synthesis_human),
         ], node_label="node_orchestrator_review")
+        transport_retryable = False
     except Exception as exc:
         response = None
+        transport_retryable = _is_retryable_llm_error(exc)
         report_request_receipt.update(
             status='incomplete', error_kind='structured_report_transport_failure',
             error_type=type(exc).__name__, error=str(exc))
@@ -4480,13 +4566,11 @@ def node_orchestrator_review(state: MDTState):
         return {
             'final_report': None,
             'revision_count': revision_count + 1,
-            'report_execution_receipt': {
-                'status': 'incomplete', 'stage': 'node_orchestrator_review',
-                'error_kind': report_request_receipt['error_kind'],
-                'error_type': report_request_receipt['error_type'],
-                'request_receipt_batch_id': 'orchestrator_final_report',
-            },
-            'report_request_receipts': [report_request_receipt],
+            'report_execution_receipt': _report_execution_failure_receipt(
+                report_request_receipt, retryable=transport_retryable,
+                transport_retry_attempt=transport_retry_attempt),
+            'report_request_receipts': [
+                *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': {},
             'egr_score': None,
             'audit_passed': None,
@@ -4512,12 +4596,10 @@ def node_orchestrator_review(state: MDTState):
         return {
             'final_report': None,
             'revision_count': revision_count + 1,
-            'report_execution_receipt': {
-                'status': 'incomplete', 'stage': 'node_orchestrator_review',
-                'error_kind': 'missing_structured_report',
-                'request_receipt_batch_id': 'orchestrator_final_report',
-            },
-            'report_request_receipts': [report_request_receipt],
+            'report_execution_receipt': _report_execution_failure_receipt(
+                report_request_receipt, transport_retry_attempt=transport_retry_attempt),
+            'report_request_receipts': [
+                *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': {},
             'egr_score': None,
             'audit_passed': None,
@@ -4573,10 +4655,13 @@ def node_orchestrator_review(state: MDTState):
         "source_evidence_pool": evidence_pool,
         "report_execution_receipt": {
             "status": "complete", "stage": "node_orchestrator_review",
+            "request_id": report_request_receipt['request_id'],
+            "transport_retry_attempt": transport_retry_attempt,
             "request_receipt_batch_id": "orchestrator_final_report",
             "source_output_identities": _source_output_identities(sa_outputs),
         },
-        "report_request_receipts": [report_request_receipt],
+        "report_request_receipts": [
+            *(state.get('report_request_receipts') or []), report_request_receipt],
         "citation_ref_map": ref_map,
         "citation_ref_postprocess_errors": ref_errors,
         "actionability_warnings": actionability_warnings,
@@ -5589,11 +5674,26 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     action = decision.get("action", "stop")
     stage = decision.get("failure_stage") or _infer_failure_stage(state)
     arbitration_count = _arbitration_stage_counts(state).get(stage, 0)
+    execution = state.get('report_execution_receipt') or {}
 
+    if not state.get('final_report') or execution.get('status') != 'complete':
+        # Each incomplete request has at most one extra synthesis, including a
+        # new failure after a successful recovery. Clinical budgets stay intact.
+        if (not state.get('final_report')
+                and execution.get('status') == 'incomplete'
+                and stage == 'report_execution' and action == 'revise_report'
+                and _report_execution_retry_authorized(state, execution)
+                and _report_execution_retryable(execution)):
+            return "node_orchestrator_review"
+        return END
     if action in {"revise_report", "revise_sa"} and arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
         return END
     if action == "revise_report":
-        return "node_orchestrator_review"
+        # A transport recovery authorization is consumed by its next execution
+        # receipt; it cannot rewrite a report after that request succeeds.
+        if stage != 'report_execution':
+            return "node_orchestrator_review"
+        return END
     if action == "revise_sa" and state.get("sa_revision_requests"):
         return "node_prepare_sa_revisions"
     if action == "stop":
