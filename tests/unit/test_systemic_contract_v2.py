@@ -459,9 +459,33 @@ def test_case20_chinese_last_dose_distinction_does_not_require_english_marker():
 
 
 @pytest.mark.parametrize("response", [
+    "2025-11-17是本疗程记录到的末次给药日期，不是已确证的永久停药日期；停药日期未知。",
+    "2025-11-17仅为末次给药时间锚点，不是确证停药日；病历未记载后续永久停用。",
+    "末次给药记录用于标记疗程时间；该日并非永久停药日期。",
+    "2025-11-21为末次记录鞘内给药日期，last-recorded administration is not a confirmed permanent stop，后续是否继续给药待确认。",
+])
+def test_last_dose_semantics_do_not_depend_on_one_literal_translation(response):
+    """Observed Case21 repair wording was clinically correct but failed closed."""
+    episode = TreatmentEpisode.model_validate({
+        "episode_id": "pc", "line_certainty": "exact", "components": [],
+        "response_by_compartment": response,
+        "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
+        "end_date_fact_ref": "last_recorded_administration: synthetic record quote",
+    })
+    assert episode.end_date_basis == "last_recorded_administration"
+
+
+@pytest.mark.parametrize("response", [
     "2025-11-17是末次给药，需结合病程判断。",  # Does not distinguish a permanent stop.
     "末次记录给药；后续情况待核实。",  # No explicit stop distinction.
     "不是确证永久停药日。",  # Does not identify the recorded administration date.
+    "末次给药日期；患者需永久停药。",  # An unrelated negation must not imply uncertainty.
+    "末次给药日期；既往未手术，患者应永久停药。",
+    "末次给药日期；该日作为永久停药日期。",  # Opposite temporal meaning.
+    "末次给药日期；若非永久停药，则该日期不适用。",  # Hypothetical, not a denial.
+    "末次给药日期；该日并非不能作为永久停药日期。",  # Double negation.
+    "末次给药日期；if this is not a confirmed permanent stop, review later.",
+    "末次给药日期；it is incorrect to say this is not a confirmed permanent stop.",
 ])
 def test_last_dose_schema_still_requires_the_actual_clinical_distinction(response):
     with pytest.raises(ValueError, match="not a confirmed permanent stop"):

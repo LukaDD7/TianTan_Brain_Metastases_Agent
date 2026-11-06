@@ -128,6 +128,177 @@ def test_raw_text_gets_one_schema_aware_completion_not_unstructured_llm(monkeypa
     assert "unfinished analysis" in model.call.calls[0][-1].content
 
 
+def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
+    from core.revision_context import revision_source_context
+    records = [
+        {"agent": "imaging-specialist", "output_id": "image-1", "source_revision": 0,
+         "status": "success", "output": {
+             "reasoning": "full historical reasoning " * 3000,
+             "lesion_count": 2, "location_details": "One lesion shrank; one stable surgical bed.",
+             "imaging_citations": [{"claim_id": "image-1", "claim": "Lesion shrank",
+                                    "citation": "Local: comparison MRI",
+                                    "source_core_summary": "large physical passage " * 1000,
+                                    "tool_args_json": "full replay arguments"}]}},
+        {"agent": "neurosurgery-specialist", "status": "success",
+         "output": {"surgical_rationale": [{
+             "claim_id": "sx-1", "claim": "Decompression is an option",
+             "citation": "Patient MRI observation",
+             "verified": True, "dual_track_verified": True,
+             "verification_method": "vlm_dual_track",
+             "source_provenance": {"document_id": "synthetic-image", "block_id": "lesion-1"},
+             "source_core_summary": "large surgical physical passage " * 100,
+             "tool_args": {"full": "surgical replay arguments"},
+         }]}},
+        {"agent": "primary-oncology-specialist", "status": "success",
+         "output": {"reasoning": "own output must stay only in the resumed checkpoint"}},
+        {"agent": "radiation-oncology-specialist", "status": "degraded",
+         "error_type": "SystemicContractValidationError",
+         "output": {"_error": "not clinical content", "raw_text": "not a source observation"}},
+    ]
+    text = revision_source_context(records, "primary-oncology-specialist")
+    assert "One lesion shrank; one stable surgical bed." in text
+    assert '"claim":"Lesion shrank"' in text
+    assert '"claim":"Decompression is an option"' in text
+    assert '"dual_track_verified":true' in text
+    assert '"verification_method":"vlm_dual_track"' in text
+    assert '"document_id":"synthetic-image"' in text
+    assert "large surgical physical passage" not in text
+    assert "surgical replay arguments" not in text
+    assert "full historical reasoning" not in text
+    assert "large physical passage" not in text
+    assert "full replay arguments" not in text
+    assert "own output must stay" not in text
+    assert "not clinical content" not in text
+    assert "unavailable_for_clinical_revision" in text
+    assert len(text) < 10_000
+
+
+def test_revision_dispatch_projects_each_worker_without_mutating_other_sources():
+    import core.v9_orchestrator_graph as graph
+    output = {"reasoning": "history " * 3000, "location_details": "stable",
+              "imaging_citations": []}
+    current = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [
+            {"agent": "primary-oncology-specialist", "instruction": "Correct exact finding"},
+            {"agent": "radiation-oncology-specialist", "instruction": "Check another finding"},
+        ],
+        "sa_outputs": [
+            {"agent": "imaging-specialist", "output": output, "status": "success"},
+            {"agent": "primary-oncology-specialist", "source_revision": 0,
+             "status": "success", "output": {"reasoning": "own checkpoint"}},
+            {"agent": "radiation-oncology-specialist", "source_revision": 1,
+             "status": "success", "output": {"reasoning": "own checkpoint"}},
+        ],
+    }
+    sends = graph.dispatch_sa_revisions(current)
+    assert len(sends) == 2
+    for index, send in enumerate(sends):
+        state = send.arg
+        assert len(state["revision_context"]) < 10_000
+        assert "history history" not in state["revision_context"]
+        assert "own checkpoint" not in state["revision_context"]
+        assert "Clinical Output" not in state["revision_reason"]
+        expected = "Correct exact finding" if index == 0 else "Check another finding"
+        assert f'"required_action": "{expected}"' in state["revision_reason"]
+        assert state["source_revision"] >= 1
+    assert output["reasoning"].startswith("history history")
+
+
+def test_prepared_revision_uses_canonical_task_without_duplicate_instructions():
+    import core.v9_orchestrator_graph as graph
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "finding_id": "po-1",
+            "reason": "UNIQUE_REASON: temporal semantics need correction",
+            "instruction": "UNIQUE_ACTION: distinguish last dose from permanent stop",
+        }],
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "success",
+            "source_revision": 0, "output": {"reasoning": "own checkpoint"},
+        }],
+    }
+    state["sa_revision_tasks"] = graph.prepare_tasks(state, state["sa_outputs"])
+    send = graph.dispatch_sa_revisions(state)[0]
+    reason = send.arg["revision_reason"]
+    assert reason.count("UNIQUE_REASON") == 1
+    assert reason.count("UNIQUE_ACTION") == 1
+    assert '"finding_id": "po-1"' in reason
+    assert '"status": "pending"' in reason
+    assert "own checkpoint" not in send.arg["revision_context"]
+
+
+def test_prepared_multi_request_revision_preserves_every_task_once_and_severities():
+    import core.v9_orchestrator_graph as graph
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [
+            {"agent": "primary-oncology-specialist", "finding_id": "a",
+             "reason": "REASON_A", "instruction": "ACTION_A",
+             "severity": "clinical_audit"},
+            {"agent": "primary-oncology-specialist", "finding_id": "b",
+             "reason": "REASON_B", "instruction": "ACTION_B",
+             "severity": "evidence_handoff"},
+        ],
+        "sa_outputs": [{"agent": "primary-oncology-specialist", "status": "success",
+                        "source_revision": 0, "output": {"reasoning": "own checkpoint"}}],
+    }
+    state["sa_revision_tasks"] = graph.prepare_tasks(state, state["sa_outputs"])
+    reason = graph.dispatch_sa_revisions(state)[0].arg["revision_reason"]
+    for marker in ("REASON_A", "REASON_B", "ACTION_A", "ACTION_B",
+                   '"finding_id": "a"', '"finding_id": "b"'):
+        assert reason.count(marker) == 1
+    assert "clinical_audit, evidence_handoff" in reason
+
+
+def test_partial_ledger_keeps_missing_identity_checks_and_deduplicates_reasons():
+    import core.v9_orchestrator_graph as graph
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [
+            {"agent": "primary-oncology-specialist", "finding_id": "persisted-a",
+             "reason": "REASON_A", "instruction": "SHARED_ACTION", "target_field": "histology",
+             "acceptance_checks": [{"kind": "field_present", "path": "histology", "claim_ids": []}]},
+            {"agent": "primary-oncology-specialist", "finding_id": "missing-b",
+             "reason": "REASON_B", "instruction": "SHARED_ACTION", "target_field": "kps_score",
+             "acceptance_checks": [{"kind": "field_present", "path": "kps_score", "claim_ids": []}]},
+        ],
+        "sa_outputs": [{"agent": "primary-oncology-specialist", "status": "success",
+                        "source_revision": 0, "output": {"histology": "synthetic"}}],
+    }
+    full = graph.prepare_tasks(state, state["sa_outputs"])
+    state["sa_revision_tasks"] = {
+        key: task for key, task in full.items() if task["finding_id"] == "persisted-a"
+    }
+    send = graph.dispatch_sa_revisions(state)[0]
+    reason = send.arg["revision_reason"]
+    for marker in ("REASON_A", "REASON_B"):
+        assert reason.count(marker) == 1
+    assert reason.count("SHARED_ACTION") == 2  # One per distinct task, no raw fallback copy.
+    assert '"finding_id": "persisted-a"' in reason
+    assert '"finding_id": "missing-b"' in reason
+    assert '"path": "kps_score"' in reason
+    assert {task["finding_id"] for task in send.arg["revision_tasks"]} == {"persisted-a", "missing-b"}
+    assert set(state["sa_revision_tasks"]) == {
+        key for key, task in full.items() if task["finding_id"] == "persisted-a"
+    }
+
+
+def test_revision_projection_retains_targetable_mutation_decision_fields():
+    from core.revision_context import revision_source_context
+    records = [{"agent": "primary-oncology-specialist", "status": "success", "output": {
+        "has_targetable_mutation": True,
+        "candidate_drug_list": ["synthetic option"],
+        "recommended_systemic_drug": "synthetic recommendation",
+        "decision_confidence": 0.6,
+    }}]
+    text = revision_source_context(records, "radiation-oncology-specialist")
+    for field in ("has_targetable_mutation", "candidate_drug_list",
+                  "recommended_systemic_drug", "decision_confidence"):
+        assert f'"{field}"' in text
+
+
 def test_pharmacy_revision_input_contains_current_context_exactly_once(monkeypatch):
     import core.v9_orchestrator_graph as graph
     contexts = []

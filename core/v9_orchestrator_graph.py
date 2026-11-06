@@ -37,6 +37,7 @@ from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessment
 from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
 from core.evidence_receipts import ReceiptStore, bind_claim_receipts
 from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
+from core.revision_context import revision_source_context, revision_task_instructions
 from core.clinical_sa_middleware import clinical_middleware_stack
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
     PHARMACY_AGENT, pharmacy_receipt_index, source_context as pharmacy_source_context, validate_review, current_review,
@@ -5319,11 +5320,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
     grouped = {}
     for request in requests:
         agent = request["agent"]
-        if agent not in grouped:
-            grouped[agent] = deepcopy(request)
-        else:
-            grouped[agent]["reason"] = grouped[agent].get("reason", "") + "\n" + request.get("reason", "")
-            grouped[agent]["instruction"] = grouped[agent].get("instruction", "") + "\n" + request.get("instruction", "")
+        grouped.setdefault(agent, []).append(deepcopy(request))
     requests = list(grouped.values())
 
     # Build cross-SA context that the SA being revised did NOT see in its own
@@ -5339,19 +5336,26 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             outputs_by_agent[a] = o
 
     sends: list[Send] = []
-    for request in requests:
-        agent = request["agent"]
-        reason = request.get("reason", "quality revision requested")
-        instruction = request.get("instruction", "")
-        severity = request.get("severity", "hard")
-        tasks = open_tasks(state.get("sa_revision_tasks"), agent)
-        instruction += "\nAddress every unclosed task, including prior incomplete submissions:\n" + json.dumps(tasks, ensure_ascii=False)
+    for owner_requests in requests:
+        agent = owner_requests[0]["agent"]
+        severities = sorted({r.get("severity", "hard") for r in owner_requests})
+        # prepare_tasks already puts every request into the canonical ledger.
+        # Keep its identities/checks authoritative, without repeating merged
+        # request strings or silently reducing severities to the first item.
+        owner_state = {
+            **state, "sa_revision_requests": owner_requests,
+            # A partial ledger may not contain a newly requested task. Complete
+            # it deterministically before building the single canonical prompt.
+            "sa_revision_tasks": {
+                key: task for key, task in (state.get("sa_revision_tasks") or {}).items()
+                if task.get("owner") == agent
+            },
+        }
+        tasks = open_tasks(prepare_tasks(owner_state, latest_outputs), agent)
+        reason = ""
+        instruction = revision_task_instructions(tasks)
 
-        other_parts = [
-            f"--- [{a}] ---\n{json.dumps(o, ensure_ascii=False, indent=2)}"
-            for a, o in outputs_by_agent.items()
-            if a != agent
-        ]
+        other_parts = [revision_source_context(latest_outputs, agent)]
         revision_context = "\n\n".join(other_parts)
 
         pharmacy_fields = {}
@@ -5368,7 +5372,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             "is_revision": True,
             "revision_reason": (
                 f"{reason}\n"
-                f"Severity: {severity}\n"
+                f"Severities: {', '.join(severities)}\n"
                 f"Revision direction: {instruction}"
             ),
             "revision_context": revision_context,
