@@ -85,6 +85,7 @@ class MDTState(TypedDict):
 
     # 7. Evidence Audit (Phase 2)
     audit_result: Optional[Dict[str, Any]]
+    audit_recovery: Optional[Dict[str, Any]]
     egr_score: Optional[float]
     audit_passed: Optional[bool]
     inline_citation_audit_passed: Optional[bool]

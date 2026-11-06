@@ -1654,6 +1654,43 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     )
 
 
+# Exception types that can only originate from a real transport-stage failure
+# of an audit LLM call. ValueError/TypeError/KeyError are validation or
+# contract failures (including Pydantic ValidationError, which subclasses
+# ValueError) whose message text can embed model-generated content such as an
+# invalid enum literal 'timeout' or '429'; matching that text against network
+# markers would mislabel a contract failure as transport. Transport must be
+# classified by exception type at the catch site, never by string-matching the
+# caught exception text.
+# The openai SDK request loop converts httpx transport errors into
+# APIConnectionError/APITimeoutError (and HTTP 429/5xx into
+# RateLimitError/InternalServerError), all subclasses of openai.APIError whose
+# MRO does not include any builtin transport type. Production audit calls go
+# through ChatOpenAI-family models, so the SDK family must be part of the
+# whitelist or every real provider transport failure would be misfiled as a
+# contract failure. The string classifier still gates the whitelist: SDK
+# auth/bad-request subclasses (AuthenticationError, BadRequestError) carry
+# non-retryable text and stay out of the transport channel.
+_TRANSPORT_EXCEPTION_TYPES = [
+    RuntimeError, ConnectionError, TimeoutError, OSError, InterruptedError,
+]
+try:
+    from openai import APIError as _OpenAI_APIError
+    _TRANSPORT_EXCEPTION_TYPES.append(_OpenAI_APIError)
+except ImportError:
+    pass
+_HOLISTIC_TRANSPORT_EXCEPTIONS = tuple(_TRANSPORT_EXCEPTION_TYPES)
+
+
+class _AuditContractError(ValueError):
+    """Raised when an audit call returns a structurally invalid response.
+
+    Subclasses ValueError so existing ``except (ValueError, TypeError,
+    KeyError)`` identity-repair handlers still catch it, while the transport
+    type whitelist can distinguish it from genuine transport exceptions.
+    """
+
+
 def _llm_backoff(attempt: int) -> float:
     return _rate_limit_backoff(attempt)
 
@@ -2722,20 +2759,16 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         ], node_label="node_orchestrator_failure_arbitration")
         decision_dict = decision.model_dump() if hasattr(decision, "model_dump") else dict(decision)
     except Exception as e:
-        fallback_action = (
-            "stop" if not state.get("final_report") else "continue_with_warnings"
-        )
+        fallback_action = "stop"
         decision_dict = {
             "failure_stage": failure_stage,
             "action": fallback_action,
             "rationale": (
                 f"Failure arbitration LLM call failed ({e.__class__.__name__}: {e}). "
-                "Using deterministic fallback to avoid a crash."
+                "The clinical arbitration decision is unavailable; stop without "
+                "manufacturing a warning-based clinical admission."
             ),
-            "warning_disclosure": (
-                "本报告在自动质量修订预算耗尽后继续生成；部分证据或结构问题可能仍需临床医师复核。"
-                if fallback_action == "continue_with_warnings" else ""
-            ),
+            "warning_disclosure": "",
             "report_revision_instruction": "",
             "revision_requests": [],
         }
@@ -4395,6 +4428,32 @@ def node_orchestrator_review(state: MDTState):
         )
         if current_context().get("pharmacy_review_v1"):
             remediation_block += "Typed clinical findings:\n" + json.dumps(audit_result.get("clinical_findings", []), ensure_ascii=False) + "\n"
+        try:
+            claim_feedback = _audit_claim_remediation(audit_result)
+        except ValueError as exc:
+            # Never crash synthesis on volume; disclose the incomplete delivery
+            # instead of silently dropping an uncorrected tail.
+            claim_feedback = []
+            remediation_block += (
+                "\n[AUDIT FEEDBACK DELIVERY INCOMPLETE]\n"
+                "The claim-level observations exceed the bounded delivery limit, so "
+                "none were included. Do not assume any claim was supported or already "
+                "corrected; keep the prior uncertainty wording until a bounded repair "
+                f"delivers them explicitly. {exc}\n"
+            )
+        if claim_feedback:
+            # Keep the model-facing instructions aligned with the actual
+            # delivered observations. The deterministic helper never silently
+            # drops a tail that the prompt says must be corrected.
+            remediation_block += (
+                "\n[CLAIM-LEVEL AUDITOR OBSERVATIONS]\n"
+                "These are the auditor's observations on the previous report, not new "
+                "clinical facts or mandatory Python-generated treatment decisions. Review "
+                "every listed claim. Preserve supported observations and uncertainty; revise "
+                "only the implicated wording, applicability limits or evidence linkage. "
+                "Do not treat a population median as an individual treatment deadline.\n"
+                f"{json.dumps(claim_feedback, ensure_ascii=False, indent=2)}\n"
+            )
 
     gate_1_soft_warnings = state.get("gate_1_soft_warnings") or []
     if gate_1_soft_warnings:
@@ -4572,6 +4631,7 @@ def node_orchestrator_review(state: MDTState):
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': {},
+            'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None,
             'audit_passed': None,
             'failure_arbitration_decision': None,
@@ -4601,6 +4661,7 @@ def node_orchestrator_review(state: MDTState):
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': {},
+            'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None,
             'audit_passed': None,
             'failure_arbitration_decision': None,
@@ -4683,7 +4744,7 @@ def node_orchestrator_review(state: MDTState):
         },
         "egr_score": None,
         "audit_passed": None,
-        "failure_arbitration_decision": None,
+        "audit_recovery": {'status': 'not_required', 'attempt': 0},
         "failure_arbitration_warning": "",
         "duration_handoff_gaps": handoff_gaps,
         # This is a new report identity. Old downstream results cannot veto it.
@@ -4733,6 +4794,7 @@ def node_evidence_audit(state: MDTState):
                 'evidence_grounding_rate': None, 'support_consistency_rate': None,
                 '_python_metrics': {}, 'holistic_audit_error': 'missing_current_final_report',
             },
+            'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None, 'audit_passed': False,
             'messages': [SystemMessage(content=(
                 '[Evidence Audit] Incomplete: no current final report. '
@@ -4844,53 +4906,92 @@ def node_evidence_audit(state: MDTState):
                 'invalid_tool_call_count': len(getattr(raw, 'invalid_tool_calls', []) or []),
             }
             if not isinstance(result, dict) or result.get('parsing_error') is not None:
-                raise ValueError(f"Structured holistic-audit parsing failed: {result.get('parsing_error')}")
+                raise _AuditContractError(
+                    f"Structured holistic-audit parsing failed: {result.get('parsing_error')}")
             return result['parsed']
         try:
-            try:
-                result = _invoke_llm_with_retry(holistic_llm.invoke, [
-                    SystemMessage(content=holistic_system),
-                    HumanMessage(content=audit_input),
-                ], node_label="node_evidence_audit:holistic")
-                raw_holistic = capture_holistic_receipt(result, 'response_metadata')
-                audit_output = validate_holistic_audit_output(
-                    raw_holistic, submitted_tasks)
-            except (ValueError, TypeError, KeyError) as exc:
-                # One identity-only repair; never upgrade clinical support or invent closure.
-                audit_receipt['initial_identity_error'] = str(exc)
-                repair_prompt = (
-                    audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
-                    "The previous holistic response failed its structured clinical-finding "
-                    f"contract: {exc}. Re-audit the supplied current report and preserve every "
-                    "clinically valid judgment in the new complete response; the previous tool "
-                    "arguments are not available for Python to patch. "
-                    "Return material clinical_findings, actual current-action detected_violations "
-                    "and a concise summary. Do not return revision_resolutions: Python obtains "
-                    "those from separate bounded exact-submission review calls. Every "
-                    "clinical_finding must use kind=patient_fact|missing_evidence|source_plan|"
-                    "report_expression|citation_display|execution|stale_review; "
-                    "semantic_support=direct|partial|unsupported|uncertain; "
-                    "patient_applicability=applicable|extrapolated|not_applicable|uncertain. "
-                    + holistic_finding_contract_instruction()
-                )
-                audit_receipt['repair_messages'] = [{
-                    'role': 'human', 'content': repair_prompt,
-                    'content_sha256': __import__('hashlib').sha256(repair_prompt.encode()).hexdigest(),
-                }]
-                result = _invoke_llm_with_retry(holistic_llm.invoke, [
-                    SystemMessage(content=holistic_system),
-                    HumanMessage(content=repair_prompt),
-                ], node_label="node_evidence_audit:holistic_identity_repair")
-                audit_receipt['identity_repair_attempted'] = True
-                audit_receipt['repair_scope'] = 'complete_clinical_and_safety_contract'
-                raw_holistic = capture_holistic_receipt(result, 'repair_response_metadata')
-                audit_output = validate_holistic_audit_output(
-                    raw_holistic, submitted_tasks)
-            audit_receipt['status'] = 'complete'
+            if (invalid_recovery := _invalid_audit_recovery(
+                    state, hashlib.sha256(final_report.encode()).hexdigest())):
+                # Reject stale/malformed/consumed receipts before any LLM call.
+                audit_receipt['status'] = 'not_invoked_for_invalid_claim_recovery'
+                audit_receipt['batch_id'] = 'holistic_final_report_not_invoked_for_invalid_claim_recovery'
+                audit_output = {
+                    'clinical_findings': [], 'detected_violations': [],
+                    'summary': '', 'revision_resolutions': [],
+                    'audit_findings': [], 'audit_coverage': {},
+                    'audit_execution_status': 'incomplete',
+                    'audit_execution_error': {
+                        'kind': 'invalid_recovery_identity',
+                        'reason': 'invalid_audit_recovery_identity', 'claim_ids': [],
+                    },
+                }
+            elif _audit_recovery_request(
+                    state, hashlib.sha256(final_report.encode()).hexdigest()) is not None:
+                # Do not create fresh holistic finding IDs or source tasks when
+                # only the active-claim transport failed for this same report.
+                audit_receipt['status'] = 'not_repeated_for_claim_transport_recovery'
+                audit_receipt['batch_id'] = 'holistic_final_report_reused_for_claim_recovery'
+                audit_receipt['recovery_reused'] = True
+                audit_receipt['preserved_from_audited_report_sha256'] = (
+                    state.get('audit_result') or {}).get('audited_report_sha256')
+                audit_output = {
+                    key: deepcopy((state.get('audit_result') or {}).get(key))
+                    for key in ('clinical_findings', 'detected_violations', 'summary',
+                                'revision_resolutions', 'holistic_audit_error')
+                    if key in (state.get('audit_result') or {})
+                }
+            else:
+                # Transport provenance is captured where the call actually
+                # fails; later classification never string-matches the caught
+                # exception text, which can embed model-generated content.
+                audit_receipt['holistic_transport_failure'] = False
+                try:
+                    result = _invoke_llm_with_retry(holistic_llm.invoke, [
+                        SystemMessage(content=holistic_system),
+                        HumanMessage(content=audit_input),
+                    ], node_label="node_evidence_audit:holistic")
+                    raw_holistic = capture_holistic_receipt(result, 'response_metadata')
+                    audit_output = validate_holistic_audit_output(
+                        raw_holistic, submitted_tasks)
+                except (ValueError, TypeError, KeyError) as exc:
+                    # One identity-only repair; never upgrade clinical support or invent closure.
+                    audit_receipt['initial_identity_error'] = str(exc)
+                    repair_prompt = (
+                        audit_input + "\n\nBOUNDED REVISION-IDENTITY REPAIR:\n"
+                        "The previous holistic response failed its structured clinical-finding "
+                        f"contract: {exc}. Re-audit the supplied current report and preserve every "
+                        "clinically valid judgment in the new complete response; the previous tool "
+                        "arguments are not available for Python to patch. "
+                        "Return material clinical_findings, actual current-action detected_violations "
+                        "and a concise summary. Do not return revision_resolutions: Python obtains "
+                        "those from separate bounded exact-submission review calls. Every "
+                        "clinical_finding must use kind=patient_fact|missing_evidence|source_plan|"
+                        "report_expression|citation_display|execution|stale_review; "
+                        "semantic_support=direct|partial|unsupported|uncertain; "
+                        "patient_applicability=applicable|extrapolated|not_applicable|uncertain. "
+                        + holistic_finding_contract_instruction()
+                    )
+                    audit_receipt['repair_messages'] = [{
+                        'role': 'human', 'content': repair_prompt,
+                        'content_sha256': __import__('hashlib').sha256(repair_prompt.encode()).hexdigest(),
+                    }]
+                    result = _invoke_llm_with_retry(holistic_llm.invoke, [
+                        SystemMessage(content=holistic_system),
+                        HumanMessage(content=repair_prompt),
+                    ], node_label="node_evidence_audit:holistic_identity_repair")
+                    audit_receipt['identity_repair_attempted'] = True
+                    audit_receipt['repair_scope'] = 'complete_clinical_and_safety_contract'
+                    raw_holistic = capture_holistic_receipt(result, 'repair_response_metadata')
+                    audit_output = validate_holistic_audit_output(
+                        raw_holistic, submitted_tasks)
+                audit_receipt['status'] = 'complete'
         except Exception as exc:
             # A task-identity failure must not erase valid semantic safety
             # findings. Preserve them only when their independent schema is
             # valid, and leave all unreviewed tasks awaiting clinical review.
+            audit_receipt['holistic_transport_failure'] = (
+                isinstance(exc, _HOLISTIC_TRANSPORT_EXCEPTIONS)
+                and _is_retryable_llm_error(exc))
             audit_receipt.update(status='incomplete', error=f'{type(exc).__name__}: {exc}')
             try:
                 audit_output = getattr(exc, 'audit_output', None)
@@ -4918,9 +5019,12 @@ def node_evidence_audit(state: MDTState):
                 # Source-submission receipts belong to their exact Output IDs,
                 # not this draft; preserve them across subsequent report audits.
                 audit_output[key] = deepcopy(state['audit_result'][key])
-        if audit_receipt['status'] == 'incomplete' and not audit_output.get('holistic_audit_error'):
+        if audit_receipt.get('status') == 'incomplete' and not audit_output.get('holistic_audit_error'):
             audit_output['audit_execution_status'] = 'incomplete'
             audit_output['holistic_audit_error'] = audit_receipt.get('error')
+        # Only exact-generation resolutions from the independent submitted-
+        # revision review may affect the ledger. Holistic LLM output and
+        # unverified top-level state are never clinical closure authority.
         audit_output['revision_resolutions'] = []
         if submitted_tasks:
             # Unreachable in the compiled V9 graph: its independent node owns
@@ -5015,6 +5119,7 @@ def node_evidence_audit(state: MDTState):
             audit_output = {"_error": str(e)}
 
     if current_context().get('evidence_handoff_version'):
+        report_sha256 = hashlib.sha256(final_report.encode()).hexdigest()
         from core.audit_identity import (
             AuditBatchOutput, active_claims, active_claim_batch_system_prompt,
             audit_active_claims, audit_claim_batch_prompt,
@@ -5065,20 +5170,97 @@ def node_evidence_audit(state: MDTState):
             }
             if result.get('parsing_error') is not None:
                 receipt['parsing_error'] = str(result['parsing_error'])
-                raise ValueError(f"Structured claim-audit parsing failed: {result['parsing_error']}")
+                raise _AuditContractError(
+                    f"Structured claim-audit parsing failed: {result['parsing_error']}")
             return result['parsed']
+        # A parsing/contract failure must never be classified by matching its
+        # message text (which embeds model-generated enum literals like
+        # 'timeout') against network-error markers. Only exception types that
+        # originate from the transport stage are eligible.
+        request_claim_batch.retryable_execution_error = (
+            lambda exc: isinstance(exc, _HOLISTIC_TRANSPORT_EXCEPTIONS)
+            and _is_retryable_llm_error(exc))
 
         if not active_claims(report_dict):
-            audit_output['audit_coverage'] = {
-                'status': 'incomplete', 'reason': 'no_active_claims_for_egr_scr',
-                'active_claim_count': 0, 'completed_claim_ids': [], 'batches': [],
-            }
+            # No clinically interpretable EGR/SCR exists without active claims.
+            audit_output.update({
+                'audit_execution_status': 'incomplete',
+                'audit_execution_error': {
+                    'kind': 'no_active_claims', 'claim_ids': [],
+                    'reason': 'no_active_claims_for_egr_scr'},
+                '_python_metrics': {
+                    'egr': None, 'support_consistency_rate': None,
+                    'egr_passed': False, 'support_passed': False,
+                    'auditor_passed': False, 'passed': False,
+                    'audit_execution_status': 'incomplete',
+                    'metric_validity': 'not_clinically_interpretable',
+                    'missing_audit_claim_ids': [], 'duplicate_audit_claim_ids': [],
+                },
+                'evidence_grounding_rate': None, 'support_consistency_rate': None,
+            })
         else:
-            # Holistic findings retain their clinical/safety role; only the bounded
-            # active-claim path may supply audit_findings and EGR/SCR judgments.
-            claim_audit = audit_active_claims(
-                report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
-            audit_output = {**audit_output, **claim_audit}
+            # Transport recovery reruns only the failed claims from the exact
+            # same audited report. Completed judgments are never re-audited or
+            # replaced, and recovery cannot carry findings across report IDs.
+            recovery = state.get('audit_recovery')
+            previous_audit = state.get('audit_result')
+            if not isinstance(previous_audit, dict):
+                previous_audit = {}
+            previous_ids = _audit_recovery_request(state, report_sha256)
+            invalid_recovery = (
+                recovery is not None and previous_ids is None
+                and not (isinstance(recovery, dict)
+                         and recovery.get('status') == 'not_required'))
+            if invalid_recovery:
+                # The receipt was rejected before the holistic section. This
+                # branch is a fail-closed guard for direct/legacy construction.
+                # Keep the physical "not invoked" receipt installed by the
+                # holistic guard; every model-call decision stays traceable.
+                previous_coverage = previous_audit.get('audit_coverage')
+                previous_findings = previous_audit.get('audit_findings')
+                claim_audit = {
+                    'audit_findings': (deepcopy(previous_findings)
+                                       if isinstance(previous_findings, list) else []),
+                    'audit_coverage': (deepcopy(previous_coverage)
+                                       if isinstance(previous_coverage, dict) else {}),
+                    'audit_request_receipts': [
+                        *deepcopy(previous_audit.get('audit_request_receipts')
+                                  if isinstance(
+                                      previous_audit.get('audit_request_receipts'), list)
+                                  else []),
+                        *deepcopy(audit_output.get('audit_request_receipts') or []),
+                    ],
+                    'audit_execution_status': 'incomplete',
+                    'audit_execution_error': {
+                        'kind': 'audit_contract', 'claim_ids': [],
+                        'reason': 'invalid_audit_recovery_identity',
+                    },
+                }
+                claim_audit['audit_coverage']['recovery_attempt'] = 1
+                claim_audit['audit_coverage']['retryable_claim_ids'] = []
+                audit_output = {**audit_output, **claim_audit}
+                audit_receipt['status'] = 'not_invoked_for_invalid_claim_recovery'
+            elif previous_ids is not None:
+                recovery_audit = audit_active_claims(
+                    report_dict, patient_input, temporal_context(current_context()),
+                    request_claim_batch, claim_ids=previous_ids,
+                    batch_id_prefix='active_claims_recovery')
+                # request_claim_batch stores physical request receipts in the
+                # enclosing audit output, not in audit_active_claims' return.
+                recovery_audit['audit_request_receipts'] = deepcopy(
+                    audit_output.get('audit_request_receipts') or [])
+                claim_audit = _merge_audit_recovery(
+                    previous_audit, recovery_audit, report_dict, report_sha256)
+                coverage = claim_audit['audit_coverage']
+                coverage['recovered_from_claim_ids'] = previous_ids
+                audit_output = {**audit_output, **claim_audit}
+            else:
+                # Holistic findings retain their clinical/safety role; only the bounded
+                # active-claim path may supply audit_findings and EGR/SCR judgments.
+                claim_audit = audit_active_claims(
+                    report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
+                audit_output = {**audit_output, **claim_audit}
+        audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
         from skills.evidence_reliability.scripts.report import (
             audit_metrics as compute_audit_metrics,
             normalize_audit_finding_enums,
@@ -5093,13 +5275,48 @@ def node_evidence_audit(state: MDTState):
             'changes': enum_repairs,
             'policy': 'vocabulary_only_no_support_relaxation',
         }
-        import hashlib
-        audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
+        audit_output['audited_report_sha256'] = report_sha256
+        recovery_execution_error = audit_output.get('audit_execution_error')
+        recovery_identity_error = (
+            recovery_execution_error if isinstance(recovery_execution_error, dict)
+            and recovery_execution_error.get('reason') == 'invalid_audit_recovery_identity'
+            else None
+        )
         audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
         coverage = audit_output.get('audit_coverage') or {}
-        if (coverage.get('status') != 'complete'
-                or audit_output.get('audit_execution_status') == 'incomplete'):
+        if recovery_identity_error:
             audit_output['audit_execution_status'] = 'incomplete'
+            audit_output['audit_execution_error'] = {
+                'kind': 'invalid_recovery_identity',
+                'reason': 'invalid_audit_recovery_identity',
+                'claim_ids': [],
+                'recovery_receipt_status': (
+                    recovery.get('status') if isinstance(recovery, dict) else None),
+            }
+        elif (coverage.get('status') != 'complete'
+                or audit_output.get('audit_execution_status') == 'incomplete'
+                or audit_output.get('holistic_audit_error')):
+            holistic_transport_failure = bool(
+                audit_output.get('holistic_audit_error')
+                and audit_receipt.get('holistic_transport_failure'))
+            if holistic_transport_failure:
+                audit_output['audit_execution_status'] = 'incomplete'
+                audit_output['audit_execution_error'] = {
+                    'kind': 'retryable_transport', 'claim_ids': [],
+                    'component': 'holistic_audit',
+                }
+            else:
+                audit_output['audit_execution_status'] = 'incomplete'
+                audit_output['audit_execution_error'] = {
+                    'kind': ('no_active_claims'
+                             if not active_claims(report_dict)
+                             else 'retryable_transport' if coverage.get('retryable_claim_ids')
+                             else 'audit_contract'),
+                    'claim_ids': list(coverage.get('retryable_claim_ids') or []),
+                }
+                if audit_output.get('holistic_audit_error'):
+                    audit_output['audit_execution_error']['holistic_incomplete'] = True
+        if audit_output.get('audit_execution_status') == 'incomplete':
             audit_output['_python_metrics'].update({
                 'audit_execution_status': 'incomplete',
                 'metric_validity': 'not_clinically_interpretable',
@@ -5134,7 +5351,267 @@ def node_evidence_audit(state: MDTState):
                               else state.get("sa_revision_tasks")),
         "egr_score": egr,
         "audit_passed": passed,
+        "audit_recovery": _next_audit_recovery(audit_output),
         "messages": [msg],
+    }
+
+
+def _invalid_audit_recovery(state, report_sha256):
+    recovery = state.get('audit_recovery')
+    return (recovery is not None
+            and _audit_recovery_request(state, report_sha256) is None
+            and not (isinstance(recovery, dict)
+                     and recovery.get('status') == 'not_required'))
+
+
+def _audit_recovery_request(state, report_sha256):
+    """Validate one same-report transport recovery without trusting raw state."""
+    recovery = state.get('audit_recovery')
+    previous = state.get('audit_result')
+    if not isinstance(recovery, dict) or recovery.get('status') != 'pending':
+        return None
+    if (recovery.get('attempt') != 0 or type(recovery.get('attempt')) is not int
+            or recovery.get('audited_report_sha256') != report_sha256):
+        return None
+    if not isinstance(previous, dict):
+        return None
+    coverage = previous.get('audit_coverage')
+    previous_ids = coverage.get('retryable_claim_ids') if isinstance(coverage, dict) else None
+    expected_ids = recovery.get('claim_ids')
+    if not isinstance(previous_ids, list) or not isinstance(expected_ids, list):
+        return None
+    execution_error = previous.get('audit_execution_error')
+    audit_receipt = previous.get('audit_receipt')
+    if not isinstance(audit_receipt, dict):
+        audit_receipt = {}
+    request_receipts = previous.get('audit_request_receipts')
+    if not isinstance(request_receipts, list):
+        request_receipts = []
+    if (previous.get('audited_report_sha256') != report_sha256
+            or previous.get('audit_execution_status') != 'incomplete'
+            or not isinstance(execution_error, dict)
+            or execution_error.get('kind') != 'retryable_transport'
+            or (not previous.get('holistic_audit_error')
+                and audit_receipt.get('status') != 'complete'
+                and not any(isinstance(receipt, dict)
+                            and receipt.get('batch_id') == 'holistic_final_report'
+                            and receipt.get('status') == 'complete'
+                            for receipt in request_receipts))
+            or expected_ids != previous_ids or not previous_ids
+            or any(not isinstance(claim_id, str) or not claim_id for claim_id in previous_ids)
+            or len(set(previous_ids)) != len(previous_ids)):
+        return None
+    from core.audit_identity import active_claims
+    current_ids = {claim.get('claim_id') for claim in active_claims(json.loads(state['final_report']))}
+    if set(previous_ids) - current_ids:
+        return None
+    return previous_ids
+
+
+def _merge_audit_recovery(previous, recovery_audit, report, report_sha256):
+    """Merge only authorized, exact-report judgments without mutating inputs."""
+    from core.audit_identity import active_claims, validate_batch_judgments
+    recovery_audit = deepcopy(recovery_audit)
+    previous = previous if isinstance(previous, dict) else {}
+    previous_findings = previous.get('audit_findings')
+    report_claims = active_claims(report)
+    claims_by_id = {claim['claim_id']: claim for claim in report_claims}
+    expected_ids = [claim['claim_id'] for claim in report_claims]
+    recovery_coverage = recovery_audit.get('audit_coverage')
+    if not isinstance(recovery_coverage, dict):
+        recovery_coverage = {}
+    recovery_coverage['recovery_attempt'] = 1
+    recovery_audit['audit_coverage'] = recovery_coverage
+    previous_receipts = previous.get('audit_request_receipts')
+    recovery_receipts = recovery_audit.get('audit_request_receipts')
+    recovery_audit['audit_request_receipts'] = [
+        *deepcopy(previous_receipts if isinstance(previous_receipts, list) else []),
+        *deepcopy(recovery_receipts if isinstance(recovery_receipts, list) else []),
+    ]
+
+    def validated_current_report_findings(rows):
+        """Validate both judgment schema and the original report-bound text."""
+        if not isinstance(rows, list):
+            return None
+        if not rows:
+            # Empty initial findings are valid only if the initial coverage
+            # explicitly records that no claim completed. A recovery subset
+            # must itself return at least one judgment.
+            coverage = previous.get('audit_coverage')
+            return [] if (isinstance(coverage, dict)
+                          and coverage.get('completed_claim_ids') == []) else None
+        try:
+            claims = [claims_by_id[row['claim_id']] for row in rows]
+            # Check the submitted text before Pydantic discards extra fields.
+            if any(row.get('claim') != claims_by_id[row['claim_id']].get('claim', '')
+                   or row.get('citation') != claims_by_id[row['claim_id']].get('citation', '')
+                   for row in rows):
+                raise ValueError('Judgment does not match the exact current report')
+            return validate_batch_judgments(claims, {'audit_findings': rows})
+        except (TypeError, ValueError, KeyError):
+            return None
+
+    validated_previous = validated_current_report_findings(previous_findings)
+    malformed_previous_findings = validated_previous is None
+    previous_findings = validated_previous or []
+    previous_by_id = {row['claim_id']: row for row in previous_findings}
+    recovered_findings = validated_current_report_findings(
+        recovery_audit.get('audit_findings'))
+    malformed_recovered_findings = not recovered_findings
+    recovered_findings = recovered_findings or []
+    recovered_ids = [row['claim_id'] for row in recovered_findings]
+    overlap = set(previous_by_id) & set(recovered_ids)
+    if (malformed_previous_findings or malformed_recovered_findings
+            or len(previous_by_id) != len(previous_findings)
+            or len(recovered_ids) != len(set(recovered_ids)) or overlap):
+        recovery_coverage['status'] = 'incomplete'
+        recovery_audit['audit_execution_status'] = 'incomplete'
+        recovery_audit['audit_execution_error'] = {
+            'kind': 'audit_contract', 'claim_ids': sorted(overlap | set(recovered_ids)),
+            'reason': ('invalid_previous_judgments' if malformed_previous_findings
+                       else 'invalid_recovered_judgments' if malformed_recovered_findings
+                       else 'duplicate_or_overlapping_judgments'),
+        }
+        return recovery_audit
+    findings_by_id = {**previous_by_id,
+                      **{row['claim_id']: row for row in recovered_findings}}
+    ordered_findings = [findings_by_id[claim_id] for claim_id in expected_ids
+                        if claim_id in findings_by_id]
+    complete = len(ordered_findings) == len(expected_ids)
+    recovery_audit['audit_findings'] = ordered_findings
+    previous_coverage = (previous.get('audit_coverage')
+                         if isinstance(previous.get('audit_coverage'), dict) else {})
+    previous_manifest = previous_coverage.get('manifest')
+    recovery_manifest = recovery_coverage.get('manifest')
+    merged_manifest = None
+    if isinstance(previous_manifest, dict) or isinstance(recovery_manifest, dict):
+        # The machine-readable manifest must describe the union of both
+        # passes: one recovery-subset request alone understates the audited
+        # scope for every downstream consumer of the coverage contract.
+        merged_manifest = {
+            **(previous_manifest if isinstance(previous_manifest, dict) else {}),
+            **(recovery_manifest if isinstance(recovery_manifest, dict) else {}),
+            'request_scope': 'recovered_active_claims',
+            'requested_claim_ids': sorted({*expected_ids} & {
+                claim_id for claim_id in [
+                    *(previous_manifest.get('requested_claim_ids')
+                      if isinstance(previous_manifest, dict) else []),
+                    *(recovery_manifest.get('requested_claim_ids')
+                      if isinstance(recovery_manifest, dict) else [])]
+                if isinstance(claim_id, str)}),
+        }
+        merged_manifest['passes'] = [
+            {'pass': 'initial', 'manifest': previous_manifest
+                if isinstance(previous_manifest, dict) else None},
+            {'pass': 'recovery', 'manifest': recovery_manifest
+                if isinstance(recovery_manifest, dict) else None},
+        ]
+    recovery_coverage.update(
+        status='complete' if complete else 'incomplete',
+        completed_claim_ids=[row['claim_id'] for row in ordered_findings],
+        recovery_attempt=1,
+    )
+    if merged_manifest is not None:
+        recovery_coverage['manifest'] = merged_manifest
+    if isinstance(previous_coverage.get('batches'), list):
+        recovery_coverage['batches'] = [
+            *deepcopy(previous_coverage['batches']),
+            *(recovery_coverage.get('batches') or []),
+        ]
+    if complete:
+        recovery_coverage['execution_failure_claim_ids'] = []
+        recovery_coverage['retryable_claim_ids'] = []
+    return recovery_audit
+
+
+def _bounded_audit_text(value, max_chars):
+    text = value if isinstance(value, str) else ''
+    if len(text) <= max_chars:
+        return text
+    suffix = '…[truncated; full observation in audit_result]'
+    if max_chars <= len(suffix):
+        return suffix[:max_chars]
+    return text[:max_chars - len(suffix)] + suffix
+
+
+def _audit_claim_remediation(audit, max_findings=30, max_chars=1600):
+    """Return all actionable observations, bounded by rows and per-field text.
+
+    A single bounded request cannot claim to review a silently discarded tail.
+    The caller must either enlarge this explicit delivery bound or ask for a
+    separate continuation; no subset is mislabeled as every finding.
+    """
+    if not isinstance(audit, dict) or audit.get('audit_execution_status') != 'complete':
+        return []
+    findings = audit.get('audit_findings')
+    if not isinstance(findings, list):
+        return []
+    if (type(max_findings) is not int or max_findings < 1
+            or type(max_chars) is not int or max_chars < 1):
+        raise ValueError('Claim remediation bounds must be positive integers')
+    rows = []
+    for finding in findings:
+        if (not isinstance(finding, dict)
+                or not isinstance(finding.get('claim_id'), str)
+                or not finding.get('claim_id')):
+            continue
+        if (finding.get('support_consistency') is True
+                and finding.get('physical_traceability') is True
+                and finding.get('ebm_level_correctness') is True
+                and finding.get('physical_replay_status') in {'verified', 'not_applicable'}
+                and finding.get('semantic_support_status') == 'direct'
+                and finding.get('patient_applicability') in {'applicable', 'extrapolated'}):
+            continue
+        row = {}
+        for key in ('claim_id', 'claim', 'citation', 'semantic_support_status',
+                    'patient_applicability', 'physical_replay_status', 'audit_comments'):
+            row[key] = _bounded_audit_text(finding.get(key), max_chars)
+        for key in ('support_consistency', 'physical_traceability', 'ebm_level_correctness'):
+            row[key] = finding.get(key) if isinstance(finding.get(key), bool) else None
+        rows.append(row)
+    if len(rows) > max_findings:
+        raise ValueError(
+            f'{len(rows)} actionable claim observations exceed the bounded delivery '
+            f'limit of {max_findings}; no observations were silently omitted')
+    return rows
+
+
+def _next_audit_recovery(audit):
+    if not isinstance(audit, dict):
+        return {'status': 'not_required', 'attempt': 0,
+                'reason': 'invalid_audit_state'}
+    coverage = audit.get('audit_coverage')
+    if not isinstance(coverage, dict):
+        coverage = {}
+    claim_ids = coverage.get('retryable_claim_ids') or []
+    recovery_attempt = coverage.get('recovery_attempt', 0)
+    if (not isinstance(claim_ids, list)
+            or any(not isinstance(claim_id, str) or not claim_id for claim_id in claim_ids)
+            or len(set(claim_ids)) != len(claim_ids)
+            or type(recovery_attempt) is not int or recovery_attempt < 0):
+        return {'status': 'not_required', 'attempt': 0,
+                'reason': 'invalid_recovery_state'}
+    if audit.get('audit_execution_status') != 'incomplete':
+        return {'status': 'not_required', 'attempt': 0}
+    execution_error = audit.get('audit_execution_error')
+    if isinstance(execution_error, dict) and execution_error.get('component') == 'holistic_audit':
+        # The claim-ID recovery channel only re-audits claims. A holistic
+        # transport failure needs the full holistic retry that this channel
+        # cannot provide; keep it out of the claim channel instead of
+        # silently re-running claims for a failed holistic component.
+        return {'status': 'not_required', 'attempt': 0,
+                'reason': 'holistic_transport_failure_outside_claim_recovery'}
+    if not claim_ids:
+        return {'status': 'not_required', 'attempt': 0}
+    if not isinstance(execution_error, dict) or execution_error.get('kind') != 'retryable_transport':
+        return {'status': 'not_required', 'attempt': 0,
+                'reason': 'not_a_valid_transport_recovery'}
+    if recovery_attempt >= 1:
+        return {'status': 'exhausted', 'attempt': 1, 'claim_ids': claim_ids}
+    return {
+        'status': 'pending', 'attempt': 0,
+        'audited_report_sha256': audit.get('audited_report_sha256'),
+        'claim_ids': claim_ids,
     }
 
 
@@ -5613,8 +6090,16 @@ def route_after_gate_1(state: MDTState) -> str:
     if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
         audit = state.get("audit_result") or {}
         if audit.get("audit_execution_status") != "complete":
-            # Diagnostics from an incomplete call never trigger source repair,
-            # report rewriting or downstream gate admission.
+            # Retry only an exact, unconsumed transport recovery. Contract
+            # failures and exhausted attempts remain execution-incomplete.
+            report = state.get('final_report') or ''
+            try:
+                recoverable = _audit_recovery_request(
+                    state, hashlib.sha256(report.encode()).hexdigest()) is not None
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                recoverable = False
+            if recoverable:
+                return "node_evidence_audit"
             return "node_orchestrator_failure_arbitration"
     handoff_requests = _duration_handoff_requests(state)
     if handoff_requests:
@@ -5868,7 +6353,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_edge("node_evidence_audit", "node_gate_1")
     builder.add_conditional_edges(
         "node_gate_1", route_after_gate_1,
-        ["node_gate_2", "node_orchestrator_review", "node_orchestrator_failure_arbitration", "node_prepare_quality_repair"]
+        ["node_gate_2", "node_evidence_audit", "node_orchestrator_review", "node_orchestrator_failure_arbitration", "node_prepare_quality_repair"]
     )
     builder.add_conditional_edges(
         "node_gate_2", route_after_gate_2,
@@ -6054,6 +6539,7 @@ if __name__ == "__main__":
         "failure_arbitration_stage_counts": {},
         "failure_arbitration_warning": "",
         "gate_1_metrics": None,
+        "audit_recovery": {'status': 'not_required', 'attempt': 0},
         "gate_1_soft_warnings": [],
         "actionability_warnings": [],
     }

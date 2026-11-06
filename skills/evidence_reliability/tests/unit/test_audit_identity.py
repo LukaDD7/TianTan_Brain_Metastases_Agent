@@ -209,7 +209,7 @@ def test_batch_audit_retries_once_and_preserves_raw_responses():
     assert audit_metrics(report(), result)['support_consistency_rate'] == 1.0
 
 
-def test_failed_batch_stops_without_merging_unreviewed_claims():
+def test_failed_identity_repair_does_not_merge_unreviewed_claims():
     calls = []
     def request(targets, repair=False, batch_id=''):
         calls.append((repair, batch_id))
@@ -220,6 +220,94 @@ def test_failed_batch_stops_without_merging_unreviewed_claims():
     assert result['audit_coverage']['status'] == 'incomplete'
     assert result['audit_coverage']['completed_claim_ids'] == []
     assert len(result['audit_coverage']['batches']) == 1
+    assert result['audit_coverage']['retryable_claim_ids'] == []
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda row: {**row, 'claim_id': 'timeout'},
+    lambda row: {**row, 'patient_applicability': 'temporarily unavailable'},
+])
+def test_validation_error_text_never_becomes_transport_recovery(mutate):
+    calls = []
+    def request(targets, repair=False, batch_id=''):
+        calls.append(repair)
+        rows = [judgment(claim['claim_id'], True) for claim in targets]
+        if not repair:
+            rows[0] = mutate(rows[0])
+        return {'audit_findings': rows}
+    def unexpected_transport(exc):
+        raise AssertionError('validation errors must not enter transport classification')
+    request.retryable_execution_error = unexpected_transport
+    result = audit_active_claims(report(), 'record', '', request, batch_size=1)
+    assert calls == [False, True, False, True]
+    assert result['audit_coverage']['status'] == 'complete'
+    assert result['audit_coverage']['retryable_claim_ids'] == []
+    assert all(row['repair_attempted'] for row in result['audit_coverage']['batches'])
+
+
+def test_transport_failure_skips_identity_repair_and_preserves_later_batches():
+    calls = []
+    class ConnectionFailure(RuntimeError):
+        pass
+    def request(targets, repair=False, batch_id=''):
+        ids = [claim['claim_id'] for claim in targets]
+        calls.append((ids, repair, batch_id))
+        if ids == ['a']:
+            raise ConnectionFailure('transport unavailable')
+        return {'audit_findings': [judgment(claim_id, True) for claim_id in ids]}
+    request.retryable_execution_error = lambda exc: isinstance(exc, ConnectionFailure)
+    result = audit_active_claims(report(), 'record', '', request, batch_size=1)
+    assert calls == [(['a'], False, 'active_claims_001'),
+                     (['b'], False, 'active_claims_002')]
+    assert [row['claim_id'] for row in result['audit_findings']] == ['b']
+    assert result['audit_coverage']['retryable_claim_ids'] == ['a']
+    assert result['audit_coverage']['execution_failure_claim_ids'] == ['a']
+    assert result['audit_coverage']['status'] == 'incomplete'
+    assert result['audit_coverage']['batches'][0]['repair_attempted'] is False
+
+
+def test_transport_failure_during_identity_repair_is_explicitly_recoverable():
+    class ConnectionFailure(RuntimeError):
+        pass
+    calls = []
+    def request(targets, repair=False, batch_id=''):
+        calls.append(repair)
+        if repair:
+            raise ConnectionFailure('connection lost during re-audit')
+        return {'audit_findings': [judgment('wrong_id')]}
+    request.retryable_execution_error = lambda exc: isinstance(exc, ConnectionFailure)
+    result = audit_active_claims(report(), 'record', '', request)
+    assert calls == [False, True]
+    assert result['audit_findings'] == []
+    assert result['audit_coverage']['retryable_claim_ids'] == ['a', 'b']
+
+
+@pytest.mark.parametrize('claim_ids', [
+    [], ['a', 'a'], ['missing'], ['a', 1], 'a', {'a': True},
+])
+def test_recovery_requires_unique_exact_current_report_subset(claim_ids):
+    def unexpected(*args, **kwargs):
+        raise AssertionError('invalid recovery must fail before any model call')
+    with pytest.raises(ValueError, match='Audit recovery'):
+        audit_active_claims(report(), 'record', '', unexpected, claim_ids=claim_ids)
+
+
+def test_recovery_audits_only_requested_claims_with_distinct_receipt_ids():
+    calls = []
+    def request(targets, repair=False, batch_id=''):
+        calls.append(([claim['claim_id'] for claim in targets], repair, batch_id))
+        return {'audit_findings': [judgment(claim['claim_id'], True) for claim in targets]}
+    result = audit_active_claims(
+        report(), 'record', '', request, claim_ids=['b'],
+        batch_id_prefix='active_claims_recovery', batch_size=1)
+    assert calls == [(['b'], False, 'active_claims_recovery_001')]
+    assert [row['claim_id'] for row in result['audit_findings']] == ['b']
+    assert result['audit_coverage']['status'] == 'complete'
+    assert result['audit_coverage']['manifest']['active_claim_count'] == 2
+    assert result['audit_coverage']['manifest']['request_scope'] == 'recovery_subset'
+    assert result['audit_coverage']['manifest']['requested_claim_ids'] == ['b']
+    assert [row['claim_ids'] for row in result['audit_coverage']['manifest']['batches']] == [['a'], ['b']]
+    assert [row['claim_ids'] for row in result['audit_coverage']['manifest']['requested_batches']] == [['b']]
 
 
 def test_batch_boundary_preserves_case21_explicit_aliases_before_structured_validation():

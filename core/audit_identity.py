@@ -709,42 +709,124 @@ def validate_batch_judgments(claims, response):
             for finding in findings]
 
 
-def audit_active_claims(report, patient_input, temporal, request_batch, batch_size=AUDIT_BATCH_SIZE):
-    """Audit bounded active-claim batches; preserve all raw responses for replay."""
+def audit_active_claims(report, patient_input, temporal, request_batch,
+                        batch_size=AUDIT_BATCH_SIZE, claim_ids=None,
+                        batch_id_prefix='active_claims'):
+    """Audit bounded active-claim batches; preserve all raw responses for replay.
+
+    A recovery subset must be an explicit list of unique IDs from this exact
+    report. Transport failures skip identity repair but do not abandon later
+    batches; their IDs remain available for one graph-level bounded recovery.
+    """
     claims = active_claims(report)
+    if claim_ids is not None:
+        if not isinstance(claim_ids, list):
+            raise ValueError('Audit recovery claim subset must be a list')
+        expected = [claim_id for claim_id in claim_ids if isinstance(claim_id, str)]
+        if (not expected or len(expected) != len(claim_ids)
+                or len(set(expected)) != len(expected)
+                or set(expected) - {claim['claim_id'] for claim in claims}):
+            raise ValueError('Audit recovery requires a unique exact current-report claim subset')
+        claims_by_id = {claim['claim_id']: claim for claim in claims}
+        claims = [claims_by_id[claim_id] for claim_id in expected]
+    if not isinstance(batch_id_prefix, str) or not re.fullmatch(
+            r'[a-z][a-z0-9_]*', batch_id_prefix):
+        raise ValueError('Audit batch ID prefix must be a bounded snake-case identifier')
     batches = [claims[index:index + batch_size] for index in range(0, len(claims), batch_size)]
     findings = []
     receipts = []
     for index, batch in enumerate(batches):
-        receipt = {'batch_id': f'active_claims_{index + 1:03d}',
-                   'claim_ids': [claim['claim_id'] for claim in batch], 'status': 'unresolved'}
+        receipt = {'batch_id': f'{batch_id_prefix}_{index + 1:03d}',
+                   'claim_ids': [claim['claim_id'] for claim in batch],
+                   'status': 'unresolved'}
+        initial_exc = None
         try:
             raw = request_batch(deepcopy(batch), repair=False, batch_id=receipt['batch_id'])
-            raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
-            receipt['raw_response'] = deepcopy(raw)
-            batch_findings = validate_batch_judgments(batch, raw)
         except Exception as exc:
+            initial_exc = exc
             receipt['initial_error'] = f'{type(exc).__name__}: {exc}'
-            try:
-                raw = request_batch(deepcopy(batch), repair=True, batch_id=receipt['batch_id'])
-                raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
-                receipt['repair_raw_response'] = deepcopy(raw)
-                batch_findings = validate_batch_judgments(batch, raw)
-                receipt['repair_attempted'] = True
-            except Exception as repair_exc:
-                receipt.update(error=f'{type(repair_exc).__name__}: {repair_exc}', repair_attempted=True)
+            retryable = getattr(request_batch, 'retryable_execution_error', lambda _: False)(exc)
+            if retryable:
+                # The identity-repair request is not another transport retry.
+                # Preserve the execution failure and leave the rest of the
+                # current claim list explicitly unreviewed.
+                receipt.update(
+                    error=receipt['initial_error'], repair_attempted=False,
+                    execution_error=True, retryable=True,
+                )
                 receipts.append(receipt)
-                return {'audit_findings': findings,
-                        'audit_coverage': {'status': 'incomplete', 'batches': receipts,
-                                           'completed_claim_ids': [finding['claim_id'] for finding in findings],
-                                           'manifest': audit_context_manifest(report)}}
+                continue
+            # A request-level contract failure falls through to the same
+            # bounded identity repair the validate-failure path uses; if the
+            # repair also fails, the terminal receipt below records it.
+        if initial_exc is None:
+            try:
+                raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
+                receipt['raw_response'] = deepcopy(raw)
+                batch_findings = validate_batch_judgments(batch, raw)
+            except Exception as exc:
+                # Contract/schema failures are never classified by matching
+                # their clinical text against network-error substrings.
+                initial_exc = exc
+                receipt['initial_error'] = f'{type(exc).__name__}: {exc}'
+            else:
+                findings.extend(batch_findings)
+                receipt['status'] = 'complete'
+                receipts.append(receipt)
+                continue
+        try:
+            raw = request_batch(deepcopy(batch), repair=True, batch_id=receipt['batch_id'])
+        except Exception as repair_exc:
+            retryable = getattr(request_batch, 'retryable_execution_error', lambda _: False)(repair_exc)
+            receipt.update(
+                error=f'{type(repair_exc).__name__}: {repair_exc}',
+                repair_attempted=True,
+                execution_error=retryable,
+                retryable=retryable,
+            )
+            receipts.append(receipt)
+            continue
+        try:
+            raw = raw.model_dump() if hasattr(raw, 'model_dump') else raw
+            receipt['repair_raw_response'] = deepcopy(raw)
+            batch_findings = validate_batch_judgments(batch, raw)
+        except Exception as repair_exc:
+            receipt.update(
+                error=f'{type(repair_exc).__name__}: {repair_exc}',
+                repair_attempted=True,
+                execution_error=False,
+                retryable=False,
+            )
+            receipts.append(receipt)
+            continue
+        if initial_exc is not None:
+            receipt['repair_attempted'] = True
+            receipt['recovered_from_initial_error'] = receipt.pop('initial_error', None)
         findings.extend(batch_findings)
         receipt['status'] = 'complete'
         receipts.append(receipt)
     return {'audit_findings': findings,
-            'audit_coverage': {'status': 'complete', 'batches': receipts,
-                               'completed_claim_ids': [finding['claim_id'] for finding in findings],
-                               'manifest': audit_context_manifest(report)}}
+            'audit_coverage': {
+                'status': ('complete' if len(findings) == len(claims) else 'incomplete'),
+                'batches': receipts,
+                'completed_claim_ids': [finding['claim_id'] for finding in findings],
+                'execution_failure_claim_ids': [
+                    claim_id for receipt in receipts if receipt.get('execution_error')
+                    for claim_id in receipt.get('claim_ids') or []],
+                'retryable_claim_ids': [
+                    claim_id for receipt in receipts if receipt.get('retryable')
+                    for claim_id in receipt.get('claim_ids') or []],
+                'manifest': {
+                    **audit_context_manifest(report, batch_size=batch_size),
+                    'requested_claim_ids': [claim['claim_id'] for claim in claims],
+                    'request_scope': ('recovery_subset' if claim_ids is not None
+                                      else 'all_active_claims'),
+                    'requested_batches': [{
+                        'batch_id': f'{batch_id_prefix}_{index + 1:03d}',
+                        'claim_ids': [claim['claim_id'] for claim in batch],
+                    } for index, batch in enumerate(batches)],
+                },
+            }}
 
 
 def identity_errors(report, findings):
