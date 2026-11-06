@@ -11,26 +11,28 @@ from copy import deepcopy
 MAX_REVISION_CONTEXT_CHARS = 200_000
 MAX_REVISION_OBSERVATION_CHARS = 1_000
 MAX_REVISION_CLAIM_CHARS = 800
+MAX_SUBMITTED_OBSERVATION_CHARS = 4_000
+MAX_SUBMITTED_REVIEW_OUTPUT_CHARS = 80_000
+MAX_SUBMITTED_REVIEW_BATCH_CHARS = 120_000
 
 # Source-owned clinical facts/options; free-text reasoning and transport
 # diagnostics are deliberately excluded. Every schema's citations are handled
 # separately because their claims carry decision-relevant provenance handles.
-_OBSERVATION_FIELDS = {
-    "max_diameter_cm", "lesion_count", "midline_shift", "mass_effect_level",
-    "hydrocephalus", "is_eloquent_area", "location_details", "edema_index",
-    "hemorrhage_present", "local_rejected_alternatives",
-    "oncokb_evidence_level", "variant_details", "further_testing_required",
-    "testing_priority", "therapy_options", "drug_safety_disclosures", "clinical_trial_options",
-    "primary_tumor_type", "histology", "systemic_control_status", "kps_score",
-    "treatment_line", "treatment_line_certainty", "treatment_line_summary",
-    "systemic_assessment", "cns_exposure_assessment", "pharmacy_assessment",
-    "surgical_urgency", "surgical_goal", "surgical_rationale", "anesthesia_risk_asa",
-    "bleeding_risk_concern", "medication_holding", "is_radioresistant_histology",
-    "radiation_modality", "dose_fractionation", "dose_dual_track_verified",
-    "radionecrosis_risk_score", "recommended_regimens", "historical_treatments",
-    "has_targetable_mutation", "candidate_drug_list", "recommended_systemic_drug",
-    "kdp_votes", "decision_confidence",
+from schemas.v6_expert_schemas import (
+    ImagingOutput, MolecularOutput, NeurosurgeryOutput, OncologyPharmacyOutput,
+    PrimaryOncologyOutput, PrimaryOncologyOutputV2, RadiationOutput,
+)
+
+_SOURCE_OUTPUT_SCHEMAS = (
+    ImagingOutput, PrimaryOncologyOutput, PrimaryOncologyOutputV2,
+    NeurosurgeryOutput, RadiationOutput, MolecularOutput, OncologyPharmacyOutput,
+)
+_EXCLUDED_OBSERVATION_FIELDS = {
+    "reasoning", "payload_version", "contract_id", "contract_version",
 }
+_OBSERVATION_FIELDS = {
+    field for schema in _SOURCE_OUTPUT_SCHEMAS for field in schema.model_fields
+} - _EXCLUDED_OBSERVATION_FIELDS
 
 _CLAIM_PROJECTION_FIELDS = (
     "claim_id", "claim", "citation", "evidence_level",
@@ -77,7 +79,7 @@ def _claim_projection(claim):
 
 
 def _clinical_observation(output):
-    """Project a current source without altering the source itself."""
+    """Project a current source for a resumed SA revision, not for final review."""
     projected = {
         key: _bounded_observation_value(value) for key, value in (output or {}).items()
         if key in _OBSERVATION_FIELDS and not key.endswith("_citations")
@@ -92,6 +94,77 @@ def _clinical_observation(output):
             continue
         projected[name] = [_claim_projection(claim) for claim in claims
                            if isinstance(claim, dict)]
+    return projected
+
+
+def _looks_like_cited_claim(value):
+    return bool({"claim", "citation"} <= value.keys()) and any(field in value for field in (
+        "claim_id", "evidence_handle", "evidence_receipt_id",
+        "source_core_summary", "source_provenance", "tool_args", "tool_args_json",
+    ))
+
+
+def _bounded_clinical_value(value, limit=MAX_SUBMITTED_OBSERVATION_CHARS):
+    """Do not truncate a submitted clinical statement or drop list elements."""
+    if isinstance(value, str):
+        if len(value) > limit:
+            raise ValueError(
+                f"Submitted clinical observation exceeds {limit} chars; "
+                "the full Output remains in the checkpoint, but it cannot be clinically reviewed losslessly."
+            )
+        return value
+    if isinstance(value, list):
+        return [_bounded_clinical_value(item, limit) for item in value]
+    if isinstance(value, dict):
+        if _looks_like_cited_claim(value):
+            return review_citation_projection(value)
+        return {key: _bounded_clinical_value(item, limit) for key, item in value.items()}
+    return deepcopy(value)
+
+
+def review_citation_projection(claim):
+    """Keep exact clinical text and evidence identity; never truncate a handle."""
+    projected = {
+        field: deepcopy(claim.get(field)) for field in (
+            "claim_id", "claim", "citation", "evidence_level",
+            "evidence_handle", "evidence_receipt_id", "uncertainty_type",
+            "verified", "verification_method",
+        ) if claim.get(field) is not None
+    }
+    for field in ("claim_id", "claim", "citation", "evidence_handle", "evidence_receipt_id"):
+        value = projected.get(field)
+        if isinstance(value, str) and len(value) > MAX_SUBMITTED_OBSERVATION_CHARS:
+            raise ValueError(
+                f"Submitted citation field {field} exceeds {MAX_SUBMITTED_OBSERVATION_CHARS} chars; "
+                "exact clinical text and evidence handles cannot be truncated for review."
+            )
+    return projected
+
+
+def submitted_clinical_observation(output):
+    """Bound one submitted Output without inferring SA fields from report labels.
+
+    Citation provenance stays in the checkpoint: claim/citation text, levels and
+    execution handles are enough for this clinical review.  A bound-claim repair
+    has its own narrow evidence projection in ``core.audit_identity``.
+    """
+    projected = {}
+    for key, value in (output or {}).items():
+        if key in _OBSERVATION_FIELDS and not key.endswith("_citations"):
+            projected[key] = _bounded_clinical_value(value)
+        elif key.endswith("_citations") and isinstance(value, list):
+            projected[key] = [review_citation_projection(claim) for claim in value
+                              if isinstance(claim, dict)]
+    surgical_claims = (output or {}).get("surgical_rationale")
+    if isinstance(surgical_claims, list):
+        projected["surgical_rationale"] = [review_citation_projection(claim) for claim in surgical_claims
+                                           if isinstance(claim, dict)]
+    serialized = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
+        raise ValueError(
+            f"Submitted clinical observation exceeds {MAX_SUBMITTED_REVIEW_OUTPUT_CHARS} chars; "
+            "refine the source output before clinical review instead of silently dropping evidence."
+        )
     return projected
 
 

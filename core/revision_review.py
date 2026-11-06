@@ -10,11 +10,15 @@ import json
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from core.audit_identity import (
+    REVIEW_IDENTITY_REPAIR_SUFFIX,
     RevisionResolutionBatchOutput,
     revision_review_input,
+    revision_review_prompt,
     revision_review_system_prompt,
+    submitted_review_identity,
     validate_revision_review_batch,
 )
+from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
 from core.revision_tracking import apply_audit_resolutions, open_tasks
 
 
@@ -50,14 +54,18 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
     for record in state.get("sa_outputs") or []:
         latest[record.get("agent")] = record
     try:
-        prompts = revision_review_input(list(latest.values()), tasks)
+        batches = revision_review_input(list(latest.values()), tasks)
     except Exception as exc:
         result["errors"].append(f"Submitted revision projection failed: {type(exc).__name__}: {exc}")
         return result
+    if [submitted_review_identity(task) for batch in batches for task in batch['tasks']] != [
+            submitted_review_identity(task) for task in tasks]:
+        raise ValueError("Submitted review batch identities must cover every exact task generation once in order")
 
     complete = True
-    for batch_index, prompt in enumerate(prompts):
-        batch_tasks = tasks[batch_index * 2:batch_index * 2 + 2]
+    reviewed_tasks = []
+    for batch_index, batch in enumerate(batches):
+        batch_tasks = batch['tasks']
         expected = [(task["owner"], task["finding_id"]) for task in batch_tasks]
         receipt = {
             "receipt_version": "1.0.0",
@@ -71,12 +79,13 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
 
         def request(repair=False):
             system_prompt = revision_review_system_prompt()
-            human_prompt = prompt
+            human_prompt = revision_review_prompt(batch)
             if repair:
-                human_prompt += (
-                    "\n\nBOUNDED IDENTITY REPAIR: The previous response omitted or changed "
-                    "the exact requested owner/finding_id pairs. Return every pair in request "
-                    "order; do not audit other tasks or invent closure."
+                human_prompt += REVIEW_IDENTITY_REPAIR_SUFFIX
+            if len(human_prompt) > MAX_SUBMITTED_REVIEW_BATCH_CHARS:
+                raise ValueError(
+                    f"Submitted review prompt exceeds {MAX_SUBMITTED_REVIEW_BATCH_CHARS} chars; "
+                    "no over-limit request may be sent"
                 )
             messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
             receipt["messages"] = [{
@@ -112,18 +121,26 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
                 resolutions = validate_revision_review_batch(request(repair=True), batch_tasks)
             if len(resolutions) != len(expected):
                 raise ValueError(f"Incomplete submitted-revision review: expected={expected}")
+            if any(not _valid_submission_identity(identity)
+                   for identity in _reviewed_submission_identities(batch_tasks)):
+                raise ValueError("Submitted resolution lacks exact source-generation identity")
             result["revision_resolutions"].extend([
                 {**resolution, **identity}
                 for resolution, identity in zip(
                     resolutions, _reviewed_submission_identities(batch_tasks))
             ])
+            reviewed_tasks.extend(batch_tasks)
             receipt["status"] = "complete"
         except Exception as exc:
             complete = False
             receipt["error"] = f"{type(exc).__name__}: {exc}"
             result["errors"].append(f"Submitted-revision review incomplete for {expected}: {receipt['error']}")
 
-    if complete and len(result["revision_resolutions"]) == len(tasks):
+    result["expected_task_identities"] = [(task["owner"], task["finding_id"]) for task in tasks]
+    result["reviewed_submission_identities"] = _reviewed_submission_identities(reviewed_tasks)
+    if complete and len(result["revision_resolutions"]) == len(tasks) and [
+            submitted_review_identity(task) for task in reviewed_tasks] == [
+            submitted_review_identity(task) for task in tasks]:
         result["sa_revision_tasks"] = apply_audit_resolutions(
             state.get("sa_revision_tasks"), result["revision_resolutions"])
         result["status"] = "complete"
@@ -138,12 +155,58 @@ def _submission_identity(task):
     }
 
 
+def _valid_submission_resolution(row):
+    return (
+        isinstance(row, dict) and _valid_submission_identity(row)
+        and isinstance(row.get("status"), str)
+        and row["status"] in {"resolved", "unresolved", "blocked"}
+        and isinstance(row.get("rationale"), str) and bool(row["rationale"].strip())
+    )
+
+
+def _submission_history_is_consistent(review):
+    if not isinstance(review, dict):
+        return False
+    resolutions = review.get("revision_resolutions") or []
+    identities = review.get("reviewed_submission_identities") or []
+    errors = review.get("errors") or []
+    if (not isinstance(resolutions, list) or not isinstance(identities, list)
+            or not isinstance(errors, list)
+            or any(not isinstance(error, str) for error in errors)):
+        return False
+    if (any(not _valid_submission_resolution(row) for row in resolutions)
+            or any(not isinstance(row, dict) or not _valid_submission_identity(row)
+                   for row in identities)):
+        return False
+    resolution_keys = [submitted_review_identity(row) for row in resolutions]
+    identity_keys = [submitted_review_identity(row) for row in identities]
+    return len(set(resolution_keys)) == len(resolution_keys) and set(resolution_keys) == set(identity_keys)
+
+
 def merge_submission_reviews(audit_result, review):
     """Keep immutable generation judgments across complete and failed reviews."""
+    if not isinstance(review, dict):
+        review = {"status": "incomplete", "errors": ["Submitted review event is malformed"]}
+    current_errors = (list(review.get("errors") or [])
+                      if isinstance(review.get("errors"), list)
+                      and all(isinstance(error, str) for error in review["errors"])
+                      else [])
     previous = (audit_result or {}).get("submitted_revision_review") or {}
+    if not isinstance(previous, dict) or not _submission_history_is_consistent(previous):
+        return {
+            **review, "status": "incomplete",
+            "errors": current_errors + ["Submitted review history is malformed or inconsistent"],
+            "revision_resolutions": [], "reviewed_submission_identities": [],
+        }
     resolutions = list(previous.get("revision_resolutions") or [])
     identities = list(previous.get("reviewed_submission_identities") or [])
-    if review.get("status") == "complete":
+    if not _submission_history_is_consistent(review):
+        return {
+            **review, "status": "incomplete",
+            "errors": current_errors + ["Submitted review event is malformed or inconsistent"],
+            "revision_resolutions": resolutions, "reviewed_submission_identities": identities,
+        }
+    if review.get("status") in {"complete", "incomplete"}:
         rows = review.get("revision_resolutions") or []
         if not rows:
             # No empty event may inherit a previous clinical verdict and make
@@ -151,13 +214,21 @@ def merge_submission_reviews(audit_result, review):
             return {
                 **review, "status": "incomplete",
                 "errors": list(review.get("errors") or [])
-                + ["Complete submitted review contains no resolutions"],
+                + (["Complete submitted review contains no resolutions"]
+                   if review.get("status") == "complete" else []),
                 "revision_resolutions": resolutions,
                 "reviewed_submission_identities": identities,
             }
         seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
                  row.get("checked_revision")) for row in resolutions}
         for row in rows:
+            if not _valid_submission_resolution(row):
+                return {
+                    **review, "status": "incomplete",
+                    "errors": list(review.get("errors") or []) + ["Submitted resolution has invalid exact identity"],
+                    "revision_resolutions": resolutions,
+                    "reviewed_submission_identities": identities,
+                }
             key = (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
                    row.get("checked_revision"))
             if key in seen:
@@ -177,6 +248,17 @@ def merge_submission_reviews(audit_result, review):
     }
 
 
+def _valid_submission_identity(task):
+    output_id = task.get("checked_output_id")
+    revision = task.get("checked_revision")
+    return (
+        isinstance(task.get("owner"), str) and bool(task["owner"].strip())
+        and isinstance(task.get("finding_id"), str) and bool(task["finding_id"].strip())
+        and isinstance(output_id, str) and bool(output_id.strip())
+        and isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0
+    )
+
+
 def submitted_review_is_current(state):
     """The receipt covers exactly the submissions evaluated in this review.
 
@@ -185,19 +267,20 @@ def submitted_review_is_current(state):
     explicitly negative review stays open and must not advance to pharmacy.
     """
     review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
-    if review.get("status") != "complete":
+    if not isinstance(review, dict) or review.get("status") != "complete":
         return False
-    identities = review.get("reviewed_submission_identities")
-    if not identities:
+    ledger = state.get("sa_revision_tasks") or {}
+    if not isinstance(ledger, dict):
         return False
+    if not _submission_history_is_consistent(review) or not review.get("reviewed_submission_identities"):
+        return False
+    identities = review["reviewed_submission_identities"]
     by_identity = {
         (task["owner"], task["finding_id"], task.get("checked_output_id"),
          task.get("checked_revision")): task
-        for task in (state.get("sa_revision_tasks") or {}).values()
+        for task in ledger.values()
     }
-    resolution_rows = review.get("revision_resolutions") or []
-    if len(resolution_rows) != len(identities):
-        return False
+    resolution_rows = review["revision_resolutions"]
     resolutions = {}
     for row in resolution_rows:
         key = (row["owner"], row["finding_id"], row.get("checked_output_id"),
@@ -215,7 +298,8 @@ def submitted_review_is_current(state):
             if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
                 return False
     ledger = state.get("sa_revision_tasks") or {}
-    if not ledger or len(identities) < len(ledger):
+    if not isinstance(ledger, dict) or not ledger or len(identities) < len(ledger) or any(
+            not isinstance(task, dict) or not _valid_submission_identity(task) for task in ledger.values()):
         return False
     # Historical receipts remain append-only when the same finding is repaired
     # again. The current ledger must be a subset of those exact identities;
@@ -232,7 +316,8 @@ def submitted_review_is_current(state):
         if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
             return False
         clinical_review = task.get("clinical_review") or {}
-        if (clinical_review.get("checked_output_id") != task.get("checked_output_id")
+        if (not isinstance(clinical_review, dict)
+                or clinical_review.get("checked_output_id") != task.get("checked_output_id")
                 or clinical_review.get("checked_revision") != task.get("checked_revision")
                 or clinical_review.get("status") != "resolved"):
             return False

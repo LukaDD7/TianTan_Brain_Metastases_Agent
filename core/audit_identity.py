@@ -12,6 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
+
 from skills.evidence_reliability.scripts.report import (
     audit_findings_schema_errors,
     normalize_audit_finding_enums,
@@ -40,6 +42,11 @@ class HolisticSafetyViolation(BaseModel):
 
 AUDIT_CONTEXT_VERSION = '1.0.0'
 AUDIT_BATCH_SIZE = 4
+REVIEW_IDENTITY_REPAIR_SUFFIX = (
+    "\n\nBOUNDED IDENTITY REPAIR: The previous response omitted or changed "
+    "the exact requested owner/finding_id pairs. Return every pair in request "
+    "order; do not audit other tasks or invent closure."
+)
 
 
 class ClaimAuditIdentityRepair(BaseModel):
@@ -120,111 +127,207 @@ def _compact_evidence(claim):
     ) if claim.get(key) is not None}
 
 
-def _contains_identity(value, identities):
-    """Find explicitly requested fields/claims; unrelated giant bundles stay out."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in identities or _contains_identity(item, identities):
-                return True
-        return False
-    if isinstance(value, list):
-        return any(_contains_identity(item, identities) for item in value)
-    return value in identities
+def _task_source_projection(output, task, scope_tasks=None):
+    """Review the actual submitted clinical Output, not guessed report field names.
 
+    A binding-only task is deliberately narrow: its acceptance criterion is the
+    exact claim's executed evidence handle.  Other tasks need the source-owned
+    clinical fields because report locations such as ``radiation_plan`` are not
+    SA schema paths.  The bounded projection retains those fields verbatim and
+    omits reasoning/replay payloads; oversize input fails closed before review.
+    """
+    from core.revision_context import (
+        MAX_SUBMITTED_REVIEW_OUTPUT_CHARS, review_citation_projection,
+        submitted_clinical_observation,
+    )
 
-def _task_source_projection(output, task):
-    """Project declared paths and actual IDs, without interpreting clinical prose."""
-    simple_target = bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', task.get('target_field') or ''))
-    target = (task.get('target_field') or '') if simple_target else ''
-    contract_text = '\n'.join(str(task.get(key) or '') for key in (
-        'target_field', 'required_action', 'description', 'acceptance_checks'))
-    claim_ids = set(task.get('withdrawn_claim_ids') or [])
-    for check in task.get('acceptance_checks') or []:
-        claim_ids.update(check.get('claim_ids') or [])
-    if simple_target:
-        claim_ids.update({target, target.removeprefix('binding_')})
+    binding_only = bool(task.get('acceptance_checks')) and all(
+        check.get('kind') == 'bound_claims' for check in task.get('acceptance_checks') or [])
+    if not binding_only:
+        return submitted_clinical_observation(output)
 
-    # The target can be a compound sentence, as in the real ph_f02 repair. Match
-    # only exact IDs already carried by this exact submitted Output. Never invent
-    # a claim from an arbitrary prose token or include an unrelated source agent.
-    for key, value in (output or {}).items():
-        if key.endswith('_citations') and isinstance(value, list):
-            claim_ids.update(
-                claim.get('claim_id') for claim in value
-                if isinstance(claim, dict) and claim.get('claim_id')
-                and re.search(rf'(?<![A-Za-z0-9_]){re.escape(claim["claim_id"])}(?![A-Za-z0-9_])', contract_text)
-            )
+    claim_ids = set()
+    for scope_task in scope_tasks or [task]:
+        claim_ids.update(scope_task.get('withdrawn_claim_ids') or [])
+        for check in scope_task.get('acceptance_checks') or []:
+            claim_ids.update(check.get('claim_ids') or [])
+        scope_target = scope_task.get('target_field') or ''
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', scope_target):
+            claim_ids.update({scope_target, scope_target.removeprefix('binding_')})
     claim_ids.discard('')
-    identities = {target, target.removeprefix('binding_'), *claim_ids}
-    declared_paths = [target, *(c.get('path', '') for c in task.get('acceptance_checks') or [])]
-    declared_paths.extend(re.findall(
-        r'(?<![A-Za-z0-9_])(?:systemic_assessment|pharmacy_assessment)'
-        r'\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?', contract_text))
-    fields = {key.split('.')[0] for key in declared_paths if key}
-    for key in (output or {}):
-        if re.search(rf'(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])', contract_text):
-            fields.add(key)
     projected = {}
     for key, value in (output or {}).items():
         if key.endswith('_citations') and isinstance(value, list):
-            claims = [_compact_evidence(claim) for claim in value
-                      if _contains_identity(claim, identities)
-                      or (not identities and len(value) == 1)]
+            # This batch's binding scope is the union of only its own tasks.
+            # Keep the explicitly requested claim IDs in source order, never
+            # unrelated claims found by recursive scalar/key matching.
+            claims = [review_citation_projection(claim) for claim in value
+                      if isinstance(claim, dict) and claim.get('claim_id') in claim_ids]
             if claims:
                 projected[key] = claims
-        elif key in fields:
-            if isinstance(value, dict) and key in {'systemic_assessment', 'pharmacy_assessment'}:
-                nested_fields = {
-                    part.split('.')[1] for part in declared_paths
-                    if part.startswith(key + '.') and len(part.split('.')) > 1
-                }
-                projected[key] = {k: deepcopy(v) for k, v in value.items() if k in nested_fields}
-            else:
-                projected[key] = deepcopy(value)
-    # An evidence-alignment/limitations reference can be the actual repair even
-    # when the target names only the claim. Include those narrow references.
-    for assessment_name in ('systemic_assessment', 'pharmacy_assessment'):
-        assessment = output.get(assessment_name) or {}
-        if isinstance(assessment, dict):
-            for key, value in assessment.items():
-                if _contains_identity(value, identities) and key not in projected.get(assessment_name, {}):
-                    projected.setdefault(assessment_name, {})[key] = deepcopy(value)
+    serialized = json.dumps(projected, ensure_ascii=False, separators=(',', ':'))
+    if len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
+        raise ValueError(
+            f"Submitted bound-claim observation exceeds {MAX_SUBMITTED_REVIEW_OUTPUT_CHARS} chars; "
+            "refine the source output before clinical review instead of silently dropping evidence."
+        )
     return projected
+
+
+def submitted_review_identity(task):
+    """Exact source generation, not merely a reusable finding identifier."""
+    return (
+        task.get('owner'), task.get('finding_id'),
+        task.get('checked_output_id'), task.get('checked_revision'),
+    )
+
+
+def _review_batch_exceeds_limit(batch):
+    return _prompt_char_count(batch) + len(REVIEW_IDENTITY_REPAIR_SUFFIX) > MAX_SUBMITTED_REVIEW_BATCH_CHARS
+
+
+def _review_projection_scope(task):
+    checks = task.get('acceptance_checks') or []
+    return 'bound_claims' if checks and all(
+        check.get('kind') == 'bound_claims' for check in checks) else 'full_clinical'
+
+
+def _review_projection_identity(task):
+    return (
+        task.get('owner'), task.get('checked_output_id'), task.get('checked_revision'),
+        _review_projection_scope(task),
+    )
 
 
 def revision_review_input(latest_source_outputs, tasks):
     records = {record.get('agent'): record for record in latest_source_outputs or []}
+    rows = []
+    for task in tasks:
+        record = records.get(task.get('owner'), {})
+        output_id = task.get('checked_output_id')
+        revision = task.get('checked_revision')
+        if (not isinstance(task.get('owner'), str) or not task['owner'].strip()
+                or not isinstance(task.get('finding_id'), str) or not task['finding_id'].strip()
+                or not isinstance(task.get('required_action'), str)
+                or not task['required_action'].strip()
+                or not isinstance(task.get('acceptance_checks'), list)
+                or not all(isinstance(check, dict) and isinstance(check.get('kind'), str)
+                           and check['kind'] for check in task['acceptance_checks'])
+                or record.get('status') != 'success'
+                or record.get('extraction_method') not in {
+                    'structured_response', 'tool_calls', 'direct_structured_completion'}
+                or not isinstance(record.get('output'), dict) or not record.get('output')
+                or not isinstance(output_id, str) or not output_id.strip()
+                or not isinstance(revision, int) or isinstance(revision, bool)
+                or revision < 0
+                or record.get('output_id') != output_id
+                or record.get('source_revision') != revision):
+            raise ValueError(
+                f"Submitted revision requires one exact, successful structured generation "
+                f"before clinical review: {task.get('owner')}:{task.get('finding_id')}")
+        rows.append({
+            'owner': task['owner'], 'finding_id': task['finding_id'],
+            'checked_revision': task.get('checked_revision'),
+            'checked_output_id': task.get('checked_output_id'),
+            'target_field': task.get('target_field'), 'required_action': task.get('required_action'),
+            'description': task.get('description'), 'acceptance_checks': task.get('acceptance_checks'),
+            'mechanical_failures': task.get('mechanical_failures'), 'attempts': task.get('attempts'),
+        })
     batches = []
-    for index in range(0, len(tasks), 2):
-        rows = []
-        for task in tasks[index:index + 2]:
-            record = records.get(task.get('owner'), {})
-            if record.get('output_id') != task.get('checked_output_id'):
+    batch_tasks = []
+    batch_outputs = {}
+    generation_projections = {}
+    for task in tasks:
+        key = _review_projection_identity(task)
+        if key not in generation_projections:
+            scope_tasks = [candidate for candidate in tasks
+                           if _review_projection_identity(candidate) == key]
+            generation_projections[key] = _task_source_projection(
+                records[task['owner']].get('output') or {}, task, scope_tasks)
+    def batch_projection(batch_rows, key):
+        # Binding evidence is shared by same-scope tasks in this batch only.
+        # After a size split, do not leak another batch's claims into this one.
+        scope_tasks = [candidate for candidate in batch_rows
+                       if _review_projection_identity(candidate) == key]
+        return _task_source_projection(
+            records[key[0]].get('output') or {}, scope_tasks[0], scope_tasks)
+
+    for row in rows:
+        key = _review_projection_identity(row)
+        output = generation_projections[key]
+        candidate_tasks = [*batch_tasks, row]
+        candidate_outputs = dict(batch_outputs)
+        candidate_outputs[key] = output if _review_projection_scope(row) == 'full_clinical' \
+            else batch_projection(candidate_tasks, key)
+        if _review_batch_exceeds_limit({
+                'tasks': candidate_tasks, 'submitted_outputs': candidate_outputs}):
+            if not batch_tasks:
                 raise ValueError(
-                    f"Submitted revision identity changed before clinical review: {task.get('owner')}:{task.get('finding_id')}")
-            rows.append({
-                'owner': task['owner'], 'finding_id': task['finding_id'],
-                'checked_revision': task.get('checked_revision'),
-                'checked_output_id': task.get('checked_output_id'),
-                'target_field': task.get('target_field'), 'required_action': task.get('required_action'),
-                'description': task.get('description'), 'acceptance_checks': task.get('acceptance_checks'),
-                'mechanical_failures': task.get('mechanical_failures'),
-                'submitted_output': _task_source_projection(record.get('output') or {}, task),
-            })
-        batches.append(rows)
-    return [
+                    f"Submitted review task exceeds {MAX_SUBMITTED_REVIEW_BATCH_CHARS} chars: "
+                    f"{row['owner']}:{row['finding_id']}"
+                )
+            batches.append({'tasks': batch_tasks, 'submitted_outputs': batch_outputs})
+            batch_tasks = [row]
+            batch_outputs = {key: batch_projection(batch_tasks, key)}
+            if _review_batch_exceeds_limit({
+                    'tasks': batch_tasks, 'submitted_outputs': batch_outputs}):
+                raise ValueError(
+                    f"Submitted review task exceeds {MAX_SUBMITTED_REVIEW_BATCH_CHARS} chars: "
+                    f"{row['owner']}:{row['finding_id']}"
+                )
+        else:
+            batch_tasks = candidate_tasks
+            batch_outputs = candidate_outputs
+    if batch_tasks:
+        batches.append({'tasks': batch_tasks, 'submitted_outputs': batch_outputs})
+    return batches
+
+
+def _prompt_char_count(batch):
+    return len(_revision_review_prompt(batch))
+
+
+def revision_review_prompt(batch):
+    """Only the stored, size-checked batch may become an LLM prompt."""
+    return _revision_review_prompt(batch)
+
+
+def _revision_review_prompt(batch):
+    tasks = batch['tasks'] if isinstance(batch, dict) else batch
+    if isinstance(batch, dict) and 'submitted_outputs' in batch:
+        for task in batch['tasks']:
+            task['projection_scope'] = _review_projection_scope(task)
+        body = {
+            'tasks': tasks,
+            'submitted_outputs': [
+                {'owner': owner, 'source_key': f"{owner}|{output_id}|{revision}",
+                 'projection_scope': projection_scope,
+                 'checked_output_id': output_id, 'checked_revision': revision,
+                 'output': output}
+                for (owner, output_id, revision, projection_scope), output in batch['submitted_outputs'].items()
+            ],
+        }
+    else:
+        body = {'tasks': tasks}
+    return (
         '=== REVIEW BATCH (exact submitted revisions; not a full-report audit) ===\n'
-        + json.dumps({'tasks': rows}, ensure_ascii=False)
+        + 'SUBMITTED_OUTPUTS are keyed by exact owner/output_id/revision plus projection_scope. '
+          'Every task compares its exact generation: full_clinical for ordinary repairs, '
+          'bound_claims for claim-binding-only checks.\n'
+        + json.dumps(body, ensure_ascii=False)
         + '\n=== OUTPUT BOUNDARY ===\nReturn revision_resolutions only; exact ordered owner/finding_id pairs; '
           'resolved, unresolved, or blocked. No clinical_findings, detected_violations, summary, or claim audit.'
-        for rows in batches
-    ]
+    )
 
 
 def validate_revision_review_batch(response, tasks):
     expected = [(task['owner'], task['finding_id']) for task in tasks]
     rows = response.model_dump() if hasattr(response, 'model_dump') else response
+    if not isinstance(rows, dict):
+        raise ValueError('Submitted review response must be a resolution object')
     resolutions = rows.get('revision_resolutions') or []
+    if not isinstance(resolutions, list):
+        raise ValueError('Submitted review resolutions must be a list')
     actual = [(row.get('owner'), row.get('finding_id')) for row in resolutions]
     if actual != expected:
         raise HolisticAuditIdentityError(

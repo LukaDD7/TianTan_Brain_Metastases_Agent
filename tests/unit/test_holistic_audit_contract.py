@@ -15,7 +15,9 @@ from core.audit_identity import (
 def task():
     return {"owner": "primary-oncology-specialist", "finding_id": "duration",
             "status": "awaiting_clinical_review", "checked_revision": 2,
-            "checked_output_id": "output-2", "attempts": 1}
+            "checked_output_id": "output-2", "attempts": 1,
+            "required_action": "Preserve the matched endpoint comparison.",
+            "acceptance_checks": []}
 
 
 def resolution(status="blocked", finding_id="duration"):
@@ -510,10 +512,20 @@ def test_bounded_revision_repair_does_not_apply_a_prefix_or_omit_following_batch
         'primary-oncology-specialist:second': second,
         'primary-oncology-specialist:third': third,
     }
-    # The isolated helper test proves two-task batching without a large mock
-    # conversation obscuring which receipt belongs to which task.
+    # Force a small deterministic budget: all tasks remain, but no prefix is
+    # silently mistaken for a complete ordered review.
+    from core.audit_identity import REVIEW_IDENTITY_REPAIR_SUFFIX, revision_review_prompt
+    all_rows = list(state['sa_revision_tasks'].values())
+    single_size = max(len(revision_review_prompt(revision_review_input(state['sa_outputs'], [task])[0]))
+                      for task in all_rows)
+    monkeypatch.setattr('core.audit_identity.MAX_SUBMITTED_REVIEW_BATCH_CHARS',
+                        single_size + len(REVIEW_IDENTITY_REPAIR_SUFFIX) + 1)
     batches = revision_review_input(state['sa_outputs'], list(state['sa_revision_tasks'].values()))
-    assert len(batches) == 2
+    assert len(batches) >= 2
+    from core.audit_identity import submitted_review_identity
+    assert [submitted_review_identity(task) for batch in batches for task in batch['tasks']] == [
+        submitted_review_identity(task) for task in state['sa_revision_tasks'].values()]
+    assert all('attempts' in task for batch in batches for task in batch['tasks'])
     with pytest.raises(ValueError, match='exact ordered task identities'):
         validate_revision_review_batch({'revision_resolutions': []},
                                        list(state['sa_revision_tasks'].values())[:2])

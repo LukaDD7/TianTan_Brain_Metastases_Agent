@@ -148,13 +148,14 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 
 ## 7. 开发红线
 
-1. 不要恢复根目录旧 `interactive_main.py`。
-2. 不要从 V9 runtime import `interactive_main.py` 或旧 `agents/*_prompt.py`。
-3. 不要把确定性路由、结构校验、安全不变量交给 LLM 自由发挥。
-4. 不要让 formatter 生成临床判断。
-5. 不要在病历未提供时硬填 KPS、治疗线、进展状态、病灶数量、最大径或中位 OS。
-6. 不要把普通证据缺口设计成一键停机；优先交 Orchestrator 判断、修订或带警示放行。
-7. 不要提交 `workspace/traces/` 的临时运行产物，除非明确要保存某个审计样例。
+1. **每次实施改动后必须做独立对抗式审计**：调用一个具有独立上下文的 subagent，明确要求它先假设本次实现是错误的，沿上下游状态、路由、reducer、并发写入、任务身份、重试与终稿闭合路径挑错。主 Agent 必须逐条核实审计发现；确有错误时先修复并补回归，不能把 subagent 的“通过”直接当作真实病例通过，也不能用单元测试或 mock 冒充真实链路覆盖。真实病例耗时较长，因此提交冻结和重新运行前必须完成这一步，以代码审计降低返工成本。
+2. 不要恢复根目录旧 `interactive_main.py`。
+3. 不要从 V9 runtime import `interactive_main.py` 或旧 `agents/*_prompt.py`。
+4. 不要把确定性路由、结构校验、安全不变量交给 LLM 自由发挥。
+5. 不要让 formatter 生成临床判断。
+6. 不要在病历未提供时硬填 KPS、治疗线、进展状态、病灶数量、最大径或中位 OS。
+7. 不要把普通证据缺口设计成一键停机；优先交 Orchestrator 判断、修订或带警示放行。
+8. 不要提交 `workspace/traces/` 的临时运行产物，除非明确要保存某个审计样例。
 
 ## 8. 推荐验证命令
 

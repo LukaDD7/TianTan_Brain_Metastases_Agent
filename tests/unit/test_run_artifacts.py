@@ -299,7 +299,8 @@ def test_final_artifact_requires_current_submitted_source_review():
     vals['sa_revision_tasks']['primary-oncology-specialist:f']['status'] = 'resolved'
     vals['audit_result']['submitted_revision_review'] = {
         'status': 'complete', 'reviewed_submission_identities': [identity],
-        'revision_resolutions': [{**identity, 'status': 'resolved'}],
+        'revision_resolutions': [{**identity, 'status': 'resolved',
+                                  'rationale': 'Exact submitted generation reviewed.'}],
     }
     vals['sa_revision_tasks']['primary-oncology-specialist:f']['clinical_review'] = {
         **identity, 'status': 'resolved'}

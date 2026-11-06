@@ -74,22 +74,26 @@ def test_source_revision_prompts_are_bounded_and_keep_exact_evidence():
         'acceptance_checks': [{'kind': 'bound_claims', 'path': '', 'claim_ids': ['e1']}],
     }]
     latest = [{'agent': 'source-sa', 'output_id': 'output-2', 'source_revision': 2,
+               'status': 'success', 'extraction_method': 'structured_response',
                'output': {'reasoning': giant_source,
                           'oncology_citations': [
                               {'claim_id': 'e1', 'claim': 'Target claim', 'source_core_summary': 'Source passage',
                                'evidence_handle': 'read-e1', 'tool_args_json': giant_source},
                               {'claim_id': 'other', 'claim': giant_unrelated_claim},
                           ]}}]
+    from core.audit_identity import revision_review_prompt
     batches = revision_review_input(latest, tasks)
     assert len(batches) == 1
-    assert 'binding_e1' in batches[0] and 'output-2' in batches[0]
-    assert 'Target claim' in batches[0] and 'Source passage' in batches[0]
-    assert giant_source not in batches[0] and giant_unrelated_claim not in batches[0]
-    assert len(batches[0]) < 5_000
+    prompt = revision_review_prompt(batches[0])
+    assert 'binding_e1' in prompt and 'output-2' in prompt
+    assert 'Target claim' in prompt and 'read-e1' in prompt
+    assert 'Source passage' not in prompt  # The exact handle, not replay prose, is authoritative.
+    assert giant_source not in prompt and giant_unrelated_claim not in prompt
+    assert len(prompt) < 5_000
 
 
-def test_compound_pharmacy_repair_projects_every_explicit_path_and_existing_claim():
-    """Frozen Case21 ph_f02 shape: shrinking input must not remove review evidence."""
+def test_compound_pharmacy_repair_preserves_source_owned_clinical_output():
+    """A report compound location must not be mistaken for an SA schema filter."""
     from core.audit_identity import _task_source_projection
     giant = 'x' * 300_000
     task = {
@@ -117,19 +121,24 @@ def test_compound_pharmacy_repair_projects_every_explicit_path_and_existing_clai
             'current_regimen': {'identity_uncertainty': 'Schedule and dose basis remain unresolved.'},
             'systemic_options': [{'option_id': 'po_01', 'limitations': ['Attending confirmation required.']}],
             'evidence_alignment': [{'evidence_id': 'po_e17', 'binding': 'partial'}],
-            'unrelated_history': giant,
         },
     }
     projected = _task_source_projection(output, task)
-    expected = {'po_e01', 'po_e02', 'po_e05', 'po_e06', 'po_e07', 'po_e16', 'po_e17', 'po_e18'}
-    assert {row['claim_id'] for row in projected['oncology_citations']} == expected
+    assert {row['claim_id'] for row in projected['oncology_citations']} == {
+        f'po_e{i:02d}' for i in range(1, 20)}
     assert projected['candidate_drug_list'] == output['candidate_drug_list']
     assert projected['recommended_systemic_drug'] == output['recommended_systemic_drug']
-    assert set(projected['systemic_assessment']) == {'current_regimen', 'systemic_options', 'evidence_alignment'}
-    assert all('tool_args_json' not in row for row in projected['oncology_citations'])
+    assert projected['systemic_assessment'] == output['systemic_assessment']
+    assert all('tool_args_json' not in row and 'source_core_summary' not in row
+               for row in projected['oncology_citations'])
     serialized = str(projected)
-    assert giant not in serialized and 'po_e199' not in {row['claim_id'] for row in projected['oncology_citations']}
+    assert giant not in serialized
     assert len(serialized) < 10_000
+    # Any actually submitted oversized clinical statement remains visible as an
+    # execution failure; it must never be silently shortened for a reviewer.
+    output['systemic_assessment']['unrelated_history'] = giant
+    with pytest.raises(ValueError, match='cannot be clinically reviewed losslessly'):
+        _task_source_projection(output, task)
 
 
 def test_revision_review_never_promotes_missing_or_empty_output_to_resolution():

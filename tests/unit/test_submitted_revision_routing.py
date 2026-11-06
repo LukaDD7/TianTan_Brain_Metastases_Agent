@@ -163,10 +163,21 @@ def test_new_submissions_close_only_after_exact_ordered_clinical_review():
     assert len(receipt["messages"][1]["content"]) < 10_000
 
 
-def test_failed_review_cannot_continue_to_preflight_or_close_any_submission():
+def _single_task_batch_limit(source_state):
+    from core.audit_identity import (
+        REVIEW_IDENTITY_REPAIR_SUFFIX, revision_review_input, revision_review_prompt,
+    )
+    return max(len(revision_review_prompt(revision_review_input(
+        source_state['sa_outputs'], [row])[0]))
+        for row in submitted_tasks(source_state)) + len(REVIEW_IDENTITY_REPAIR_SUFFIX) + 1
+
+
+def test_failed_review_cannot_continue_to_preflight_or_close_any_submission(monkeypatch):
     import core.v9_orchestrator_graph as graph
     current = state(("awaiting_clinical_review", "awaiting_clinical_review", "awaiting_clinical_review"))
-    auditor = Auditor([raw_response([]), raw_response([]),
+    monkeypatch.setattr("core.audit_identity.MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        _single_task_batch_limit(current))
+    auditor = Auditor([raw_response([]), raw_response([]), raw_response([]), raw_response([]),
                        raw_response(resolutions(submitted_tasks(current)[2:]))])
     result = review_submitted_revisions(current, auditor_config={"model": auditor},
                                         invoke=lambda call, messages, **kwargs: call(messages))
@@ -242,6 +253,568 @@ def test_complete_empty_or_repeated_generation_cannot_inherit_closure():
         current.update(sa_revision_tasks=resolved_ledger, audit_result=updated)
         assert not submitted_review_is_current(current)
         assert graph.route_after_submitted_revision_review(current) == graph.END
+
+
+def test_compound_report_target_does_not_erase_submitted_clinical_fields():
+    from core.audit_identity import _task_source_projection
+    current = state()
+    output = {
+        "reasoning": "private derivation " * 1000,
+        "treatment_line": 2,
+        "treatment_line_summary": "Synthetic adjuvant therapy does not count as a metastatic line.",
+        "systemic_assessment": {
+            "decision_context": {"performance_status": {"statement": "No recorded KPS or ECOG."}},
+            "treatment_history": [{"end_date_basis": "last_recorded_administration",
+                                   "change_reason": "The record does not establish permanent discontinuation."}],
+            "evidence_alignment": [{"claim_id": "repair-0", "evidence_ids": ["repair-0"]}],
+        },
+        "oncology_citations": [{
+            "claim_id": "repair-0", "claim": "Synthetic source claim", "citation": "Synthetic source",
+            "evidence_handle": "read-0", "evidence_level": "N/A",
+            "source_core_summary": "full source passage " * 1000,
+            "source_provenance": {"text": "full replay payload", "path": "private/path"},
+            "tool_args": {"full": "replay arguments"},
+        }],
+    }
+    task = {**submitted_tasks(current)[0],
+            "target_field": "systemic_therapy_recommendation — synthetic report location",
+            "acceptance_checks": [{"kind": "nonempty_field", "path": "systemic_assessment.decision_context"}]}
+    projected = _task_source_projection(output, task)
+    assert projected["treatment_line"] == 2
+    assert projected["systemic_assessment"]["decision_context"]["performance_status"]["statement"] == "No recorded KPS or ECOG."
+    assert projected["systemic_assessment"]["treatment_history"][0]["end_date_basis"] == "last_recorded_administration"
+    assert projected["oncology_citations"][0]["evidence_handle"] == "read-0"
+    serialized = json.dumps(projected, ensure_ascii=False)
+    for forbidden in ("private derivation", "full source passage", "full replay payload", "replay arguments"):
+        assert forbidden not in serialized
+    assert len(serialized) < 10_000
+
+
+def test_radiation_report_label_never_projects_a_real_revision_to_empty_object():
+    from core.audit_identity import _task_source_projection
+    projected = _task_source_projection({
+        "reasoning": "not review input",
+        "radionecrosis_risk_score": 0.0,
+        "recommended_regimens": [{"modality": "fSRT", "fractions": 5, "intent": "current"}],
+        "radiation_citations": [{"claim_id": "rad-1", "claim": "Synthetic irradiation plan",
+                                  "citation": "Synthetic source", "evidence_handle": "read-rad"}],
+    }, {**task(), "owner": "radiation-oncology-specialist", "target_field": "radiation_plan"})
+    assert projected["radionecrosis_risk_score"] == 0.0
+    assert projected["recommended_regimens"][0]["modality"] == "fSRT"
+    assert projected["radiation_citations"][0]["claim_id"] == "rad-1"
+
+
+def test_bound_claim_review_stays_narrow_and_cannot_fallback_to_unrelated_claim():
+    from core.audit_identity import _task_source_projection
+    current = state()
+    bound = {**submitted_tasks(current)[0], "target_field": "po_e05",
+             "acceptance_checks": [{"kind": "bound_claims", "path": "", "claim_ids": ["po_e05"]}]}
+    output = {
+        "systemic_assessment": {"decision_gaps": [{"gap_id": "unrelated"}]},
+        "oncology_citations": [
+            {"claim_id": "po_e05", "claim": "Bound claim", "evidence_handle": "read-exact"},
+            {"claim_id": "po_e99", "claim": "Unrelated claim", "evidence_handle": "read-other"},
+        ],
+    }
+    projected = _task_source_projection(output, bound)
+    assert projected == {"oncology_citations": [{
+        "claim_id": "po_e05", "claim": "Bound claim", "evidence_handle": "read-exact",
+    }]}
+    noisy = {
+        "po_e05": {**output["oncology_citations"][0],
+                   "source_core_summary": "source passage " * 100,
+                   "source_provenance": {"text": "replay payload", "tool_args_json": "private replay"}},
+        "po_e99": output["oncology_citations"][1],
+    }
+    projected = _task_source_projection({"oncology_citations": list(noisy.values())}, bound)
+    assert "source_core_summary" not in projected["oncology_citations"][0]
+    assert "source_provenance" not in projected["oncology_citations"][0]
+    assert _task_source_projection({"oncology_citations": output["oncology_citations"][1:]}, bound) == {}
+    for unrelated in (
+        {"claim_id": "unrelated", "tool_args": {"target": "po_e05"},
+             "evidence_handle": "read-other"},
+        {"claim_id": "unrelated", "source_provenance": {"po_e05": "anything"},
+         "evidence_handle": "read-other"},
+    ):
+        assert _task_source_projection({"oncology_citations": [unrelated]}, bound) == {}
+    empty_target = {**bound, "target_field": " — report label", "acceptance_checks": [
+        {"kind": "bound_claims", "path": "", "claim_ids": ["po_e05"]}]}
+    projected = _task_source_projection({"oncology_citations": [
+        {"claim": "", "citation": None}, noisy["po_e05"]]}, empty_target)
+    assert [claim["claim_id"] for claim in projected["oncology_citations"]] == ["po_e05"]
+
+
+def test_blocked_review_retains_attempts_and_binding_projection_is_bounded(monkeypatch):
+    from core.audit_identity import _task_source_projection, revision_review_input
+    current = state()
+    bound = {**submitted_tasks(current)[0], "target_field": "repair-0",
+             "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}]}
+    monkeypatch.setattr("core.revision_context.MAX_SUBMITTED_REVIEW_OUTPUT_CHARS", 100)
+    with pytest.raises(ValueError, match="bound-claim observation exceeds"):
+        _task_source_projection(current["sa_outputs"][0]["output"], bound)
+    monkeypatch.setattr("core.revision_context.MAX_SUBMITTED_REVIEW_OUTPUT_CHARS", 80_000)
+    projected = revision_review_input(current["sa_outputs"], [bound])[0]['tasks'][0]
+    assert projected["attempts"] == 1
+    current["sa_revision_tasks"] = {f"{OWNER}:repair-0": bound}
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions([bound], status="blocked"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "complete"
+    assert review["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "blocked"
+
+
+def test_submitted_review_does_not_truncate_clinical_text_or_evidence_identity(monkeypatch):
+    from core.revision_context import (
+        MAX_SUBMITTED_OBSERVATION_CHARS, MAX_SUBMITTED_REVIEW_OUTPUT_CHARS,
+        submitted_clinical_observation,
+    )
+    with pytest.raises(ValueError, match="cannot be clinically reviewed losslessly"):
+        submitted_clinical_observation({
+            "treatment_line_summary": "x" * (MAX_SUBMITTED_OBSERVATION_CHARS + 1),
+        })
+    with pytest.raises(ValueError, match="evidence handles cannot be truncated"):
+        submitted_clinical_observation({"oncology_citations": [{
+            "claim_id": "exact", "evidence_handle": "h" * (MAX_SUBMITTED_OBSERVATION_CHARS + 1),
+        }]})
+    surgical = submitted_clinical_observation({"surgical_rationale": [{
+        "claim_id": "sx", "claim": "Synthetic option", "source_core_summary": "long source",
+        "tool_args": {"private": "replay"},
+    }]})
+    assert surgical == {"surgical_rationale": [{"claim_id": "sx", "claim": "Synthetic option"}]}
+    monkeypatch.setattr("core.revision_context.MAX_SUBMITTED_REVIEW_OUTPUT_CHARS", 100)
+    with pytest.raises(ValueError, match="instead of silently dropping evidence"):
+        submitted_clinical_observation({"treatment_line_summary": "x" * 101})
+
+
+def test_every_registered_source_schema_field_is_projected_or_explicitly_excluded():
+    from core.revision_context import (
+        _EXCLUDED_OBSERVATION_FIELDS, _OBSERVATION_FIELDS, _SOURCE_OUTPUT_SCHEMAS,
+    )
+    assert _EXCLUDED_OBSERVATION_FIELDS == {
+        "reasoning", "payload_version", "contract_id", "contract_version",
+    }
+    for schema in _SOURCE_OUTPUT_SCHEMAS:
+        assert set(schema.model_fields) <= _OBSERVATION_FIELDS | _EXCLUDED_OBSERVATION_FIELDS
+    assert "cns_penetrance_level" in _OBSERVATION_FIELDS
+    assert "cns_exposure_assessment" in _OBSERVATION_FIELDS
+
+
+def test_review_projection_size_failure_is_incomplete_and_cannot_close_or_route_to_pharmacy(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    monkeypatch.setattr("core.revision_context.MAX_SUBMITTED_REVIEW_OUTPUT_CHARS", 100)
+    current = state()
+    auditor = Auditor([])
+    review = review_submitted_revisions(current, auditor_config={"model": auditor},
+                                        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "incomplete"
+    assert not auditor.calls
+    assert "Submitted revision projection failed" in review["errors"][0]
+    assert current["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "awaiting_clinical_review"
+    assert graph.route_after_submitted_revision_review({
+        **current, "audit_result": {"submitted_revision_review": review},
+    }) == graph.END
+
+
+def test_size_aware_batches_preserve_actual_ordered_tasks_and_successful_history(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.audit_identity import revision_review_input
+    from core.revision_review import submitted_review_audit_update
+
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review", "awaiting_clinical_review"))
+    current["sa_revision_tasks"]["radiation-oncology-specialist:repair-2"] = {
+        **task("repair-2"), "owner": "radiation-oncology-specialist",
+    }
+    current["sa_outputs"].append({
+        **current["sa_outputs"][0], "agent": "radiation-oncology-specialist",
+        "output": {"radionecrosis_risk_score": 0.0,
+                   "recommended_regimens": [{"modality": "fSRT", "intent": "current"}]},
+    })
+    rows = list(current["sa_revision_tasks"].values())
+    batches = revision_review_input(current["sa_outputs"], rows)
+    assert [(task["owner"], task["finding_id"]) for batch in batches for task in batch['tasks']] == [
+        (task["owner"], task["finding_id"]) for task in rows]
+    assert batches[0]['tasks'][0]["owner"] == OWNER
+    assert batches[-1]['tasks'][-1]["owner"] == "radiation-oncology-specialist"
+    radiation_identity = tuple(batches[-1]['tasks'][-1][key] for key in
+                               ("owner", "checked_output_id", "checked_revision"))
+    assert batches[-1]['submitted_outputs'][(*radiation_identity, 'full_clinical')]["radionecrosis_risk_score"] == 0.0
+
+    monkeypatch.setattr("core.audit_identity.MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        _single_task_batch_limit(current))
+    auditor = Auditor([
+        raw_response([]),  # first batch malformed; second is not attempted in this probe
+    ])
+    result = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert result["status"] == "incomplete"
+    assert graph.route_after_submitted_revision_review({
+        **current, "audit_result": {"submitted_revision_review": result},
+    }) == graph.END
+
+
+def test_successful_later_batch_retains_history_without_partial_ledger_closure(monkeypatch):
+    from core.revision_review import submitted_review_audit_update
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review", "awaiting_clinical_review"))
+    current["sa_outputs"][0]["output"] = {"oncology_citations": [
+        {"claim_id": "repair-0", "claim": "Submitted repair", "evidence_handle": "read-0"},
+    ]}
+    rows = submitted_tasks(current)
+    monkeypatch.setattr("core.audit_identity.MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        _single_task_batch_limit(current))
+    auditor = Auditor([raw_response([]), raw_response([]), raw_response(resolutions(rows[1:2])),
+                       raw_response(resolutions(rows[2:3]))])
+    review = review_submitted_revisions(current, auditor_config={"model": auditor},
+                                        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "incomplete"
+    assert len(review["revision_resolutions"]) == 2
+    merged = submitted_review_audit_update({}, review)["submitted_revision_review"]
+    assert merged["status"] == "incomplete"
+    assert len(merged["revision_resolutions"]) == 2
+    assert all(row["status"] == "awaiting_clinical_review" for row in current["sa_revision_tasks"].values())
+
+
+def test_missing_or_mismatched_generation_identity_cannot_close():
+    import core.v9_orchestrator_graph as graph
+    for checked_output_id, checked_revision, source_revision in (
+        (None, None, None), ("output-2", None, 2), ("output-2", 2, None),
+        ("output-2", 2, 3),
+    ):
+        current = state()
+        current["sa_revision_tasks"][f"{OWNER}:repair-0"].update(
+            checked_output_id=checked_output_id, checked_revision=checked_revision)
+        current["sa_outputs"][0].update(output_id=checked_output_id,
+                                       source_revision=source_revision)
+        auditor = Auditor([])
+        review = review_submitted_revisions(
+            current, auditor_config={"model": auditor},
+            invoke=lambda call, messages, **kwargs: call(messages))
+        assert review["status"] == "incomplete"
+        assert not auditor.calls
+        assert all(row["status"] == "awaiting_clinical_review"
+                   for row in current["sa_revision_tasks"].values())
+        assert graph.route_after_submitted_revision_review({
+            **current, "audit_result": {"submitted_revision_review": review},
+        }) == graph.END
+
+
+def test_currentness_rejects_null_or_malformed_history_identities():
+    current = state()
+    identity = submitted_tasks(current)[0]
+    current["sa_revision_tasks"][f"{OWNER}:repair-0"] = {
+        **identity, "status": "resolved",
+        "clinical_review": {**identity, "status": "resolved"},
+    }
+    resolution = {**identity, "status": "resolved", "rationale": "Synthetic resolved receipt"}
+    for missing in ("checked_output_id", "checked_revision"):
+        broken = {**identity, missing: None}
+        current["audit_result"] = {"submitted_revision_review": {
+            "status": "complete", "reviewed_submission_identities": [broken],
+            "revision_resolutions": [{**resolution, missing: None}],
+        }}
+        assert not submitted_review_is_current(current)
+    current["audit_result"] = {"submitted_revision_review": {
+        "status": "complete", "reviewed_submission_identities": "bad history",
+        "revision_resolutions": [resolution],
+    }}
+    assert not submitted_review_is_current(current)
+    merged = submitted_review_audit_update(
+        {"submitted_revision_review": {"revision_resolutions": "bad history"}},
+        {"status": "incomplete", "errors": ["synthetic projection failure"]})
+    assert merged["submitted_revision_review"]["revision_resolutions"] == []
+    assert "Submitted review history is malformed or inconsistent" in merged["submitted_revision_review"]["errors"]
+
+
+def test_nested_molecular_citations_drop_replay_without_losing_safety_text():
+    from core.revision_context import submitted_clinical_observation
+    citation = {
+        "claim_id": "nested", "claim": "Synthetic safety evidence",
+        "citation": "Synthetic label", "evidence_handle": "read-nested",
+        "source_core_summary": "long replay excerpt", "tool_args": {"replay": "private"},
+    }
+    projected = submitted_clinical_observation({
+        "drug_safety_disclosures": [{
+            "drug_name": "synthetic-agent", "boxed_warning": "Synthetic warning",
+            "citation": citation,
+        }],
+        "clinical_trial_options": [{
+            "trial_id": "NCT-synthetic", "title": "Synthetic trial", "citation": citation,
+        }],
+    })
+    assert projected["drug_safety_disclosures"][0]["boxed_warning"] == "Synthetic warning"
+    for container in ("drug_safety_disclosures", "clinical_trial_options"):
+        claim = projected[container][0]["citation"]
+        assert claim["evidence_handle"] == "read-nested"
+        assert "source_core_summary" not in claim and "tool_args" not in claim
+
+
+def test_incomplete_projection_failure_preserves_actual_error_not_empty_completion():
+    from core.revision_review import merge_submission_reviews
+    merged = merge_submission_reviews({}, {
+        "status": "incomplete", "errors": ["Submitted revision projection failed: synthetic"],
+        "revision_resolutions": [],
+    })
+    assert merged["errors"] == ["Submitted revision projection failed: synthetic"]
+
+
+def test_size_aware_batches_share_one_payload_per_exact_generation():
+    from core.audit_identity import revision_review_input, revision_review_prompt
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    current["sa_outputs"][0]["output"]["oncology_citations"] = [
+        {"claim_id": f"c-{index}", "claim": "x" * 100, "evidence_handle": f"read-{index}"}
+        for index in range(20)
+    ]
+    batches = revision_review_input(current["sa_outputs"], submitted_tasks(current))
+    assert len(batches) == 1
+    batch = batches[0]
+    assert len(batch["submitted_outputs"]) == 1
+    assert len(batch["tasks"]) == 2
+    assert all("submitted_output" not in row for row in batch["tasks"])
+    prompt = revision_review_prompt(batch)
+    assert prompt.count("read-0") == 1
+
+
+def test_mismatched_resolution_and_identity_history_cannot_close():
+    from core.revision_review import merge_submission_reviews
+    current = state()
+    identity = submitted_tasks(current)[0]
+    current["sa_revision_tasks"][f"{OWNER}:repair-0"] = {
+        **identity, "status": "resolved",
+        "clinical_review": {**identity, "status": "resolved"},
+    }
+    resolution = {**identity, "status": "resolved", "rationale": "Exact generation resolved"}
+    current["audit_result"] = {"submitted_revision_review": {
+        "status": "complete",
+        "reviewed_submission_identities": [{**identity, "finding_id": "another"}],
+        "revision_resolutions": [resolution],
+    }}
+    assert not submitted_review_is_current(current)
+    merged = merge_submission_reviews(current["audit_result"], {
+        "status": "incomplete", "revision_resolutions": [], "errors": []})
+    assert merged["status"] == "incomplete"
+    assert "malformed or inconsistent" in merged["errors"][0]
+
+
+def test_failed_or_empty_structured_source_cannot_be_clinically_resolved():
+    for status, extraction_method, output in (
+        ("error", "raw_text", {"treatment_line": 2}),
+        ("success", "structured_response", None),
+        ("success", "structured_response", []),
+        ("success", "structured_response", {}),
+    ):
+        current = state()
+        current["sa_outputs"][0].update(
+            status=status, extraction_method=extraction_method, output=output)
+        auditor = Auditor([])
+        review = review_submitted_revisions(
+            current, auditor_config={"model": auditor},
+            invoke=lambda call, messages, **kwargs: call(messages))
+        assert review["status"] == "incomplete"
+        assert not auditor.calls
+        assert review["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "awaiting_clinical_review"
+
+
+def test_malformed_currentness_shapes_fail_closed_without_crashing():
+    identity = submitted_tasks(state())[0]
+    task_with_review = {**identity, "status": "resolved",
+                        "clinical_review": {**identity, "status": "resolved"}}
+    resolution = {**identity, "status": "resolved", "rationale": "Synthetic resolved"}
+    review = {"status": "complete", "reviewed_submission_identities": [identity],
+              "revision_resolutions": [resolution]}
+    for current in (
+        {"sa_revision_tasks": {f"{OWNER}:repair-0": task_with_review},
+         "audit_result": {"submitted_revision_review": "bad"}},
+        {"sa_revision_tasks": [task_with_review], "audit_result": {"submitted_revision_review": review}},
+        {"sa_revision_tasks": {f"{OWNER}:repair-0": {**task_with_review, "clinical_review": ["bad"]}},
+         "audit_result": {"submitted_revision_review": review}},
+    ):
+        assert not submitted_review_is_current(current)
+
+
+def test_multiple_bound_tasks_share_a_union_projection_without_unrelated_claims():
+    from core.audit_identity import revision_review_input, revision_review_prompt
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    for row, claim_id in zip(submitted_tasks(current), ("repair-0", "repair-1")):
+        row.update(target_field=claim_id, acceptance_checks=[
+            {"kind": "bound_claims", "claim_ids": [claim_id]}])
+        current["sa_revision_tasks"][f"{OWNER}:{row['finding_id']}"] = row
+    batch = revision_review_input(current["sa_outputs"], submitted_tasks(current))[0]
+    projected = next(iter(batch["submitted_outputs"].values()))
+    assert [row["claim_id"] for row in projected["oncology_citations"]] == ["repair-0", "repair-1"]
+    assert all(row["claim_id"] != "repair-2" for row in projected["oncology_citations"])
+    assert len(batch["submitted_outputs"]) == 1
+    assert revision_review_prompt(batch).count("read-0") == 1
+
+
+def test_same_generation_keeps_clinical_and_binding_views_separate():
+    from core.audit_identity import revision_review_input
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    current["sa_outputs"][0]["output"]["oncology_citations"] = [{
+        "claim_id": "repair-0", "claim": "Submitted repair", "evidence_handle": "read-0"}]
+    current["sa_revision_tasks"][f"{OWNER}:repair-1"].update(
+        target_field="repair-0",
+        acceptance_checks=[{"kind": "bound_claims", "claim_ids": ["repair-0"]}])
+    batch = revision_review_input(current["sa_outputs"], submitted_tasks(current))[0]
+    projections = {key[-1]: value for key, value in batch["submitted_outputs"].items()}
+    assert set(projections) == {"full_clinical", "bound_claims"}
+    assert "oncology_citations" in projections["full_clinical"]
+    assert projections["bound_claims"]["oncology_citations"][0]["evidence_handle"] == "read-0"
+    from core.audit_identity import revision_review_prompt
+    prompt = revision_review_prompt(batch)
+    clinical = next(row for row in batch["tasks"] if row["finding_id"] == "repair-0")
+    binding = next(row for row in batch["tasks"] if row["finding_id"] == "repair-1")
+    assert clinical["projection_scope"] == "full_clinical"
+    assert binding["projection_scope"] == "bound_claims"
+    assert '"finding_id": "repair-0", "checked_revision": 2' in prompt
+
+
+def test_identity_repair_prompt_respects_the_same_size_limit(monkeypatch):
+    from core.audit_identity import (
+        REVIEW_IDENTITY_REPAIR_SUFFIX, revision_review_input, revision_review_prompt,
+    )
+    current = state()
+    rows = submitted_tasks(current)
+    base_size = len(revision_review_prompt(revision_review_input(
+        current["sa_outputs"], rows)[0]))
+    monkeypatch.setattr("core.revision_review.MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        base_size + len(REVIEW_IDENTITY_REPAIR_SUFFIX) - 1)
+    auditor = Auditor([raw_response([])])
+    review = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "incomplete"
+    assert len(auditor.calls) == 1
+    assert "prompt exceeds" in review["errors"][0]
+    assert all(row["status"] == "awaiting_clinical_review"
+               for row in current["sa_revision_tasks"].values())
+
+
+def test_missing_repair_contract_or_acceptance_checks_fail_before_model_review():
+    for field, value in (("required_action", None), ("required_action", ""),
+                         ("acceptance_checks", None)):
+        current = state()
+        current["sa_revision_tasks"][f"{OWNER}:repair-0"][field] = value
+        auditor = Auditor([])
+        review = review_submitted_revisions(
+            current, auditor_config={"model": auditor},
+            invoke=lambda call, messages, **kwargs: call(messages))
+        assert review["status"] == "incomplete"
+        assert not auditor.calls
+        assert review["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "awaiting_clinical_review"
+
+
+def test_review_history_rejects_invalid_verdicts_instead_of_later_crashing():
+    from core.revision_review import merge_submission_reviews, review_message
+    identity = submitted_tasks(state())[0]
+    ledger = {f"{OWNER}:repair-0": {
+        **identity, "status": "resolved",
+        "clinical_review": {**identity, "status": "resolved", "rationale": "Exact review"},
+    }}
+    for changes in (
+        {"status": {"bad": "resolved"}}, {"status": "approved"},
+        {"rationale": {"bad": "text"}}, {"rationale": ""}, {"rationale": None},
+    ):
+        review = {"status": "complete", "errors": [],
+                  "reviewed_submission_identities": [identity],
+                  "revision_resolutions": [{**identity, "status": "resolved",
+                                            "rationale": "Exact review", **changes}]}
+        assert not submitted_review_is_current({
+            "sa_revision_tasks": ledger, "audit_result": {"submitted_revision_review": review}})
+        assert_malformed_review_is_incomplete(review)
+    for errors in ("bad error", 7, {"bad": "error"}, ["valid", {"bad": "error"}]):
+        assert_malformed_review_is_incomplete({
+            "status": "complete", "errors": errors,
+            "reviewed_submission_identities": [identity],
+            "revision_resolutions": [{**identity, "status": "resolved",
+                                      "rationale": "Exact review"}],
+        })
+        for previous in (
+            {"status": "incomplete", "errors": ["Earlier incomplete event"],
+             "reviewed_submission_identities": [], "revision_resolutions": []},
+            {"revision_resolutions": "bad"},
+        ):
+            merged = merge_submission_reviews(
+                {"submitted_revision_review": previous},
+                {"status": "incomplete", "errors": errors, "revision_resolutions": []})
+            assert merged["status"] == "incomplete"
+            assert any("malformed or inconsistent" in error
+                       for error in merged["errors"])
+            assert "incomplete" in review_message(merged)
+
+
+def test_current_event_cannot_replace_its_review_receipt_with_verdict_identities():
+    from core.revision_review import merge_submission_reviews, submitted_review_audit_update
+    old_identity = submitted_tasks(state())[0]
+    new_identity = {**old_identity, "checked_output_id": "output-3", "checked_revision": 3}
+    previous = {
+        "status": "complete", "errors": [],
+        "reviewed_submission_identities": [old_identity],
+        "revision_resolutions": [{**old_identity, "status": "unresolved",
+                                  "rationale": "Earlier generation needs repair"}],
+    }
+    current = {
+        "status": "complete", "errors": [], "reviewed_submission_identities": [],
+        "revision_resolutions": [{**new_identity, "status": "resolved",
+                                  "rationale": "New generation reviewed"}],
+    }
+    merged = merge_submission_reviews({"submitted_revision_review": previous}, current)
+    assert merged["status"] == "incomplete"
+    assert any("event is malformed or inconsistent" in error for error in merged["errors"])
+    assert {row["checked_output_id"] for row in merged["revision_resolutions"]} == {"output-2"}
+    current["sa_revision_tasks"] = {f"{OWNER}:repair-0": {
+        **new_identity, "status": "resolved",
+        "clinical_review": {**new_identity, "status": "resolved"},
+    }}
+    current["audit_result"] = submitted_review_audit_update(
+        {"submitted_revision_review": previous}, current)
+    assert not submitted_review_is_current(current)
+
+
+def assert_malformed_review_is_incomplete(review):
+    from core.revision_review import merge_submission_reviews, review_message
+    merged = merge_submission_reviews(
+        {"submitted_revision_review": review},
+        {"status": "incomplete", "errors": [], "revision_resolutions": []})
+    assert merged["status"] == "incomplete"
+    assert merged["revision_resolutions"] == []
+    assert any("malformed or inconsistent" in error for error in merged["errors"])
+    assert "incomplete" in review_message(merged)
+
+
+def test_bound_scope_batching_never_reclassifies_a_single_task_as_unbound(monkeypatch):
+    import core.audit_identity as audit_identity
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    bound_rows = submitted_tasks(current)
+    for row, claim_id in zip(bound_rows, ("repair-0", "repair-1")):
+        row.update(target_field=claim_id, acceptance_checks=[
+            {"kind": "bound_claims", "claim_ids": [claim_id]}])
+    shared_rows = [dict(row, acceptance_checks=[
+        {"kind": "bound_claims", "claim_ids": ["repair-0", "repair-1"]}])
+        for row in bound_rows]
+    shared_size = max(len(audit_identity.revision_review_prompt(
+        audit_identity.revision_review_input(current["sa_outputs"], [row])[0]))
+        for row in shared_rows)
+    single_size = max(len(audit_identity.revision_review_prompt(
+        audit_identity.revision_review_input(current["sa_outputs"], [row])[0]))
+        for row in bound_rows)
+    assert shared_size > single_size  # Exercises the shared-union batch boundary.
+    split_budget = shared_size + len(audit_identity.REVIEW_IDENTITY_REPAIR_SUFFIX)
+    monkeypatch.setattr(audit_identity, "MAX_SUBMITTED_REVIEW_BATCH_CHARS", split_budget)
+    batches = audit_identity.revision_review_input(current["sa_outputs"], bound_rows)
+    assert len(batches) >= 2
+    assert all(len(batch["tasks"]) == 1 for batch in batches)
+    assert all(next(iter(batch["submitted_outputs"]))[-1] == "bound_claims"
+               for batch in batches)
+    for batch, task in zip(batches, bound_rows):
+        projection = next(iter(batch["submitted_outputs"].values()))
+        assert [row["claim_id"] for row in projection["oncology_citations"]] == [
+            task["finding_id"]]
+    # An individually valid binding task must not be rejected because a claim
+    # union belonging to a different batch was included in its size calculation.
+    monkeypatch.setattr(audit_identity, "MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        single_size + len(audit_identity.REVIEW_IDENTITY_REPAIR_SUFFIX))
+    assert all(len(batch["tasks"]) == 1 for batch in
+               audit_identity.revision_review_input(current["sa_outputs"], bound_rows))
 
 
 def test_same_finding_negative_then_resolved_closes_exact_latest_generation():
