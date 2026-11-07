@@ -126,10 +126,17 @@ def test_completed_negative_review_uses_arbitration_after_source_budget():
     review = review_submitted_revisions(current, auditor_config={
         "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
         invoke=lambda call, messages, **kwargs: call(messages))
-    assert graph.route_after_submitted_revision_review({
+    reviewed_state = {
         **current, "sa_revision_tasks": review["sa_revision_tasks"],
         "audit_result": {"submitted_revision_review": review},
-    }) == "node_orchestrator_failure_arbitration"
+    }
+    # A reviewed-but-unresolved task still holds the one reserved feedback
+    # pass: the reviewer's rationale now reaches the SA and is actionable.
+    assert graph.route_after_submitted_revision_review(reviewed_state) == "node_prepare_quality_repair"
+    # Once the reserved pass is also spent, arbitration is the bounded stop.
+    exhausted = {**reviewed_state,
+                 "sa_revision_count": graph.SA_REVISION_BUDGET + graph.SA_REVIEWED_REVISION_BUDGET}
+    assert graph.route_after_submitted_revision_review(exhausted) == "node_orchestrator_failure_arbitration"
 
 
 def test_blocked_review_is_not_an_automatic_retry():
@@ -142,6 +149,37 @@ def test_blocked_review_is_not_an_automatic_retry():
                       "audit_result": {"submitted_revision_review": review}}
     assert graph._source_repair_requests(reviewed_state) == []
     assert graph.route_after_submitted_revision_review(reviewed_state) == graph.END
+
+
+def test_mechanically_unresolved_task_without_review_still_gets_repair_budget():
+    """A task that failed only machine checks has no reviewer verdict; its
+    named mechanical failures are still actionable repair feedback, so it
+    must not silently end the run with revision budget unspent."""
+    import core.v9_orchestrator_graph as graph
+    current = {**state(("unresolved",)), "sa_revision_count": 0,
+               "run_contract_context": {"pharmacy_review_v1": True,
+                                        "evidence_handoff_version": "1.0.0"}}
+    # No awaiting_clinical_review task exists: the review is not required.
+    assert not submitted_tasks(current)
+    not_required = {"status": "not_required", "sa_revision_tasks": current["sa_revision_tasks"]}
+    routed = graph.route_after_submitted_revision_review({
+        **current, "audit_result": {"submitted_revision_review": not_required},
+    })
+    assert routed == "node_prepare_quality_repair"
+    requests = graph.node_prepare_quality_repair({
+        **current, "audit_result": {"submitted_revision_review": not_required},
+    })["sa_revision_requests"]
+    assert [(row["agent"], row["finding_id"]) for row in requests] == [(OWNER, "repair-0")]
+    # The bounded stop still applies once every pass, reserved included, is spent.
+    exhausted = {**current, "sa_revision_count": graph.SA_REVISION_BUDGET
+                 + graph.SA_REVIEWED_REVISION_BUDGET,
+                 "audit_result": {"submitted_revision_review": not_required}}
+    assert graph.route_after_submitted_revision_review(exhausted) == \
+        "node_orchestrator_failure_arbitration"
+    # No open actionable requests at all: the run ends without paid repairs.
+    empty = {**current, "sa_revision_tasks": {},
+             "audit_result": {"submitted_revision_review": not_required}}
+    assert graph.route_after_submitted_revision_review(empty) == graph.END
 
 
 def test_new_submissions_close_only_after_exact_ordered_clinical_review():

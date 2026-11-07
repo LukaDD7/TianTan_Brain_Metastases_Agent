@@ -915,6 +915,12 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         "Do not read /conversation_history/ or restart retrieval. "
                         "Use existing tool results and the current inputs below, then submit a fresh, "
                         "corrected structured Output; do not start a new analysis from scratch.\n\n"
+                        "If a repair task below carries prior_clinical_review, that is the independent "
+                        "clinical reviewer's verdict on your last submission for that exact task. "
+                        "Its rationale names precisely what still failed; fix exactly those points. "
+                        "A blocked verdict means the reviewer judged the repair impossible as "
+                        "requested — preserve the disclosed limitation instead of repeating the "
+                        "attempt unchanged.\n\n"
                         f"=== CURRENT PATIENT RECORD (facts only) ===\n{patient_input}\n\n"
                         f"=== CURRENT CLINICAL CONTEXT (not patient facts) ===\n{state.get('clinical_context', '')}\n\n"
                         f"=== TARGETED REVISION REQUEST ===\n{revision_reason or 'unspecified quality issue'}\n\n"
@@ -926,7 +932,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                     suffix = f"\n\nDERIVED CLINICAL CONTEXT (not raw patient facts):\n{clinical_context}" if clinical_context else ""
                     if is_revision:
                         suffix += (f"\n\nREVISION REQUEST (checkpoint unavailable):\n{revision_reason}"
-                                   f"\nAdditional context:\n{revision_context}"
+                                   f"\nIf a repair task below carries prior_clinical_review, that is the independent reviewer's verdict on the prior submission; fix exactly what its rationale names, or preserve the disclosed limitation when the verdict is blocked.\nAdditional context:\n{revision_context}"
                                    "\nPrior structured output (historical, requires correction):\n"
                                    + json.dumps(state.get("prior_output") or {}, ensure_ascii=False))
                     stream_input = {"messages": [HumanMessage(content=f"Please analyze this patient record:\n{patient_input}{suffix}")]}
@@ -1125,6 +1131,12 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                             "derived_clinical_context": state.get("clinical_context", ""),
                             "revision_request": revision_reason if effective_revision else "",
                             "targeted_additional_context": revision_context if effective_revision else "",
+                            "revision_request_semantics": (
+                                "If any repair task in targeted_additional_context carries "
+                                "prior_clinical_review, that is the independent reviewer's verdict "
+                                "on the prior submission; its rationale names what still failed. "
+                                "Fix exactly those points, or preserve the disclosed limitation "
+                                "when the verdict is blocked.") if effective_revision else "",
                             "prior_output_requiring_correction": (state.get("prior_output") or {}) if is_revision else {},
                             "execution_limit": "The agent exhausted its bounded execution without a valid Output. Do not claim unexecuted evidence retrieval.",
                             "incomplete_agent_result": final_output,
@@ -1177,7 +1189,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 response = _invoke_llm_with_retry(llm.invoke, [
                     SystemMessage(content=sa_prompt),
                     HumanMessage(content=f"Analyze this patient record:\n{patient_input}\n\nDERIVED CLINICAL CONTEXT:\n{state.get('clinical_context', '')}"
-                        + (f"\nREVISION REQUEST:\n{revision_reason}\n{revision_context}\nPrior output:\n"
+                        + (f"\nREVISION REQUEST:\n{revision_reason}\nIf a repair task below carries prior_clinical_review, that is the independent reviewer's verdict on the prior submission; fix exactly what its rationale names, or preserve the disclosed limitation when the verdict is blocked.\n{revision_context}\nPrior output:\n"
                            + json.dumps(state.get('prior_output') or {}, ensure_ascii=False) if is_revision else "")),
                 ], node_label=f"{agent_name}:direct_llm")
 
@@ -1315,6 +1327,11 @@ EGR_THRESHOLD = 0.85
 SA_REVISION_BUDGET = 2
 SA_PREFLIGHT_REVISION_BUDGET = 1
 FAILURE_ARBITRATION_OVERRIDE_BUDGET = 1
+# One extra bounded repair pass is reserved specifically for tasks that already
+# carry a negative clinical review: the reviewer's rationale is only actionable
+# feedback once it actually reaches the SA. Without this reserve the second
+# repair dies at the generic budget and the feedback loop is severed.
+SA_REVIEWED_REVISION_BUDGET = 1
 
 
 def _arbitration_stage_counts(state: MDTState) -> Dict[str, int]:
@@ -2082,7 +2099,7 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
     receipts = state.get("evidence_receipts", [])
     receipt_index = pharmacy_receipt_index(receipts)
     clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
-    revision_tasks = json.dumps(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT), ensure_ascii=False)
+    revision_tasks = revision_task_instructions(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT))
     # The current clinical_context is already in the new HumanMessage. Do not
     # append an identical second copy to a resumed checkpoint: long upstream
     # records otherwise trigger summarization and history-recovery loops.
@@ -2338,8 +2355,11 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         for signal in signals:
             print(f"  ⚠️ {signal}")
     for task in open_tasks(state.get("sa_revision_tasks")):
+        # Bound the reviewer rationale the same way the SA repair prompt does
+        # (unbounded auditor prose can otherwise dominate this signal list).
+        bounded = revision_task_instructions([task])
         signals.append(f"Unclosed repair {task['finding_id']} owner={task['owner']} status={task['status']}: "
-                       + json.dumps(task, ensure_ascii=False))
+                       + bounded)
 
     if not signals and not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         return {
@@ -2390,7 +2410,8 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "before final MDT synthesis.\n"
         "The automated scanner signals below are only heuristics and may be wrong. You have highest "
         "authority over whether to revise or continue with warnings.\n\n"
-        "You have at most 2 total targeted SA revision passes; pharmacy runs reserve one for formal audit. Spend a "
+        "You have at most 2 base targeted SA revision passes (plus one reserved pass Python grants "
+        "only for tasks with a negative clinical review); pharmacy runs reserve one for formal audit. Spend a "
         "revision only when it materially improves clinical reliability. If a signal is a false "
         "positive or the SA already provides adequate reasoning, continue without revision.\n\n"
         "System boundary: code can detect suspicious patterns and prevent infinite consumption, but "
@@ -2407,8 +2428,10 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
         "handled by targeted revision while budget remains, or by continuing with explicit warnings "
         "when revision budget is exhausted. Use continue_pipeline=false only as a non-routing severity "
         "signal; Python will not terminate here.\n\n"
-        f"Remaining SA revision budget: {max(0, SA_REVISION_BUDGET - (state.get('sa_revision_count', 0) or 0))} "
-        f"of {SA_REVISION_BUDGET}.\n\n"
+        f"Remaining SA revision budget: {max(0, SA_REVISION_BUDGET + SA_REVIEWED_REVISION_BUDGET - (state.get('sa_revision_count', 0) or 0))} "
+        f"of {SA_REVISION_BUDGET} base passes (plus {SA_REVIEWED_REVISION_BUDGET} pass reserved for "
+        f"tasks with a negative clinical review; Python grants that one only when a reviewer verdict "
+        f"is present, so requesting it without a reviewed task is safe but will not be granted).\n\n"
         f"Remaining preflight passes: {max(0, SA_PREFLIGHT_REVISION_BUDGET - (state.get('sa_preflight_revision_count', 0) or 0))}.\n"
         f"{temporal_context(state.get('run_contract_context'))}\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
@@ -2740,7 +2763,7 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         f"Override arbitration attempt for {failure_stage}: {stage_count} of "
         f"{FAILURE_ARBITRATION_OVERRIDE_BUDGET}. Total arbitration calls: {arbitration_count}.\n\n"
         f"{temporal_context(state.get('run_contract_context'))}\n"
-        f"Unclosed repair tasks: {json.dumps(open_tasks(state.get('sa_revision_tasks')), ensure_ascii=False)}\n"
+        f"Unclosed repair tasks: {revision_task_instructions(open_tasks(state.get('sa_revision_tasks')))}\n"
         f"Source repair candidates: {json.dumps(_source_repair_requests(state), ensure_ascii=False)}\n"
         f"Duration handoff repair candidates: {json.dumps(_duration_handoff_requests(state), ensure_ascii=False)}\n"
         f"Patient record:\n{state.get('patient_input', '')}\n\n"
@@ -5872,6 +5895,53 @@ def dispatch_stage_2(state: MDTState) -> Union[List[Send], str]:
     ]
 
 
+def _gate_failure_summary(state: MDTState) -> str:
+    """Compact, deterministic gate-rule context for a specialist repair request.
+
+    Deterministic Python only: which gate failed, the exact thresholds, and the
+    veto reasons, so the SA knows which rule its repair must satisfy without
+    Python writing any clinical instruction of its own.
+    """
+    parts: list[str] = []
+    metrics = state.get("gate_1_metrics")
+    if state.get("gate_1_passed") is False or isinstance(metrics, dict):
+        if state.get("gate_1_passed") is False:
+            reasons = []
+            if isinstance(metrics, dict):
+                if metrics.get("egr_passed") is False:
+                    egr = metrics.get("egr")
+                    reasons.append(
+                        f"EGR={egr if egr is not None else 'N/A'} < {EGR_THRESHOLD:.2f} (evidence grounding rate too low; cite executable/read evidence for more claims)")
+                if metrics.get("support_passed") is False:
+                    scr = metrics.get("support_consistency_rate")
+                    reasons.append(
+                        f"SCR={scr if scr is not None else 'N/A'} < {EGR_THRESHOLD:.2f} (citations must actually support the claims)")
+                if metrics.get("auditor_passed") is False:
+                    reasons.append("auditor pass_threshold=false (independent clinical auditor veto)")
+                if metrics.get("has_detected_violations"):
+                    reasons.append("detected safety violations present")
+            parts.append("Gate 1 (evidence audit) FAILED" + (f": {'; '.join(reasons)}" if reasons else ""))
+        elif isinstance(metrics, dict):
+            egr = metrics.get("egr")
+            if egr is None:
+                # An incomplete audit leaves egr=None; never tell the SA the
+                # evidence gate "passed" when it was never interpretable.
+                parts.append(
+                    "Gate 1 (evidence audit) metrics unavailable for this draft "
+                    "(audit incomplete or not yet run; EGR/SCR not computed)")
+            else:
+                parts.append(
+                    f"Gate 1 (evidence audit) passed: EGR={egr}, "
+                    f"SCR={metrics.get('support_consistency_rate')}")
+    if state.get("gate_2_passed") is False:
+        parts.append("Gate 2 (report structure) FAILED: required top-level report sections missing")
+    if state.get("gate_3_passed") is False:
+        parts.append("Gate 3 (safety invariants) FAILED: see gate_3_critical_violations")
+    if not parts:
+        return "gates not yet evaluated for this draft"
+    return "; ".join(parts)
+
+
 def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
     requests = [
         r for r in (state.get("sa_revision_requests") or [])
@@ -5933,9 +6003,10 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             "patient_input": state["patient_input"],
             "is_revision": True,
             "revision_reason": (
-                f"{reason}\n"
-                f"Severities: {', '.join(severities)}\n"
-                f"Revision direction: {instruction}"
+                (f"{reason}\n" if reason else "")
+                + f"Severities: {', '.join(severities)}\n"
+                + f"Gate context: {_gate_failure_summary(state)}\n"
+                + f"Revision direction: {instruction}"
             ),
             "revision_context": revision_context,
             "revision_tasks": tasks,
@@ -5954,7 +6025,29 @@ def route_after_phase_1_5(state: MDTState) -> str:
 
 
 def _can_redelegate_sa(state: MDTState) -> bool:
-    return bool(state.get("sa_revision_requests")) and (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET
+    return bool(state.get("sa_revision_requests")) and _sa_revision_budget_allows(state)
+
+
+def _sa_revision_budget_allows(state: MDTState) -> bool:
+    """Generic budget plus a reserve pass for reviewed (unresolved) tasks.
+
+    The reserve only applies when at least one open task already carries a
+    negative clinical review — its rationale is now injected into the SA
+    prompt, so one extra repair pass is spent only on feedback that can
+    actually be acted upon. Generic (never-reviewed) requests stay under the
+    original budget, so this cannot create an infinite repair loop.
+    """
+    count = state.get("sa_revision_count", 0) or 0
+    if count < SA_REVISION_BUDGET:
+        return True
+    if count < SA_REVISION_BUDGET + SA_REVIEWED_REVISION_BUDGET:
+        return any(
+            (task.get("status") == "unresolved"
+             and isinstance(task.get("clinical_review") or {}, dict)
+             and (task.get("clinical_review") or {}).get("status") == "unresolved")
+            for task in (state.get("sa_revision_tasks") or {}).values()
+            if isinstance(task, dict))
+    return False
 
 
 def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
@@ -6024,13 +6117,25 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
     if submitted_review_is_current(state):
         return "node_pharmacy_review"
     review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
+    if review.get("status") == "not_required":
+        # No task was awaiting clinical review. A task that failed a mechanical
+        # acceptance check (evaluate_tasks -> unresolved) is exactly such a
+        # case: the reviewer has no verdict on it, but it still names concrete
+        # mechanical failures the SA can act on. Route it back through the same
+        # bounded repair/arbitration path instead of silently ending with
+        # budget unspent.
+        if _source_repair_requests(state):
+            if _sa_revision_budget_allows(state):
+                return "node_prepare_quality_repair"
+            return "node_orchestrator_failure_arbitration"
+        return END
     if review.get("status") != "complete":
         # Awaited/partial reviews cannot authorize another paid repair generation.
         return END
     # A complete negative clinical review is actionable source feedback. Reuse
     # the existing bounded repair/arbitration path instead of dropping it.
     if _source_repair_requests(state):
-        if (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET:
+        if _sa_revision_budget_allows(state):
             return "node_prepare_quality_repair"
         return "node_orchestrator_failure_arbitration"
     # Blocked/admitted limitations are not automatically retried or closed.
@@ -6067,6 +6172,11 @@ def _source_repair_requests(state):
                 if (request["agent"], request["finding_id"]) not in existing]
     for task in open_tasks(state.get("sa_revision_tasks")):
         if task["status"] == "unresolved" and task["owner"].endswith("-specialist"):
+            # Skip tasks already judged impossible-as-requested: a blocked
+            # verdict is an admitted limitation, not an SA failure to repair.
+            review = task.get("clinical_review") or {}
+            if isinstance(review, dict) and review.get("status") == "blocked":
+                continue
             requests.append({"agent":task["owner"], "finding_id":task["finding_id"], "reason":task["description"],
                              "instruction":task["required_action"], "target_field":task["target_field"],
                              "acceptance_checks":task["acceptance_checks"], "severity":"clinical_audit"})
@@ -6105,7 +6215,7 @@ def route_after_gate_1(state: MDTState) -> str:
     if handoff_requests:
         return "node_orchestrator_review" if (state.get("revision_count", 0) or 0) <= 2 else "node_orchestrator_failure_arbitration"
     if _source_repair_requests(state):
-        if (state.get("sa_revision_count", 0) or 0) < SA_REVISION_BUDGET:
+        if _sa_revision_budget_allows(state):
             return "node_prepare_quality_repair"
         return "node_orchestrator_failure_arbitration"
     if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):

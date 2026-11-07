@@ -4,6 +4,51 @@ from copy import deepcopy
 from core.evidence_receipts import digest
 
 
+# Human-readable explanations for machine binding-failure codes. The codes are
+# transport identifiers, not clinical reasons; the SA needs to know what the
+# check means in its own workflow vocabulary before it can act on the repair.
+_BINDING_REASONS = {
+    'missing_execution_handle':
+        'The claim cites no executed evidence: no evidence_handle/evidence_receipt_id and no '
+        'uniquely matching executed tool call. A claim cannot stand on the model\'s recollection.',
+    'read_omitted_tool_body_then_cite_read_handle':
+        'The claim cites a receipt whose tool body was omitted by transport; the full body must '
+        'be read back with fetch_evidence_receipt before the claim can cite it.',
+    'read_label_section_then_cite_returned_evidence_handle':
+        'Label tools return section aliases; read the actual section via fetch_evidence_receipt '
+        'and cite the read receipt\'s returned evidence_handle.',
+    'read_truncated_passage_then_cite_read_handle':
+        'The cited search hit is a truncated preview, not the full passage; read the full passage '
+        'with fetch_evidence_receipt before citing it.',
+    'claim_handle_owned_by_another_specialist':
+        'The cited evidence handle belongs to another specialist\'s execution scope; re-execute '
+        'or read the evidence within this specialist\'s own scope.',
+    'parent_receipt_has_no_successful_evidence':
+        'The read receipt\'s parent tool call did not return successful evidence; the underlying '
+        'query must be re-executed successfully before reading and citing it.',
+    'unknown_or_ambiguous_run_handle':
+        'The cited run/owner handle does not resolve to exactly one receipt in this run; cite the '
+        'receipt\'s exact handle from list_run_receipts instead.',
+    'receipt_has_no_successful_evidence_body':
+        'The cited receipt did not return a successful evidence body; it cannot license a claim.',
+    'unknown_passage_handle':
+        'The cited passage selector does not exist in that receipt; re-read the receipt and cite '
+        'one of its actual hit/section handles.',
+    'section_not_in_receipt':
+        'The cited section alias is absent from that label receipt; use one of the receipt\'s '
+        'returned section selectors.',
+    'unknown_source_selector':
+        'The cited source selector is not recognized for that receipt; cite a selector the '
+        'receipt actually returned.',
+    'choose_a_specific_passage_handle':
+        'The receipt contains multiple passages; cite the specific hit selector instead of the '
+        'generic receipt handle.',
+    'read_a_label_section_then_use_its_read_handle':
+        'A label section must be read via fetch_evidence_receipt and cited by the read receipt\'s '
+        'returned evidence_handle, not by the section alias.',
+}
+
+
 def open_tasks(ledger, owner=None):
     return [deepcopy(row) for row in (ledger or {}).values()
             if row.get("status") != "resolved" and (owner is None or row.get("owner") == owner)]
@@ -18,8 +63,10 @@ def prepare_tasks(state, latest):
     for record in latest:
         if record.get("agent") in agents:
             for row in record.get("binding_findings", []):
+                explanation = _BINDING_REASONS.get(row["reason"], row["reason"])
                 additions.append({"agent": record["agent"], "finding_id": "binding_" + row["claim_id"],
                                   "reason": row["reason"], "instruction": row["recovery"] + " Source handle: " + str(row.get("source_handle")),
+                                  "description": explanation,
                                   "target_field": row["claim_id"], "acceptance_checks": [
                                       {"kind": "bound_claims", "path": "", "claim_ids": [row["claim_id"]]}]})
     for row in (state.get("workflow_validation") or {}).get("findings", []):
@@ -44,7 +91,8 @@ def prepare_tasks(state, latest):
                 checks.append(deepcopy(check))
         ledger[key] = {**prior, "finding_id": finding_id, "owner": owner,
                        "target_field": target, "required_action": req.get("instruction") or req.get("reason", ""),
-                       "description": req.get("reason", ""), "acceptance_checks": checks,
+                       "description": req.get("description") or req.get("reason", ""),
+                       "acceptance_checks": checks,
                        "status": "pending", "baseline_output_id": record.get("output_id"),
                        "baseline_revision": record.get("source_revision", -1),
                        "attempts": prior.get("attempts", 0)}

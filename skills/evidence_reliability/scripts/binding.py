@@ -62,7 +62,11 @@ def _error(claim, owner, reason):
     claim['verification_warning'] = reason
     return {'claim_id':claim['claim_id'],'owner':owner,'reason':reason,
             'source_handle':claim.get('evidence_handle') or claim.get('evidence_receipt_id'),
-            'recovery':'List current-run receipts; read the exact hit/section and use its evidence_handle. Disclose if no supporting source exists.'}
+            'recovery':'Fix: call list_run_receipts to find the exact executed search/label receipt; then call '
+                       'fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the '
+                       'source text; then set the claim\'s evidence_handle to the read receipt\'s returned '
+                       'evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting '
+                       'source exists, remove or qualify the claim and disclose that.'}
 
 
 def _exact_executed_call(claim, rows, context, store):

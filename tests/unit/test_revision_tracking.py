@@ -60,3 +60,25 @@ def test_unresolved_task_remains_open_and_cannot_be_resolved_without_review():
 def test_awaiting_review_receipt_is_retained_without_closing_task():
     result = apply_audit_resolutions(task(), [])
     assert open_tasks(result)[0]["status"] == "awaiting_clinical_review"
+
+
+def test_binding_task_carries_human_readable_reason():
+    prior = {"agent": "primary-oncology-specialist", "source_revision": 0,
+             "output_id": "old", "status": "success", "output": {},
+             "binding_findings": [{"claim_id": "po_e12",
+                                   "reason": "missing_execution_handle",
+                                   "recovery": "Read the executed receipt",
+                                   "source_handle": "E69:hit:1"}]}
+    ledger = prepare_tasks({"sa_revision_requests": [{"agent": "primary-oncology-specialist",
+                                                       "reason": "repair"}]}, [prior])
+    row = ledger["primary-oncology-specialist:binding_po_e12"]
+    assert row["description"] == (
+        'The claim cites no executed evidence: no evidence_handle/evidence_receipt_id and no '
+        'uniquely matching executed tool call. A claim cannot stand on the model\'s recollection.')
+    assert "Read the executed receipt" in row["required_action"]
+    # Unknown machine codes degrade to the raw code, never to fabricated text.
+    unknown = dict(prior)
+    unknown["binding_findings"] = [{**prior["binding_findings"][0], "reason": "new_machine_code"}]
+    ledger = prepare_tasks({"sa_revision_requests": [{"agent": "primary-oncology-specialist",
+                                                      "reason": "repair"}]}, [unknown])
+    assert ledger["primary-oncology-specialist:binding_po_e12"]["description"] == "new_machine_code"

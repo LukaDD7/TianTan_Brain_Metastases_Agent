@@ -11,6 +11,7 @@ from copy import deepcopy
 MAX_REVISION_CONTEXT_CHARS = 200_000
 MAX_REVISION_OBSERVATION_CHARS = 1_000
 MAX_REVISION_CLAIM_CHARS = 800
+MAX_REVISION_REVIEW_FEEDBACK_CHARS = 4_000
 MAX_SUBMITTED_OBSERVATION_CHARS = 4_000
 MAX_SUBMITTED_REVIEW_OUTPUT_CHARS = 80_000
 MAX_SUBMITTED_REVIEW_BATCH_CHARS = 120_000
@@ -197,13 +198,46 @@ def revision_source_context(records, owner):
     )
 
 
+def _review_feedback(review):
+    """Project the auditor's clinical verdict for the SA that must repair it.
+
+    The rationale is the only new clinical information in the ledger entry: it
+    names exactly which part of the prior submission still fails the repair.
+    ``status`` distinguishes a partial repair (unresolved) from a genuinely
+    impossible one (blocked). Transport/receipt bookkeeping fields never reach
+    the specialist prompt; oversized rationale text is bounded, never dropped.
+    """
+    if not isinstance(review, dict):
+        return None
+    rationale = review.get("rationale")
+    if not isinstance(rationale, str) or not rationale.strip():
+        return None
+    review = {
+        key: review.get(key)
+        for key in ("status", "rationale", "checked_output_id", "checked_revision")
+        if review.get(key) is not None
+    }
+    if len(rationale) > MAX_REVISION_REVIEW_FEEDBACK_CHARS:
+        review["rationale"] = (
+            rationale[:MAX_REVISION_REVIEW_FEEDBACK_CHARS]
+            + f"…[TRUNCATED {len(rationale) - MAX_REVISION_REVIEW_FEEDBACK_CHARS} chars; full review in ledger]")
+    return review
+
+
 def revision_task_instructions(tasks):
     """Avoid repeating a large finding instruction in two request sections."""
-    return json.dumps([{
-        key: task.get(key) for key in (
-            "finding_id", "owner", "target_field", "required_action", "description",
-            "acceptance_checks", "status", "baseline_output_id", "baseline_revision",
-            "checked_output_id", "checked_revision", "withdrawn_claim_ids",
-            "mechanical_failures", "attempts",
-        ) if task.get(key) not in (None, [], {})
-    } for task in tasks or []], ensure_ascii=False, indent=2)
+    rows = []
+    for task in tasks or []:
+        row = {
+            key: task.get(key) for key in (
+                "finding_id", "owner", "target_field", "required_action", "description",
+                "acceptance_checks", "status", "baseline_output_id", "baseline_revision",
+                "checked_output_id", "checked_revision", "withdrawn_claim_ids",
+                "mechanical_failures", "attempts",
+            ) if task.get(key) not in (None, [], {})
+        }
+        feedback = _review_feedback(task.get("clinical_review"))
+        if feedback is not None:
+            row["prior_clinical_review"] = feedback
+        rows.append(row)
+    return json.dumps(rows, ensure_ascii=False, indent=2)

@@ -158,6 +158,78 @@ def test_revision_dispatch_groups_same_agent_and_carries_all_unclosed_tasks():
     assert sends[0].arg['prior_output']==records()[-1]['output']
 
 
+def test_revision_dispatch_carries_reviewer_rationale_and_gate_rules():
+    import core.v9_orchestrator_graph as graph
+    from core.revision_tracking import apply_audit_resolutions
+    ledger = apply_audit_resolutions(
+        evaluate_tasks(task_ledger(), records(1)),
+        [{'owner': PH, 'finding_id': 'matrix', 'status': 'unresolved',
+          'rationale': '核心修复已到位，但 matrix 缺第 3 个组件的支持行。'}])
+    state = {'patient_input': 'synthetic', 'sa_outputs': records(1),
+             'sa_revision_tasks': ledger,
+             'sa_revision_requests': [{'agent': PH, 'instruction': 'matrix'}],
+             'gate_1_passed': False,
+             'gate_1_metrics': {'egr': 0.72, 'egr_passed': False,
+                                'support_consistency_rate': 0.74, 'support_passed': False,
+                                'auditor_passed': True, 'has_detected_violations': False}}
+    sends = graph.dispatch_sa_revisions(state)
+    reason = sends[0].arg['revision_reason']
+    assert 'prior_clinical_review' in reason and '核心修复已到位' in reason
+    assert 'EGR=0.72 < 0.85' in reason and 'SCR=0.74 < 0.85' in reason
+    from core.revision_context import revision_task_instructions
+    projected = json.loads(revision_task_instructions(
+        [row for row in ledger.values() if row.get('status') != 'resolved']))
+    review = projected[0]['prior_clinical_review']
+    assert review['status'] == 'unresolved'
+    assert review['checked_output_id'] == 'run/ph/1'
+    assert '核心修复已到位' in review['rationale']
+
+
+def test_gate_summary_never_claims_pass_with_uninterpretable_metrics():
+    import core.v9_orchestrator_graph as graph
+    state = {'patient_input': 'synthetic', 'sa_outputs': records(1),
+             'sa_revision_tasks': task_ledger(),
+             'sa_revision_requests': [{'agent': PH, 'instruction': 'matrix'}],
+             'gate_1_passed': True,
+             'gate_2_passed': False,
+             'gate_1_metrics': {'egr': None, 'egr_passed': None,
+                                'support_consistency_rate': None, 'support_passed': None,
+                                'auditor_passed': None, 'has_detected_violations': False}}
+    reason = graph.dispatch_sa_revisions(state)[0].arg['revision_reason']
+    assert 'metrics unavailable' in reason and 'EGR=None' not in reason
+    assert 'Gate 2 (report structure) FAILED' in reason
+
+
+def test_reviewed_tasks_get_one_reserved_budget_pass_generic_requests_do_not():
+    import core.v9_orchestrator_graph as graph
+    unresolved_reviewed = {PH + ':matrix': {
+        'owner': PH, 'finding_id': 'matrix', 'status': 'unresolved',
+        'clinical_review': {'status': 'unresolved', 'rationale': 'Still missing a row.'},
+        'description': 'Missing matrix', 'required_action': 'Fill every component',
+        'target_field': 'pharmacy_assessment.evidence_support_matrix', 'acceptance_checks': []}}
+    state = {'sa_revision_requests': [{'agent': PH, 'reason': 'audit'}],
+             'sa_revision_tasks': unresolved_reviewed, 'sa_revision_count': graph.SA_REVISION_BUDGET}
+    assert graph._sa_revision_budget_allows(state) is True
+    unreviewed = dict(unresolved_reviewed[PH + ':matrix'])
+    unreviewed.pop('clinical_review')
+    state['sa_revision_tasks'] = {PH + ':matrix': unreviewed}
+    assert graph._sa_revision_budget_allows(state) is False
+    state['sa_revision_count'] = graph.SA_REVISION_BUDGET + graph.SA_REVIEWED_REVISION_BUDGET
+    state['sa_revision_tasks'] = unresolved_reviewed
+    assert graph._sa_revision_budget_allows(state) is False
+    # A blocked verdict is an admitted limitation, not a repairable failure.
+    blocked = {PH + ':matrix': {**unresolved_reviewed[PH + ':matrix'],
+                                'clinical_review': {'status': 'blocked', 'rationale': 'Impossible as requested.'}}}
+    state.update(sa_revision_tasks=blocked, sa_revision_count=graph.SA_REVISION_BUDGET)
+    assert graph._sa_revision_budget_allows(state) is False
+    requests = graph._source_repair_requests({
+        'run_contract_context': {'pharmacy_review_v1': True},
+        'sa_revision_tasks': blocked,
+        'sa_revision_count': graph.SA_REVISION_BUDGET,
+        'audit_result': {}, 'final_report': ''})
+    assert requests == []
+
+
 def test_binding_repair_requires_actual_valid_claim_binding():
     old={'agent':PO,'source_revision':0,'output_id':'old','status':'success','output':{},
          'binding_findings':[{'claim_id':'c','reason':'missing_execution_handle','recovery':'Read actual receipt'}]}

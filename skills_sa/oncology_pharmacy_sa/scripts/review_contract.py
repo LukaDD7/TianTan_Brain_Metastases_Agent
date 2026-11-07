@@ -205,8 +205,20 @@ def validate_review(patient, outputs, receipts, context):
     candidates = fact_candidates(patient)
     for check in review.fact_checks:
         if check.source_quote and check.source_quote not in patient:
+            source_of_quote = "原始病历"
+            for record_row in outputs:
+                if not isinstance(record_row.get("output"), dict):
+                    continue
+                for name, values in record_row["output"].items():
+                    if not name.endswith("_citations") or not isinstance(values, list):
+                        continue
+                    for claim_row in values:
+                        if isinstance(claim_row, dict) and check.source_quote in (claim_row.get("claim") or ""):
+                            source_of_quote = "其他专科(" + str(record_row.get("agent")) + ")输出"
+                            break
             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
-                                    "所引患者原句不是原始病历子串", "回读原始病历，不能引用其他SA的改写作为原始事实。"))
+                                    "所引患者原句不是原始病历子串（来源：" + source_of_quote + "）",
+                                    "回读原始病历，不能引用其他SA的改写作为原始事实。"))
         if check.status == "present" and not check.source_quote:
             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
                                     "已提供事实但缺少原始引句", "补入可定位原句及采样/记录日期。"))
@@ -269,8 +281,15 @@ def validate_review(patient, outputs, receipts, context):
                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
                                         "策略阻断声明没有相应策略或执行回执", "按真实返回标记未命中/失败/部分正文；不能把查询失败归因为策略禁止。"))
         if task.status == "not_attempted":
-            findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                    "已声明的药学取证任务尚未执行", "取得所需正文或复用已有合法回执；若本题不适用或被策略限制，明确其理由与真实状态。"))
+            # True-state disclosure, not a wording defect: routing this as
+            # patient_fact keeps the repair with pharmacy (the SA that owns the
+            # obligation) instead of source_plan/missing_evidence's semantic
+            # reassignment to the citation's source SA. The unexecuted
+            # obligation may reflect data availability or scope limits that
+            # are not a source-claim defect.
+            findings.append(finding("patient_fact", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                    "已声明的药学取证任务尚未执行（真实状态披露；未执行的原因待该SA明确，不预断为表述错误或数据不可得）",
+                                    "取得所需正文或复用已有合法回执；若本题不适用或被策略限制，明确其理由与真实状态。"))
         if task.status == "fulfilled" and not valid:
             findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
                                     "自报取证完成但没有可验证回执", "按真实记录区分未查、失败、部分正文或策略限制。"))
