@@ -796,6 +796,102 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
 
 class TestMissingStructuredReport(unittest.TestCase):
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_length_truncated_draft_is_discarded_fail_closed_not_published(self, mock_llm_factory):
+        """A finish_reason='length' draft never publishes, even if its prefix parsed.
+
+        The tail was never generated; a silently partial report is a clinical
+        fabrication risk, so the receipt classifies the failure as a
+        length-truncated execution and returns no report.
+        """
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        raw = AIMessage(content="", response_metadata={
+            "finish_reason": "length", "id": "cut-off", "model_name": "test",
+        })
+        raw.usage_metadata = {"input_tokens": 5000, "output_tokens": 65536}
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": _mock_mdt_final_report(), "parsing_error": None, "raw": raw}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(_make_minimal_state())
+        assert result["final_report"] is None
+        assert result["gate_1_passed"] is False
+        receipt = result["report_execution_receipt"]
+        assert receipt["error_kind"] == "structured_report_output_truncated"
+        assert receipt["retryable"] is True
+        request_receipt = result["report_request_receipts"][0]
+        assert request_receipt["status"] == "incomplete"
+        assert request_receipt["response_metadata"]["finish_reason"] == "length"
+        # No truncation instruction on the very first attempt.
+        assert "OUTPUT LENGTH LIMIT" not in structured.invoke.call_args.args[0][0].content
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_length_truncated_failure_gets_one_concise_rewrite_retry(self, mock_llm_factory):
+        """Truncation flows through the same bounded retry channel as transport.
+
+        A truncation that survives its own concise rewrite must stop: the
+        rewrite is a genuine second LLM response (finish_reason='length'
+        again), not a hand-built receipt, so the bound is exercised for real.
+        """
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration, END,
+        )
+        truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+        report = MagicMock()
+        report.model_dump.return_value = {"claim_citations": []}
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            # Attempt 1: truncation.
+            {"parsed": report, "parsing_error": None, "raw": truncated},
+            # Attempt 2 (authorized concise rewrite): truncates again.
+            {"parsed": report, "parsing_error": None, "raw": truncated},
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        state = _make_minimal_state()
+        first = node_orchestrator_review(state)
+        assert first["final_report"] is None
+        assert first["report_execution_receipt"]["error_kind"] == "structured_report_output_truncated"
+
+        retry = node_orchestrator_failure_arbitration({**state, **first})
+        assert retry["failure_arbitration_decision"]["action"] == "revise_report"
+        assert "concisely" in retry["failure_arbitration_decision"]["rationale"]
+        assert route_after_failure_arbitration({**state, **first, **retry}) == "node_orchestrator_review"
+
+        # The rewrite attempt carries the deterministic concision instruction.
+        second = node_orchestrator_review({**state, **first, **retry})
+        prompt = structured.invoke.call_args.args[0][0].content
+        assert "OUTPUT LENGTH LIMIT" in prompt
+        assert "truncated by the provider" in prompt
+        assert second["final_report"] is None
+        assert second["report_execution_receipt"]["error_kind"] == "structured_report_output_truncated"
+        assert second["report_execution_receipt"]["transport_retry_attempt"] == 1
+
+        # The rewrite truncated too: its own retry is consumed, so arbitration
+        # stops instead of minting a third authorization.
+        stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **second})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+        assert route_after_failure_arbitration({**state, **first, **retry, **second, **stopped}) == END
+        # Loop bound: only two paid synthesis calls for the whole sequence.
+        assert structured.invoke.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_length_truncated_parse_failure_keeps_truncation_classification(self, mock_llm_factory):
+        """A truncated draft that also fails parsing is still truncation, not parse."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        raw = AIMessage(content="", response_metadata={"finish_reason": "length"})
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": None, "parsing_error": ValueError("incomplete JSON tail"), "raw": raw}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(_make_minimal_state())
+        assert result["final_report"] is None
+        assert result["report_execution_receipt"]["error_kind"] == "structured_report_output_truncated"
+        assert result["report_execution_receipt"]["retryable"] is True
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_missing_parsed_report_preserves_raw_transport_receipt(self, mock_llm_factory):
         from core.v9_orchestrator_graph import node_orchestrator_review
         raw = AIMessage(content="", response_metadata={
@@ -930,7 +1026,10 @@ class TestMissingStructuredReport(unittest.TestCase):
         second_recovery = node_orchestrator_review({
             **state, **first_failure, **first_retry, **recovered, **later_failure, **second_retry})
         assert second_recovery["final_report"]
-        assert second_recovery["report_execution_receipt"]["transport_retry_attempt"] == 2
+        # The retry counter tracks the CURRENT request lineage, not a cumulative
+        # total: after the first recovery completed, the second failure's retry
+        # is its own lineage, so its receipt restarts at 1.
+        assert second_recovery["report_execution_receipt"]["transport_retry_attempt"] == 1
         assert [receipt["request_id"] for receipt in second_recovery["report_request_receipts"]] == [
             "orchestrator_final_report:1", "orchestrator_final_report:2",
             "orchestrator_final_report:3", "orchestrator_final_report:4"]
