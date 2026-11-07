@@ -892,6 +892,116 @@ class TestMissingStructuredReport(unittest.TestCase):
         assert result["report_execution_receipt"]["retryable"] is True
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_schema_contract_failure_gets_one_field_fix_retry(self, mock_llm_factory):
+        """A Pydantic ValidationError on a complete draft earns one targeted rewrite.
+
+        Case21 regression: a Gate-1 rewrite emitted full clinical content but
+        dropped `fact_ref` from four regimen components, and the old code
+        classified the ValidationError as a non-retryable parse failure —
+        hard stop with no final report. The contract failure now carries the
+        exact field errors into a single authorized retry, bounded by the
+        same entry_retry_authorized brake as truncation and transport.
+        """
+        from pydantic import BaseModel, ValidationError, model_validator
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration, END,
+        )
+
+        class _RecordedDose(BaseModel):
+            drug_name: str
+            fact_ref: str | None = None
+
+            @model_validator(mode="after")
+            def require_fact_ref(self):
+                if self.drug_name and not self.fact_ref:
+                    raise ValueError("Recorded dose needs a patient fact reference")
+                return self
+
+        class _SchemaReject(BaseModel):
+            systemic_assessment: list[_RecordedDose]
+
+        try:
+            _SchemaReject(systemic_assessment=[{"drug_name": "tislelizumab"}])
+            raise AssertionError("expected ValidationError")
+        except ValidationError as exc:
+            contract_error = exc
+
+        raw = AIMessage(content="", response_metadata={
+            "finish_reason": "tool_calls", "id": "schema-rejected", "model_name": "test"})
+        raw.usage_metadata = {"input_tokens": 123870, "output_tokens": 47396}
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            # Attempt 1: complete draft rejected by schema validation.
+            {"parsed": None, "parsing_error": contract_error, "raw": raw},
+            # Attempt 2 (authorized field-fix rewrite): violates again.
+            {"parsed": None, "parsing_error": contract_error, "raw": raw},
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        state = _make_minimal_state()
+        first = node_orchestrator_review(state)
+        assert first["final_report"] is None
+        receipt = first["report_execution_receipt"]
+        assert receipt["error_kind"] == "structured_report_contract_failure"
+        assert receipt["retryable"] is True
+        assert receipt["entry_retry_authorized"] is False
+        assert "Recorded dose needs a patient fact reference" in receipt["schema_remediation"]
+        assert "systemic" in receipt["schema_remediation"]  # loc path is projected
+        # No schema-fix instruction on the first attempt.
+        assert "SCHEMA CONTRACT ERRORS" not in structured.invoke.call_args.args[0][0].content
+
+        retry = node_orchestrator_failure_arbitration({**state, **first})
+        assert retry["failure_arbitration_decision"]["action"] == "revise_report"
+        assert "field-level" in retry["failure_arbitration_decision"]["rationale"]
+        assert route_after_failure_arbitration({**state, **first, **retry}) == "node_orchestrator_review"
+
+        # The rewrite carries the exact field-level contract errors.
+        second = node_orchestrator_review({**state, **first, **retry})
+        prompt = structured.invoke.call_args.args[0][0].content
+        assert "SCHEMA CONTRACT ERRORS" in prompt
+        assert "Recorded dose needs a patient fact reference" in prompt
+        assert second["final_report"] is None
+        assert second["report_execution_receipt"]["error_kind"] == "structured_report_contract_failure"
+        assert second["report_execution_receipt"]["entry_retry_authorized"] is True
+
+        # The rewrite still violates: its own retry is consumed, arbitration
+        # stops instead of minting a third authorization.
+        stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **second})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+        assert route_after_failure_arbitration(
+            {**state, **first, **retry, **second, **stopped}) == END
+        # Loop bound: only two paid synthesis calls for the whole sequence.
+        assert structured.invoke.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_non_pydantic_parse_failure_stays_non_retryable(self, mock_llm_factory):
+        """JSON-shape and unknown-tool parse failures keep the historical stop.
+
+        Only a Pydantic ValidationError (complete output, field-level defects)
+        is a contract failure with a fix list. A generic parsing error on the
+        same response shape must not silently gain a retry through the new
+        classification.
+        """
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+        )
+        raw = AIMessage(content="", response_metadata={"finish_reason": "stop"})
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": None, "parsing_error": ValueError("incomplete JSON tail"), "raw": raw}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        state = _make_minimal_state()
+        first = node_orchestrator_review(state)
+        receipt = first["report_execution_receipt"]
+        assert receipt["error_kind"] == "structured_report_parse_failure"
+        assert receipt["retryable"] is False
+        assert receipt.get("schema_remediation") in (None, "")
+        stopped = node_orchestrator_failure_arbitration({**state, **first})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_missing_parsed_report_preserves_raw_transport_receipt(self, mock_llm_factory):
         from core.v9_orchestrator_graph import node_orchestrator_review
         raw = AIMessage(content="", response_metadata={
