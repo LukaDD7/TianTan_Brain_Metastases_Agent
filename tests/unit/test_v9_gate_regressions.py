@@ -1450,3 +1450,154 @@ def test_sa_evidence_scan_warns_wbrt_regimen_without_wbrt_dose_citation():
     })
 
     assert any("WBRT 30 Gy/10 fractions" in signal for signal in signals)
+
+
+def test_gate_1_does_not_default_missing_legacy_egr_scalar_to_zero():
+    """Legacy deepagent audits emit per-claim judgments without the scalar.
+
+    The auditor skipped evidence_grounding_rate/egr_score but audited every
+    claim's physical traceability. Gate 1 must recompute EGR from those
+    findings instead of reading the missing key as 0.0 grounded claims and
+    failing the report irreversibly.
+    """
+    out = node_gate_1({
+        "audit_result": {
+            # Model-generated schema: no scalar keys, string flag spellings.
+            "audit_findings": [
+                {"physical_traceability": "verified", "support_consistency": "consistent"}
+                for _ in range(48)
+            ] + [
+                {"physical_traceability": "verified", "support_consistency": "inconsistent"},
+                {"physical_traceability": "not_traceable", "support_consistency": "consistent"},
+                {"physical_traceability": "failed", "support_consistency": "consistent"},
+            ],
+            "detected_violations": [],
+            "pass_threshold": None,
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["egr"] == pytest.approx(49 / 51)
+    assert out["gate_1_metrics"]["egr_basis"] == "recomputed_from_audit_findings"
+    # SCR recomputes from support flags: 50 consistent of 51 findings.
+    assert out["gate_1_metrics"]["support_consistency_rate"] == pytest.approx(50 / 51)
+    assert out["gate_1_metrics"]["passed"] is True
+    assert out["gate_1_passed"] is True
+    assert "0.000" not in out["messages"][0].content
+
+
+def test_gate_1_missing_egr_and_missing_findings_still_fails_closed():
+    """No scalar and no interpretable findings must fail, not pass.
+
+    The recompute fallback only licenses EGR from auditable per-claim flags;
+    when the auditor produced neither, Gate 1 stays fail-closed at 0.0.
+    """
+    out = node_gate_1({
+        "audit_result": {
+            "audit_findings": [{"physical_traceability": "maybe", "support_consistency": "sort of"}],
+            "detected_violations": [],
+            "pass_threshold": None,
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["egr"] == 0.0
+    # The finding row exists but no physical judgment was recognized, so the
+    # coverage denominator counts it as ungrounded (EGR 0.0) rather than
+    # ignoring it.
+    assert out["gate_1_metrics"]["egr_basis"] == "recomputed_from_audit_findings"
+    assert out["gate_1_metrics"]["support_consistency_rate"] == 0.0
+    assert out["gate_1_passed"] is False
+
+
+def test_gate_1_reported_scalar_still_takes_priority_over_recomputed_findings():
+    out = node_gate_1({
+        "audit_result": {
+            "evidence_grounding_rate": 0.9,
+            "audit_findings": [
+                {"physical_traceability": False, "support_consistency": False}
+                for _ in range(10)
+            ],
+            "detected_violations": [],
+            "pass_threshold": True,
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["egr"] == 0.9
+    assert out["gate_1_metrics"]["egr_basis"] == "reported_by_auditor"
+
+
+def test_gate_1_sparse_legacy_audit_coverage_counts_unaudited_rows_against_egr():
+    """A legacy audit that physically judged 5 of 25 claims must not pass.
+
+    The recompute denominator is every finding row, mirroring the handoff
+    path (grounded / all external claims). Rows with no recognized physical
+    judgment count as ungrounded, so sparse coverage fails Gate 1 instead of
+    publishing with EGR=1.0 from the judged subset.
+    """
+    out = node_gate_1({
+        "audit_result": {
+            "audit_findings": [
+                {"physical_traceability": "verified", "support_consistency": "consistent"}
+                for _ in range(5)
+            ] + [
+                {"support_consistency": "consistent"} for _ in range(20)
+            ],
+            "detected_violations": [],
+            "pass_threshold": None,
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["egr"] == pytest.approx(5 / 25)
+    assert out["gate_1_metrics"]["egr_basis"] == "recomputed_from_audit_findings"
+    assert out["gate_1_passed"] is False
+
+
+def test_gate_1_legacy_string_support_findings_do_not_override_reported_scr():
+    """String spellings are weaker evidence than booleans or the scalar.
+
+    A legacy audit reporting support_consistency_rate=0.5 must stay a FAIL
+    even when its findings spell every judgment as the string "consistent";
+    only real AuditorOutput booleans override the reported scalar.
+    """
+    out = node_gate_1({
+        "audit_result": {
+            "support_consistency_rate": 0.5,
+            "audit_findings": [
+                {"physical_traceability": "verified", "support_consistency": "consistent"}
+                for _ in range(10)
+            ],
+            "detected_violations": [],
+            "pass_threshold": None,
+        },
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["support_consistency_rate"] == 0.5
+    assert out["gate_1_passed"] is False
+
+
+def test_gate_1_state_injected_egr_is_labeled_as_python_injected_not_auditor():
+    """node_gate_1 backfills a missing scalar from state.egr_score.
+
+    That value was computed by Python (possibly recomputed from findings),
+    so egr_basis must not claim the auditor reported it.
+    """
+    out = node_gate_1({
+        "audit_result": {
+            "support_consistency_rate": 0.9,
+            "audit_findings": [
+                {"physical_traceability": "verified", "support_consistency": "consistent"}
+                for _ in range(10)
+            ],
+            "detected_violations": [],
+            "pass_threshold": None,
+        },
+        "egr_score": 0.91,
+        "messages": [],
+    })
+
+    assert out["gate_1_metrics"]["egr"] == 0.91
+    assert out["gate_1_metrics"]["egr_basis"] == "state_egr_score_injected"

@@ -1738,6 +1738,34 @@ def _rate_limit_backoff(attempt: int) -> float:
     return SA_RATE_LIMIT_BACKOFF_SECONDS[idx]
 
 
+# Legacy deepagent auditors emit free-form per-claim judgments whose flags are
+# string spellings ("consistent"/"verified") rather than the AuditorOutput
+# booleans. These tables are a vocabulary boundary only: unknown values stay
+# unrecognized and are excluded from the recomputed metrics.
+_SUPPORT_CONSISTENCY_ALIASES = {
+    "consistent": True,
+    "inconsistent": False,
+    "partial": False,
+    "unsupported": False,
+}
+_PHYSICAL_TRACEABILITY_ALIASES = {
+    "verified": True,
+    "satisfied": True,
+    "replayable": True,
+    "unsatisfied": False,
+    "failed": False,
+    "not_traceable": False,
+}
+
+
+def _coerce_finding_flag(value: Any, aliases: dict[str, bool]) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return aliases.get(value.strip().lower())
+    return None
+
+
 def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
     """Extract the deterministic Gate 1 metrics from AuditorOutput."""
     if audit_output.get('_python_metrics'):
@@ -1745,27 +1773,68 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
     _egr_raw = next(
         (audit_output[k] for k in ("evidence_grounding_rate", "egr_score")
          if k in audit_output and audit_output[k] is not None),
-        0.0,
+        None,
     )
-    egr = float(_egr_raw)
 
     findings = audit_output.get("audit_findings")
-    finding_support_values: list[bool] = []
+    finding_rows = 0
+    support_bool_values: list[bool] = []
+    support_alias_values: list[bool] = []
+    physical_grounded_rows = 0
     if isinstance(findings, list):
         for finding in findings:
             if hasattr(finding, "model_dump"):
                 finding = finding.model_dump()
+            finding_rows += 1
             if not isinstance(finding, dict):
                 continue
-            value = finding.get("support_consistency")
-            if isinstance(value, bool):
-                finding_support_values.append(value)
+            raw_support = finding.get("support_consistency")
+            support = _coerce_finding_flag(raw_support, _SUPPORT_CONSISTENCY_ALIASES)
+            if support is not None:
+                (support_bool_values if isinstance(raw_support, bool)
+                 else support_alias_values).append(support)
+            if _coerce_finding_flag(finding.get("physical_traceability"),
+                                    _PHYSICAL_TRACEABILITY_ALIASES) is True:
+                physical_grounded_rows += 1
 
-    support_raw = audit_output.get("support_consistency_rate")
-    if finding_support_values:
-        support_consistency_rate = sum(finding_support_values) / len(finding_support_values)
+    # A missing scalar must never be read as "zero grounded claims" (EGR=0.0):
+    # legacy auditors that skip the scalar still produce per-claim physical
+    # traceability judgments, and those are the auditable basis for EGR. The
+    # recompute is fail-closed on coverage: every finding row without a
+    # recognized physical judgment counts against EGR, mirroring the handoff
+    # path (which divides grounded claims by ALL external claims). A sparse
+    # legacy audit that physically judged only 5 of 25 claims must not
+    # publish with EGR=1.0. Only when the auditor produced neither a scalar
+    # nor any finding rows does the metric fall back to fail-closed 0.0.
+    if _egr_raw is not None:
+        egr = float(_egr_raw)
+        egr_basis = ("state_egr_score_injected"
+                     if audit_output.get("_egr_injected_from_state")
+                     else "reported_by_auditor")
+    elif finding_rows:
+        egr = physical_grounded_rows / finding_rows
+        egr_basis = "recomputed_from_audit_findings"
     else:
-        support_consistency_rate = float(support_raw) if support_raw is not None else None
+        egr = 0.0
+        egr_basis = "default_zero_no_auditor_metric_or_findings"
+
+    # SCR keeps its established contract for real AuditorOutput booleans:
+    # per-claim booleans override the reported scalar (the auditor can report
+    # 1.0 while its own findings show unsupported claims). Legacy string
+    # spellings are weaker evidence than booleans, so they only license SCR
+    # when no scalar was reported — they never override a reported scalar,
+    # which would flip a FAIL to PASS. Like EGR, the fallback mean counts
+    # rows without a recognized judgment as unsupported.
+    support_raw = audit_output.get("support_consistency_rate")
+    recognized_support_values = support_bool_values + support_alias_values
+    if support_bool_values:
+        support_consistency_rate = sum(support_bool_values) / len(support_bool_values)
+    elif support_raw is not None:
+        support_consistency_rate = float(support_raw)
+    elif finding_rows:
+        support_consistency_rate = sum(support_alias_values) / finding_rows
+    else:
+        support_consistency_rate = None
 
     auditor_pass_threshold = audit_output.get("pass_threshold")
     detected_violations = audit_output.get("detected_violations")
@@ -1786,10 +1855,12 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "egr": egr,
+        "egr_basis": egr_basis,
         "support_consistency_rate": support_consistency_rate,
         "auditor_pass_threshold": auditor_pass_threshold,
-        "audit_findings_support_failures": sum(1 for v in finding_support_values if not v),
-        "audit_findings_count": len(finding_support_values),
+        "audit_findings_support_failures": sum(1 for v in recognized_support_values if not v)
+        + max(0, finding_rows - len(recognized_support_values)),
+        "audit_findings_count": finding_rows,
         "has_detected_violations": has_detected_violations,
         "egr_passed": egr_passed,
         "support_passed": support_passed,
@@ -5650,7 +5721,12 @@ def node_gate_1(state: MDTState):
     if not isinstance(audit_result, dict):
         audit_result = {}
     if "evidence_grounding_rate" not in audit_result and "egr_score" not in audit_result:
-        audit_result = {**audit_result, "egr_score": state.get("egr_score")}
+        # This value was computed by Python in node_evidence_audit (possibly
+        # recomputed from findings), not reported by the auditor. Mark it so
+        # egr_basis does not claim auditor provenance for a Python-injected
+        # metric.
+        audit_result = {**audit_result, "egr_score": state.get("egr_score"),
+                        "_egr_injected_from_state": True}
 
     metrics = _audit_quality_metrics(audit_result)
     egr = metrics["egr"]

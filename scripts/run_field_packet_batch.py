@@ -266,13 +266,21 @@ def _apply_report_metadata_classification(result: dict) -> None:
     )
 
 
-def _run_case(python_bin: str, case_path: Path, run_dir: Path, attempt: int, stream: bool) -> dict:
+def _run_case(
+    python_bin: str,
+    case_path: Path,
+    run_dir: Path,
+    attempt: int,
+    stream: bool,
+    extra_graph_args: list[str] | None = None,
+) -> dict:
     rel_case = case_path.relative_to(REPO_ROOT)
     cmd = [
         python_bin,
         str(REPO_ROOT / "core" / "v9_orchestrator_graph.py"),
         "-f",
         str(rel_case),
+        *list(extra_graph_args or []),
     ]
     env = os.environ.copy()
     env["PYTHONPATH"] = "."
@@ -341,6 +349,7 @@ def _run_case_with_retries(
     retries: int,
     retry_delay: float,
     stream: bool,
+    extra_graph_args: list[str] | None = None,
 ) -> dict:
     rel_case = str(case_path.relative_to(REPO_ROOT))
     result: dict | None = None
@@ -350,7 +359,7 @@ def _run_case_with_retries(
         if local_attempt:
             print(f"  retrying after {retry_delay:g}s (attempt {local_attempt + 1}/{max_attempts})...")
             time.sleep(retry_delay)
-        result = _run_case(python_bin, case_path, run_dir, attempt, stream)
+        result = _run_case(python_bin, case_path, run_dir, attempt, stream, extra_graph_args)
         summary.setdefault("cases", []).append(result)
         print(
             f"  returncode={result['returncode']} "
@@ -416,6 +425,17 @@ def main() -> int:
         help="Stream each case's output to the terminal while also writing the log file.",
     )
     parser.add_argument(
+        "--pharmacy-review-v1",
+        action="store_true",
+        help=(
+            "Forward --pharmacy-review-v1 to the graph so batch runs exercise the "
+            "pharmacy-review contract (independent pharmacy review, payload 3.0.0, "
+            "and the evidence-reliability handoff). Without it the graph CLI "
+            "default runs the legacy audit path, which no longer matches how the "
+            "feedback loop is validated."
+        ),
+    )
+    parser.add_argument(
         "--run-dir",
         help="Output directory for logs/summary. Defaults to workspace/traces/batch_runs/<timestamp>.",
     )
@@ -447,10 +467,26 @@ def main() -> int:
     if args.resume:
         for item in summary.get("cases") or []:
             _refresh_case_metadata_from_log(item)
+    extra_graph_args = ["--pharmacy-review-v1"] if args.pharmacy_review_v1 else []
+    if args.resume:
+        prior_args = summary.get("extra_graph_args")
+        if prior_args is not None and prior_args != extra_graph_args:
+            # A resume always implies --execute; refuse before any case starts
+            # so the batch cannot silently switch audit contracts mid-run.
+            print(
+                f"ERROR: --resume cannot change the graph contract flags. "
+                f"This run dir previously used extra_graph_args={prior_args}; "
+                f"the current invocation would use {extra_graph_args}. Mixed "
+                f"contracts inside one summary would corrupt the evaluation "
+                f"record; either repeat the original flags or start a new "
+                f"--run-dir."
+            )
+            return 2
     summary.update({
         "input_dir": str(input_dir.relative_to(REPO_ROOT)),
         "python": args.python,
         "run_dir": str(run_dir.relative_to(REPO_ROOT)),
+        "extra_graph_args": extra_graph_args,
     })
     latest = _latest_case_results(summary)
     summary_path = run_dir / "summary.json"
@@ -475,6 +511,7 @@ def main() -> int:
             args.retries,
             args.retry_delay,
             args.stream,
+            extra_graph_args,
         )
         latest[rel_case] = result
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
