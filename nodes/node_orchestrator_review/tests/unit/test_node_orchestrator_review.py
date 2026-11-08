@@ -793,6 +793,42 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         assert "Populate prognostic_assessment" in mock_structured_llm.invoke.call_args.args[0][1].content
         assert result["prognostic_context"]["scoring_result"]["normalized_tumor_type"] == "GI"
 
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_consensus_action_condition_consistency_block_in_prompt(self, mock_llm_factory):
+        """Fix 4: synthesis prompt demands mdt_consensus/when_to_choose carry the
+        same day-of-cycle execution gates as systemic_therapy_recommendation."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.invoke.return_value = {"parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
+        mock_llm = MagicMock()
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+        mock_llm_factory.return_value = mock_llm
+
+        state = _make_minimal_state(
+            sa_outputs=[
+                {
+                    "agent": "primary-oncology-specialist",
+                    "output": {
+                        "primary_tumor_type": "肺腺癌",
+                        "kps_score": 80,
+                        "systemic_control_status": "stable",
+                    },
+                },
+            ],
+            messages=[HumanMessage(content="58岁男性，肺腺癌脑转移。")],
+        )
+        node_orchestrator_review(state)
+
+        prompt = mock_structured_llm.invoke.call_args.args[0][0].content
+        assert "CONSENSUS/ACTION CONDITION CONSISTENCY" in prompt
+        assert "mdt_consensus" in prompt
+        assert "when_to_choose" in prompt
+        assert "must NOT be more permissive than the safety floors" in prompt
+        # The gate ordering: the consistency block sits after the option-set rule.
+        assert prompt.index("6. OPTION SET") < prompt.index("CONSENSUS/ACTION CONDITION CONSISTENCY")
+
 
 class TestMissingStructuredReport(unittest.TestCase):
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")

@@ -46,6 +46,11 @@ _BINDING_REASONS = {
     'read_a_label_section_then_use_its_read_handle':
         'A label section must be read via fetch_evidence_receipt and cited by the read receipt\'s '
         'returned evidence_handle, not by the section alias.',
+    'read_remaining_section_before_citing_label_section':
+        'The cited label section was read only up to the current window; the remaining section '
+        'text (continuation_offset onward) is unread. Continue reading the same source selector '
+        'until continuation_offset is null before citing the section, or narrow the claim to the '
+        'actually read window.',
 }
 
 

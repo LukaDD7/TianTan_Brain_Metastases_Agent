@@ -351,7 +351,11 @@ def verify_citations(citations: List[Dict], *, evidence_receipts=None) -> Tuple[
         if evidence_receipts is not None and not validate_receipt(receipt, current_context()):
             c["verified"] = False
             c["physical_replay_status"] = "failed"
-            c["verification_warning"] = "External claim lacks a valid execution-owned run receipt"
+            # A binding failure (e.g. read_remaining_section_before_citing_label_section)
+            # already recorded the actionable reason; do not mask it with a
+            # generic missing-receipt diagnosis the receipt actually exists for.
+            if not str(c.get("verification_warning") or "").strip():
+                c["verification_warning"] = "External claim lacks a valid execution-owned run receipt"
             n_failed += 1
             continue
 

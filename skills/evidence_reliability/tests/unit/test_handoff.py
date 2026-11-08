@@ -154,3 +154,80 @@ def test_unique_actual_call_args_recover_binding_but_missing_args_do_not_guess()
     c={'claim':'legacy exact args','tool_name':'fetch_evidence_passage','tool_args':{'corpus_id':'synthetic','start_line':1,'end_line':10}}
     assert not bind_claim_receipts([c],[row],ctx) and c['evidence_receipt_id']==row['receipt_id']
     assert bind_claim_receipts([{'claim':'not enough','tool_name':'fetch_evidence_passage'}],[row],ctx)
+
+
+def test_label_section_claim_requires_reading_the_whole_cited_section():
+    """Fix 2: a mid-section stop (read_required=True, continuation unread) cannot
+    license a claim citing the section — VEGZELMA warnings §5.5-§5.9 pattern."""
+    ctx = context()
+    long_row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'bevacizumab'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'bevacizumab', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': 'W' * 14000},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'b' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(long_row) + ':section:warnings_precautions', max_chars=6000))
+        assert first['read_required'] and first['continuation_offset'] == 6000
+        claim = {'claim': 'partial section read', 'evidence_handle': first['evidence_handle']}
+        findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        assert findings[0]['reason'] == 'read_remaining_section_before_citing_label_section'
+        assert 'continuation_offset' in findings[0]['recovery']
+        # Continue reading until the section end; binding now succeeds.
+        second = json.loads(fetch_evidence_receipt(
+            first['evidence_handle'], offset=first['continuation_offset']))
+        third = json.loads(fetch_evidence_receipt(
+            first['evidence_handle'], offset=second['continuation_offset']))
+        assert third['continuation_offset'] is None
+        claim2 = {'claim': 'full section read', 'evidence_handle': first['evidence_handle']}
+        assert not bind_claim_receipts([claim2], ctx['_receipt_store'].rows(), ctx)
+        assert claim2['source_core_summary'] == 'W' * 6000
+
+
+def test_oversize_label_section_keeps_windowed_citation_without_paging_requirement():
+    """Sections above 24000 chars stay citable from one window — the gate never
+    demands unbounded continuation reads."""
+    ctx = context()
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'x'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'x', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': 'W' * 30000},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'c' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
+        claim = {'claim': 'windowed citation of huge section', 'evidence_handle': first['evidence_handle']}
+        assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+
+
+def test_short_label_section_single_read_still_binds():
+    """The WARN-sized section in label() is fully covered by one read; the new
+    gate must not regress the existing single-window binding path."""
+    ctx = context(); row = label(ctx)
+    with evidence_context(ctx):
+        read = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions'))
+        assert read['continuation_offset'] is None and not read['read_required']
+        claim = {'claim': 'short section fully read', 'evidence_handle': read['evidence_handle']}
+        assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+
+
+def test_tail_window_only_read_does_not_satisfy_section_coverage():
+    """Audit finding 2: coverage must be contiguous from the section start —
+    a lone read at a high offset must not bind even though it reaches the end."""
+    ctx = context()
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'y'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'y', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': 'W' * 14000},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'd' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', offset=0, max_chars=6000))
+        # Skip the middle: read only the tail window.
+        tail = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', offset=8000, max_chars=6000))
+        assert tail['continuation_offset'] is None
+        claim = {'claim': 'tail-only read', 'evidence_handle': first['evidence_handle']}
+        findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        assert findings[0]['reason'] == 'read_remaining_section_before_citing_label_section'
