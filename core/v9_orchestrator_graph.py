@@ -2723,11 +2723,69 @@ def _bounded_arbitration_value(value, *, max_chars=1600, max_items=30):
     return str(value)[:max_chars]
 
 
+def _failing_audit_findings(audit):
+    """Per-claim findings that the deterministic SCR/EGR computation fails.
+
+    Mirrors the authoritative supported() semantics in
+    skills/evidence_reliability/scripts/report.py: a claim is supported only
+    when support_consistency is True AND semantic_support_status == 'direct'
+    AND patient_applicability is applicable/extrapolated. Anything else
+    (uncertain semantics, not-applicable patients, string aliases that coerce
+    to False) drives the SCR numerator down and must therefore be visible to
+    the arbitrator first — an invisible failure row is exactly the Case21
+    pathology, whatever enum produced it.
+    """
+    findings = audit.get('audit_findings') if isinstance(audit, dict) else None
+    if not isinstance(findings, list):
+        return []
+    failing = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        support = _coerce_finding_flag(
+            finding.get('support_consistency'), _SUPPORT_CONSISTENCY_ALIASES)
+        semantic = finding.get('semantic_support_status')
+        applicability = finding.get('patient_applicability')
+        physical = _coerce_finding_flag(
+            finding.get('physical_traceability'), _PHYSICAL_TRACEABILITY_ALIASES)
+        supported = (support is True and semantic == 'direct'
+                     and applicability in {'applicable', 'extrapolated'})
+        if not supported or physical is False:
+            failing.append(finding)
+    return failing
+
+
 def _bounded_arbitration_audit(audit):
     if not isinstance(audit, dict):
         return _bounded_arbitration_value(audit)
     projected = {key: _bounded_arbitration_value(value)
-                 for key, value in audit.items() if key != 'audit_request_receipts'}
+                 for key, value in audit.items()
+                 if key != 'audit_request_receipts'}
+    # Failing per-claim judgments drive the routing decision, so they are
+    # projected first and never displaced by passing findings under the
+    # item cap (Case21: 10 of 18 SCR-failing claims were invisible to the
+    # arbitrator because the cap kept the first 30 rows in original order).
+    # The failing rows are selected from the ORIGINAL findings (before the
+    # generic list cap discards a tail) and re-projected individually.
+    failing = [finding for finding in _failing_audit_findings(audit)
+               if isinstance(finding, dict)]
+    if failing:
+        keys = ('claim_id', 'claim', 'citation', 'semantic_support_status',
+                'patient_applicability', 'physical_replay_status', 'audit_comments',
+                'support_consistency', 'physical_traceability', 'ebm_level_correctness')
+        failing_rows = [{key: _bounded_arbitration_value(finding.get(key))
+                         for key in keys if finding.get(key) is not None}
+                        for finding in failing[:30]]
+        passing_count = 30 - len(failing_rows)
+        projected['audit_findings'] = (
+            failing_rows + [row for row in (projected.get('audit_findings') or [])
+                            if isinstance(row, dict)
+                            and row.get('claim_id') not in
+                            {row_.get('claim_id') for row_ in failing_rows}][:passing_count])
+        projected['audit_findings_projection'] = (
+            'Judged-failing claims are listed first (bounded to 30 failing rows); '
+            'the remaining budget is filled with passing findings. Full findings '
+            'remain in the audit trace.')
     receipts = audit.get('audit_request_receipts') or []
     projected['audit_request_receipts'] = [{
         key: _bounded_arbitration_value(receipt.get(key))
@@ -4832,7 +4890,14 @@ def node_orchestrator_review(state: MDTState):
             retryable=True)
         return {
             'final_report': None,
-            'revision_count': revision_count + 1,
+            # Execution failures (truncation/parse/missing report) never
+            # consumed clinical review capacity: no report was produced, so
+            # no clinical revision happened. Counting them here inflated
+            # revision_count past the routing thresholds and pushed every
+            # later failure straight to arbitration (Case21: rc=4 before the
+            # first clinically-driven repair decision). Execution retries are
+            # already bounded per lineage by _report_execution_retryable.
+            'revision_count': revision_count,
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, retryable=True,
                 transport_retry_attempt=transport_retry_attempt,
@@ -4891,7 +4956,8 @@ def node_orchestrator_review(state: MDTState):
             report_request_receipt.setdefault('error', str(parsing_error))
         return {
             'final_report': None,
-            'revision_count': revision_count + 1,
+            # Execution failure — see the truncation branch: not a clinical revision.
+            'revision_count': revision_count,
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, retryable=contract_retryable,
                 transport_retry_attempt=transport_retry_attempt,
@@ -4923,7 +4989,8 @@ def node_orchestrator_review(state: MDTState):
         report_request_receipt['error_kind'] = 'missing_structured_report'
         return {
             'final_report': None,
-            'revision_count': revision_count + 1,
+            # Execution failure — see the truncation branch: not a clinical revision.
+            'revision_count': revision_count,
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, transport_retry_attempt=transport_retry_attempt,
                 entry_retry_authorized=retry_authorized),

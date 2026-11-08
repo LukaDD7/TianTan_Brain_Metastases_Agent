@@ -1601,3 +1601,139 @@ def test_gate_1_state_injected_egr_is_labeled_as_python_injected_not_auditor():
 
     assert out["gate_1_metrics"]["egr"] == 0.91
     assert out["gate_1_metrics"]["egr_basis"] == "state_egr_score_injected"
+
+
+# ---------------------------------------------------------------------------
+# Case21 SCR partial-support regressions (mdt_session_837c59a7)
+# ---------------------------------------------------------------------------
+
+def test_arbitration_projection_prioritizes_failing_claims_under_the_cap():
+    """The arbitrator must see the SCR-failing claims, not an ordered prefix.
+
+    Case21: 18 of 70 per-claim findings failed support consistency, but the
+    30-item cap kept the first 30 rows in original order, hiding 10 failures.
+    Failing claims now lead the projection and cannot be displaced.
+    """
+    from core.v9_orchestrator_graph import _bounded_arbitration_audit
+
+    findings = [
+        {"claim_id": f"c{i:02d}", "support_consistency": True,
+         "semantic_support_status": "direct", "patient_applicability": "applicable",
+         "physical_traceability": True}
+        for i in range(40)
+    ]
+    findings[5].update(support_consistency=False, semantic_support_status="partial")
+    findings[38].update(support_consistency=False, semantic_support_status="partial")
+    projected = _bounded_arbitration_audit({
+        "audit_execution_status": "complete",
+        "audit_findings": findings,
+        "audit_request_receipts": [],
+    })
+    projected_ids = [row.get("claim_id") for row in projected["audit_findings"]]
+    assert projected_ids[:2] == ["c05", "c38"]
+    assert "c05" in projected_ids and "c38" in projected_ids
+
+
+def test_arbitration_failure_predicate_matches_scr_semantics():
+    """MAJOR-2 audit finding: a row fails the deterministic SCR (report.py
+    supported() requires semantic='direct' AND applicability in
+    {applicable, extrapolated} AND support=True) whenever any of those legs
+    is off — including uncertain semantics, not-applicable patients, and
+    legacy string aliases. All such rows must lead the arbitration projection
+    or the arbitrator is blind to the exact rows driving a Gate 1 FAIL."""
+    from core.v9_orchestrator_graph import _bounded_arbitration_audit
+
+    findings = [
+        {"claim_id": "c00", "support_consistency": True,
+         "semantic_support_status": "uncertain", "patient_applicability": "applicable"},
+        {"claim_id": "c01", "support_consistency": True,
+         "semantic_support_status": "direct", "patient_applicability": "not_applicable"},
+        {"claim_id": "c02", "support_consistency": "partial",
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+        {"claim_id": "c03", "support_consistency": True,
+         "semantic_support_status": "direct", "patient_applicability": "applicable"},
+    ]
+    projected = _bounded_arbitration_audit({
+        "audit_execution_status": "complete",
+        "audit_findings": findings,
+        "audit_request_receipts": [],
+    })
+    projected_ids = [row.get("claim_id") for row in projected["audit_findings"]]
+    assert projected_ids[:3] == ["c00", "c01", "c02"]
+    assert len(projected_ids) == 4
+
+
+def test_execution_failures_do_not_consume_clinical_revision_budget():
+    """Truncation/parse/missing-report failures are execution events, not
+    clinical revisions: revision_count must not grow when no report was
+    produced, or every later failure skips the rc<=2 repair routes (Case21
+    reached rc=4 before any clinically-driven decision)."""
+    from unittest.mock import MagicMock, patch
+    from langchain_core.messages import AIMessage
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": MagicMock(model_dump=lambda: {"claim_citations": []}),
+        "parsing_error": None, "raw": truncated,
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [], "conflict_records": [], "revision_count": 1,
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        result = node_orchestrator_review(state)
+    assert result["final_report"] is None
+    assert result["revision_count"] == 1
+
+
+def test_successful_report_still_consumes_revision_budget():
+    from unittest.mock import MagicMock, patch
+    from langchain_core.messages import AIMessage
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    report = _mock_report_for_budget()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": report, "parsing_error": None, "raw": AIMessage(content="ok")}
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [], "conflict_records": [], "revision_count": 1,
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        result = node_orchestrator_review(state)
+    assert result["final_report"]
+    assert result["revision_count"] == 2
+
+
+def _mock_report_for_budget():
+    from unittest.mock import MagicMock
+
+    data = {
+        "patient_summary": {"patient_demographics": "58F", "primary_diagnosis": "NSCLC",
+                            "kps_score": 80},
+        "imaging_assessment": {"lesion_count": 2, "max_diameter_cm": 2.3,
+                               "mass_effect": "mild", "key_imaging_findings": "Two BM."},
+        "primary_tumor_assessment": "PR on osimertinib.",
+        "molecular_profile": "EGFR exon 19 del.",
+        "surgical_assessment": "Not assessed.",
+        "radiation_plan": "SRS 20 Gy in 1 fraction.",
+        "systemic_therapy_recommendation": "Continue osimertinib.",
+        "prognostic_assessment": "Lung-molGPA context.",
+        "mdt_consensus": "SRS + osimertinib.",
+        "dissenting_opinions": None,
+        "follow_up_protocol": "MRI at 6 weeks.",
+        "overall_confidence": "High.",
+        "claim_citations": [],
+    }
+    mock_report = MagicMock()
+    mock_report.model_dump.return_value = data
+    return mock_report
+
+
+from langchain_core.messages import AIMessage, HumanMessage  # noqa: E402  (used above)

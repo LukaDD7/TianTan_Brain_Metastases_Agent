@@ -181,7 +181,10 @@ def test_label_section_claim_requires_reading_the_whole_cited_section():
         assert third['continuation_offset'] is None
         claim2 = {'claim': 'full section read', 'evidence_handle': first['evidence_handle']}
         assert not bind_claim_receipts([claim2], ctx['_receipt_store'].rows(), ctx)
-        assert claim2['source_core_summary'] == 'W' * 6000
+        # A fully-covered section citation carries the joined snapshot of every
+        # read window (the claim may rely on tail-of-section details), not just
+        # the single cited window.
+        assert claim2['source_core_summary'] == 'W' * 14000
 
 
 def test_oversize_label_section_keeps_windowed_citation_without_paging_requirement():
@@ -231,3 +234,103 @@ def test_tail_window_only_read_does_not_satisfy_section_coverage():
         claim = {'claim': 'tail-only read', 'evidence_handle': first['evidence_handle']}
         findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
         assert findings[0]['reason'] == 'read_remaining_section_before_citing_label_section'
+
+
+def test_duplicate_repair_reads_do_not_defeat_section_aggregation():
+    """MAJOR-1 audit finding: the binding recovery instruction re-reads the
+    SAME source handle from offset 0, which records duplicate receipt rows at
+    the same offset. Coverage is a set of intervals, not a receipt sequence —
+    the aggregation must deduplicate by offset or the remediation path itself
+    silently falls back to the single-window snapshot (the Case21 pathology
+    resurfacing on its own repair route)."""
+    section = 'HEAD-DETAIL-1' * 800 + 'MID' + 'TAIL-DETAIL-2' * 800
+    ctx = context()
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'r'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'r', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': section},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'g' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
+        claim = {'claim': 'partial read bounces first', 'evidence_handle': first['evidence_handle']}
+        assert bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)[0][
+            'reason'] == 'read_remaining_section_before_citing_label_section'
+        # Recovery path: re-read the same handle from offset 0, then continue
+        # to the section end (duplicating the offset-0 window).
+        re_read = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
+        offset = re_read['continuation_offset']
+        while offset is not None:
+            read = json.loads(fetch_evidence_receipt(re_read['evidence_handle'], offset=offset))
+            offset = read['continuation_offset']
+        assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        assert claim['source_core_summary'] == section
+        assert 'TAIL-DETAIL-2' in claim['source_core_summary']
+
+
+def test_full_section_snapshot_carries_details_outside_the_cited_window():
+    """Case21 SCR regression: a fully-read section's claim snapshot must carry
+    the joined text of every read window, not only the cited first window.
+
+    The per-claim auditor judges semantic support against source_core_summary;
+    when the claim relies on tail-of-section details (dose-reduction triggers)
+    that live outside the single cited window, a single-window snapshot made
+    the claim look partially supported even though the run read the section
+    end-to-end (18 partial-support findings in mdt_session_837c59a7).
+    """
+    section = 'HEAD-DETAIL-1' * 800 + 'MID' + 'TAIL-DETAIL-2' * 800  # 20803 chars < 24000
+    ctx = context()
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'z'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'z', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': section},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'e' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
+        offset = first['continuation_offset']
+        while offset is not None:
+            read = json.loads(fetch_evidence_receipt(first['evidence_handle'], offset=offset))
+            offset = read['continuation_offset']
+        claim = {'claim': 'reduction trigger TAIL-DETAIL-2 conditions', 'evidence_handle': first['evidence_handle']}
+        assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        assert claim['source_core_summary'] == section
+        # The citation identity stays the first read receipt: the aggregate is
+        # an audit snapshot, not a new physical source.
+        assert claim['evidence_handle'] == first['evidence_handle']
+        assert claim['evidence_receipt_id'] == first['evidence_receipt_id']
+
+
+def test_aggregation_never_manufactures_partial_or_oversize_snapshots():
+    """A gap in coverage, an oversize section, or a non-section source must
+    each keep the single-window snapshot — the aggregate is derived only from
+    a genuine complete read chain of one bounded section."""
+    from skills.evidence_reliability.scripts.section_snapshot import aggregated_section_text
+    from skills.evidence_reliability.scripts.handoff import resolve_handle, body_of
+    ctx = context()
+    section = 'A' * 12000
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'w'}, json.dumps({
+        'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'w', 'route': 'intravenous', 'jurisdiction': 'US'},
+        'safety_sections': {'warnings_precautions': section},
+        'source_provenance': {'document_id': 'test-label', 'source_sha256': 'f' * 64}}))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(
+            receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
+        rows = ctx['_receipt_store'].rows()
+        read_row, _ = resolve_handle(rows, first['evidence_handle'], ctx)
+        parent_row, _ = resolve_handle(rows, body_of(read_row)['parent_receipt_id'], ctx)
+        # Incomplete read chain (only window one) -> no aggregate.
+        assert aggregated_section_text(rows, read_row, parent_row, 'section:warnings_precautions') is None
+        # Complete chain -> aggregate equals the section.
+        offset = first['continuation_offset']
+        while offset is not None:
+            read = json.loads(fetch_evidence_receipt(first['evidence_handle'], offset=offset))
+            offset = read['continuation_offset']
+        rows = ctx['_receipt_store'].rows()  # re-fetch: rows() returns deep copies
+        read_row, _ = resolve_handle(rows, first['evidence_handle'], ctx)
+        parent_row, _ = resolve_handle(rows, body_of(read_row)['parent_receipt_id'], ctx)
+        assert aggregated_section_text(rows, read_row, parent_row, 'section:warnings_precautions') == section
+        # A non-section selector never aggregates.
+        assert aggregated_section_text(rows, read_row, parent_row, '') is None

@@ -2,6 +2,7 @@
 import hashlib
 import json
 from .handoff import resolve_handle, selected_source, body_of, LABEL_TOOLS, receipt_handle
+from .section_snapshot import aggregated_section_text
 
 # A label-section claim's support text may carry the complete section only when
 # this run's reads covered that section end-to-end. Larger sections keep the
@@ -64,11 +65,35 @@ def bind_one(claim, rows, context):
         claim.update(evidence_receipt_id=row['receipt_id'],evidence_handle=value,
                      tool_name=row['tool_name'],tool_args=json.loads(row['tool_args_json']),
                      tool_args_json=row['tool_args_json'],source_agent=row['scope_id'].rsplit('/',1)[-1],
-                     source_core_summary=source['text'],source_provenance=source.get('provenance'),
+                     source_core_summary=_claim_snapshot_text(rows, row, source, context),
+                     source_provenance=source.get('provenance'),
                      physical_replay_status='not_checked')
         return None
     except (ValueError, TypeError, KeyError) as exc:
         return _error(claim, owner, str(exc))
+
+
+def _claim_snapshot_text(rows, read_row, source, context):
+    """Snapshot text for a bound claim.
+
+    A fully-covered label-section citation carries the joined text of every
+    read window of that section: the claim may rely on details (e.g. dose
+    reduction triggers) that live outside the single cited window, and the
+    per-claim auditor judges support against exactly this snapshot. Any other
+    source keeps the cited window's text.
+    """
+    if read_row['tool_name'] == 'fetch_evidence_receipt':
+        parent = body_of(read_row).get('parent_receipt_id')
+        if parent:
+            try:
+                parent_row, _ = resolve_handle(rows, parent, context)
+            except ValueError:
+                return source['text']
+            selector = body_of(read_row).get('source_selector', '')
+            aggregate = aggregated_section_text(rows, read_row, parent_row, selector)
+            if aggregate is not None:
+                return aggregate
+    return source['text']
 
 
 def _error(claim, owner, reason):
