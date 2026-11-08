@@ -342,6 +342,38 @@ def test_radiation_report_label_never_projects_a_real_revision_to_empty_object()
     assert projected["radiation_citations"][0]["claim_id"] == "rad-1"
 
 
+def test_radionecrosis_null_survives_projection_for_contract_convention():
+    """The null ("not computed") state must stay visible to the clinical reviewer.
+
+    The schema now permits radionecrosis_risk_score=None as the explicit no-score
+    state, and the revision-review prompt convention resolves removal-type repairs
+    on that null. If a projection later drops None values, the convention becomes
+    unverifiable and the Case21 HA-002 deadlock returns.
+    """
+    from core.audit_identity import _task_source_projection
+    import json as _json
+    projected = _task_source_projection({
+        "reasoning": "qualitative wording here must NOT be the only carrier",
+        "radionecrosis_risk_score": None,
+        "local_rejected_alternatives": [
+            "再程放疗风险：既往照射、功能区位置、累积剂量不详使风险高于初程（无模型，定性表述）"],
+        "radiation_citations": [{"claim_id": "rad-1", "claim": "Synthetic irradiation plan",
+                                  "citation": "Synthetic source", "evidence_handle": "read-rad"}],
+    }, {**task(), "owner": "radiation-oncology-specialist", "target_field": "radiation_plan"})
+    serialized = _json.dumps(projected, ensure_ascii=False)
+    assert '"radionecrosis_risk_score": null' in serialized
+    assert "再程放疗风险" in serialized
+
+
+def test_revision_review_system_prompt_states_null_contract_convention():
+    """Pin the contract-convention wording so it cannot be deleted silently."""
+    from core.audit_identity import revision_review_system_prompt
+    prompt = revision_review_system_prompt()
+    assert "Contract conventions" in prompt
+    assert "removal-type repairs" in prompt
+    assert "literal numeric zero is NOT" in prompt
+
+
 def test_bound_claim_review_stays_narrow_and_cannot_fallback_to_unrelated_claim():
     from core.audit_identity import _task_source_projection
     current = state()

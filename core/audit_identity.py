@@ -113,7 +113,15 @@ finding_id, in request order. Compare the submitted_output, not a later or earli
 required_action and acceptance checks. Mechanical submission alone is not clinical resolution.
 Use resolved only when the submission addresses the repair; unresolved when it does not; blocked
 only when a submitted repair cannot be completed. Never omit a task, copy an unrelated task ID,
-or fabricate evidence/closure. Put your comparison in rationale."""
+or fabricate evidence/closure. Put your comparison in rationale.
+Contract conventions: when a schema-typed numeric field whose required_action demanded
+REMOVING an unsupported numeric value is submitted as null (the schema-typed
+"not computed / no score" state) together with the substituted qualitative wording in a
+review-visible field, that satisfies the repair — null is the explicit no-score state,
+not a residual numeric score. A literal numeric zero is NOT a "no score" state and
+remains unresolved when the repair required removing the numeric score. This convention
+applies only to removal-type repairs; a repair that demands obtaining or verifying a
+numeric value with evidence is NOT satisfied by null."""
 
 
 def _compact_evidence(claim):

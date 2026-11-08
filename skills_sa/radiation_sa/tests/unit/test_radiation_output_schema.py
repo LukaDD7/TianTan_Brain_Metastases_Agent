@@ -89,6 +89,32 @@ class TestRadiationOutputValid:
         assert obj.dose_dual_track_verified is True
         assert obj.is_radioresistant_histology is True
 
+    def test_radionecrosis_score_null_allowed_as_not_computed(self):
+        obj = RadiationOutput.model_validate(
+            _valid_radiation_output(radionecrosis_risk_score=None)
+        )
+        assert obj.radionecrosis_risk_score is None
+
+    def test_radionecrosis_score_omitted_defaults_to_null(self):
+        payload = _valid_radiation_output()
+        payload.pop("radionecrosis_risk_score")
+        obj = RadiationOutput.model_validate(payload)
+        assert obj.radionecrosis_risk_score is None
+
+    def test_radionecrosis_score_cited_numeric_still_valid(self):
+        obj = RadiationOutput.model_validate(_valid_radiation_output())
+        assert obj.radionecrosis_risk_score == 0.12
+
+    def test_radionecrosis_score_out_of_bounds_rejected(self):
+        with pytest.raises(Exception):
+            RadiationOutput.model_validate(
+                _valid_radiation_output(radionecrosis_risk_score=1.4)
+            )
+        with pytest.raises(Exception):
+            RadiationOutput.model_validate(
+                _valid_radiation_output(radionecrosis_risk_score=-0.2)
+            )
+
     def test_wbrt_modality(self):
         obj = RadiationOutput.model_validate(
             _valid_radiation_output(

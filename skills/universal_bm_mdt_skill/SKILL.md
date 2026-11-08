@@ -160,7 +160,7 @@ Your Pydantic `MDTFinalReport` output must contain the following fields. The cli
 *   *Chinese Template*: `神经外科手术指征评估：本患者当前手术紧急性评定为[emergency / elective / not indicated]，主要手术目的为[解除占位效应行去骨瓣减压/最大程度安全切除病灶/穿刺活检以获取分子病理][REF-X]。患者ASA分级为[ASA级]，属于[低/中/高]麻醉风险。围手术期出血风险评估为[轻度/高度]。围手术期安全管理硬性规定：若患者服用抗血小板或抗凝药物（如阿司匹林、氯吡格雷），必须在术前安全停药至少[7-10]天[REF-X]，低分子肝素（LMWH）需在术前停用至少[24]小时[REF-X]。由于[原因，如病灶位于极其关键的脑干深部功能区]，已排除[如直接开颅切除]手术入路，首选[如立体定向活检/局部放疗]方案[REF-X]。`
 
 ### 5.6 radiation_plan (`str`)
-*   *SOP*: Detail the radiation oncology plan. Specify the technique (SRS/fSRT/WBRT/HA-WBRT), exact total dose (Gy), and fractionation schedule. Detail the radionecrosis risk score and cognitive protection plans (e.g., hippocampal-sparing and memantine integration).
+*   *SOP*: Detail the radiation oncology plan. Specify the technique (SRS/fSRT/WBRT/HA-WBRT), exact total dose (Gy), and fractionation schedule. Detail the radionecrosis risk and cognitive protection plans (e.g., hippocampal-sparing and memantine integration). If the radiation SA reports `radionecrosis_risk_score: null` (= not computed, no validated model), state the risk qualitatively (e.g., prior irradiation / eloquent location / unknown cumulative dose raise re-irradiation risk) — do not invent a numeric score, and do not treat null as "zero risk".
 *   *Chinese Template*: `放射治疗决策与剂量计划：推荐对颅内病灶实施[SRS / fSRT / WBRT / HA-WBRT]放射治疗[REF-X]。具体物理剂量与分割方案拟定为：[如单次SRS 20 Gy，或分次fSRT 27 Gy/3f，或WBRT 30 Gy/10f][REF-X]。经评估，患者的放射性坏死风险评分（Radionecrosis Risk Score）为[低/中/高]风险[REF-X]。为了最大程度保护患者的认知功能，在全脑放疗期间建议采取[海马区保护（HA-WBRT）及联合麦曼汀保护神经功能]策略[REF-X]。若病灶紧邻视神经/脑干，单次剂量严禁超过[12-15] Gy的安全上限[REF-X]。`
 
 ### 5.7 systemic_therapy_recommendation (`str`)

@@ -568,7 +568,17 @@ class RadiationOutput(BaseModel):
     radiation_modality: Literal["SRS", "fSRT", "WBRT", "Hippocampal-sparing WBRT", "none"]
     dose_fractionation: str
     dose_dual_track_verified: bool
-    radionecrosis_risk_score: float
+    radionecrosis_risk_score: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "放射性坏死风险评分（0.0-1.0）。仅当能引用具体已验证的预测模型/评分表"
+            "并给出全部输入变量时才可填数值；无可用模型或输入缺失时必须填 null"
+            "（表示'未计算、无评分'），并把定性风险表述写入 local_rejected_alternatives"
+            "（进入临床审查投影），不得填 0 或编造数值。"
+        ),
+    )
     radiation_citations: List[CitedClaim] = Field(default_factory=list)
     local_rejected_alternatives: List[str] = Field(
         description="排除的放疗技术（如为何不选WBRT）及其理由"

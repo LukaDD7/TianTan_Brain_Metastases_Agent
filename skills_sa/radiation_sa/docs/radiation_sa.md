@@ -27,7 +27,7 @@ Output:
     radiation_modality: "SRS" | "fSRT" | "WBRT" | "Hippocampal-sparing WBRT" | "none"
     dose_fractionation: str                  # e.g. "24Gy/1f", "30Gy/10f"
     dose_dual_track_verified: bool           # True only after independent traceable evidence confirms dose
-    radionecrosis_risk_score: float          # 0.0–1.0
+    radionecrosis_risk_score: float | null  # 0.0–1.0, or null = "not computed, no score" (see limitations)
     radiation_citations: List[CitedClaim]    # NCCN-grounded, self-verified
     recommended_regimens: List[RecommendedRegimen]   # Structured dose records for guardrail
     historical_treatments: List[HistoricalTreatment] # Prior therapy — exempt from guardrail
@@ -79,7 +79,11 @@ false and disclose the gap.
 - Maximum 35 tool calls — complex multi-lesion cases with multiple alternative regimens
   may exhaust the budget before all alternatives are verified. The SA will verify the
   primary recommendation and skip secondary alternatives.
-- `radionecrosis_risk_score` is a clinical estimate; it is not a validated ML model output.
+- `radionecrosis_risk_score` must be null unless a validated radionecrosis prediction
+  model with all required input variables was actually retrieved and computed. A bare
+  numeric estimate (e.g. 0.45 without a model) fails clinical audit. When null, put the
+  qualitative risk wording in `local_rejected_alternatives` (that field reaches the
+  clinical review projection; `reasoning` does not). Never use 0 as a "no score" sentinel.
 - Radioresistance classification (melanoma, RCC) is based on LLM semantic judgment of
   the histology summary; it may not cover rare histologies.
 
