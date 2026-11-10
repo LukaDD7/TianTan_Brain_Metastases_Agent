@@ -125,6 +125,28 @@ def test_gap_references_and_latest_source_replace_without_inventing_drugs():
     assert any("主内科" in x for x in systemic_gaps(new))
 
 
+@pytest.mark.parametrize("field", [
+    "eligibility_and_safety", "monitoring_and_reassessment", "decision_gaps",
+])
+def test_unknown_option_reference_names_location_invalid_and_declared_ids(field):
+    b = bundle()
+    if field == "eligibility_and_safety":
+        b[field] = [{"condition_id": "c1", "option_ids": ["o_hold", "never_created"],
+                     "parameter": "synthetic", "patient_fact": bundle()["decision_context"]["performance_status"],
+                     "prerequisite_action": "synthetic", "toxicity_adjustment_or_support": "synthetic"}]
+    elif field == "monitoring_and_reassessment":
+        b[field] = [{"option_ids": ["never_created"], "monitoring": "synthetic",
+                     "continue_condition": "synthetic", "hold_or_switch_trigger": "synthetic"}]
+    else:
+        b[field][0]["option_ids"] = ["never_created"]
+    with pytest.raises(ValidationError) as exc:
+        SystemicAssessmentV1(**b)
+    message = str(exc.value)
+    assert f"{field}[0].option_ids" in message
+    assert "'never_created'" in message
+    assert "declared option_ids: ['o_hold']" in message
+
+
 def test_dangling_option_gap_and_claim_ids_rejected():
     b = bundle()
     b["decision_gaps"][0]["option_ids"] = ["never_created"]

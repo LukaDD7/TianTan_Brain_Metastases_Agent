@@ -77,6 +77,12 @@ AUDITOR_MAX_STEPS = 40
 SA_RATE_LIMIT_RETRIES = 2
 SA_RATE_LIMIT_BACKOFF_SECONDS = (2.0, 5.0)
 LLM_NODE_RETRIES = 2
+# The large structured-report request is especially vulnerable to short gateway
+# disconnects.  Keep bounded retries inside this graph call so transport recovery
+# does not consume a clinical/arbitration repair budget.  Authentication and
+# schema/parse failures never use this channel.
+REPORT_TRANSPORT_RETRIES = 3
+REPORT_TRANSPORT_BACKOFF_SECONDS = (5.0, 15.0, 30.0)
 
 
 def infer_patient_identity(patient_input: str = "", source_file: Optional[str] = None) -> Dict[str, str]:
@@ -1712,21 +1718,31 @@ def _llm_backoff(attempt: int) -> float:
     return _rate_limit_backoff(attempt)
 
 
-def _invoke_llm_with_retry(invoke_fn, payload: Any, *, node_label: str) -> Any:
-    """Retry transient LLM transport/rate-limit failures inside graph nodes."""
+def _invoke_llm_with_retry(
+    invoke_fn, payload: Any, *, node_label: str,
+    max_attempts: int = LLM_NODE_RETRIES,
+    backoff_seconds: tuple[float, ...] = SA_RATE_LIMIT_BACKOFF_SECONDS,
+) -> Any:
+    """Retry only transient transport/rate-limit failures inside graph nodes.
+
+    ``max_attempts`` is the retry allowance *after* the first provider request.
+    Bounds are per graph invocation, not clinical-revision allowances.  A
+    structured report may therefore recover from a disconnected gateway without
+    discarding its current draft or spending an arbitration stage override.
+    """
     last_exc: Exception | None = None
-    for attempt in range(LLM_NODE_RETRIES + 1):
+    for attempt in range(max_attempts + 1):
         try:
             return invoke_fn(payload)
         except Exception as exc:
             last_exc = exc
-            if attempt >= LLM_NODE_RETRIES or not _is_retryable_llm_error(exc):
+            if attempt >= max_attempts or not _is_retryable_llm_error(exc):
                 raise
-            wait_s = _llm_backoff(attempt)
+            wait_s = backoff_seconds[min(attempt, len(backoff_seconds) - 1)]
             print(
                 f"  ⏳ [{node_label}] transient LLM error "
-                f"({exc.__class__.__name__}); retry {attempt + 1}/{LLM_NODE_RETRIES} "
-                f"after {wait_s:.1f}s."
+                f"({exc.__class__.__name__}); retry {attempt + 1}/{max_attempts} "
+                f"after {wait_s:.1f}s.", flush=True,
             )
             time.sleep(wait_s)
     assert last_exc is not None
@@ -2119,10 +2135,18 @@ def node_sa_completion_gate(state: MDTState):
         status = record.get("status")
         extraction = record.get("extraction_method")
         if status != "success" or extraction not in {"structured_response", "tool_calls", "direct_structured_completion"}:
-            detail = record.get("error_type") or record.get("error_message") or extraction or status
+            detail = record.get("error_message") or record.get("error_type") or extraction or status
             err = f"{agent}: non-structured SA output ({detail})"
             errors.append(err)
             request: Dict[str, Any] = {"agent": agent, "reason": err, "severity": "hard"}
+            if record.get("error_type") in {"SystemicContractValidationError", "PharmacyContractValidationError"}:
+                request["instruction"] = (
+                    "Your previous Output failed deterministic schema validation. Correct the exact "
+                    f"validation error and resubmit the complete structured Output: {detail}. "
+                    "Reuse already retrieved evidence; do not restart evidence searches just to repair "
+                    "a schema/reference error. Check every cross-reference against the IDs declared "
+                    "in the same Output. The invalid submission is not an accepted clinical revision."
+                )
             if record.get("error_type") == "tool_call_loop":
                 diag = record.get("loop_diagnostics") or {}
                 repeated = diag.get("duplicate_tool_calls") or []
@@ -4860,7 +4884,8 @@ def node_orchestrator_review(state: MDTState):
         response = _invoke_llm_with_retry(structured_llm.invoke, [
             SystemMessage(content=synthesis_prompt),
             HumanMessage(content=synthesis_human),
-        ], node_label="node_orchestrator_review")
+        ], node_label="node_orchestrator_review", max_attempts=REPORT_TRANSPORT_RETRIES,
+            backoff_seconds=REPORT_TRANSPORT_BACKOFF_SECONDS)
         transport_retryable = False
     except Exception as exc:
         response = None

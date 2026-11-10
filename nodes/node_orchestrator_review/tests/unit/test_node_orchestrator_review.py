@@ -1099,6 +1099,56 @@ class TestMissingStructuredReport(unittest.TestCase):
                 **merged, "failure_arbitration_decision": decision}) == END
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_synthesis_recovers_in_node_without_spending_arbitration_budget(self, mock_llm_factory):
+        """A fourth provider request is bounded transport recovery, not a revision."""
+        from core.v9_orchestrator_graph import node_orchestrator_review
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            RuntimeError("APIConnectionError: Connection error."),
+            RuntimeError("APIConnectionError: Connection error."),
+            RuntimeError("APIConnectionError: Connection error."),
+            {"parsed": _mock_mdt_final_report(), "parsing_error": None,
+             "raw": AIMessage(content="")},
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        with patch("core.v9_orchestrator_graph.time.sleep", return_value=None) as sleep:
+            result = node_orchestrator_review(_make_minimal_state())
+        assert structured.invoke.call_count == 4
+        assert [c.args[0] for c in sleep.call_args_list] == [5.0, 15.0, 30.0]
+        assert result["final_report"]
+        # A successful synthesis is one clinical draft, regardless of how many
+        # disconnected provider requests were needed to obtain it.
+        assert result["revision_count"] == 1
+        assert not result.get("failure_arbitration_decision")
+        assert result["report_execution_receipt"]["status"] == "complete"
+        assert len(result["report_request_receipts"]) == 1
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_synthesis_transport_retry_stays_bounded_and_preserves_nontransport_stop(self, mock_llm_factory):
+        """Four failed requests cannot mint another revision or swallow auth errors."""
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration)
+        structured = MagicMock()
+        structured.invoke.side_effect = RuntimeError("APIConnectionError: Connection error.")
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        with patch("core.v9_orchestrator_graph.time.sleep", return_value=None):
+            result = node_orchestrator_review(_make_minimal_state())
+        assert structured.invoke.call_count == 4
+        assert result["final_report"] is None
+        assert result["report_execution_receipt"]["error_type"] == "RuntimeError"
+        assert result["report_execution_receipt"]["transport_retry_attempt"] == 0
+        # One outer retry remains the safety-net for a request lineage that
+        # survived all four transport attempts; it is not consumed by each retry.
+        retry = node_orchestrator_failure_arbitration({**_make_minimal_state(), **result})
+        assert retry["failure_arbitration_decision"]["action"] == "revise_report"
+
+        structured.invoke.side_effect = RuntimeError("AuthenticationError: invalid credentials")
+        structured.invoke.reset_mock()
+        auth = node_orchestrator_review(_make_minimal_state())
+        assert structured.invoke.call_count == 1
+        assert auth["report_execution_receipt"]["retryable"] is False
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_message_only_transport_failure_preserves_bounded_retry_classification(self, mock_llm_factory):
         from core.v9_orchestrator_graph import (
             node_orchestrator_review, node_orchestrator_failure_arbitration,
@@ -1109,12 +1159,13 @@ class TestMissingStructuredReport(unittest.TestCase):
             RuntimeError("HTTP 503: service temporarily unavailable"),
             RuntimeError("HTTP 503: service temporarily unavailable"),
             RuntimeError("HTTP 503: service temporarily unavailable"),
+            RuntimeError("HTTP 503: service temporarily unavailable"),
             RuntimeError("AuthenticationError: invalid credentials"),
         ]
         mock_llm_factory.return_value.with_structured_output.return_value = structured
         state = _make_minimal_state()
         first = node_orchestrator_review(state)
-        assert structured.invoke.call_count == 3
+        assert structured.invoke.call_count == 4
         assert first["report_execution_receipt"]["retryable"] is True
         assert "error" not in first["report_execution_receipt"]
 
@@ -1124,7 +1175,7 @@ class TestMissingStructuredReport(unittest.TestCase):
         mock_llm_factory.return_value.with_structured_output.assert_called_once()
 
         changed = node_orchestrator_review({**state, **first, **retry})
-        assert structured.invoke.call_count == 4
+        assert structured.invoke.call_count == 5
         assert "ORCHESTRATOR FAILURE ARBITRATION" not in structured.invoke.call_args.args[0][0].content
         assert changed["report_execution_receipt"]["retryable"] is False
         stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **changed})

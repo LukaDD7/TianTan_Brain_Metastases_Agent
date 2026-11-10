@@ -44,6 +44,37 @@ def test_sa_completion_gate_blocks_failed_required_sa():
     assert out["sa_revision_requests"][0]["agent"] == "radiation-oncology-specialist"
 
 
+def test_contract_failure_feeds_exact_validation_error_into_targeted_revision():
+    from core.v9_orchestrator_graph import dispatch_sa_revisions
+    error = (
+        "1 validation error for PrimaryOncologyOutputV2\n"
+        "systemic_assessment.treatment_history.1\n"
+        "  Value error, Explain that the last-recorded administration is not a confirmed permanent stop"
+    )
+    state = {
+        "patient_input": "synthetic",
+        "stage_1_agents": ["primary-oncology-specialist"],
+        "stage_2_agents": [],
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "degraded",
+            "extraction_method": "tool_calls", "error_type": "SystemicContractValidationError",
+            "error_message": error, "output": {}, "source_revision": 1,
+        }],
+        "messages": [],
+    }
+    out = node_sa_completion_gate(state)
+    request = out["sa_revision_requests"][0]
+    assert out["sa_completion_passed"] is False
+    assert error in request["reason"]
+    assert "systemic_assessment.treatment_history.1" in request["instruction"]
+    assert "do not restart evidence searches" in request["instruction"]
+    reason = dispatch_sa_revisions({**state, **out})[0].arg["revision_reason"]
+    assert "last-recorded administration is not a confirmed permanent stop" in reason
+    assert "do not restart evidence searches" in reason
+    assert "systemic_assessment.treatment_history.1" in reason
+    assert '"finding_id": "repair_' in reason
+
+
 def test_sa_completion_gate_turns_tool_loop_into_targeted_revision_request():
     state = {
         "stage_1_agents": [],

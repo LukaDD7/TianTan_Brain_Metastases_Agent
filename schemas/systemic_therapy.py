@@ -273,9 +273,14 @@ class SystemicAssessmentV1(BaseModel):
         options, gaps = set(ids), {g.gap_id for g in self.decision_gaps}
         if len(gaps) != len(self.decision_gaps):
             raise ValueError("Duplicate gap_id")
-        for item in [*self.eligibility_and_safety, *self.monitoring_and_reassessment, *self.decision_gaps]:
-            if not set(item.option_ids).issubset(options):
-                raise ValueError("Unknown option reference")
+        for field in ("eligibility_and_safety", "monitoring_and_reassessment", "decision_gaps"):
+            for index, item in enumerate(getattr(self, field)):
+                unknown = sorted(set(item.option_ids) - options)
+                if unknown:
+                    raise ValueError(
+                        f"Unknown option reference(s) {unknown} at {field}[{index}].option_ids; "
+                        f"declared option_ids: {sorted(options)}"
+                    )
         for item in self.coverage_review:
             if not set(item.gap_ids).issubset(gaps):
                 raise ValueError("Unknown gap reference")
