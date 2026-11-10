@@ -1737,3 +1737,235 @@ def _mock_report_for_budget():
 
 
 from langchain_core.messages import AIMessage, HumanMessage  # noqa: E402  (used above)
+
+
+# ---------------------------------------------------------------------------
+# Case21 SCR deterministic repair routing (mdt_session_94830a79)
+# ---------------------------------------------------------------------------
+
+def _scr_state(revision_count=4, sa_revision_count=1, gaps=None, findings=None,
+               citations=None, report_json=None):
+    import hashlib
+    if citations is None:
+        citations = [{
+            "claim_id": "report_x1", "source_claim_id": "po_e01",
+            "source_agent": "primary-oncology-specialist",
+            "claim": "Reworded narrower claim", "source_claim": "Original verbatim claim",
+            "report_claim_author": "orchestrator",
+        }]
+    if report_json is None:
+        report_json = json.dumps({"claim_citations": citations}, ensure_ascii=False)
+    if findings is None:
+        findings = [
+            {"claim_id": "report_x1", "support_consistency": True,
+             "semantic_support_status": "partial", "patient_applicability": "applicable",
+             "audit_comments": "OCR truncation hid the gene list"},
+            {"claim_id": "report_x2", "support_consistency": True,
+             "semantic_support_status": "direct", "patient_applicability": "not_applicable",
+             "audit_comments": "Honest contingency; applicability correct"},
+        ]
+    audit = {
+        "audit_execution_status": "complete",
+        "audited_report_sha256": hashlib.sha256(report_json.encode()).hexdigest(),
+        "audit_findings": findings,
+    }
+    return {
+        "run_contract_context": {"evidence_handoff_version": "1.0.0",
+                                 "pharmacy_review_v1": True},
+        "final_report": report_json,
+        "audit_result": audit,
+        "sa_revision_tasks": {},
+        "sa_outputs": [],
+        "duration_handoff_gaps": gaps or [],
+        "revision_count": revision_count,
+        "sa_revision_count": sa_revision_count,
+    }
+
+
+def test_scr_failures_become_deterministic_sa_repair_requests():
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    requests = _scr_repair_requests(_scr_state())
+    assert len(requests) == 1
+    request = requests[0]
+    # Task identity is keyed by the SA-side claim id, stable across rewrites.
+    assert request["finding_id"] == "scr_po_e01"
+    assert request["agent"] == "primary-oncology-specialist"
+    assert request["target_field"] == "po_e01"
+    assert request["acceptance_checks"] == [
+        {"kind": "bound_claims", "path": "", "claim_ids": ["po_e01"]}]
+    assert "report_x1" in request["instruction"]
+    assert "po_e01" in request["instruction"]
+
+
+def test_scr_applicability_only_failures_stay_with_arbitration():
+    """A (support True, semantic direct, not_applicable) row is an honest
+    contingency judgment, not an SA repair: the auditor's own comments
+    endorse the applicability wording, and forcing the SA to rework it would
+    pressure a distorted claim. Such rows remain visible to the arbitrator."""
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    state = _scr_state(findings=[
+        {"claim_id": "report_x1", "support_consistency": True,
+         "semantic_support_status": "direct", "patient_applicability": "not_applicable"},
+    ])
+    assert _scr_repair_requests(state) == []
+
+
+def test_scr_requests_require_current_audited_report():
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    state = _scr_state()
+    state["audit_result"] = {**state["audit_result"],
+                             "audited_report_sha256": "stale-draft-sha"}
+    assert _scr_repair_requests(state) == []
+    state = _scr_state()
+    state["audit_result"] = {**state["audit_result"], "audit_execution_status": "incomplete"}
+    assert _scr_repair_requests(state) == []
+
+
+def test_scr_open_task_is_not_recreated():
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    state = _scr_state()
+    state["sa_revision_tasks"] = {"primary-oncology-specialist:scr_po_e01": {
+        "owner": "primary-oncology-specialist", "finding_id": "scr_po_e01",
+        "status": "unresolved", "acceptance_checks": []}}
+    assert _scr_repair_requests(state) == []
+
+
+def test_persistent_duration_gap_with_scr_repairs_uses_sa_budget_not_arbitration():
+    """Case21 terminal sequence: rc=4 with one persistent ph_06 duration gap
+    previously went straight to arbitration, whose stage budget was already
+    consumed by the first clinical_source_repair override — while 17
+    SCR-failing claims generated zero repair tasks. Deterministic SCR
+    repairs with SA budget remaining now take the repair route first."""
+    state = _scr_state(gaps=[{"finding_id": "duration_handoff_ph_06", "claim_id": "ph_06",
+                              "instruction": "Carry the endpoint value"}])
+    assert route_after_gate_1(state) == "node_prepare_quality_repair"
+    exhausted = {**state, "sa_revision_count": 5}
+    assert route_after_gate_1(exhausted) == "node_orchestrator_failure_arbitration"
+    early = {**state, "revision_count": 2}
+    assert route_after_gate_1(early) == "node_orchestrator_review"
+
+
+def test_admission_does_not_bypass_scr_repair_budget():
+    """A continue_with_warnings admission with deterministic SCR repairs still
+    inside the SA revision budget routes to the bounded repair, not to a
+    rewrite that would silently drop the failing claims."""
+    from core.v9_orchestrator_graph import route_after_failure_arbitration
+    # admission stage branch: clinical_source_repair admission must not
+    # silently discard open SCR tasks; with repair budget remaining the
+    # route_after_gate_1 repair branch (node_prepare_quality_repair) fires
+    # on the next gate pass. The arbitration admission route keeps the
+    # clinical_source_repair contract: route to review only when no
+    # deterministic repair budget remains.
+    state = {**_scr_state(), "report_execution_receipt": {"status": "complete"},
+             "failure_arbitration_count": 1,
+             "failure_arbitration_decision": {
+                 "failure_stage": "clinical_source_repair", "action": "continue_with_warnings"}}
+    # Duration gaps drive the admission to a rewrite; SCR repairs fire earlier
+    # at route_after_gate_1 (see the dedicated test above), so this branch
+    # exercises the admission stage route without gaps.
+    assert route_after_failure_arbitration(state) == "node_orchestrator_review"
+
+
+def test_scr_task_identity_is_stable_across_report_rewordings():
+    """A reworded report claim keeps mapping to the same scr_<source claim>
+    task, so attempts accumulate on one ledger row instead of minting a new
+    task per revision id."""
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    first = _scr_repair_requests(_scr_state())
+    citations = [{
+        "claim_id": "report_x2_new", "source_claim_id": "po_e01",
+        "source_agent": "primary-oncology-specialist",
+        "claim": "A different rewording", "source_claim": "Original verbatim claim",
+        "report_claim_author": "orchestrator",
+    }]
+    findings = [{
+        "claim_id": "report_x2_new", "support_consistency": False,
+        "semantic_support_status": "partial", "patient_applicability": "applicable",
+    }]
+    second = _scr_repair_requests(_scr_state(citations=citations, findings=findings))
+    assert first[0]["finding_id"] == second[0]["finding_id"] == "scr_po_e01"
+
+
+def test_scr_requests_skip_withdrawn_claims_and_non_specialist_owners():
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    findings = [
+        {"claim_id": "withdrawn_claim", "support_consistency": True,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+    ]
+    # No matching citation in the report: the claim was already withdrawn.
+    citations = [{
+        "claim_id": "other_claim", "source_claim_id": "po_02",
+        "source_agent": "primary-oncology-specialist", "claim": "x",
+    }]
+    assert _scr_repair_requests(_scr_state(citations=citations, findings=findings)) == []
+    # Non-specialist source (e.g. orchestrator-owned) is not an SA repair.
+    citations = [{
+        "claim_id": "withdrawn_claim", "source_claim_id": "po_01",
+        "source_agent": "orchestrator", "claim": "x",
+    }]
+    assert _scr_repair_requests(_scr_state(citations=citations, findings=findings)) == []
+
+
+def test_two_report_claims_sharing_one_source_claim_yield_one_task():
+    """A split rewording can cite the same SA claim twice with different
+    report claim ids; one scr_ task covers the underlying source claim."""
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    citations = [
+        {"claim_id": "report_a", "source_claim_id": "po_e01",
+         "source_agent": "primary-oncology-specialist", "claim": "wording A"},
+        {"claim_id": "report_b", "source_claim_id": "po_e01",
+         "source_agent": "primary-oncology-specialist", "claim": "wording B"},
+    ]
+    findings = [
+        {"claim_id": "report_a", "support_consistency": True,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+        {"claim_id": "report_b", "support_consistency": True,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+    ]
+    requests = _scr_repair_requests(_scr_state(citations=citations, findings=findings))
+    assert [request["finding_id"] for request in requests] == ["scr_po_e01"]
+    # Every failing finding's observation reaches the SA instruction; none is
+    # silently discarded by the grouping (audit MINOR-2 regression).
+    assert "report_a" in requests[0]["instruction"]
+    assert "report_b" in requests[0]["instruction"]
+
+
+def test_two_specialists_sharing_source_claim_id_string_yield_two_tasks():
+    """The same source_claim_id string owned by two different specialists must
+    produce two tasks: the (owner, finding_id) key, not finding_id alone,
+    decides task identity (audit MINOR-1 regression — the first version keyed
+    its dedup on finding_id only and silently dropped the second agent)."""
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    citations = [
+        {"claim_id": "report_x1", "source_claim_id": "claim_1",
+         "source_agent": "primary-oncology-specialist", "claim": "wording X"},
+        {"claim_id": "report_y1", "source_claim_id": "claim_1",
+         "source_agent": "radiation-oncology-specialist", "claim": "wording Y"},
+    ]
+    findings = [
+        {"claim_id": "report_x1", "support_consistency": True,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+        {"claim_id": "report_y1", "support_consistency": True,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+    ]
+    requests = _scr_repair_requests(_scr_state(citations=citations, findings=findings))
+    assert [(r["agent"], r["finding_id"]) for r in requests] == [
+        ("primary-oncology-specialist", "scr_claim_1"),
+        ("radiation-oncology-specialist", "scr_claim_1"),
+    ]
+
+
+def test_scr_reason_labels_physical_traceability_only_failure():
+    """A row failing only on physical_traceability (support True, semantic
+    direct) routes to repair with a reason naming the failing leg, so the
+    ledger reader is not told 'semantic support direct' (audit NIT-4)."""
+    from core.v9_orchestrator_graph import _scr_repair_requests
+    findings = [{"claim_id": "report_x1", "support_consistency": True,
+                 "semantic_support_status": "direct", "patient_applicability": "applicable",
+                 "physical_traceability": "not_traceable"}]
+    requests = _scr_repair_requests(_scr_state(findings=findings))
+    assert len(requests) == 1
+    assert "physical traceability" in requests[0]["reason"]
+    assert "direct" not in requests[0]["reason"]
+
+

@@ -6460,6 +6460,129 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
     return END
 
 
+def _scr_repair_requests(state):
+    """Deterministic D-direction: SCR-failing per-claim findings become SA repairs.
+
+    Per-claim ``audit_findings`` are invisible to ``source_repair_requests``
+    (they are not ClinicalAuditFinding rows), so a Gate 1 SCR failure had no
+    deterministic repair path once the report revision budget was spent: the
+    failing rows only reached the next synthesis prompt (soft, rc-budgeted)
+    and the arbitration LLM, whose single stage override is consumed by the
+    first failure (Case21 mdt_session_94830a79: 17 SCR-failing claims
+    intersected zero of 30 resolved repair tasks while one persistent
+    duration gap exhausted the clinical_source_repair stage budget).
+
+    Only rows the source owner can actually repair are routed: semantic or
+    support failures on a claim carried by the current report. A row that
+    fails SCR purely on patient_applicability (support True, semantic
+    'direct') is an honest contingency judgment — the auditor's own comments
+    endorse it — and stays visible to arbitration instead of pressuring the
+    SA to distort the applicability wording.
+    """
+    if not (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
+        return []
+    audit = state.get("audit_result") or {}
+    if not isinstance(audit, dict) or audit.get("audit_execution_status") != "complete":
+        return []
+    report_raw = state.get("final_report")
+    if not report_raw:
+        return []
+    audited_sha = audit.get("audited_report_sha256")
+    if not isinstance(audited_sha, str) or audited_sha != hashlib.sha256(
+            report_raw.encode()).hexdigest():
+        # The judgments describe a historical draft, not the current report.
+        return []
+    try:
+        citations = json.loads(report_raw).get("claim_citations") or []
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(citations, list):
+        return []
+    existing = {(task.get("owner"), task.get("finding_id"))
+                for task in open_tasks(state.get("sa_revision_tasks"))
+                if isinstance(task, dict)}
+    # Group per source claim AND owner: two report claims can share one source
+    # claim (e.g. a split rewording), and the same source_claim_id string from
+    # two different specialists must stay two separate tasks. Every failing
+    # finding of the group contributes its auditor observation so none is
+    # silently discarded.
+    grouped = {}
+    order = []
+    for finding in _failing_audit_findings(audit):
+        if not isinstance(finding, dict):
+            continue
+        support = _coerce_finding_flag(
+            finding.get("support_consistency"), _SUPPORT_CONSISTENCY_ALIASES)
+        semantic = finding.get("semantic_support_status")
+        if support is True and semantic == "direct" and _coerce_finding_flag(
+                finding.get("physical_traceability"),
+                _PHYSICAL_TRACEABILITY_ALIASES) is not False:
+            continue
+        claim_id = finding.get("claim_id")
+        citation = next((c for c in citations
+                         if isinstance(c, dict) and c.get("claim_id") == claim_id), None)
+        if not citation:
+            # The report already withdrew or never carried this claim.
+            continue
+        owner = citation.get("source_agent")
+        if not isinstance(owner, str) or not owner.endswith("-specialist"):
+            continue
+        source_claim_id = citation.get("source_claim_id") or claim_id
+        # Keyed by (owner, SA-side claim id) so a reworded report claim maps to
+        # one stable task identity per owning agent across rewrites (attempts
+        # accumulate instead of minting a fresh task per revision id).
+        finding_id = "scr_" + str(source_claim_id)
+        key = (owner, finding_id)
+        if key in existing:
+            continue
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append((claim_id, finding))
+    requests = []
+    for key in order:
+        owner, finding_id = key
+        findings = grouped[key]
+        first_claim_id, first = findings[0]
+        support = _coerce_finding_flag(
+            first.get("support_consistency"), _SUPPORT_CONSISTENCY_ALIASES)
+        physical = _coerce_finding_flag(
+            first.get("physical_traceability"), _PHYSICAL_TRACEABILITY_ALIASES)
+        if support is True and first.get("semantic_support_status") == "direct":
+            failure_legs = "physical traceability unverified"
+        else:
+            failure_legs = f"semantic support {first.get('semantic_support_status')}"
+        observations = " ".join(
+            f"[Report claim {cid}] "
+            f"{_bounded_audit_text(f.get('audit_comments'), 900)} "
+            f"Report wording: {_bounded_audit_text(f.get('claim'), 600)}"
+            for cid, f in findings)
+        requests.append({
+            "agent": owner,
+            "finding_id": finding_id,
+            "reason": (f"Gate 1 SCR failure on report claim {first_claim_id} "
+                       f"({failure_legs})"),
+            "severity": "clinical_audit",
+            "target_field": str(finding_id[4:]),
+            "description": (
+                "The independent auditor judged the report's wording of this source claim "
+                "as not fully supported by the cited evidence."),
+            "instruction": (
+                f"Per-claim auditor observations ({len(findings)} report claim(s)): "
+                f"{observations} "
+                f"Re-read the complete underlying source for claim {finding_id[4:]} "
+                "(every window of the same section, not only the cited one), then re-emit "
+                "the claim so every element is verbatim supported by the read evidence with "
+                "its active evidence_handle, or withdraw the claim if the source does not "
+                "support it. Do not broaden the population, endpoint or dose wording to "
+                "force support; keep applicability limits explicit."
+            ),
+            "acceptance_checks": [
+                {"kind": "bound_claims", "path": "", "claim_ids": [str(finding_id[4:])]}],
+        })
+    return requests
+
+
 def _source_repair_requests(state):
     """Return actionable source defects, excluding admitted review states.
 
@@ -6481,6 +6604,10 @@ def _source_repair_requests(state):
         citations = []
     requests = source_repair_requests((state.get("audit_result") or {}).get("clinical_findings", []),
                                     citations, _latest_sa_outputs(state.get("sa_outputs", [])))
+    # D-direction: SCR-failing per-claim judgments are deterministic repair
+    # candidates too, not only LLM-visible feedback. They share the same
+    # bounded budget and task ledger as every other source repair.
+    requests.extend(_scr_repair_requests(state))
     # A clinical finding may be a persistent limitation rather than a new repair.
     # The auditor must explicitly resolve each task against the submitted Output;
     # the presence of a finding alone cannot recreate an already reviewed task.
@@ -6531,7 +6658,17 @@ def route_after_gate_1(state: MDTState) -> str:
             return "node_orchestrator_failure_arbitration"
     handoff_requests = _duration_handoff_requests(state)
     if handoff_requests:
-        return "node_orchestrator_review" if (state.get("revision_count", 0) or 0) <= 2 else "node_orchestrator_failure_arbitration"
+        if (state.get("revision_count", 0) or 0) <= 2:
+            return "node_orchestrator_review"
+        # Report budget exhausted: a persistent duration gap must not spend the
+        # arbitration stage override while deterministic source repairs (SCR
+        # per-claim findings included) still have SA revision budget left.
+        # Case21 mdt_session_94830a79: one ph_06 gap exhausted the
+        # clinical_source_repair stage budget while 17 SCR-failing claims
+        # generated zero repair tasks.
+        if _source_repair_requests(state) and _sa_revision_budget_allows(state):
+            return "node_prepare_quality_repair"
+        return "node_orchestrator_failure_arbitration"
     if _source_repair_requests(state):
         if _sa_revision_budget_allows(state):
             return "node_prepare_quality_repair"
