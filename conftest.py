@@ -9,6 +9,8 @@ import pytest
 
 
 LIVE_LLM_TEST_FILES = {
+    'test_v9_graph_e2e.py',
+    'test_v9_triage_e2e.py',
     'test_node_debate_integration.py',
     'test_node_evidence_audit_integration.py',
     'test_node_orchestrator_review_integration.py',

@@ -132,7 +132,7 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
     from core.revision_context import revision_source_context
     records = [
         {"agent": "imaging-specialist", "output_id": "image-1", "source_revision": 0,
-         "status": "success", "output": {
+         "status": "success", "extraction_method": "structured_response", "output": {
              "reasoning": "full historical reasoning " * 3000,
              "lesion_count": 2, "location_details": "One lesion shrank; one stable surgical bed.",
              "imaging_citations": [{"claim_id": "image-1", "claim": "Lesion shrank",
@@ -140,6 +140,7 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
                                     "source_core_summary": "large physical passage " * 1000,
                                     "tool_args_json": "full replay arguments"}]}},
         {"agent": "neurosurgery-specialist", "status": "success",
+         "output_id": "test/neurosurgery/0", "source_revision": 0, "extraction_method": "structured_response",
          "output": {"surgical_rationale": [{
              "claim_id": "sx-1", "claim": "Decompression is an option",
              "citation": "Patient MRI observation",
@@ -150,6 +151,8 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
              "tool_args": {"full": "surgical replay arguments"},
          }]}},
         {"agent": "primary-oncology-specialist", "status": "success",
+         "output_id": "test/primary/0", "source_revision": 0,
+         "extraction_method": "structured_response",
          "output": {"reasoning": "own output must stay only in the resumed checkpoint"}},
         {"agent": "radiation-oncology-specialist", "status": "degraded",
          "error_type": "SystemicContractValidationError",
@@ -169,7 +172,7 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
     assert "full replay arguments" not in text
     assert "own output must stay" not in text
     assert "not clinical content" not in text
-    assert "unavailable_for_clinical_revision" in text
+    assert "unavailable_for_clinical_revision" not in text
     assert len(text) < 10_000
 
 
@@ -184,11 +187,12 @@ def test_revision_dispatch_projects_each_worker_without_mutating_other_sources()
             {"agent": "radiation-oncology-specialist", "instruction": "Check another finding"},
         ],
         "sa_outputs": [
-            {"agent": "imaging-specialist", "output": output, "status": "success"},
+            {"agent": "imaging-specialist", "output": output, "status": "success",
+             "output_id": "test/imaging/0", "source_revision": 0, "extraction_method": "structured_response"},
             {"agent": "primary-oncology-specialist", "source_revision": 0,
-             "status": "success", "output": {"reasoning": "own checkpoint"}},
+             "status": "success", "output_id": "test/primary/0", "extraction_method": "structured_response", "output": {"reasoning": "own checkpoint"}},
             {"agent": "radiation-oncology-specialist", "source_revision": 1,
-             "status": "success", "output": {"reasoning": "own checkpoint"}},
+             "status": "success", "output_id": "test/radiation/0", "extraction_method": "structured_response", "output": {"reasoning": "own checkpoint"}},
         ],
     }
     sends = graph.dispatch_sa_revisions(current)
@@ -216,7 +220,8 @@ def test_prepared_revision_uses_canonical_task_without_duplicate_instructions():
         }],
         "sa_outputs": [{
             "agent": "primary-oncology-specialist", "status": "success",
-            "source_revision": 0, "output": {"reasoning": "own checkpoint"},
+            "source_revision": 0, "output_id": "test/primary/0",
+            "extraction_method": "structured_response", "output": {"reasoning": "own checkpoint"},
         }],
     }
     state["sa_revision_tasks"] = graph.prepare_tasks(state, state["sa_outputs"])
@@ -242,6 +247,7 @@ def test_prepared_multi_request_revision_preserves_every_task_once_and_severitie
              "severity": "evidence_handoff"},
         ],
         "sa_outputs": [{"agent": "primary-oncology-specialist", "status": "success",
+         "output_id": "test/primary/0", "extraction_method": "structured_response",
                         "source_revision": 0, "output": {"reasoning": "own checkpoint"}}],
     }
     state["sa_revision_tasks"] = graph.prepare_tasks(state, state["sa_outputs"])
@@ -265,6 +271,7 @@ def test_partial_ledger_keeps_missing_identity_checks_and_deduplicates_reasons()
              "acceptance_checks": [{"kind": "field_present", "path": "kps_score", "claim_ids": []}]},
         ],
         "sa_outputs": [{"agent": "primary-oncology-specialist", "status": "success",
+         "output_id": "test/primary/0", "extraction_method": "structured_response",
                         "source_revision": 0, "output": {"histology": "synthetic"}}],
     }
     full = graph.prepare_tasks(state, state["sa_outputs"])
@@ -287,7 +294,9 @@ def test_partial_ledger_keeps_missing_identity_checks_and_deduplicates_reasons()
 
 def test_revision_projection_retains_targetable_mutation_decision_fields():
     from core.revision_context import revision_source_context
-    records = [{"agent": "primary-oncology-specialist", "status": "success", "output": {
+    records = [{"agent": "primary-oncology-specialist", "status": "success",
+                "output_id": "test/primary/0", "source_revision": 0,
+                "extraction_method": "structured_response", "output": {
         "has_targetable_mutation": True,
         "candidate_drug_list": ["synthetic option"],
         "recommended_systemic_drug": "synthetic recommendation",

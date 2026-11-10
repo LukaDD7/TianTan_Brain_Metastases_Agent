@@ -29,7 +29,9 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 def _make_sa_outputs_with_citations() -> list:
     return [
         {
-            "agent": "imaging-specialist",
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "test/imaging/0", "source_revision": 0,
             "output": {
                 "imaging_citations": [
                     {
@@ -52,7 +54,9 @@ def _make_sa_outputs_with_citations() -> list:
             },
         },
         {
-            "agent": "primary-oncology",
+            "agent": "primary-oncology", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "test/primary/0", "source_revision": 0,
             "output": {
                 "imaging_citations": [],
                 "oncology_citations": [
@@ -157,7 +161,9 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
 
         sa_outputs = [
             {
-                "agent": "imaging-specialist",
+                "agent": "imaging-specialist", "status": "success",
+                "extraction_method": "structured_response",
+                "output_id": "test/imaging/0", "source_revision": 0,
                 "output": {
                     "imaging_citations": [
                         {"claim": "No citation here"},  # missing 'citation' key
@@ -186,7 +192,9 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
 
         sa_outputs = [
             {
-                "agent": "molecular-pathology-specialist",
+                "agent": "molecular-pathology-specialist", "status": "success",
+                "extraction_method": "structured_response",
+                "output_id": "test/molecular/0", "source_revision": 0,
                 "output": {
                     "drug_safety_disclosures": [
                         {
@@ -229,7 +237,9 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
 
         sa_outputs = [
             {
-                "agent": "neurosurgery-specialist",
+                "agent": "neurosurgery-specialist", "status": "success",
+                "extraction_method": "structured_response",
+                "output_id": "test/neurosurgery/0", "source_revision": 0,
                 "output": {
                     "surgical_rationale": [
                         {
@@ -583,10 +593,15 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
             },
             [
                 {
-                    "agent": "primary-oncology-specialist",
+                    "agent": "primary-oncology-specialist", "status": "success",
+                    "extraction_method": "structured_response",
+                    "output_id": "test/primary/0", "source_revision": 0,
                     "output": {"primary_tumor_type": "Colorectal Cancer", "kps_score": None},
                 },
-                {"agent": "imaging-specialist", "output": {"lesion_count": 4}},
+                {"agent": "imaging-specialist", "status": "success",
+                 "extraction_method": "structured_response",
+                 "output_id": "test/imaging/0", "source_revision": 0,
+                 "output": {"lesion_count": 4}},
             ],
         )
 
@@ -771,7 +786,9 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         state = _make_minimal_state(
             sa_outputs=[
                 {
-                    "agent": "primary-oncology-specialist",
+                    "agent": "primary-oncology-specialist", "status": "success",
+                    "extraction_method": "structured_response",
+                    "output_id": "test/primary/0", "source_revision": 0,
                     "output": {
                         "primary_tumor_type": "胃/贲门腺癌",
                         "kps_score": 60,
@@ -779,7 +796,9 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
                     },
                 },
                 {
-                    "agent": "imaging-specialist",
+                    "agent": "imaging-specialist", "status": "success",
+                    "extraction_method": "structured_response",
+                    "output_id": "test/imaging/0", "source_revision": 0,
                     "output": {"lesion_count": 2},
                 },
             ],
@@ -809,7 +828,9 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         state = _make_minimal_state(
             sa_outputs=[
                 {
-                    "agent": "primary-oncology-specialist",
+                    "agent": "primary-oncology-specialist", "status": "success",
+                    "extraction_method": "structured_response",
+                    "output_id": "test/primary/0", "source_revision": 0,
                     "output": {
                         "primary_tumor_type": "肺腺癌",
                         "kps_score": 80,
@@ -1079,12 +1100,17 @@ class TestMissingStructuredReport(unittest.TestCase):
         state["audit_result"] = {
             "audit_execution_status": "complete",
             "audited_report_sha256": hashlib.sha256(old_report.encode()).hexdigest(),
+            "submitted_revision_review": {"status": "complete", "revision_resolutions": []},
+            "submitted_revision_request_receipts": [{"batch_id": "source-review-1"}],
         }
         state["safety_audit_json"] = '{"critical_violations": [{"rule_id": "SI-old"}]}'
         state["gate_3_critical_violations"] = ["SI-old"]
         result = node_orchestrator_review(state)
         assert result["final_report"] is None
-        assert result["audit_result"] == {}
+        assert result["audit_result"] == {
+            "submitted_revision_review": state["audit_result"]["submitted_revision_review"],
+            "submitted_revision_request_receipts": [{"batch_id": "source-review-1"}],
+        }
         assert result["failure_arbitration_warning"] == ""
         assert result["safety_audit_json"] is None
         assert result["gate_3_critical_violations"] == []
@@ -1287,7 +1313,7 @@ class TestBoundedSynthesisContext(unittest.TestCase):
         historical_report = "historical full report " * 1000
         sa_outputs = [{
             "agent": "imaging-specialist", "output_id": "current-output", "source_revision": 2,
-            "status": "success", "output": {
+            "status": "success", "extraction_method": "structured_response", "output": {
                 "reasoning": "Current comparison shows shrinkage; obtain prior images for confirmation.",
                 "imaging_citations": [{
                     "claim_id": "image-current", "claim": "Current lesion is smaller.",

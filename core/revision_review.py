@@ -22,6 +22,128 @@ from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
 from core.revision_tracking import apply_audit_resolutions, open_tasks
 
 
+SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET = 1
+
+
+def submitted_review_execution_recovery(state):
+    """Bounded transport recovery, never a clinical repair authorization.
+
+    The per-call transport retry wrapper has already run. Only its recorded
+    retryable transport failure permits one fresh graph-level review attempt;
+    malformed projections, schemas, identities and verdict conflicts stop.
+    """
+    review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
+    recorded_attempt = state.get("submitted_revision_review_retry_count", 0) or 0
+    recovery = state.get("submitted_revision_review_recovery") or {}
+    if (not isinstance(recorded_attempt, int) or isinstance(recorded_attempt, bool)
+            or recorded_attempt < 0):
+        return {"action": "stop", "attempt": recorded_attempt,
+                "budget": SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET}
+    attempt = 0
+    pending_ids = {
+        (task.get("owner"), task.get("finding_id"), task.get("checked_output_id"),
+         task.get("checked_revision"))
+        for task in (state.get("sa_revision_tasks") or {}).values()
+        if isinstance(task, dict) and task.get("status") == "awaiting_clinical_review"
+    } if isinstance(state.get("sa_revision_tasks"), dict) else set()
+    consumed_ids = {
+        (identity.get("owner"), identity.get("finding_id"),
+         identity.get("checked_output_id"), identity.get("checked_revision"))
+        for identity in recovery.get("submission_identities") or []
+        if isinstance(identity, dict)
+    }
+    if recorded_attempt and consumed_ids and not pending_ids:
+        # Retain exhaustion metadata when all reviewed generations have closed;
+        # a new SA generation resets only when it actually reaches this node.
+        consumed_ids = set()
+    # The counter is graph history, not a global allowance. A later negative
+    # clinical verdict and fresh SA generation has its own transport budget.
+    # Never include an exhausted old generation in a new generation's retry.
+    attempt = recorded_attempt if consumed_ids & pending_ids else 0
+    exhausted_ids = consumed_ids & pending_ids if recorded_attempt else set()
+    if (not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0
+            or not isinstance(review, dict) or review.get("status") != "incomplete"):
+        return {"action": "stop", "attempt": attempt,
+                "budget": SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET}
+    if (any("history is malformed or inconsistent" in error
+            for error in review.get("errors") or [] if isinstance(error, str))
+            or any("conflicts with an already adjudicated exact generation" in error
+                   for error in review.get("errors") or [] if isinstance(error, str))):
+        # A later transport failure cannot erase a retained history defect and
+        # turn the next successful attempt into a clean clinical review.
+        return {"action": "stop", "attempt": attempt,
+                "budget": SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET}
+    receipts = review.get("audit_request_receipts")
+    retryable = isinstance(receipts, list)
+    current_ids = set()
+    if retryable:
+        for receipt in receipts:
+            if (not isinstance(receipt, dict)
+                    or receipt.get("status") not in {"complete", "incomplete"}):
+                retryable = False
+                break
+            identities = receipt.get("reviewed_submission_identities")
+            if not isinstance(identities, list) or any(
+                    not _valid_submission_identity(identity) for identity in identities):
+                retryable = False
+                break
+            if receipt.get("status") == "complete":
+                if receipt.get("retryable_transport_failure") is True:
+                    retryable = False
+                    break
+                continue
+            if receipt.get("retryable_transport_failure") is not True:
+                retryable = False
+                break
+            current_ids.update(
+                (identity["owner"], identity["finding_id"],
+                 identity["checked_output_id"], identity["checked_revision"])
+                for identity in identities)
+    if not current_ids:
+        retryable = False
+    elif not isinstance(state.get("sa_revision_tasks"), dict):
+        retryable = False
+    else:
+        # Recovery must cover the entire awaited ledger, not merely the batches
+        # that returned transport receipts. Otherwise a mixed transport/schema
+        # failure can silently drop an unreviewed submission on resume.
+        for task in state["sa_revision_tasks"].values():
+            if not isinstance(task, dict) or not _valid_submission_identity(task):
+                retryable = False
+                break
+            if task.get("status") != "awaiting_clinical_review":
+                continue
+            identity = (task.get("owner"), task.get("finding_id"),
+                        task.get("checked_output_id"), task.get("checked_revision"))
+            previous_verdict = next((
+                row for row in (review.get("revision_resolutions") or [])
+                if isinstance(row, dict) and submitted_review_identity(row) == submitted_review_identity(task)
+            ), None)
+            if identity in current_ids:
+                # This exact generation already has a transport-failed receipt;
+                # the resumed node must retry it, unless its own budget is spent.
+                if identity in exhausted_ids:
+                    retryable = False
+                    break
+                continue
+            if previous_verdict is not None:
+                # A successful earlier batch can be repeated idempotently on the
+                # single resume; its retained verdict is still immutable.
+                continue
+            retryable = False
+            break
+    action = ("retry" if retryable and attempt < SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET
+              else "stop")
+    return {"action": action, "attempt": attempt,
+            # Record only transport-failed exact generations. Successful or
+            # uncovered submissions do not consume a retry on this attempt.
+            "submission_identities": [{
+                "owner": owner, "finding_id": finding_id,
+                "checked_output_id": output_id, "checked_revision": revision,
+            } for owner, finding_id, output_id, revision in sorted(current_ids)],
+            "budget": SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET}
+
+
 def submitted_tasks(state):
     return [task for task in open_tasks(state.get("sa_revision_tasks"))
             if task.get("status") == "awaiting_clinical_review"]
@@ -35,8 +157,15 @@ def _reviewed_submission_identities(tasks):
     } for task in tasks]
 
 
-def review_submitted_revisions(state, *, auditor_config, invoke):
-    """Return a fail-closed ledger update and full request/transport receipts."""
+def review_submitted_revisions(state, *, auditor_config, invoke,
+                               previous_receipts=None, transport_classifier=None):
+    """Return a fail-closed ledger update and full request/transport receipts.
+
+    ``previous_receipts`` is the receipt append-only ledger already in state.
+    It lets a resumed node attempt use a fresh batch ID. The caller passes the
+    full append-only receipt ledger and receives a delta with new receipts;
+    the audit merge appends that delta exactly once.
+    """
     tasks = submitted_tasks(state)
     result = {
         "status": "not_required" if not tasks else "incomplete",
@@ -64,12 +193,13 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
 
     complete = True
     reviewed_tasks = []
+    receipt_offset = len(previous_receipts or [])
     for batch_index, batch in enumerate(batches):
         batch_tasks = batch['tasks']
         expected = [(task["owner"], task["finding_id"]) for task in batch_tasks]
         receipt = {
             "receipt_version": "1.0.0",
-            "batch_id": f"submitted_revision_review_{batch_index + 1:03d}",
+            "batch_id": f"submitted_revision_review_{receipt_offset + batch_index + 1:03d}",
             "output_contract": "RevisionResolutionBatchOutput",
             "status": "incomplete",
             "expected_task_identities": expected,
@@ -88,7 +218,7 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
                     "no over-limit request may be sent"
                 )
             messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
-            receipt["messages"] = [{
+            receipt["repair_messages" if repair else "messages"] = [{
                 "role": "system" if isinstance(message, SystemMessage) else "human",
                 "content": message.content,
                 "content_sha256": hashlib.sha256(message.content.encode()).hexdigest(),
@@ -134,6 +264,11 @@ def review_submitted_revisions(state, *, auditor_config, invoke):
         except Exception as exc:
             complete = False
             receipt["error"] = f"{type(exc).__name__}: {exc}"
+            # The graph supplies the same exception-type classifier as the
+            # full-report audit. Error text alone can contain model-authored
+            # "timeout" or "429" and must not authorize execution recovery.
+            if transport_classifier is not None:
+                receipt["retryable_transport_failure"] = bool(transport_classifier(exc))
             result["errors"].append(f"Submitted-revision review incomplete for {expected}: {receipt['error']}")
 
     result["expected_task_identities"] = [(task["owner"], task["finding_id"]) for task in tasks]
@@ -164,6 +299,16 @@ def _valid_submission_resolution(row):
     )
 
 
+def _submission_verdict(row):
+    """Clinical identity is exact-generation owner/finding/status/rationale.
+
+    Transport/receipt bookkeeping may differ between attempts; the clinical
+    verdict may not. A changed rationale is not silently treated as idempotent.
+    """
+    return (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+            row.get("checked_revision"), row.get("status"), row.get("rationale"))
+
+
 def _submission_history_is_consistent(review):
     if not isinstance(review, dict):
         return False
@@ -180,7 +325,15 @@ def _submission_history_is_consistent(review):
         return False
     resolution_keys = [submitted_review_identity(row) for row in resolutions]
     identity_keys = [submitted_review_identity(row) for row in identities]
-    return len(set(resolution_keys)) == len(resolution_keys) and set(resolution_keys) == set(identity_keys)
+    if (len(set(resolution_keys)) != len(resolution_keys)
+            or set(resolution_keys) != set(identity_keys)
+            or len(set(identity_keys)) != len(identity_keys)):
+        return False
+    # Retained verdicts remain immutable. A resumed review may repeat the exact
+    # same verdict, but must never overwrite it with a different status or
+    # rationale for the same Output generation.
+    verdicts = [_submission_verdict(row) for row in resolutions]
+    return len(set(verdicts)) == len(verdicts)
 
 
 def merge_submission_reviews(audit_result, review):
@@ -191,10 +344,12 @@ def merge_submission_reviews(audit_result, review):
                       if isinstance(review.get("errors"), list)
                       and all(isinstance(error, str) for error in review["errors"])
                       else [])
+    current_receipts = review.get("audit_request_receipts") or []
     previous = (audit_result or {}).get("submitted_revision_review") or {}
     if not isinstance(previous, dict) or not _submission_history_is_consistent(previous):
         return {
             **review, "status": "incomplete",
+            "audit_request_receipts": current_receipts,
             "errors": current_errors + ["Submitted review history is malformed or inconsistent"],
             "revision_resolutions": [], "reviewed_submission_identities": [],
         }
@@ -213,6 +368,7 @@ def merge_submission_reviews(audit_result, review):
             # itself current. A genuinely empty graph review is not_required.
             return {
                 **review, "status": "incomplete",
+                "audit_request_receipts": current_receipts,
                 "errors": list(review.get("errors") or [])
                 + (["Complete submitted review contains no resolutions"]
                    if review.get("status") == "complete" else []),
@@ -220,7 +376,7 @@ def merge_submission_reviews(audit_result, review):
                 "reviewed_submission_identities": identities,
             }
         seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
-                 row.get("checked_revision")) for row in resolutions}
+                 row.get("checked_revision")): _submission_verdict(row) for row in resolutions}
         for row in rows:
             if not _valid_submission_resolution(row):
                 return {
@@ -232,18 +388,24 @@ def merge_submission_reviews(audit_result, review):
             key = (row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
                    row.get("checked_revision"))
             if key in seen:
-                return {
-                    **review, "status": "incomplete",
-                    "errors": list(review.get("errors") or [])
-                    + ["Submitted review repeats an already adjudicated exact generation"],
-                    "revision_resolutions": resolutions,
-                    "reviewed_submission_identities": identities,
-                }
+                if seen[key] != _submission_verdict(row):
+                    return {
+                        **review, "status": "incomplete",
+                        "audit_request_receipts": current_receipts,
+                        "errors": list(review.get("errors") or [])
+                        + ["Submitted review conflicts with an already adjudicated exact generation"],
+                        "revision_resolutions": resolutions,
+                        "reviewed_submission_identities": identities,
+                    }
+                # Idempotent retry of a retained successful batch. Do not reject
+                # it merely because another batch previously failed transport.
+                continue
             resolutions.append(row)
             identities.append(_submission_identity(row))
-            seen.add(key)
+            seen[key] = _submission_verdict(row)
     return {
-        **review, "revision_resolutions": resolutions,
+        **review, "audit_request_receipts": current_receipts,
+        "revision_resolutions": resolutions,
         "reviewed_submission_identities": identities,
     }
 
@@ -325,8 +487,28 @@ def submitted_review_is_current(state):
 
 
 def submitted_review_audit_update(audit_result, review):
-    """Keep source-review receipts distinct from report-wide/claim audit receipts."""
+    """Return the full audit snapshot and reduced exact-generation task delta.
+
+    The graph owns channel writes. This pure helper also reconstructs the
+    reduced task ledger for direct tests/offline analysis; the caller must not
+    merge the full reconstructed ledger a second time as an append event.
+    """
     merged = merge_submission_reviews(audit_result, review)
+    # Partial review is observation history only. Keep the entire ledger open
+    # until one complete event covers every awaited generation; otherwise the
+    # next retry would omit successful tasks and evade the conflict check.
+    tasks = review.get("sa_revision_tasks") or {}
+    if review.get("status") == "complete":
+        for row in review.get("revision_resolutions") or []:
+            key = str(row.get("owner")) + ":" + str(row.get("finding_id"))
+            current = tasks.get(key) or {}
+            if current.get("status") != "awaiting_clinical_review":
+                continue
+            if (submitted_review_identity(current)
+                    != submitted_review_identity(row)):
+                # An event cannot close another generation by owner/finding alone.
+                continue
+            tasks = apply_audit_resolutions(tasks, [row])
     return {
         **(audit_result or {}),
         "submitted_revision_review": {
@@ -335,6 +517,7 @@ def submitted_review_audit_update(audit_result, review):
         "submitted_revision_request_receipts": (
             ((audit_result or {}).get("submitted_revision_request_receipts") or [])
             + (review.get("audit_request_receipts") or [])),
+        "sa_revision_tasks": tasks,
     }
 
 

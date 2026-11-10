@@ -23,7 +23,10 @@ from core.v9_orchestrator_graph import node_conflict_calculate
 # ---------------------------------------------------------------------------
 
 def _make_entry(agent: str, kdp_votes: list) -> dict:
-    return {"agent": agent, "output": {"kdp_votes": kdp_votes}}
+    return {"agent": agent, "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": f"test/{agent}/0", "source_revision": 0,
+            "output": {"kdp_votes": kdp_votes}}
 
 
 def _make_vote(kdp_id: str, chosen: str) -> dict:

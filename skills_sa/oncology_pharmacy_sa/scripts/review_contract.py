@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import re
 
+from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest, validate_receipt
 from schemas.pharmacy import PharmacyAssessment, ReviewFinding, WorkflowValidation
 
@@ -116,7 +117,8 @@ def pharmacy_receipt_index(receipts):
 
 def source_context(outputs, patient_input=""):
     """Bind full upstream content/revisions; expose a task-scoped model projection."""
-    upstream = sorted((r for r in outputs if r.get("agent") != PHARMACY_AGENT), key=lambda r: r.get("agent", ""))
+    upstream = sorted((r for r in outputs if r.get("agent") != PHARMACY_AGENT
+                       and valid_clinical_output(r)), key=lambda r: r.get("agent", ""))
     rows = [{"agent": r.get("agent"), "output_id": r.get("output_id"),
              "revision": r.get("source_revision", 0), "status": r.get("status"),
              "output": r.get("output") or {}} for r in upstream]
@@ -162,7 +164,8 @@ def finding(kind, owner, location, description, instruction):
 
 def matrix_gaps(outputs, matrix):
     """Compare explicit source identifiers only; no inference of drug equivalence."""
-    primary = next((r for r in outputs if r.get('agent') == 'primary-oncology-specialist'), {})
+    primary = next((r for r in outputs if r.get('agent') == 'primary-oncology-specialist'
+                    and valid_clinical_output(r)), {})
     options = ((primary.get('output') or {}).get('systemic_assessment') or {}).get('systemic_options', [])
     gaps = []
     for option in options:
@@ -180,7 +183,7 @@ def validate_review(patient, outputs, receipts, context):
     expected = source_context(outputs, patient)
     record = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), {})
     findings = []
-    if record.get("status") != "success":
+    if not valid_clinical_output(record):
         findings.append(finding("execution", PHARMACY_AGENT, "pharmacy_assessment",
                                 "药学未返回成功的结构化审查：" + str(record.get("error_message") or record.get("error_type") or "missing"),
                                 "返回当前上下游版本对应的完整药学结构输出；保留无法完成的具体原因。"))
@@ -207,7 +210,7 @@ def validate_review(patient, outputs, receipts, context):
         if check.source_quote and check.source_quote not in patient:
             source_of_quote = "原始病历"
             for record_row in outputs:
-                if not isinstance(record_row.get("output"), dict):
+                if not valid_clinical_output(record_row):
                     continue
                 for name, values in record_row["output"].items():
                     if not name.endswith("_citations") or not isinstance(values, list):
@@ -249,9 +252,11 @@ def validate_review(patient, outputs, receipts, context):
                     '逐option及drug_name原值填写component_names；未取得来源仍填写uncertain/unsupported、限制和下一步。'))
     table = {r.get("receipt_id"): r for r in receipts}
     output = record.get("output") or {}
-    global_claims = {c.get("claim_id") for r in outputs for name, values in (r.get("output") or {}).items()
-                     if name.endswith("_citations") and isinstance(values, list)
-                     for c in values if isinstance(c, dict) and c.get("claim_id")}
+    global_claims = {
+        c.get("claim_id") for r in outputs if valid_clinical_output(r)
+        for name, values in r["output"].items()
+        if name.endswith("_citations") and isinstance(values, list)
+        for c in values if isinstance(c, dict) and c.get("claim_id")}
     for row in review.findings:
         if not set(row.evidence_ids).issubset(global_claims):
             findings.append(finding("citation_display", PHARMACY_AGENT, "findings." + row.finding_id,
@@ -368,7 +373,7 @@ def current_review(outputs, patient_input=""):
     expected = source_context(outputs, patient_input)
     record = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), {})
     assessment = (record.get("output") or {}).get("pharmacy_assessment")
-    if (record.get("status") != "success" or not isinstance(assessment, dict)
+    if (not valid_clinical_output(record) or not isinstance(assessment, dict)
             or assessment.get("source_context_sha256") != expected["source_context_sha256"]
             or record.get("review_context_sha256") != expected["source_context_sha256"]):
         return None

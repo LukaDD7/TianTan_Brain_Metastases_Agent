@@ -64,7 +64,7 @@ def test_awaiting_review_receipt_is_retained_without_closing_task():
 
 def test_binding_task_carries_human_readable_reason():
     prior = {"agent": "primary-oncology-specialist", "source_revision": 0,
-             "output_id": "old", "status": "success", "output": {},
+             "output_id": "old", "status": "success", "extraction_method": "structured_response", "output": {},
              "binding_findings": [{"claim_id": "po_e12",
                                    "reason": "missing_execution_handle",
                                    "recovery": "Read the executed receipt",

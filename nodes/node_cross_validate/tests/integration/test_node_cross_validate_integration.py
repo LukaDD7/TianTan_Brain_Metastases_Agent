@@ -23,6 +23,21 @@ from core.v9_orchestrator_graph import node_cross_validate  # noqa: E402
 from tools.cross_agent_validator import validate as cross_validate_outputs  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def runtime_execution_identities():
+    """Pure validator fixtures model receipts produced by call_specialist."""
+    original = node_cross_validate.__globals__["_latest_sa_outputs"]
+    def latest_with_execution_identity(rows):
+        return [{
+            "status": "success", "extraction_method": "structured_response",
+            "output_id": f"test/{row.get('agent')}/0", "source_revision": 0,
+            **row,
+        } for row in original(rows)]
+    node_cross_validate.__globals__["_latest_sa_outputs"] = latest_with_execution_identity
+    yield
+    node_cross_validate.__globals__["_latest_sa_outputs"] = original
+
+
 # ---------------------------------------------------------------------------
 # Realistic fixture builders
 # ---------------------------------------------------------------------------

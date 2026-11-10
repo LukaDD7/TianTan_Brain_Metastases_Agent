@@ -113,7 +113,9 @@ def test_gap_references_and_latest_source_replace_without_inventing_drugs():
     old, new = primary(), primary()
     old["systemic_assessment"]["systemic_options"][0]["title"] = "旧建议"
     new["systemic_assessment"]["systemic_options"][0]["title"] = "新建议"
-    records = [{"agent": "primary-oncology-specialist", "output": p, "source_revision": n, "output_id": f"run/po/{n}"}
+    records = [{"agent": "primary-oncology-specialist", "output": p,
+                "status": "success", "extraction_method": "structured_response",
+                "source_revision": n, "output_id": f"run/po/{n}"}
                for n, p in enumerate([old, new])]
     report = {"systemic_assessment": old["systemic_assessment"], "treatment_options": [
         {"option_id": "rank1", "domain": "systemic_therapy", "source_option_ids": ["o_hold"]}]}
@@ -123,6 +125,19 @@ def test_gap_references_and_latest_source_replace_without_inventing_drugs():
     report["systemic_assessment"]["systemic_options"][0]["title"] = "mutated"
     assert new["systemic_assessment"]["systemic_options"][0]["title"] == "新建议"
     assert any("主内科" in x for x in systemic_gaps(new))
+
+
+def test_rejected_latest_systemic_bundle_cannot_replace_or_restore_clinical_content():
+    from core.v9_orchestrator_graph import _latest_sa_outputs, _reconcile_systemic_source
+    report = {"systemic_assessment": bundle(), "cns_exposure_assessment": deepcopy(EXPOSURE),
+              "treatment_options": []}
+    records = [{"agent": "primary-oncology-specialist", "status": "degraded",
+                "extraction_method": "tool_calls", "error_type": "SystemicContractValidationError",
+                "output": primary(), "source_revision": 1, "output_id": "rejected"}]
+    warnings = _reconcile_systemic_source(report, _latest_sa_outputs(records))
+    assert report["systemic_assessment"] is None
+    assert report["cns_exposure_assessment"] is None
+    assert any("No valid primary-oncology" in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("field", [

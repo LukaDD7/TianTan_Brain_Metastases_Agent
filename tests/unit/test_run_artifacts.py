@@ -66,7 +66,10 @@ def test_complete_negative_source_review_marks_old_synthesis_stale_without_patie
             'source_output_identities': [{'owner': identity['owner'], 'output_id': 'old-output',
                                            'source_revision': 1}],
         },
-        'sa_outputs': [{'agent': identity['owner'], 'output_id': 'new-output', 'source_revision': 2}],
+        'sa_outputs': [{'agent': identity['owner'], 'output_id': 'new-output',
+                        'source_revision': 2, 'status': 'success',
+                        'extraction_method': 'structured_response',
+                        'output': {'assessment': 'synthetic'}}],
         'sa_revision_tasks': {'primary-oncology-specialist:repair-1': {
             **identity, 'status': 'unresolved', 'description': 'sensitive patient text'}},
         'audit_result': {
@@ -130,7 +133,8 @@ def test_current_report_writer_preserves_bounded_checks_and_source_identity(tmp_
     import skills.evidence_reliability.scripts.report as report_checks_module
     import skills.universal_bm_mdt_skill.scripts.format_report as formatter
     source = [{'agent': 'primary-oncology-specialist', 'output_id': 'onc-1', 'source_revision': 1,
-               'status': 'success', 'output': {}}]
+               'status': 'success', 'extraction_method': 'structured_response',
+               'output': {'assessment': 'synthetic'}}]
     vals = {
         'run_contract_context': {'evidence_handoff_version': '1.0.0'},
         'final_report': json.dumps({'patient_summary': {}, 'claim_citations': []}),

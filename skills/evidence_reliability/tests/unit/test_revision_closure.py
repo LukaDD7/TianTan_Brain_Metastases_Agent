@@ -73,7 +73,9 @@ def test_ref_without_explicit_repair_keeps_source_and_conflicting_repair_is_visi
 
 
 def records(revision=0, matrix=None):
-    return [{'agent':PO,'output':{'systemic_assessment':{'systemic_options':[
+    return [{'agent':PO,'output_id':f'run/po/{revision}','source_revision':revision,
+             'status':'success','extraction_method':'structured_response',
+             'output':{'systemic_assessment':{'systemic_options':[
         {'option_id':'triple','components':[{'drug_name':name} for name in ('a','b','c')]}]}}},
         {'agent':PH,'output_id':f'run/ph/{revision}','source_revision':revision,'status':'success',
          'extraction_method':'structured_response', 'output':{'pharmacy_assessment':{
@@ -116,8 +118,15 @@ def finding(**kwargs):
                 evidence_ids=['po_e01'],semantic_support='unsupported',patient_applicability='applicable',**kwargs)
 
 
+def latest_source_outputs():
+    return [dict(row, output={'oncology_citations':[source()]},
+                 status='success', extraction_method='structured_response',
+                 output_id=f'run/po/{row.get("source_revision", 0)}')
+            for row in records()]
+
+
 def test_source_semantics_wrongly_owned_by_python_return_to_source_sa():
-    latest = [{'agent':PO,'output':{'oncology_citations':[source()]}}]
+    latest = latest_source_outputs()
     requests = source_repair_requests([finding()], [source()], latest)
     assert requests[0]['agent']==PO and requests[0]['reported_owner']=='python'
     assert requests[0]['finding_id']=='grade'
@@ -129,7 +138,7 @@ def test_source_semantics_wrongly_owned_by_python_return_to_source_sa():
 
 
 def test_report_expression_and_ambiguous_evidence_never_get_guessed_source_owner():
-    latest = [{'agent':PO,'output':{'oncology_citations':[source()]}}]
+    latest = latest_source_outputs()
     report_finding = finding(); report_finding.update(kind='report_expression',owner='orchestrator')
     assert not source_repair_requests([report_finding],[source()],latest)
     assert not source_repair_requests([finding()],[{**source(),'claim':'Chair changed assertion'}],latest)
@@ -143,7 +152,7 @@ def test_preflight_leaves_one_pass_for_formal_source_audit():
            'sa_preflight_revision_count':1, 'sa_revision_requests':[{'agent':PO}]}
     assert graph.route_after_orchestrator_sa_preflight_review(state)==['node_cross_validate','node_conflict_calculate']
     state.update(final_report=json.dumps({'claim_citations':[source()]}),
-                 sa_outputs=[{'agent':PO,'output':{'oncology_citations':[source()]}}],
+                 sa_outputs=latest_source_outputs(),
                  audit_result={'clinical_findings':[finding()]},gate_1_passed=False)
     assert graph.route_after_gate_1(state)=='node_prepare_quality_repair'
 

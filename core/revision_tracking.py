@@ -1,6 +1,7 @@
 """Execution checks for repair tasks; clinical closure belongs to the auditor."""
 from copy import deepcopy
 
+from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest
 
 
@@ -147,6 +148,8 @@ def evaluate_tasks(ledger, latest):
         if record.get("status") != "success" or record.get("extraction_method") not in {"structured_response", "tool_calls", "direct_structured_completion"}:
             failures.append("No new successful structured output")
         output = record.get("output") or {}
+        if not valid_clinical_output(record):
+            output = {}
         for check in task.get("acceptance_checks", []):
             kind = check.get("kind")
             value = _at_path(output, check.get("path", ""))
@@ -199,9 +202,12 @@ def apply_audit_resolutions(ledger, resolutions):
 def source_repair_requests(findings, citations, latest):
     """Route only unambiguous, unchanged source claims to their source owner."""
     from schemas.pharmacy import ClinicalAuditFinding
-    source_claims = {(r.get("agent"), c.get("claim_id")): c for r in latest for name, values in (r.get("output") or {}).items()
-                     if name.endswith("_citations") and isinstance(values, list)
-                     for c in values if isinstance(c, dict) and c.get("claim_id")}
+    source_claims = {
+        (r.get("agent"), c.get("claim_id")): c for r in latest
+        if valid_clinical_output(r)
+        for name, values in r["output"].items()
+        if name.endswith("_citations") and isinstance(values, list)
+        for c in values if isinstance(c, dict) and c.get("claim_id")}
     by_id = {c.get("claim_id"): c for c in citations if c.get("claim_id")}
     requests = []
     for raw in findings:

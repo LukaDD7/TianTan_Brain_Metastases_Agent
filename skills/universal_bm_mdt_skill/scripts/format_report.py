@@ -4,6 +4,8 @@ import html
 from datetime import date
 from typing import Dict, Any, List, Optional
 
+from core.clinical_output_admission import valid_clinical_output
+
 
 def _is_evidence_gap_citation(text: str) -> bool:
     """Return true for internal placeholder citations that are not real evidence."""
@@ -530,6 +532,8 @@ def _render_treatment_options_table(processed_dict: Dict[str, Any]) -> List[str]
 def _render_kdp_vote_summary(sa_outputs: List[Dict[str, Any]]) -> List[str]:
     rows: list[dict[str, Any]] = []
     for rec in sa_outputs or []:
+        if not valid_clinical_output(rec):
+            continue
         agent = rec.get("agent", "unknown")
         output = rec.get("output") or {}
         for vote in output.get("kdp_votes") or []:
@@ -987,7 +991,7 @@ def generate_markdown_report(
     for rec in sa_outputs:
         agent = rec.get("agent")
         output = rec.get("output") or {}
-        if agent in specialist_names_map:
+        if agent in specialist_names_map and valid_clinical_output(rec):
             specialist_idx += 1
             found_any_sa = True
             cn_name = specialist_names_map[agent]
@@ -1390,7 +1394,7 @@ def generate_html_report(
     specialist_idx = 0
     for rec in sa_outputs:
         agent = rec.get("agent")
-        if agent not in specialist_names_map:
+        if agent not in specialist_names_map or not valid_clinical_output(rec):
             continue
         specialist_idx += 1
         specialist_sections.append(
@@ -1413,6 +1417,8 @@ def generate_html_report(
 
     kdp_rows = []
     for rec in sa_outputs:
+        if not valid_clinical_output(rec):
+            continue
         agent = rec.get("agent")
         for vote in (rec.get("output") or {}).get("kdp_votes") or []:
             if isinstance(vote, dict):

@@ -115,12 +115,20 @@ def report_source_is_current(vals):
     return expected == source_output_identities(vals.get('sa_outputs'))
 
 
+def has_unavailable_clinical_output(outputs):
+    """No rejected, empty or provenance-less record can be a current source."""
+    from core.clinical_output_admission import valid_clinical_output
+    return any(not valid_clinical_output(row) for row in outputs or [])
+
+
 def terminal_execution_reasons(vals):
     """Bounded, machine-readable reasons a terminal draft is not a fresh final."""
     audit = vals.get('audit_result') or {}
     review = audit.get('submitted_revision_review') or {}
     execution = vals.get('report_execution_receipt') or {}
     reasons = []
+    if has_unavailable_clinical_output(vals.get('sa_outputs')):
+        reasons.append('missing_clinical_execution_provenance')
     if execution.get('status') == 'incomplete':
         reasons.append('final_report_structured_execution_incomplete')
     if review.get('status') == 'incomplete':
@@ -156,6 +164,7 @@ def artifact_checks_passed(report_checks, vals):
     reviewed_sha = audit.get('audited_report_sha256')
     return (
         bool(vals.get('final_report'))
+        and not has_unavailable_clinical_output(vals.get('sa_outputs'))
         and source_review_closed
         and report_source_is_current(vals)
         and reviewed_sha is not None

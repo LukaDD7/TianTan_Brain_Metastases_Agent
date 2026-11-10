@@ -269,7 +269,7 @@ def test_duplicate_or_mismatched_resolution_receipts_cannot_close():
         assert not submitted_review_is_current(current)
 
 
-def test_complete_empty_or_repeated_generation_cannot_inherit_closure():
+def test_complete_empty_cannot_inherit_closure_but_identical_retry_is_idempotent():
     import core.v9_orchestrator_graph as graph
     current = state()
     first = review_submitted_revisions(current, auditor_config={
@@ -277,20 +277,187 @@ def test_complete_empty_or_repeated_generation_cannot_inherit_closure():
         invoke=lambda call, messages, **kwargs: call(messages))
     audit = submitted_review_audit_update({}, first)
     resolved_ledger = first["sa_revision_tasks"]
-    for replay in (
-        {"status": "complete", "reviewed_submission_identities": [],
-         "revision_resolutions": [], "expected_task_identities": [], "errors": []},
-        {"status": "complete", "reviewed_submission_identities": first["reviewed_submission_identities"],
-         "revision_resolutions": first["revision_resolutions"],
-         "expected_task_identities": first["expected_task_identities"], "errors": []},
-    ):
-        updated = submitted_review_audit_update(audit, replay)
-        review = updated["submitted_revision_review"]
-        assert review["status"] == "incomplete"
-        assert review["revision_resolutions"] == first["revision_resolutions"]
-        current.update(sa_revision_tasks=resolved_ledger, audit_result=updated)
-        assert not submitted_review_is_current(current)
-        assert graph.route_after_submitted_revision_review(current) == graph.END
+    replay = {"status": "complete", "reviewed_submission_identities": [],
+              "revision_resolutions": [], "expected_task_identities": [], "errors": []}
+    updated = submitted_review_audit_update(audit, replay)
+    review = updated["submitted_revision_review"]
+    assert review["status"] == "incomplete"
+    assert review["revision_resolutions"] == first["revision_resolutions"]
+    current.update(sa_revision_tasks=resolved_ledger, audit_result=updated)
+    assert not submitted_review_is_current(current)
+    assert graph.route_after_submitted_revision_review(current) == graph.END
+
+    identical = {"status": "complete",
+                 "reviewed_submission_identities": first["reviewed_submission_identities"],
+                 "revision_resolutions": first["revision_resolutions"],
+                 "expected_task_identities": first["expected_task_identities"], "errors": []}
+    updated = submitted_review_audit_update(audit, identical)
+    review = updated["submitted_revision_review"]
+    assert review["status"] == "complete"
+    assert len(review["revision_resolutions"]) == 1
+    current["audit_result"] = updated
+    assert submitted_review_is_current(current)
+    assert graph.route_after_submitted_revision_review(current) == "node_pharmacy_review"
+
+
+def _node_with_auditor(monkeypatch, responses, *, transport=False):
+    import core.v9_orchestrator_graph as graph
+    auditor = Auditor(responses)
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {"model": auditor})
+    monkeypatch.setattr(graph, "_invoke_llm_with_retry",
+                        lambda call, messages, **kwargs: call(messages))
+    monkeypatch.setattr(graph, "_HOLISTIC_TRANSPORT_EXCEPTIONS", (RuntimeError,))
+    monkeypatch.setattr(graph, "_is_retryable_llm_error",
+                        lambda exc: transport and isinstance(exc, RuntimeError))
+    return graph, auditor
+
+
+def _partial_batches(current, monkeypatch):
+    monkeypatch.setattr("core.audit_identity.MAX_SUBMITTED_REVIEW_BATCH_CHARS",
+                        _single_task_batch_limit(current))
+
+
+def test_partial_review_transport_recovers_without_clinical_revision_budget(monkeypatch):
+    """A succeeds, B fails; an unchanged A retry plus B/C success closes once."""
+    import core.v9_orchestrator_graph as graph
+    current = {**state(("awaiting_clinical_review",) * 3), "sa_revision_count": 1}
+    _partial_batches(current, monkeypatch)
+    rows = submitted_tasks(current)
+    graph, auditor = _node_with_auditor(monkeypatch, [
+        raw_response(resolutions(rows[:1])), RuntimeError("connection reset"),
+        RuntimeError("connection reset"), RuntimeError("connection reset"),
+        RuntimeError("connection reset"),
+    ], transport=True)
+    first_out = graph.node_submitted_revision_review(current)
+    assert first_out["submitted_revision_review_retry_count"] == 1
+    assert first_out["submitted_revision_review_recovery"]["status"] == "retry_scheduled"
+    assert "sa_revision_count" not in first_out
+    first_state = {**current, **first_out}
+    assert graph.route_after_submitted_revision_review(first_state) == \
+        "node_submitted_revision_review"
+    assert all(row["status"] == "awaiting_clinical_review"
+               for row in first_state["sa_revision_tasks"].values())
+
+    graph, resumed_auditor = _node_with_auditor(monkeypatch, [
+        raw_response(resolutions(rows[:1])), raw_response(resolutions(rows[1:2])),
+        raw_response(resolutions(rows[2:3])),
+    ], transport=True)
+    second_out = graph.node_submitted_revision_review(first_state)
+    resumed = {**first_state, **second_out}
+    review = resumed["audit_result"]["submitted_revision_review"]
+    assert review["status"] == "complete"
+    assert len(review["revision_resolutions"]) == 3
+    assert all(row["status"] == "resolved" for row in resumed["sa_revision_tasks"].values())
+    assert resumed["sa_revision_count"] == 1
+    assert resumed["submitted_revision_review_retry_count"] == 1
+    assert graph.route_after_submitted_revision_review(resumed) == "node_pharmacy_review"
+    assert len(auditor.calls) == 3  # A succeeds; B fails transport; C is still attempted.
+    assert len(resumed_auditor.calls) == 3
+    # Model the actual LangGraph merge_dict_state channel join, rather than
+    # merely replacing the dict with the last node return value.
+    from core.v9_state import merge_dict_state
+    reduced = merge_dict_state(current["sa_revision_tasks"], second_out["sa_revision_tasks"])
+    assert all(row["status"] == "resolved" for row in reduced.values())
+    assert graph.route_after_submitted_revision_review({
+        **resumed, "sa_revision_tasks": reduced}) == "node_pharmacy_review"
+    receipt_ids = [row["batch_id"] for row in
+                   resumed["audit_result"]["submitted_revision_request_receipts"]]
+    assert len(receipt_ids) == len(set(receipt_ids)) == 6
+
+
+def test_partial_review_conflicting_retry_verdict_fails_closed(monkeypatch):
+    current = state(("awaiting_clinical_review",) * 3)
+    _partial_batches(current, monkeypatch)
+    rows = submitted_tasks(current)
+    graph, _ = _node_with_auditor(monkeypatch, [
+        raw_response(resolutions(rows[:1])), RuntimeError("connection reset"),
+        RuntimeError("connection reset"), RuntimeError("connection reset"),
+        RuntimeError("connection reset"),
+    ], transport=True)
+    first_out = graph.node_submitted_revision_review(current)
+    first_state = {**current, **first_out}
+    graph, _ = _node_with_auditor(monkeypatch, [
+        raw_response(resolutions(rows[:1], status="unresolved")),
+        raw_response(resolutions(rows[1:])),  # Invalid C identity: no C verdict is fabricated.
+    ], transport=True)
+    second_out = graph.node_submitted_revision_review(first_state)
+    resumed = {**first_state, **second_out}
+    review = resumed["audit_result"]["submitted_revision_review"]
+    assert review["status"] == "incomplete"
+    assert any("conflicts with an already adjudicated exact generation" in error
+               for error in review["errors"])
+    assert [row["status"] for row in review["revision_resolutions"]] == ["resolved"]
+    # Conflicting new verdicts never enter the returned task delta; the graph
+    # reducer must retain every still-awaited submission and stop at END.
+    assert all(row["status"] == "awaiting_clinical_review"
+               for row in resumed["sa_revision_tasks"].values())
+    assert graph.route_after_submitted_revision_review(resumed) == graph.END
+    from core.run_artifacts import terminal_execution_reasons
+    assert "submitted_revision_clinical_review_incomplete" in terminal_execution_reasons(resumed)
+
+
+def test_transport_recovery_never_drops_an_uncovered_submission(monkeypatch):
+    current = state(("awaiting_clinical_review",) * 3)
+    _partial_batches(current, monkeypatch)
+    rows = submitted_tasks(current)
+    graph, _ = _node_with_auditor(monkeypatch, [
+        RuntimeError("connection reset"),
+        raw_response(resolutions(rows[1:])),  # Empty A: repair also fails.
+        raw_response(resolutions(rows[2:3])),
+    ], transport=True)
+    out = graph.node_submitted_revision_review(current)
+    review = out["audit_result"]["submitted_revision_review"]
+    assert review["status"] == "incomplete"
+    # A has transport coverage, B has only a contract failure, and C succeeded.
+    # Resuming only A could otherwise inherit "complete" while B was unreviewed.
+    assert out["submitted_revision_review_retry_count"] == 0
+    assert out["submitted_revision_review_recovery"]["action"] == "stop"
+    assert graph.route_after_submitted_revision_review({**current, **out}) == graph.END
+
+
+def test_receipt_history_and_retry_counter_stay_fail_closed(monkeypatch):
+    current = state(("awaiting_clinical_review",) * 2)
+    _partial_batches(current, monkeypatch)
+    rows = submitted_tasks(current)
+    graph, _ = _node_with_auditor(monkeypatch, [
+        raw_response(resolutions(rows[:1])), RuntimeError("connection reset"),
+    ], transport=True)
+    out = graph.node_submitted_revision_review(current)
+    audit = out["audit_result"]
+    # Tampered receipt history cannot turn an unrelated stopped state into a
+    # fresh clinical-review attempt with new batch identifiers.
+    audit["submitted_revision_review"]["audit_request_receipts"][0]["status"] = "incomplete"
+    audit["submitted_revision_review"]["audit_request_receipts"][0]["retryable_transport_failure"] = True
+    stopped = graph.node_submitted_revision_review({**current, "audit_result": audit})
+    assert stopped["submitted_revision_review_retry_count"] == 0
+    assert stopped["submitted_revision_review_recovery"]["action"] == "stop"
+    assert graph.route_after_submitted_revision_review({**current, **stopped}) == graph.END
+
+
+def test_second_transport_failure_cannot_loop_review_or_spend_sa_budget(monkeypatch):
+    current = {**state(), "sa_revision_count": 1}
+    graph, _ = _node_with_auditor(monkeypatch, [RuntimeError("connection reset")], transport=True)
+    first = graph.node_submitted_revision_review(current)
+    graph, _ = _node_with_auditor(monkeypatch, [RuntimeError("connection reset")], transport=True)
+    second = graph.node_submitted_revision_review({**current, **first})
+    assert second["submitted_revision_review_retry_count"] == 1
+    assert second["submitted_revision_review_recovery"]["status"] == "exhausted"
+    assert "sa_revision_count" not in second
+    assert graph.route_after_submitted_revision_review({**current, **second}) == graph.END
+
+
+def test_nontransport_incomplete_review_does_not_consume_retry_or_revision(monkeypatch):
+    current = {**state(), "sa_revision_count": 1}
+    graph, auditor = _node_with_auditor(monkeypatch, [ValueError("model wrote 429")] * 2)
+    result = graph.node_submitted_revision_review(current)
+    assert len(auditor.calls) == 2  # Initial response plus bounded identity repair.
+    assert result["submitted_revision_review_retry_count"] == 0
+    recovery = result["submitted_revision_review_recovery"]
+    assert {key: value for key, value in recovery.items() if key != "submission_identities"} == {
+        "action": "stop", "attempt": 0, "budget": 1, "status": "not_required"}
+    assert recovery["submission_identities"] == []
+    assert "sa_revision_count" not in result
+    assert graph.route_after_submitted_revision_review({**current, **result}) == graph.END
 
 
 def test_compound_report_target_does_not_erase_submitted_clinical_fields():
@@ -736,6 +903,136 @@ def test_same_generation_keeps_clinical_and_binding_views_separate():
     assert clinical["projection_scope"] == "full_clinical"
     assert binding["projection_scope"] == "bound_claims"
     assert '"finding_id": "repair-0", "checked_revision": 2' in prompt
+
+
+def test_identity_repair_retains_original_and_repair_request_lineage():
+    current = state()
+    rows = submitted_tasks(current)
+    auditor = Auditor([raw_response([]), raw_response(resolutions(rows))])
+    review = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    receipt = review["audit_request_receipts"][0]
+    assert review["status"] == "complete"
+    assert receipt["identity_repair_attempted"] is True
+    assert receipt["messages"] != receipt["repair_messages"]
+    assert auditor.calls[0][1].content == receipt["messages"][1]["content"]
+    assert auditor.calls[1][1].content == receipt["repair_messages"][1]["content"]
+    assert receipt["messages"][0]["content_sha256"]
+    assert receipt["repair_messages"][0]["content_sha256"]
+
+
+def test_same_verdict_text_on_different_exact_generations_is_legal_history():
+    from core.revision_tracking import evaluate_tasks, prepare_tasks
+    current = {**state(), "sa_revision_requests": []}
+    first = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    current.update(
+        sa_revision_tasks=first["sa_revision_tasks"],
+        audit_result=submitted_review_audit_update({}, first),
+        sa_revision_requests=[{"agent": OWNER, "finding_id": "repair-0",
+                               "instruction": "Repair the exact generation"}])
+    current["sa_revision_tasks"] = prepare_tasks(current, current["sa_outputs"])
+    current["sa_outputs"] = [{**current["sa_outputs"][0],
+                              "output_id": "output-3", "source_revision": 3}]
+    current["sa_revision_tasks"] = evaluate_tasks(
+        current["sa_revision_tasks"], current["sa_outputs"])
+    second = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update(current["audit_result"], second)
+    review = audit["submitted_revision_review"]
+    assert review["status"] == "complete"
+    assert [row["checked_revision"] for row in review["revision_resolutions"]] == [2, 3]
+    assert len({row["rationale"] for row in review["revision_resolutions"]}) == 1
+
+
+def test_malformed_history_cannot_be_healed_by_later_transport_retry(monkeypatch):
+    current = state()
+    graph, _ = _node_with_auditor(monkeypatch, [RuntimeError("connection reset")], transport=True)
+    out = graph.node_submitted_revision_review({
+        **current,
+        "audit_result": {"submitted_revision_review": {
+            "status": "incomplete", "revision_resolutions": "malformed",
+            "reviewed_submission_identities": [], "errors": [],
+        }},
+    })
+    assert out["submitted_revision_review_retry_count"] == 0
+    assert out["submitted_revision_review_recovery"]["action"] == "stop"
+    assert any("history is malformed or inconsistent" in error
+               for error in out["audit_result"]["submitted_revision_review"]["errors"])
+    assert graph.route_after_submitted_revision_review({**current, **out}) == graph.END
+
+
+def test_later_generation_has_independent_transport_retry(monkeypatch):
+    current = state()
+    graph, _ = _node_with_auditor(monkeypatch, [RuntimeError("connection reset")], transport=True)
+    first = graph.node_submitted_revision_review(current)
+    later = {
+        **current,
+        "sa_revision_tasks": {f"{OWNER}:repair-0": {
+            **task(), "checked_output_id": "output-3", "checked_revision": 3}},
+        "sa_outputs": [{**current["sa_outputs"][0],
+                        "output_id": "output-3", "source_revision": 3}],
+        "submitted_revision_review_retry_count": first["submitted_revision_review_retry_count"],
+        "submitted_revision_review_recovery": first["submitted_revision_review_recovery"],
+    }
+    graph, _ = _node_with_auditor(monkeypatch, [RuntimeError("connection reset")], transport=True)
+    second = graph.node_submitted_revision_review(later)
+    assert second["submitted_revision_review_retry_count"] == 1
+    assert second["submitted_revision_review_recovery"]["status"] == "retry_scheduled"
+    assert graph.route_after_submitted_revision_review({**later, **second}) == \
+        "node_submitted_revision_review"
+    assert second["submitted_revision_review_recovery"]["submission_identities"][0][
+        "checked_revision"] == 3
+
+
+def test_mixed_pending_generations_retry_only_the_new_generation_budget():
+    from core.revision_review import submitted_review_execution_recovery
+    old = task("old-repair")
+    new = {**task("new-repair"), "checked_output_id": "output-3", "checked_revision": 3}
+
+    def identity(row):
+        return {
+            "owner": row["owner"], "finding_id": row["finding_id"],
+            "checked_output_id": row["checked_output_id"],
+            "checked_revision": row["checked_revision"],
+        }
+
+    review = {
+        "status": "incomplete", "errors": [], "revision_resolutions": [],
+        "reviewed_submission_identities": [],
+        "audit_request_receipts": [{
+            "status": "incomplete", "retryable_transport_failure": True,
+            "reviewed_submission_identities": [identity(new)],
+        }],
+    }
+    current = {
+        "sa_revision_tasks": {f"{OWNER}:old-repair": old, f"{OWNER}:new-repair": new},
+        "audit_result": {"submitted_revision_review": review},
+        "submitted_revision_review_retry_count": 1,
+        "submitted_revision_review_recovery": {"submission_identities": [identity(old)]},
+    }
+    recovery = submitted_review_execution_recovery(current)
+    assert recovery["action"] == "stop"
+    assert recovery["attempt"] == 1
+
+    # The old exhausted generation is no longer awaiting review. The new
+    # transport failure therefore has its own independent execution budget.
+    current["sa_revision_tasks"] = {f"{OWNER}:new-repair": new}
+    recovery = submitted_review_execution_recovery(current)
+    assert recovery["action"] == "retry"
+    assert recovery["attempt"] == 0
+    assert [row["checked_revision"] for row in recovery["submission_identities"]] == [3]
+
+    # Once only the exhausted old generation remains, its first failure cannot
+    # borrow the allowance granted to the newer clinical generation.
+    current["sa_revision_tasks"] = {f"{OWNER}:old-repair": old}
+    review["audit_request_receipts"][0]["reviewed_submission_identities"] = [identity(old)]
+    recovery = submitted_review_execution_recovery(current)
+    assert recovery["action"] == "stop"
+    assert recovery["attempt"] == 1
 
 
 def test_identity_repair_prompt_respects_the_same_size_limit(monkeypatch):

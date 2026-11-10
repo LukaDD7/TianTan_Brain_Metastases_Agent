@@ -1,5 +1,6 @@
 import json
 
+from core.clinical_output_admission import valid_clinical_output
 from core.v9_orchestrator_graph import (
     _apply_mandatory_brain_met_routing,
     _apply_triage_safety_overrides,
@@ -15,6 +16,214 @@ from core.v9_orchestrator_graph import (
 )
 
 
+def test_stage_2_never_admits_rejected_stage_1_clinical_payload():
+    from core.v9_orchestrator_graph import dispatch_stage_2
+    sends = dispatch_stage_2({
+        "patient_input": "leakage-controlled synthetic input",
+        "stage_2_agents": ["radiation-oncology-specialist", "neurosurgery-specialist"],
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "degraded",
+            "extraction_method": "tool_calls", "error_type": "SystemicContractValidationError",
+            "output": {"recommended_systemic_drug": "REJECTED_CLINICAL_SENTINEL"},
+        }, {
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response", "output_id": "test/source/0", "source_revision": 0,
+            "output": {"lesion_count": 2, "location_details": "VALID_STRUCTURED_SENTINEL"},
+        }],
+    })
+    assert len(sends) == 2
+    for send in sends:
+        text = send.arg["patient_input"]
+        assert "REJECTED_CLINICAL_SENTINEL" not in text
+        assert "recommended_systemic_drug" not in text
+        assert "VALID_STRUCTURED_SENTINEL" in text
+        assert "Stage 1 execution unavailable from [primary-oncology-specialist]" in text
+        assert "SystemicContractValidationError" in text
+
+
+def test_stage_2_marks_accepted_but_empty_structured_output_unavailable():
+    from core.v9_orchestrator_graph import dispatch_stage_2
+    sends = dispatch_stage_2({
+        "patient_input": "leakage-controlled synthetic input",
+        "stage_2_agents": ["radiation-oncology-specialist"],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response", "output_id": "test/source/0", "source_revision": 0, "output": {},
+        }],
+    })
+    text = sends[0].arg["patient_input"]
+    assert "Stage 1 execution unavailable from [imaging-specialist]" in text
+    assert "empty_structured_output" in text
+    assert "Diagnostic Assessment from [imaging-specialist]" not in text
+
+
+def test_rejected_clinical_payload_never_reaches_downstream_review_or_safety():
+    from core.audit_identity import _source_audit_projection
+    from core.revision_context import revision_source_context
+    from core.v9_orchestrator_graph import _reconcile_systemic_source, node_gate_3
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_context
+    rejected = {
+        "agent": "primary-oncology-specialist", "status": "degraded",
+        "extraction_method": "tool_calls", "error_type": "SystemicContractValidationError",
+        "output": {
+            "systemic_assessment": {"systemic_options": [{"title": "REJECTED_CLINICAL_SENTINEL"}]},
+            "oncology_citations": [{"claim": "REJECTED_CLINICAL_SENTINEL"}],
+        },
+    }
+    assert not valid_clinical_output(rejected)
+    assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(source_context([rejected]))
+    assert "REJECTED_CLINICAL_SENTINEL" not in revision_source_context([rejected], "imaging-specialist")
+    assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(_source_audit_projection(rejected))
+    report = {"systemic_assessment": rejected["output"]["systemic_assessment"],
+              "cns_exposure_assessment": {}, "treatment_options": []}
+    warnings = _reconcile_systemic_source(report, [rejected])
+    assert report["systemic_assessment"] is None
+    assert report["cns_exposure_assessment"] is None
+    assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(report)
+    assert any("No valid primary-oncology" in warning for warning in warnings)
+
+
+def test_pharmacy_rejects_empty_payload_even_when_status_is_success():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+        current_review, validate_review,
+    )
+    record = {
+        "agent": "oncology-pharmacy-specialist", "status": "success",
+        "extraction_method": "structured_response", "output": {},
+    }
+    assert current_review([record], "") is None
+    result = validate_review("", [record], [], {})
+    assert result["status"] == "issues"
+    assert result["findings"][0]["kind"] == "execution"
+
+
+def test_pharmacy_review_prompt_never_contains_rejected_source_payload():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_context
+    rejected = {
+        "agent": "primary-oncology-specialist", "status": "degraded",
+        "extraction_method": "tool_calls", "output": {"recommended_systemic_drug": "REJECTED_CLINICAL_SENTINEL"},
+    }
+    valid = {
+        "agent": "imaging-specialist", "status": "success",
+        "output_id": "test/imaging/0", "source_revision": 0,
+        "extraction_method": "structured_response", "output": {"location_details": "VALID_STRUCTURED_SENTINEL"},
+    }
+    prompt_payload = source_context([rejected, valid], "synthetic")
+    assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(prompt_payload)
+    assert "VALID_STRUCTURED_SENTINEL" in json.dumps(prompt_payload)
+
+
+def test_gate_3_ignores_rejected_clinical_payload(monkeypatch):
+    from core.v9_orchestrator_graph import node_gate_3
+    seen = {}
+    def capture(report, outputs):
+        seen.update(outputs)
+        return {"passed": True, "critical_violations": [], "major_violations": [], "minor_violations": []}
+    monkeypatch.setattr("core.safety_invariants.run_safety_check", capture)
+    node_gate_3({
+        "final_report": "{}", "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "degraded",
+            "extraction_method": "tool_calls", "output": {"systemic_assessment": "REJECTED_CLINICAL_SENTINEL"},
+        }], "audit_result": {},
+    })
+    assert seen == {}
+
+
+def test_final_synthesis_excludes_rejected_payload_and_empty_output_after_arbitration():
+    from core.v9_orchestrator_graph import (
+        _extract_citations_from_sa_outputs, _synthesis_clinical_outputs,
+        _valid_clinical_output,
+    )
+    rejected = {
+        "agent": "primary-oncology-specialist", "status": "degraded",
+        "extraction_method": "tool_calls", "error_type": "SystemicContractValidationError",
+        "output": {
+            "recommended_systemic_drug": "REJECTED_CLINICAL_SENTINEL",
+            "oncology_citations": [{
+                "claim": "REJECTED_CLINICAL_SENTINEL", "citation": "REJECTED_CITATION",
+                "evidence_level": "Level 1",
+            }],
+        },
+    }
+    empty = {
+        "agent": "molecular-pathology-specialist", "status": "success",
+        "output_id": "test/molecular/0", "source_revision": 0,
+        "extraction_method": "structured_response", "output": {},
+    }
+    valid = {
+        "agent": "imaging-specialist", "status": "success",
+        "output_id": "test/imaging/0", "source_revision": 0,
+        "extraction_method": "structured_response",
+        "output": {"location_details": "VALID_STRUCTURED_SENTINEL"},
+    }
+    projected = _synthesis_clinical_outputs([rejected, empty, valid])
+    text = json.dumps(projected)
+    assert "REJECTED_CLINICAL_SENTINEL" not in text
+    assert "REJECTED_CITATION" not in text
+    assert "VALID_STRUCTURED_SENTINEL" in text
+    assert projected[0]["execution_unavailable"] is True
+    assert projected[1]["error_type"] == "empty_structured_output"
+    assert "output" not in projected[0] and "output" not in projected[1]
+    clinical = [row for row in (rejected, empty, valid) if _valid_clinical_output(row)]
+    assert clinical == [valid]
+    assert _extract_citations_from_sa_outputs(clinical) == []
+
+
+def test_provenance_less_dictionary_cannot_supply_clinical_content_or_publish():
+    from core.clinical_output_admission import clinical_output_unavailability
+    from core.run_artifacts import terminal_execution_reasons
+    from core.v9_orchestrator_graph import _synthesis_clinical_outputs
+    row = {
+        "agent": "imaging-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output": {"location_details": "MISSING_METADATA_SENTINEL"},
+    }
+    assert not valid_clinical_output(row)
+    assert clinical_output_unavailability(row)["error_type"] == \
+        "missing_structured_execution_provenance"
+    projected = _synthesis_clinical_outputs([row])
+    assert "MISSING_METADATA_SENTINEL" not in json.dumps(projected)
+    assert "output" not in projected[0]
+    assert projected[0]["execution_unavailable"] is True
+
+    # Even otherwise complete report receipts cannot make an unprovenanced
+    # source an admissible current clinical generation.
+    import hashlib
+    final_report = json.dumps({"patient_summary": "synthetic nonclinical fixture"})
+    digest = hashlib.sha256(final_report.encode()).hexdigest()
+    state = {
+        "final_report": final_report, "sa_outputs": [row], "sa_revision_tasks": {},
+        "gate_1_passed": True, "gate_2_passed": True, "gate_3_passed": True,
+        "run_contract_context": {"evidence_handoff_version": "1.0.0"},
+        "audit_result": {
+            "audit_execution_status": "complete", "audited_report_sha256": digest,
+            "submitted_revision_review": {"status": "not_required"},
+        },
+        "report_execution_receipt": {
+            "status": "complete", "source_output_identities": [{
+                "owner": "imaging-specialist", "output_id": None, "source_revision": None,
+            }],
+        },
+    }
+    assert "missing_clinical_execution_provenance" in terminal_execution_reasons(state)
+
+
+
+def test_empty_structured_output_is_a_targeted_completion_failure_not_a_pass():
+    out = node_sa_completion_gate({
+        "stage_1_agents": ["imaging-specialist"], "stage_2_agents": [],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "test/imaging/0", "source_revision": 0, "output": {},
+        }],
+        "messages": [],
+    })
+    assert out["sa_completion_passed"] is False
+    assert "empty structured SA payload" in out["sa_completion_errors"][0]
+    assert out["sa_revision_requests"][0]["agent"] == "imaging-specialist"
+
+
 def test_sa_completion_gate_blocks_failed_required_sa():
     state = {
         "stage_1_agents": ["imaging-specialist"],
@@ -24,7 +233,8 @@ def test_sa_completion_gate_blocks_failed_required_sa():
                 "agent": "imaging-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
-                "output": {},
+                "output_id": "test/imaging/0", "source_revision": 0,
+                "output": {"lesion_count": 2},
             },
             {
                 "agent": "radiation-oncology-specialist",
@@ -162,6 +372,7 @@ def test_sa_evidence_density_gate_flags_explicit_biomarker_without_oncokb():
                 "agent": "molecular-pathology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/molecular/0", "source_revision": 0,
                 "tool_calls_made": [],
                 "output": {"molecular_citations": []},
             }
@@ -184,6 +395,7 @@ def test_sa_evidence_density_gate_flags_missing_testing_evidence_without_biomark
                 "agent": "molecular-pathology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/molecular/0", "source_revision": 0,
                 "tool_calls_made": [],
                 "output": {
                     "further_testing_required": True,

@@ -1,7 +1,35 @@
 import json
 from datetime import date
 import pytest
-from skills.universal_bm_mdt_skill.scripts.format_report import generate_html_report, generate_markdown_report
+from skills.universal_bm_mdt_skill.scripts.format_report import (
+    generate_html_report as _generate_html_report,
+    generate_markdown_report as _generate_markdown_report,
+)
+
+
+def _execution_identity(index):
+    return {
+        "status": "success", "extraction_method": "structured_response",
+        "output_id": f"test/source/{index}", "source_revision": 0,
+    }
+
+
+def generate_markdown_report(**kwargs):
+    """Legacy formatting fixtures model the receipts produced by call_specialist."""
+    outputs = kwargs.get("sa_outputs")
+    if outputs is not None:
+        kwargs["sa_outputs"] = [_execution_identity(index) | row
+                                for index, row in enumerate(outputs)]
+    return _generate_markdown_report(**kwargs)
+
+
+def generate_html_report(**kwargs):
+    outputs = kwargs.get("sa_outputs")
+    if outputs is not None:
+        kwargs["sa_outputs"] = [_execution_identity(index) | row
+                                for index, row in enumerate(outputs)]
+    return _generate_html_report(**kwargs)
+
 
 def test_unexecuted_safety_gate_and_missing_agreement_stay_unavailable():
     report_dict = {

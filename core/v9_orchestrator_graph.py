@@ -624,11 +624,14 @@ def _reconcile_systemic_source(report: dict, outputs: list[dict]) -> list[str]:
     The chair authors ordering in treatment_options, linked by source_option_ids.
     This function validates identity/structure, not the clinical choice.
     """
-    source = next((r for r in outputs if r.get("agent") == "primary-oncology-specialist"), None)
+    source = next((r for r in outputs if r.get("agent") == "primary-oncology-specialist"
+                   and _valid_clinical_output(r)), None)
     if not source:
+        # A rejected bundle cannot erase a valid source via a later latest-row
+        # replacement, and cannot be imported into the chair's final report.
         report["systemic_assessment"] = None
         report["cns_exposure_assessment"] = None
-        return []
+        return ["No valid primary-oncology structured bundle; systemic options remain unreviewed."]
     output = source.get("output") or {}
     warnings = systemic_gaps(output)
     assessment = output.get("systemic_assessment")
@@ -1351,6 +1354,16 @@ def _arbitration_stage_counts(state: MDTState) -> Dict[str, int]:
     return {str(stage): int(total)} if stage and total else {}
 
 
+def _valid_clinical_output(record):
+    from core.clinical_output_admission import valid_clinical_output
+    return valid_clinical_output(record)
+
+
+def _clinical_output_unavailability(record):
+    from core.clinical_output_admission import clinical_output_unavailability
+    return clinical_output_unavailability(record)
+
+
 def _latest_sa_outputs(sa_outputs: list) -> list[Dict[str, Any]]:
     """Return one record per SA, preserving the newest appended revision."""
     latest: dict[str, Dict[str, Any]] = {}
@@ -1975,7 +1988,7 @@ def _final_report_applicability_warnings(state: MDTState) -> list[str]:
     records = {
         e.get("agent"): e
         for e in _latest_sa_outputs(state.get("sa_outputs", []))
-        if isinstance(e, dict) and e.get("agent")
+        if isinstance(e, dict) and e.get("agent") and _valid_clinical_output(e)
     }
     outputs_by_agent = {
         agent: (record.get("output") or {})
@@ -2025,6 +2038,7 @@ def node_cross_validate(state: MDTState):
     Writes conflicts_detected and conflict_records.
     """
     sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    sa_outputs = [row for row in sa_outputs if _valid_clinical_output(row)]
     print(f"⚖️ [Cross Validate] Running {len(sa_outputs)} SA outputs through 5 CR rules...")
 
     outputs_by_agent = {
@@ -2056,6 +2070,7 @@ def node_conflict_calculate(state: MDTState):
     Writes kendall_w_approx and pairwise_kappa.
     """
     sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
+    sa_outputs = [row for row in sa_outputs if _valid_clinical_output(row)]
     print(f"📐 [Conflict Calculator] Computing κ/W across {len(sa_outputs)} SA outputs...")
 
     # Extract KDP votes: {agent_name: {kdp_id: chosen_option}}
@@ -2134,8 +2149,12 @@ def node_sa_completion_gate(state: MDTState):
             continue
         status = record.get("status")
         extraction = record.get("extraction_method")
-        if status != "success" or extraction not in {"structured_response", "tool_calls", "direct_structured_completion"}:
+        if not _valid_clinical_output(record):
             detail = record.get("error_message") or record.get("error_type") or extraction or status
+            if (status == "success" and extraction in {
+                    "structured_response", "tool_calls", "direct_structured_completion"}
+                    and not record.get("output")):
+                detail = "empty structured SA payload"
             err = f"{agent}: non-structured SA output ({detail})"
             errors.append(err)
             request: Dict[str, Any] = {"agent": agent, "reason": err, "severity": "hard"}
@@ -2229,22 +2248,27 @@ def _scan_sa_evidence_coverage(state: MDTState) -> list[str]:
     invoked = list(dict.fromkeys(
         list(state.get("stage_1_agents", []) or []) + list(state.get("stage_2_agents", []) or [])
     ))
-    records = {
+    latest = _latest_sa_outputs(state.get("sa_outputs", []))
+    all_records = {
         e.get("agent"): e
-        for e in _latest_sa_outputs(state.get("sa_outputs", []))
+        for e in latest
         if isinstance(e, dict) and e.get("agent")
+    }
+    records = {
+        agent: record for agent, record in all_records.items()
+        if _valid_clinical_output(record)
     }
 
     signals: list[str] = []
-    for record in records.values():
+    for record in all_records.values():
         for finding in record.get('binding_findings', []):
             if isinstance(finding, dict):
                 signals.append(f"{record['agent']}: claim {finding['claim_id']} {finding['reason']}; {finding['recovery']}")
     if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         for row in (state.get("workflow_validation") or {}).get("findings", []):
             signals.append(f"{row['owner']}: {row['description']}; {row['repair_instruction']}")
-        for record in records.values():
-            if record.get("agent") == PHARMACY_AGENT:
+        for record in all_records.values():
+            if record.get("agent") == PHARMACY_AGENT and _valid_clinical_output(record):
                 for row in ((record.get("output") or {}).get("pharmacy_assessment") or {}).get("findings", []):
                     signals.append(f"{row['owner']}: [Pharmacy clinical finding] {row['description']}; {row['repair_instruction']}")
     patient_input = state.get("patient_input", "")
@@ -2481,12 +2505,12 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
     latest_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
     compact_outputs = []
     for record in latest_outputs:
-        output = record.get("output") or {}
+        output = (record.get("output") or {}) if _valid_clinical_output(record) else {}
         compact_outputs.append({
             "agent": record.get("agent"),
             "status": record.get("status"),
             "tool_calls_made": record.get("tool_calls_made", []),
-            "output": output,
+            "output": output if output else _clinical_output_unavailability(record),
         })
 
     skill_content = ""
@@ -2934,7 +2958,11 @@ def node_orchestrator_failure_arbitration(state: MDTState):
             "error_type": record.get("error_type"),
             "error_message": record.get("error_message"),
             "tool_calls_made": record.get("tool_calls_made", []),
-            "output": _bounded_arbitration_value(record.get("output", {}), max_chars=400, max_items=40),
+            "output": _bounded_arbitration_value(
+                record.get("output", {}) if _valid_clinical_output(record)
+                else _clinical_output_unavailability(record),
+                max_chars=400, max_items=40,
+            ),
         }
         for record in latest_outputs
         if isinstance(record, dict)
@@ -3058,17 +3086,43 @@ def node_submitted_revision_review(state: MDTState):
     """Clinically review exact source submissions before pharmacy/preflight."""
     from core.revision_review import (
         review_message, review_submitted_revisions, submitted_review_audit_update,
+        submitted_review_execution_recovery,
     )
     review = review_submitted_revisions(
         state,
         auditor_config=get_sa_config("evidence-auditor", resolve_model=True),
         invoke=_invoke_llm_with_retry,
+        previous_receipts=(state.get("audit_result") or {}).get(
+            "submitted_revision_request_receipts"),
+        transport_classifier=lambda exc: (
+            isinstance(exc, _HOLISTIC_TRANSPORT_EXCEPTIONS)
+            and _is_retryable_llm_error(exc)),
     )
+    audit_result = submitted_review_audit_update(state.get("audit_result"), review)
+    recovery = submitted_review_execution_recovery({
+        **state, "audit_result": audit_result})
+    retry = recovery["action"] == "retry"
+    attempt = recovery["attempt"]
+    recovery = {**recovery,
+                "status": "retry_scheduled" if retry else "exhausted" if (
+                    review.get("status") == "incomplete"
+                    and recovery.get("attempt", 0) > 0
+                ) else "not_required",
+                "attempt": attempt + int(retry)}
+    if retry:
+        print("  ⏳ [Submitted Revision Review] transient transport failure; "
+              "scheduling one execution-only retry without consuming SA revision budget.")
     print(f"🔎 [Submitted Revision Review] {review['status']}: "
           f"{len(review['revision_resolutions'])}/{len(review['expected_task_identities'])}")
     return {
-        "sa_revision_tasks": review["sa_revision_tasks"],
-        "audit_result": submitted_review_audit_update(state.get("audit_result"), review),
+        # The audit update returns the exact reduced task delta. A complete
+        # idempotent retry can carry only new verdicts; the reducer preserves
+        # already-closed historical generations instead of reopening them from
+        # the pre-retry ledger.
+        "sa_revision_tasks": audit_result["sa_revision_tasks"],
+        "audit_result": audit_result,
+        "submitted_revision_review_retry_count": attempt + int(retry),
+        "submitted_revision_review_recovery": recovery,
         "messages": [SystemMessage(content=review_message(review))],
     }
 
@@ -4554,19 +4608,40 @@ def _synthesis_value_projection(value):
     return {key: _synthesis_value_projection(item) for key, item in value.items()}
 
 
+def _invalidated_report_audit(state):
+    """Drop stale report judgments, never source-submission review provenance."""
+    previous = state.get("audit_result") or {}
+    if not isinstance(previous, dict):
+        previous = {}
+    return {
+        key: deepcopy(previous[key]) for key in (
+            "submitted_revision_review", "submitted_revision_request_receipts")
+        if key in previous
+    }
+
+
 def _synthesis_clinical_outputs(sa_outputs):
     """Latest clinical source bundle, without physical citation replay bodies.
 
     Python restores the full citation from REF-X after the single structured
     call. Full outputs and reports remain in MDTState and the execution trace.
+    Rejected or empty payloads remain execution metadata only: a completion-gate
+    arbitration cannot turn them back into admitted clinical facts.
     """
-    return [{
-        "agent": row.get("agent"),
-        "output_id": row.get("output_id"),
-        "source_revision": row.get("source_revision", 0),
-        "status": row.get("status"),
-        "output": _synthesis_value_projection(row.get("output") or {}),
-    } for row in sa_outputs]
+    projected = []
+    for row in sa_outputs:
+        if not _valid_clinical_output(row):
+            if isinstance(row, dict) and row.get("agent"):
+                projected.append(_clinical_output_unavailability(row))
+            continue
+        projected.append({
+            "agent": row.get("agent"),
+            "output_id": row.get("output_id"),
+            "source_revision": row.get("source_revision", 0),
+            "status": row.get("status"),
+            "output": _synthesis_value_projection(row["output"]),
+        })
+    return projected
 
 
 def _synthesis_context(messages, sa_outputs):
@@ -4577,7 +4652,8 @@ def _synthesis_context(messages, sa_outputs):
     return "\n\n".join((
         "=== CONTEXT A: CURRENT TRIAGE ROUTING (execution metadata) ===\n"
         + ("\n".join(routing) if routing else "No routing marker recorded."),
-        "=== CONTEXT B: LATEST CLINICAL SA OUTPUTS (current sources only) ===\n"
+        "=== CONTEXT B: LATEST CLINICAL SA OUTPUTS (validated current sources only; "
+        "execution-unavailable records contain no clinical payload) ===\n"
         + json.dumps(_synthesis_clinical_outputs(sa_outputs), ensure_ascii=False, indent=2),
         "Historical SA versions, draft report messages, tool calls and tool results are "
         "excluded from this model context; their full content remains in MDTState and traces.",
@@ -4595,8 +4671,9 @@ def node_orchestrator_review(state: MDTState):
     from core.run_artifacts import source_output_identities as _source_output_identities
     context_messages = state.get("messages", [])
     sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
-    citations = _extract_citations_from_sa_outputs(sa_outputs)
-    prognostic_context = _derive_prognostic_context(state, sa_outputs)
+    clinical_outputs = [row for row in sa_outputs if _valid_clinical_output(row)]
+    citations = _extract_citations_from_sa_outputs(clinical_outputs)
+    prognostic_context = _derive_prognostic_context(state, clinical_outputs)
     print(f"📝 [Orchestrator Review] {len(context_messages)} messages, {len(citations)} SA citations to carry forward...")
 
     # Load Orchestrator Skill guidelines dynamically (Progressive Disclosure)
@@ -4929,7 +5006,7 @@ def node_orchestrator_review(state: MDTState):
                 entry_retry_authorized=retry_authorized),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
-            'audit_result': {},
+            'audit_result': _invalidated_report_audit(state),
             'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None,
             'audit_passed': None,
@@ -4989,7 +5066,7 @@ def node_orchestrator_review(state: MDTState):
                 entry_retry_authorized=retry_authorized),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
-            'audit_result': {},
+            'audit_result': _invalidated_report_audit(state),
             'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None,
             'audit_passed': None,
@@ -5021,7 +5098,7 @@ def node_orchestrator_review(state: MDTState):
                 entry_retry_authorized=retry_authorized),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
-            'audit_result': {},
+            'audit_result': _invalidated_report_audit(state),
             'audit_recovery': {'status': 'not_required', 'attempt': 0},
             'egr_score': None,
             'audit_passed': None,
@@ -5051,13 +5128,14 @@ def node_orchestrator_review(state: MDTState):
     _remove_uncited_radionecrosis_score(report_dict)
     _ensure_high_risk_inline_citations(report_dict)
     systemic_warnings = []
+    clinical_outputs = [row for row in sa_outputs if _valid_clinical_output(row)]
     for task in open_tasks(state.get("sa_revision_tasks")):
         systemic_warnings.append(f"Unclosed repair {task['finding_id']} ({task['owner']}, {task['status']}): {task['description']}")
     if current_context().get("systemic_contract_v2"):
-        systemic_warnings += _reconcile_systemic_source(report_dict, sa_outputs)
+        systemic_warnings += _reconcile_systemic_source(report_dict, clinical_outputs)
         report_dict["systemic_contract_warnings"] = systemic_warnings
     if current_context().get("pharmacy_review_v1"):
-        report_dict["pharmacy_assessment"] = current_review(sa_outputs, state.get("patient_input", ""))
+        report_dict["pharmacy_assessment"] = current_review(clinical_outputs, state.get("patient_input", ""))
         report_dict["workflow_validation"] = deepcopy(state.get("workflow_validation"))
         if report_dict["pharmacy_assessment"] is None:
             systemic_warnings.append("No current valid pharmacy review; implementation conditions remain unreviewed.")
@@ -5233,7 +5311,10 @@ def node_evidence_audit(state: MDTState):
         # Submitted-source clinical review has its own graph node before pharmacy
         # and preflight. Report auditing must never spend a duplicate review call.
         submitted_tasks = []
-        latest_audit_outputs = _latest_sa_outputs(state.get('sa_outputs', []))
+        latest_audit_outputs = [
+            row for row in _latest_sa_outputs(state.get('sa_outputs', []))
+            if _valid_clinical_output(row)
+        ]
         audit_input = holistic_audit_input(
             report_dict, patient_input, temporal_context(current_context()),
             latest_source_outputs=latest_audit_outputs,
@@ -5403,7 +5484,10 @@ def node_evidence_audit(state: MDTState):
             "Return revision_resolutions (owner, finding_id, status, rationale). Mechanical pass is not clinical closure.\n"
             + json.dumps(open_tasks(state.get("sa_revision_tasks")), ensure_ascii=False)
             + "\nLATEST SOURCE OUTPUTS (for source vs report responsibility):\n"
-            + json.dumps(_latest_sa_outputs(state.get("sa_outputs", [])), ensure_ascii=False)
+            + json.dumps([
+                row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                if _valid_clinical_output(row)
+            ], ensure_ascii=False)
             + "\n"
             f"PATIENT RECORD:\n{patient_input}\n\n"
             "CITATION REPLAY CONTEXT:\n"
@@ -6094,7 +6178,10 @@ def node_gate_3(state: MDTState):
 
     final_report = state.get("final_report", "")
     sa_outputs_list = _latest_sa_outputs(state.get("sa_outputs", []))
-    sa_outputs_dict = {e["agent"]: e["output"] for e in sa_outputs_list if isinstance(e, dict) and "agent" in e}
+    sa_outputs_dict = {
+        e["agent"]: e["output"] for e in sa_outputs_list
+        if isinstance(e, dict) and "agent" in e and _valid_clinical_output(e)
+    }
 
     # Retrieve auditor's structured output from graph state
     audit_result = state.get("audit_result") or {}
@@ -6221,11 +6308,24 @@ def dispatch_stage_2(state: MDTState) -> Union[List[Send], str]:
         for record in sa_outputs:
             agent = record.get("agent")
             output = record.get("output") or {}
-            if agent and output:
-                # Format a compact clinical summary of the findings
+            accepted = _valid_clinical_output(record)
+            if not agent:
+                continue
+            if accepted:
+                # Only a validated Stage 1 assessment can become another SA's
+                # clinical input. A later completion gate cannot undo contamination
+                # of a fresh Stage 2 output by a rejected schema-shaped payload.
                 summary_parts.append(
                     f"--- Stage 1 Diagnostic Assessment from [{agent}] ---\n"
                     f"{json.dumps(output, ensure_ascii=False, indent=2)}"
+                )
+            else:
+                error_type = _clinical_output_unavailability(record).get(
+                    "error_type", "unavailable_structured_output")
+                summary_parts.append(
+                    f"--- Stage 1 execution unavailable from [{agent}] ---\n"
+                    "No validated structured assessment is available. Do not infer or "
+                    f"reconstruct its clinical findings. Error type: {error_type}."
                 )
         if summary_parts:
             stage_1_summary = "\n\n" + "\n\n".join(summary_parts)
@@ -6307,7 +6407,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
     for record in latest_outputs:
         a = record.get("agent")
         o = record.get("output") or {}
-        if a and o:
+        if a and o and _valid_clinical_output(record):
             outputs_by_agent[a] = o
 
     sends: list[Send] = []
@@ -6473,6 +6573,15 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
             return "node_orchestrator_failure_arbitration"
         return END
     if review.get("status") != "complete":
+        recovery = state.get("submitted_revision_review_recovery") or {}
+        if (recovery.get("status") == "retry_scheduled"
+                and recovery.get("attempt") == state.get(
+                    "submitted_revision_review_retry_count")
+                and recovery.get("attempt") == 1):
+            # One execution-only resume after the already bounded per-request
+            # retries. No SA generation, clinical revision or arbitration
+            # budget is consumed. Any schema/identity/conflict failure stops.
+            return "node_submitted_revision_review"
         # Awaited/partial reviews cannot authorize another paid repair generation.
         return END
     # A complete negative clinical review is actionable source feedback. Reuse
@@ -6886,7 +6995,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_conditional_edges(
         "node_submitted_revision_review", route_after_submitted_revision_review,
         ["node_pharmacy_review", "node_prepare_quality_repair",
-         "node_orchestrator_failure_arbitration", END],
+         "node_orchestrator_failure_arbitration", "node_submitted_revision_review", END],
     )
     builder.add_edge("node_pharmacy_review", "node_workflow_validation")
     builder.add_edge("node_workflow_validation", "node_orchestrator_sa_preflight_review")

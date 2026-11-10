@@ -26,7 +26,8 @@ def records(patient_input=""):
     rows = clinical_outputs()
     rows.append({"agent": "oncology-pharmacy-specialist", "output_id": "test/pharmacy/0", "source_revision": 0,
                  "review_context_sha256": source_context(rows, patient_input)["source_context_sha256"],
-                 "status": "success", "output": pharmacy_output(rows, patient_input)})
+                 "status": "success", "extraction_method": "structured_response",
+                 "output": pharmacy_output(rows, patient_input)})
     return deepcopy(rows)
 
 

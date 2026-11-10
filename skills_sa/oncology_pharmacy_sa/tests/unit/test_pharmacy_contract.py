@@ -60,6 +60,8 @@ def test_pharmacy_projection_preserves_decision_identity_but_not_replay_payload(
         "verification_evidence": "large audit payload" * 1000,
     }]
     rows.append({"agent": "neurosurgery-specialist", "output_id": "test/surgery/0",
+                 "source_revision": 0, "status": "success",
+                 "extraction_method": "structured_response",
                  "output": {"surgical_urgency": "elective", "medication_holding": ["synthetic anticoagulant"],
                             "surgical_rationale": [{"claim": "synthetic plan", "citation": "synthetic citation",
                                                      "tool_args": {"large": "x" * 10000}}]}})
@@ -120,7 +122,10 @@ def test_upstream_changes_invalidate_pharmacy(mutation):
     assert current_review(rows) is not None
     if mutation == "revision": rows[0]["source_revision"] = 1
     if mutation == "content": rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["title"] = "changed"
-    if mutation == "local_plan": rows.insert(0, {"agent": "neurosurgery-specialist", "output": {"operation": "changed"}})
+    if mutation == "local_plan": rows.insert(0, {"agent": "neurosurgery-specialist",
+        "status": "success", "extraction_method": "structured_response",
+        "output_id": "test/surgery/0", "source_revision": 0,
+        "output": {"operation": "changed"}})
     assert current_review(rows) is None
     result = validate_review("synthetic", rows, [], context())
     assert any(x["kind"] == "stale_review" for x in result["findings"])

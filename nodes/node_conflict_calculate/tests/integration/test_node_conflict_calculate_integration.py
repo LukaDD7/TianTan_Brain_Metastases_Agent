@@ -29,7 +29,9 @@ from core.v9_orchestrator_graph import node_conflict_calculate
 
 REALISTIC_SA_OUTPUTS = [
     {
-        "agent": "imaging-specialist",
+        "agent": "imaging-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "test/imaging/0", "source_revision": 0,
         "output": {
             "summary": "2 brain metastases <3cm, no mass effect",
             "kdp_votes": [
@@ -40,7 +42,9 @@ REALISTIC_SA_OUTPUTS = [
         },
     },
     {
-        "agent": "primary-oncology-specialist",
+        "agent": "primary-oncology-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "test/primary/0", "source_revision": 0,
         "output": {
             "summary": "NSCLC EGFR+ stage IV with limited CNS disease",
             "kdp_votes": [
@@ -52,7 +56,9 @@ REALISTIC_SA_OUTPUTS = [
         },
     },
     {
-        "agent": "neurosurgery-specialist",
+        "agent": "neurosurgery-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "test/neurosurgery/0", "source_revision": 0,
         "output": {
             "summary": "No surgical indication for lesions <3cm without edema",
             "kdp_votes": [

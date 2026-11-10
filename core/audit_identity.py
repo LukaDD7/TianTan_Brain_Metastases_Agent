@@ -547,6 +547,9 @@ def holistic_report_projection(report):
     projected['current_actions'] = deepcopy(report.get('proposed_actions') or [])
     return projected
 def _source_audit_projection(record):
+    from core.clinical_output_admission import clinical_output_unavailability, valid_clinical_output
+    if not valid_clinical_output(record):
+        return clinical_output_unavailability(record)
     output = record.get('output') or {}
     return {
         'agent': record.get('agent'), 'output_id': record.get('output_id'),

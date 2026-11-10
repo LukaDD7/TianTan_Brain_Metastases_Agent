@@ -7,6 +7,8 @@ reasoning, physical citation replay metadata, or failed placeholder outputs.
 import json
 from copy import deepcopy
 
+from core.clinical_output_admission import valid_clinical_output
+
 
 MAX_REVISION_CONTEXT_CHARS = 200_000
 MAX_REVISION_OBSERVATION_CHARS = 1_000
@@ -175,18 +177,13 @@ def revision_source_context(records, owner):
     for record in records or []:
         agent = record.get("agent")
         output = record.get("output") or {}
-        if not agent or agent == owner or not isinstance(output, dict) or not output:
+        if (not agent or agent == owner or not isinstance(output, dict)
+                or not output or not valid_clinical_output(record)):
             continue
         status = record.get("status") or "unknown"
         header = {"agent": agent, "output_id": record.get("output_id"),
                   "source_revision": record.get("source_revision"), "status": status}
-        if status != "success":
-            # An _error/raw_text dict is an execution receipt, not a specialist
-            # assessment. Do not feed it back as if it were clinical content.
-            body = {"execution_status": "unavailable_for_clinical_revision",
-                    "error_type": record.get("error_type")}
-        else:
-            body = _clinical_observation(output)
+        body = _clinical_observation(output)
         parts.append(json.dumps({"source": header, "clinical_output": body},
                                 ensure_ascii=False, separators=(",", ":")))
     text = "\n\n".join(parts)

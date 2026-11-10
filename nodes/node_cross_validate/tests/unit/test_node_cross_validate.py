@@ -26,7 +26,11 @@ from core.v9_orchestrator_graph import node_cross_validate  # noqa: E402
 # ---------------------------------------------------------------------------
 
 def make_state(sa_outputs):
-    return {"sa_outputs": sa_outputs}
+    return {"sa_outputs": [{
+        "status": "success", "extraction_method": "structured_response",
+        "output_id": f"test/{row.get('agent', 'unknown')}/0", "source_revision": 0,
+        **row,
+    } for row in sa_outputs]}
 
 
 def consistent_imaging():

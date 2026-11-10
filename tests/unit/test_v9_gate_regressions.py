@@ -645,6 +645,7 @@ def test_sa_evidence_density_passes_molecular_no_biomarker_when_testing_guidelin
                 "agent": "molecular-pathology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "search_evidence", "args_summary": {"query": "molecular testing colorectal"}},
                 ],
@@ -687,6 +688,7 @@ def test_sa_preflight_warns_primary_oncology_drug_tool_without_candidate_list():
                 "agent": "primary-oncology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "cns_drug_db_skill", "args_summary": {"drug_name": "osimertinib"}},
                 ],
@@ -720,6 +722,7 @@ def test_sa_preflight_warns_primary_oncology_drug_tool_outside_candidate_list():
                 "agent": "primary-oncology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "osimertinib"}},
                 ],
@@ -752,6 +755,7 @@ def test_sa_preflight_allows_primary_oncology_drug_tool_inside_candidate_regimen
                 "agent": "primary-oncology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "capecitabine"}},
                 ],
@@ -792,6 +796,8 @@ def test_sa_preflight_warns_molecular_oncokb_cross_tumor_context():
             {
                 "agent": "molecular-pathology-specialist",
                 "status": "success",
+                "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {
                         "tool": "oncokb_query_skill",
@@ -829,6 +835,8 @@ def test_sa_preflight_warns_molecular_unrelated_drug_label_lookup():
             {
                 "agent": "molecular-pathology-specialist",
                 "status": "success",
+                "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "drug_label_lookup_skill", "args_summary": {"drug_name": "Tucatinib"}},
                 ],
@@ -932,6 +940,7 @@ def test_sa_evidence_density_warns_radiation_rejected_alternatives_without_citat
                 "agent": "radiation-oncology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "search_evidence", "args_summary": {"query": "fSRT"}},
                     {"tool": "search_evidence", "args_summary": {"query": "WBRT"}},
@@ -1338,6 +1347,7 @@ def test_sa_evidence_density_allows_neurosurgery_two_guideline_citations_for_two
                 "agent": "neurosurgery-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "search_evidence", "args_summary": {"query": "surgical resection brain metastases"}},
                     {"tool": "search_evidence", "args_summary": {"query": "palliative neurosurgery hydrocephalus"}},
@@ -1414,6 +1424,7 @@ def test_sa_evidence_scan_warns_wbrt_regimen_without_wbrt_dose_citation():
                 "agent": "radiation-oncology-specialist",
                 "status": "success",
                 "extraction_method": "structured_response",
+                "output_id": "test/source/0", "source_revision": 0,
                 "tool_calls_made": [
                     {"tool": "search_evidence", "args_summary": {"query": "SRS"}},
                     {"tool": "search_evidence", "args_summary": {"query": "fSRT"}},
