@@ -7055,12 +7055,18 @@ def _source_repair_requests(state):
     """
     if not (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
         return []
+    pharmacy_repair = _current_pharmacy_repair_request(state, pending_request=True)
+    if pharmacy_repair:
+        # A report-audit transport/contract failure does not erase independent
+        # pharmacy execution observations. Repair that exact source first; an
+        # awaiting submission must still go to clinical review, not regenerate.
+        return [pharmacy_repair]
     if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
         audit = state.get("audit_result") or {}
         if state.get("final_report") and audit.get("audit_execution_status") != "complete":
-            # A report repair needs a complete report audit. Submitted-revision
-            # review also runs before the first report, where its own complete
-            # exact-generation receipt is the authority for source feedback.
+            # Do not promote stale/partial report-audit findings into a clinical
+            # repair. Only the independent pharmacy observations above bypass
+            # this gate; other source findings require a complete current audit.
             return []
     try:
         citations = json.loads(state.get("final_report") or "{}").get("claim_citations", [])
@@ -7109,6 +7115,14 @@ def route_after_gate_1(state: MDTState) -> str:
     if (state.get("run_contract_context") or {}).get("evidence_handoff_version"):
         audit = state.get("audit_result") or {}
         if audit.get("audit_execution_status") != "complete":
+            # Pharmacy receipt/patient-fact findings have their own exact source
+            # output and are independent of this report-audit execution failure.
+            if _current_pharmacy_repair_request(state, pending_request=True):
+                if _sa_revision_budget_allows(state):
+                    print("🔧 [Gate 1] Audit incomplete, but exact pharmacy execution "
+                          "findings require bounded source repair before report arbitration.")
+                    return "node_prepare_quality_repair"
+                return "node_orchestrator_failure_arbitration"
             # Retry only an exact, unconsumed transport recovery. Contract
             # failures and exhausted attempts remain execution-incomplete.
             report = state.get('final_report') or ''

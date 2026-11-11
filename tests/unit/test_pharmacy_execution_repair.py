@@ -158,6 +158,43 @@ def _state():
             }]}}
 
 
+def test_incomplete_report_audit_does_not_starve_pharmacy_source_repair():
+    import core.v9_orchestrator_graph as graph
+    state = {
+        **_state(), "final_report": json.dumps({"claim_citations": []}),
+        "audit_result": {"audit_execution_status": "incomplete"},
+        "run_contract_context": {"pharmacy_review_v1": True,
+                                 "evidence_handoff_version": "1.0.0"},
+        "sa_revision_count": 0,
+    }
+    requests = graph._source_repair_requests(state)
+    assert [row["finding_id"] for row in requests] == ["pharmacy_current_findings"]
+    assert graph._infer_failure_stage(state) == "clinical_source_repair"
+    assert graph.route_after_gate_1(state) == "node_prepare_quality_repair"
+    prepared = graph.node_prepare_quality_repair(state)
+    routed = {**state, **prepared,
+              "sa_revision_tasks": graph.prepare_tasks(
+                  {**state, **prepared}, graph._latest_sa_outputs(state["sa_outputs"]))}
+    assert graph.dispatch_sa_revisions(routed)[0].arg["agent_name"] == PHARMACY_AGENT
+
+
+def test_incomplete_report_audit_does_not_repair_stale_other_sa_findings():
+    import core.v9_orchestrator_graph as graph
+    from tests.unit.test_holistic_audit_contract import valid_finding
+    state = {
+        "final_report": json.dumps({"claim_citations": []}),
+        "audit_result": {"audit_execution_status": "incomplete",
+                         "clinical_findings": [valid_finding()]},
+        "run_contract_context": {"pharmacy_review_v1": True,
+                                 "evidence_handoff_version": "1.0.0"},
+        "sa_outputs": [], "sa_revision_tasks": {}, "workflow_validation": {"findings": []},
+        "gate_1_passed": False,
+    }
+    assert graph._source_repair_requests(state) == []
+    assert graph._infer_failure_stage(state) == "gate_1"
+    assert graph.route_after_gate_1(state) == "node_orchestrator_failure_arbitration"
+
+
 def test_observed_pharmacy_defect_enters_bounded_revision_and_exact_review_path():
     state = _state()
     decision = node_orchestrator_sa_preflight_review(state)
