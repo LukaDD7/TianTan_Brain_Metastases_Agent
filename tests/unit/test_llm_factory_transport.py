@@ -272,6 +272,11 @@ def test_resume_only_allows_reviewed_execution_repair():
     requested = {"pharmacy_review_v1": True, "source_hashes": {
         "core/v9_orchestrator_graph.py": "new-graph", "utils/llm_factory.py": "new-transport"}}
     assert execution_compatible_resume_context(saved, requested, None) is None
+    assert execution_compatible_resume_context(
+        {**saved, "clinical_as_of": None, "knowledge_cutoff": None},
+        requested, "commit") is None
+    assert execution_compatible_resume_context(
+        {**saved, "clinical_as_of": "2025-12-29"}, requested, "commit") is None
     assert execution_compatible_resume_context(saved, {
         **requested, "pharmacy_review_v1": False}, "commit") is None
     assert execution_compatible_resume_context(saved, {

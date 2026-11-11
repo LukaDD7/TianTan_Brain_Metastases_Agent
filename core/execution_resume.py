@@ -32,6 +32,13 @@ def execution_compatible_resume_context(existing: dict, requested: dict,
         return None
     existing_hashes = existing.pop("source_hashes", None)
     requested_hashes = requested.pop("source_hashes", None)
+    # Older checkpoints explicitly persisted null temporal dates. Current CLI
+    # validation omits these absent optional values; this representation-only
+    # normalization must not be mistaken for selecting a clinical date.
+    for context in (existing, requested):
+        for optional_date in ("clinical_as_of", "knowledge_cutoff"):
+            if context.get(optional_date) is None:
+                context.pop(optional_date, None)
     if existing != requested or not isinstance(existing_hashes, dict) or not isinstance(requested_hashes, dict):
         return None
     # Every pinned source is checked, so adding or removing a file is a contract
