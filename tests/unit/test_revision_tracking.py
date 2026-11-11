@@ -62,6 +62,15 @@ def test_awaiting_review_receipt_is_retained_without_closing_task():
     assert open_tasks(result)[0]["status"] == "awaiting_clinical_review"
 
 
+def test_aggregate_pharmacy_envelope_cannot_preserve_its_own_matrix_task():
+    key = "oncology-pharmacy-specialist:pharmacy_current_findings"
+    row = {"owner": "oncology-pharmacy-specialist",
+           "finding_id": "pharmacy_current_findings", "status": "unresolved",
+           "target_field": "pharmacy_assessment", "reason": "Aggregate only",
+           "acceptance_checks": [{"kind": "matrix_option_coverage"}]}
+    assert prepare_tasks({"sa_revision_requests": [row], "sa_revision_tasks": {key: row}}, []) == {}
+
+
 def test_binding_task_carries_human_readable_reason():
     prior = {"agent": "primary-oncology-specialist", "source_revision": 0,
              "output_id": "old", "status": "success", "extraction_method": "structured_response", "output": {},

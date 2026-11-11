@@ -311,6 +311,35 @@ def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
     ]
 
 
+def test_mechanical_task_tracking_requires_reviewed_commit(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from core.execution_resume import execution_compatible_resume_context
+
+    saved = {"source_hashes": {
+        "core/revision_tracking.py": "old mechanical projection",
+        "core/v9_orchestrator_graph.py": hashlib.sha256(b"unchanged graph").hexdigest(),
+        "utils/llm_factory.py": hashlib.sha256(b"unchanged transport").hexdigest()}}
+    requested = {"source_hashes": {
+        **saved["source_hashes"],
+        "core/revision_tracking.py": hashlib.sha256(b"reviewed task projection").hexdigest()}}
+    monkeypatch.setattr("core.execution_resume.subprocess.run", lambda command, **kwargs:
+        SimpleNamespace(stdout={
+            "core/revision_tracking.py": b"reviewed task projection",
+            "core/v9_orchestrator_graph.py": b"unchanged graph",
+            "utils/llm_factory.py": b"unchanged transport",
+        }[command[2].split(":", 1)[1]]))
+    assert execution_compatible_resume_context(saved, requested, "reviewed-commit") == {
+        **requested, "source_hashes": saved["source_hashes"]}
+    # The narrow admission never supplies or approves clinical content. Other
+    # fingerprinted modules and an uncommitted task-ledger edit remain blocked.
+    assert execution_compatible_resume_context(saved, {
+        "source_hashes": {**requested["source_hashes"],
+                          "skills_sa/oncology_pharmacy_sa/SKILL.md": "changed prompt"}},
+        "reviewed-commit") is None
+    assert execution_compatible_resume_context(saved, requested, None) is None
+
+
 def test_graph_only_execution_commit_is_admitted_without_transport_edit(monkeypatch):
     import hashlib
     from types import SimpleNamespace

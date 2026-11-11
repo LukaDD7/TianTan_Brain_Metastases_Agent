@@ -10,9 +10,14 @@ import subprocess
 
 # These files may be refreshed only by an explicitly reviewed, committed
 # execution-only repair. Schema, prompts, evidence and all other clinical source
-# hashes must still exactly match the checkpoint.
+# hashes must still exactly match the checkpoint. revision_tracking.py contains
+# mechanical task identities and acceptance checks, not clinical verdicts: an
+# independent reviewer remains the sole authority for clinical closure. Its
+# exact old/new bytes are still reviewed and pinned below; this is not a general
+# exemption for every module that participates in the evidence fingerprint.
 EXECUTION_ONLY_RESUME_SOURCES = frozenset({
     "core/v9_orchestrator_graph.py",
+    "core/revision_tracking.py",
     "utils/llm_factory.py",
 })
 
@@ -56,7 +61,7 @@ def execution_compatible_resume_context(existing: dict, requested: dict,
             name: hashlib.sha256(subprocess.run(
                 ["git", "show", f"{repair_commit}:{name}"], cwd=root,
                 check=True, capture_output=True).stdout).hexdigest()
-            for name in EXECUTION_ONLY_RESUME_SOURCES
+            for name in EXECUTION_ONLY_RESUME_SOURCES & requested_hashes.keys()
         }
     except (OSError, ValueError, subprocess.CalledProcessError):
         return None

@@ -72,35 +72,82 @@ def prepare_tasks(state, latest):
                 explanation = _BINDING_REASONS.get(row["reason"], row["reason"])
                 additions.append({"agent": record["agent"], "finding_id": "binding_" + row["claim_id"],
                                   "reason": row["reason"], "instruction": row["recovery"] + " Source handle: " + str(row.get("source_handle")),
-                                  "description": explanation,
+                                  "description": explanation, "evaluate_current": True,
                                   "target_field": row["claim_id"], "acceptance_checks": [
                                       {"kind": "bound_claims", "path": "", "claim_ids": [row["claim_id"]]}]})
+    # A current workflow finding is a new observation, not a second execution
+    # trigger. Include it whenever the agent is already being revised, or when
+    # this owner has an existing open task (receipt recovery/reuse path).
+    agents.update(task.get("owner") for task in open_tasks(ledger))
     for row in (state.get("workflow_validation") or {}).get("findings", []):
         if row.get("owner") in agents:
             additions.append({**row, "agent": row["owner"], "reason": row["description"],
-                              "instruction": row["repair_instruction"], "target_field": row["location"]})
+                              "instruction": row["repair_instruction"], "target_field": row["location"],
+                              "evaluate_current": bool(row.get("evaluate_current"))})
+    # Normalize only known legacy derivations. This runs even when there is no
+    # new execution request, so an old checkpoint cannot bypass the migration.
+    ledger.pop("oncology-pharmacy-specialist:pharmacy_current_findings", None)
+    for key, task in ledger.items():
+        if task.get("owner") != "oncology-pharmacy-specialist":
+            continue
+        location = task.get("target_field") or ""
+        if location == "evidence_support_matrix":
+            task["target_field"] = "pharmacy_assessment.evidence_support_matrix"
+            task["acceptance_checks"] = [{
+                "kind": "matrix_option_coverage",
+                "path": "pharmacy_assessment.evidence_support_matrix", "claim_ids": [],
+            }]
+        else:
+            task["acceptance_checks"] = [check for check in task.get("acceptance_checks", [])
+                                         if check.get("kind") != "matrix_option_coverage"]
     for req in additions:
+        if req.get("finding_id") == "pharmacy_current_findings":
+            # This aggregate is a routing envelope, not an independent clinical
+            # defect. Its member findings own their checks and exact identities.
+            continue
         owner = req.get("agent")
         if not owner:
             continue
         finding_id = req.get("finding_id") or "repair_" + digest([owner, req.get("reason"), req.get("instruction")])[:16]
         key = owner + ":" + finding_id
-        checks = deepcopy(req.get("acceptance_checks") or [])
-        target = req.get("target_field") or req.get("location") or ""
-        record = records.get(owner, {})
-        assessment = (record.get("output") or {}).get("pharmacy_assessment") or {}
-        if owner == "oncology-pharmacy-specialist" and assessment.get("option_reviews"):
-            checks.append({"kind": "matrix_option_coverage", "path": "pharmacy_assessment.evidence_support_matrix", "claim_ids": []})
         prior = ledger.get(key, {})
+        # Existing target identity is authoritative. Older ledgers left it
+        # empty; never infer an output-wide matrix scope from an empty target
+        # when the finding belongs to a specific claim/fact/obligation.
+        target = prior.get("target_field") or req.get("target_field") or req.get("location") or ""
+        if owner == "oncology-pharmacy-specialist" and target == "evidence_support_matrix":
+            target = "pharmacy_assessment.evidence_support_matrix"
+        checks = deepcopy(req.get("acceptance_checks") or [])
+        record = records.get(owner, {})
+        if (owner == "oncology-pharmacy-specialist"
+                and target == "pharmacy_assessment.evidence_support_matrix"):
+            # Matrix coverage is one observed, output-wide defect. It is not an
+            # implicit acceptance check on every unrelated citation/patient fact.
+            checks.append({"kind": "matrix_option_coverage", "path": "pharmacy_assessment.evidence_support_matrix", "claim_ids": []})
         for check in prior.get("acceptance_checks", []):
+            if (owner == "oncology-pharmacy-specialist"
+                    and check.get("kind") == "matrix_option_coverage"
+                    and target != "pharmacy_assessment.evidence_support_matrix"):
+                # Older ledgers attached this global check to every pharmacy
+                # task. Drop only that known stale derivation; a real matrix
+                # finding retains it and remains mechanically unresolved.
+                continue
             if check not in checks:
                 checks.append(deepcopy(check))
+        baseline_output_id = prior.get("baseline_output_id", record.get("output_id"))
+        baseline_revision = prior.get("baseline_revision", record.get("source_revision", -1))
+        if not prior and req.get("evaluate_current"):
+            # Only a request built after the current physical rebind may opt
+            # into a one-time mechanical submission check. Ordinary prepare/
+            # evaluate replay stays bound to a genuinely new SA generation.
+            baseline_output_id = None
+            baseline_revision = -1
         ledger[key] = {**prior, "finding_id": finding_id, "owner": owner,
                        "target_field": target, "required_action": req.get("instruction") or req.get("reason", ""),
                        "description": req.get("description") or req.get("reason", ""),
                        "acceptance_checks": checks,
-                       "status": "pending", "baseline_output_id": record.get("output_id"),
-                       "baseline_revision": record.get("source_revision", -1),
+                       "status": "pending", "baseline_output_id": baseline_output_id,
+                       "baseline_revision": baseline_revision,
                        "attempts": prior.get("attempts", 0)}
     return ledger
 

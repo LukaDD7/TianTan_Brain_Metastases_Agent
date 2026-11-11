@@ -2255,8 +2255,31 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
     context = pharmacy_source_context(outputs, state.get("patient_input", ""))
     if (current_review(outputs, state.get("patient_input", "")) is not None
             and _current_pharmacy_repair_request(state) is None):
-        return {"pharmacy_context_sha256": context["source_context_sha256"],
-                "messages": [SystemMessage(content="[Pharmacy] Unchanged upstream context and no open repair task; current review reused.")]}
+        refreshed = {**state, "workflow_validation": _current_pharmacy_findings(state)}
+        pending_tasks = evaluate_tasks(
+            prepare_tasks(refreshed, outputs), outputs)
+        awaiting_output_ids = {
+            task.get("checked_output_id")
+            for task in open_tasks(pending_tasks, PHARMACY_AGENT)
+            if task.get("status") == "awaiting_clinical_review"
+            and isinstance(task.get("checked_output_id"), str)
+        }
+        current_output_ids = {row.get("output_id") for row in outputs}
+        awaiting = bool(awaiting_output_ids & current_output_ids)
+        if not awaiting and _current_pharmacy_repair_request(refreshed, pending_request=True):
+            # Do not let an old workflow snapshot hide a still-unresolved
+            # mechanical check. The ordinary repair path will recover receipts
+            # and authorize a bounded submission below.
+            pass
+        else:
+            return {"pharmacy_context_sha256": context["source_context_sha256"],
+                    "workflow_validation": refreshed["workflow_validation"],
+                    "sa_revision_tasks": pending_tasks,
+                    "sa_revision_requests": [],
+                    "messages": [SystemMessage(content=(
+                        "[Pharmacy] Unchanged upstream context; current mechanical checks "
+                        + ("await exact-output clinical review." if awaiting else "are clear; current review reused.")
+                    ))]}
     receipts = state.get("evidence_receipts", [])
     recovered_receipts = []
     recovered_by_id = {}
@@ -2298,13 +2321,41 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
             refreshed.append({**row, "output": output, "binding_findings": findings,
                               "replayed_read_receipt_ids": list(recovered_by_id)})
         state["sa_outputs"] = refreshed
+        state["workflow_validation"] = _current_pharmacy_findings(state)
         outputs = _latest_sa_outputs(refreshed)
         current_context()["_receipt_store"] = ReceiptStore(
             current_context(), f"{run_id}/{PHARMACY_AGENT}", state["evidence_receipts"])
     prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
     pending_tasks = prepare_tasks(state, outputs)
-    pending_request = state.get("sa_revision_requests") or []
     pharmacy_request = _current_pharmacy_repair_request(state, pending_request=True)
+    pending_request = state.get("sa_revision_requests") or []
+    if not pharmacy_request and not pending_request and prior is not None:
+        pending_tasks = evaluate_tasks(pending_tasks, outputs)
+        awaiting = any(
+            task.get("status") == "awaiting_clinical_review"
+            and task.get("checked_output_id") == prior.get("output_id")
+            for task in open_tasks(pending_tasks, PHARMACY_AGENT)
+        )
+        # Recovery may make the exact existing Output a valid mechanical
+        # submission, or confirm that it was already independently reviewed.
+        # Neither outcome licenses a new generation merely because no new
+        # request was synthesized in this pass. Genuine current findings and
+        # failed mechanical checks still return a repair request above.
+        if awaiting or current_review(outputs, state.get("patient_input", "")) is not None:
+            return {
+                "pharmacy_context_sha256": context["source_context_sha256"],
+                "workflow_validation": state["workflow_validation"],
+                "sa_revision_tasks": pending_tasks,
+                "sa_revision_requests": [],
+                "messages": [SystemMessage(content=(
+                    "[Pharmacy] Recovered physical evidence is admitted; the exact "
+                    "current Output awaits independent clinical review."
+                    if awaiting else
+                    "[Pharmacy] Recovered physical evidence admitted; the unchanged "
+                    "current review is reused without another generation."
+                ))],
+                **({"evidence_receipts": recovered_receipts} if recovered_receipts else {}),
+            }
     if pharmacy_request:
         pending_tasks = prepare_tasks({
             **state, "sa_revision_requests": [pharmacy_request, *pending_request],
@@ -2338,6 +2389,32 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
     result["sa_revision_tasks"] = pending_tasks
     pharmacy_repair = _current_pharmacy_repair_request(state)
     if recovered_receipts:
+        # Rebind the just-submitted Output against both the pre-dispatch recovery
+        # and its own new receipts. The immutable SA history stays untouched;
+        # workflow validation consumes these refreshed physical findings.
+        submitted_outputs = result.get("sa_outputs") or []
+        submitted_receipts = [*state["evidence_receipts"],
+                              *(result.get("evidence_receipts") or [])]
+        rebound_outputs = []
+        for row in submitted_outputs:
+            if row.get("agent") != PHARMACY_AGENT:
+                rebound_outputs.append(row)
+                continue
+            output = deepcopy(row.get("output") or {})
+            findings = []
+            for field, claims in output.items():
+                if field.endswith("_citations") and isinstance(claims, list):
+                    findings.extend(bind_claim_receipts(
+                        claims, submitted_receipts, current_context()))
+            rebound_outputs.append({**row, "output": output,
+                                    "binding_findings": findings})
+        rebound_state = {**state, "sa_outputs": [
+            *rebound_outputs,
+            *(row for row in outputs if row.get("agent") != PHARMACY_AGENT),
+        ]}
+        result["workflow_validation"] = _current_pharmacy_findings(rebound_state)
+        result["sa_revision_tasks"] = evaluate_tasks(
+            pending_tasks, _latest_sa_outputs(rebound_state["sa_outputs"]))
         # A real revision may retrieve missing parents or additional sections.
         # Append the pre-dispatch recovery without discarding those new receipts
         # or writing an already-present receipt into the operator.add channel.
@@ -2365,11 +2442,25 @@ def route_after_workflow_validation(state: MDTState) -> str:
     return "node_orchestrator_sa_preflight_review"
 
 
+def _current_pharmacy_findings(state, receipts=None):
+    """Validate the current pharmacy Output against exact current run receipts.
+
+    Recovered reads are a local execution projection until the next SA revision
+    commits them to the append-only channel. Immutable SA history is unchanged;
+    only the independent mechanical findings are refreshed.
+    """
+    receipts = state.get("evidence_receipts", []) if receipts is None else receipts
+    return validate_review(
+        state.get("patient_input", ""),
+        _latest_sa_outputs(state.get("sa_outputs", [])),
+        receipts, current_context(),
+    )
+
+
 @with_run_evidence
 def node_workflow_validation(state: MDTState):
     outputs = _latest_sa_outputs(state.get("sa_outputs", []))
-    result = validate_review(state.get("patient_input", ""), outputs,
-                             state.get("evidence_receipts", []), current_context())
+    result = _current_pharmacy_findings(state)
     findings = result.get("findings", [])
     pharmacy = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), {})
     binding = pharmacy.get("binding_findings") or []
