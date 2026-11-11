@@ -2257,30 +2257,112 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
             and _current_pharmacy_repair_request(state) is None):
         return {"pharmacy_context_sha256": context["source_context_sha256"],
                 "messages": [SystemMessage(content="[Pharmacy] Unchanged upstream context and no open repair task; current review reused.")]}
-    prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
     receipts = state.get("evidence_receipts", [])
-    receipt_index = pharmacy_receipt_index(receipts)
+    recovered_receipts = []
+    recovered_by_id = {}
+    if run_dir := (config or {}).get("configurable", {}).get("trace_run_dir"):
+        try:
+            from core.trace_recorder import get_sa_checkpointer
+            checkpointer = get_sa_checkpointer(PHARMACY_AGENT, run_dir)
+            run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+            checkpoint = checkpointer.get_tuple({"configurable": {
+                "thread_id": f"{run_id}/{PHARMACY_AGENT}"}})
+            if checkpoint:
+                store = ReceiptStore(current_context(), f"{run_id}/{PHARMACY_AGENT}", receipts)
+                current_context()["_receipt_store"] = store
+                recovered = _replay_checkpoint_read_receipts(
+                    store, current_context(),
+                    checkpoint.checkpoint.get("channel_values", {}).get("messages", []))
+                recovered_receipts = _receipt_delta(store, (store.get(rid) for rid in recovered))
+                recovered_by_id = {row["receipt_id"]: row for row in recovered_receipts}
+                if recovered_receipts:
+                    print(f"  ↩ [Pharmacy] Recovered {len(recovered_receipts)} exact "
+                          "read receipt(s) before revision routing.")
+        except Exception as exc:
+            print(f"  ⚠️ [Pharmacy] Exact receipt replay unavailable: {exc.__class__.__name__}")
+    if recovered_receipts:
+        state = {**state, "evidence_receipts": [*receipts, *recovered_receipts]}
+        # Recompute physical admission only. The submitted clinical output and
+        # its independent task ledger remain immutable; unresolved claims must
+        # still go to the SA for evidence/claim repair, never silent relinking.
+        refreshed = []
+        for row in state.get("sa_outputs", []):
+            if row.get("agent") != PHARMACY_AGENT:
+                refreshed.append(row)
+                continue
+            findings = []
+            output = deepcopy(row.get("output") or {})
+            for field, claims in output.items():
+                if field.endswith("_citations") and isinstance(claims, list):
+                    findings.extend(bind_claim_receipts(claims, [*receipts, *recovered_receipts], current_context()))
+            refreshed.append({**row, "output": output, "binding_findings": findings,
+                              "replayed_read_receipt_ids": list(recovered_by_id)})
+        state["sa_outputs"] = refreshed
+        outputs = _latest_sa_outputs(refreshed)
+        current_context()["_receipt_store"] = ReceiptStore(
+            current_context(), f"{run_id}/{PHARMACY_AGENT}", state["evidence_receipts"])
+    prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
+    pending_tasks = prepare_tasks(state, outputs)
+    pending_request = state.get("sa_revision_requests") or []
+    pharmacy_request = _current_pharmacy_repair_request(state, pending_request=True)
+    if pharmacy_request:
+        pending_tasks = prepare_tasks({
+            **state, "sa_revision_requests": [pharmacy_request, *pending_request],
+        }, outputs)
+    receipt_index = pharmacy_receipt_index(state["evidence_receipts"])
     clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
-    revision_tasks = revision_task_instructions(open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT))
+    revision_tasks = revision_task_instructions(open_tasks(pending_tasks, PHARMACY_AGENT))
     # The current clinical_context is already in the new HumanMessage. Do not
     # append an identical second copy to a resumed checkpoint: long upstream
     # records otherwise trigger summarization and history-recovery loops.
     revision_context = "Unclosed repair tasks:\n" + revision_tasks
     result = call_specialist({
         "agent_name": PHARMACY_AGENT, "patient_input": state.get("patient_input", ""),
-        "clinical_context": clinical_context, "evidence_receipts": receipts,
+        "clinical_context": clinical_context, "evidence_receipts": state["evidence_receipts"],
         "review_context_sha256": context["source_context_sha256"],
         "review_option_ids": context["source_option_ids"],
         "run_contract_context": state.get("run_contract_context") or {},
         "is_revision": bool(prior), "source_revision": (prior.get("source_revision", 0) + 1) if prior else 0,
+        # This direct call is a submission too: preserve its prior payload just
+        # as dispatch_sa_revisions does, rather than making the SA reconstruct
+        # the review it was asked to repair from truncated history.
+        "prior_output": (prior.get("output") or {}) if prior else {},
+        "revision_tasks": open_tasks(pending_tasks, PHARMACY_AGENT),
         "revision_reason": "Clinical source context changed or prior pharmacy review was invalid; replace the entire review using the new context hash. Preserve and address every unresolved repair task.",
         "revision_context": revision_context,
-        "prior_output": (prior or {}).get("output") or {},
     }, config)
     result["pharmacy_context_sha256"] = context["source_context_sha256"]
+    # Register the repair against the pre-submission Output before the SA runs.
+    # Workflow validation can then evaluate the fresh Output as exactly one
+    # awaiting clinical submission, including when this node was called directly.
+    result["sa_revision_tasks"] = pending_tasks
     pharmacy_repair = _current_pharmacy_repair_request(state)
+    if recovered_receipts:
+        # A real revision may retrieve missing parents or additional sections.
+        # Append the pre-dispatch recovery without discarding those new receipts
+        # or writing an already-present receipt into the operator.add channel.
+        result["evidence_receipts"] = list({
+            row["receipt_id"]: row
+            for row in [*recovered_receipts, *(result.get("evidence_receipts") or [])]
+        }.values())
     result["sa_revision_requests"] = [pharmacy_repair] if pharmacy_repair else []
     return result
+
+
+def route_after_workflow_validation(state: MDTState) -> str:
+    """Review a current awaiting Output before preflight may request another."""
+    awaiting_output_ids = {
+        task.get("checked_output_id")
+        for task in open_tasks(state.get("sa_revision_tasks"))
+        if task.get("status") == "awaiting_clinical_review"
+        and isinstance(task.get("checked_output_id"), str)
+    }
+    current_output_ids = {
+        row.get("output_id") for row in _latest_sa_outputs(state.get("sa_outputs", []))
+    }
+    if awaiting_output_ids & current_output_ids:
+        return "node_submitted_revision_review"
+    return "node_orchestrator_sa_preflight_review"
 
 
 @with_run_evidence
@@ -6622,6 +6704,21 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
         r for r in (state.get("sa_revision_requests") or [])
         if isinstance(r, dict) and r.get("agent")
     ]
+    awaiting_output_ids = {
+        task.get("checked_output_id")
+        for task in open_tasks(state.get("sa_revision_tasks"))
+        if task.get("status") == "awaiting_clinical_review"
+        and isinstance(task.get("checked_output_id"), str)
+    }
+    current_output_ids = {
+        row.get("output_id") for row in _latest_sa_outputs(state.get("sa_outputs", []))
+    }
+    if awaiting_output_ids & current_output_ids:
+        # The routed request may have been copied through preflight after this
+        # exact Output was submitted. Review it; do not buy another generation.
+        print("🔎 [SA Revision] Awaiting exact-generation clinical review; "
+              "routing to independent review instead of another generation.")
+        return "node_submitted_revision_review"
     if not requests:
         return END
     grouped = {}
@@ -6639,7 +6736,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
     for record in latest_outputs:
         a = record.get("agent")
         o = record.get("output") or {}
-        if a and o and _valid_clinical_output(record):
+        if a and o and (_valid_clinical_output(record) or a == PHARMACY_AGENT):
             outputs_by_agent[a] = o
 
     sends: list[Send] = []
@@ -7231,7 +7328,10 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
          "node_orchestrator_failure_arbitration", "node_submitted_revision_review", END],
     )
     builder.add_edge("node_pharmacy_review", "node_workflow_validation")
-    builder.add_edge("node_workflow_validation", "node_orchestrator_sa_preflight_review")
+    builder.add_conditional_edges(
+        "node_workflow_validation", route_after_workflow_validation,
+        ["node_orchestrator_sa_preflight_review", "node_submitted_revision_review"],
+    )
     builder.add_edge("node_prepare_quality_repair", "node_prepare_sa_revisions")
     builder.add_conditional_edges(
         "node_orchestrator_sa_preflight_review",
@@ -7241,7 +7341,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_conditional_edges(
         "node_prepare_sa_revisions",
         dispatch_sa_revisions,
-        ["call_specialist_revision", END],
+        ["call_specialist_revision", "node_submitted_revision_review", END],
     )
     builder.add_conditional_edges(
         "node_orchestrator_failure_arbitration",
