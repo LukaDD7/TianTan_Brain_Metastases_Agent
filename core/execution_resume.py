@@ -45,15 +45,18 @@ def execution_compatible_resume_context(existing: dict, requested: dict,
     # change, not merely a change to the allowlisted execution modules.
     changed = {name for name in set(existing_hashes) | set(requested_hashes)
                if existing_hashes.get(name) != requested_hashes.get(name)}
-    if changed != EXECUTION_ONLY_RESUME_SOURCES:
+    if not changed or not changed <= EXECUTION_ONLY_RESUME_SOURCES:
         return None
     try:
         root = Path(__file__).resolve().parents[1]
+        # Even an unchanged allowlisted file must match the reviewed commit;
+        # otherwise an uncommitted transport edit could ride along with a
+        # graph-only repair. Do not require both files to have changed.
         reviewed_hashes = {
             name: hashlib.sha256(subprocess.run(
                 ["git", "show", f"{repair_commit}:{name}"], cwd=root,
                 check=True, capture_output=True).stdout).hexdigest()
-            for name in changed
+            for name in EXECUTION_ONLY_RESUME_SOURCES
         }
     except (OSError, ValueError, subprocess.CalledProcessError):
         return None

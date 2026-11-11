@@ -311,6 +311,43 @@ def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
     ]
 
 
+def test_graph_only_execution_commit_is_admitted_without_transport_edit(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from core.execution_resume import execution_compatible_resume_context
+
+    transport = hashlib.sha256(b"unchanged transport").hexdigest()
+    saved = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": "old-graph", "utils/llm_factory.py": transport}}
+    requested = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": hashlib.sha256(b"new graph").hexdigest(),
+        "utils/llm_factory.py": transport}}
+
+    monkeypatch.setattr("core.execution_resume.subprocess.run", lambda command, **kwargs:
+        SimpleNamespace(stdout=b"new graph" if command[2].endswith("v9_orchestrator_graph.py")
+                        else b"unchanged transport"))
+    assert execution_compatible_resume_context(
+        saved, requested, "reviewed-commit") == {
+            **requested, "source_hashes": saved["source_hashes"]}
+
+
+def test_execution_commit_rejects_unrelated_unchanged_transport_bytes(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from core.execution_resume import execution_compatible_resume_context
+
+    saved_transport = hashlib.sha256(b"old transport").hexdigest()
+    saved = {"source_hashes": {
+        "core/v9_orchestrator_graph.py": "old-graph", "utils/llm_factory.py": saved_transport}}
+    requested = {"source_hashes": {
+        "core/v9_orchestrator_graph.py": hashlib.sha256(b"new graph").hexdigest(),
+        "utils/llm_factory.py": hashlib.sha256(b"uncommitted transport").hexdigest()}}
+    monkeypatch.setattr("core.execution_resume.subprocess.run", lambda command, **kwargs:
+        SimpleNamespace(stdout=b"new graph" if command[2].endswith("v9_orchestrator_graph.py")
+                        else b"reviewed transport"))
+    assert execution_compatible_resume_context(saved, requested, "reviewed-commit") is None
+
+
 def test_transport_factory_is_pinned_in_source_context():
     from pathlib import Path
     assert "utils/llm_factory.py" in build_fingerprint(Path(__file__).resolve().parents[2])
