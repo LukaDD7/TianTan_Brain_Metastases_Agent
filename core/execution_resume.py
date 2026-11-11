@@ -1,0 +1,58 @@
+"""Narrow checkpoint admission for reviewed execution-only repairs.
+
+This module never supplies clinical content or loosens a clinical contract. The
+saved fingerprint remains in state for synthesis and provenance.
+"""
+from pathlib import Path
+import hashlib
+import subprocess
+
+
+# These files may be refreshed only by an explicitly reviewed, committed
+# execution-only repair. Schema, prompts, evidence and all other clinical source
+# hashes must still exactly match the checkpoint.
+EXECUTION_ONLY_RESUME_SOURCES = frozenset({
+    "core/v9_orchestrator_graph.py",
+    "utils/llm_factory.py",
+})
+
+
+def execution_compatible_resume_context(existing: dict, requested: dict,
+                                       repair_commit: str | None) -> dict | None:
+    """Return a compatible run context, preserving the saved source fingerprint.
+
+    An uncommitted worktree is never an allowed resume repair. Both current
+    execution source files must match the same reviewed commit exactly.
+    """
+    existing = dict(existing or {})
+    requested = dict(requested or {})
+    if existing == requested:
+        return requested
+    if not repair_commit:
+        return None
+    existing_hashes = existing.pop("source_hashes", None)
+    requested_hashes = requested.pop("source_hashes", None)
+    if existing != requested or not isinstance(existing_hashes, dict) or not isinstance(requested_hashes, dict):
+        return None
+    # Every pinned source is checked, so adding or removing a file is a contract
+    # change, not merely a change to the allowlisted execution modules.
+    changed = {name for name in set(existing_hashes) | set(requested_hashes)
+               if existing_hashes.get(name) != requested_hashes.get(name)}
+    if changed != EXECUTION_ONLY_RESUME_SOURCES:
+        return None
+    try:
+        root = Path(__file__).resolve().parents[1]
+        reviewed_hashes = {
+            name: hashlib.sha256(subprocess.run(
+                ["git", "show", f"{repair_commit}:{name}"], cwd=root,
+                check=True, capture_output=True).stdout).hexdigest()
+            for name in changed
+        }
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+    if any(requested_hashes.get(name) != digest
+           for name, digest in reviewed_hashes.items()):
+        return None
+    # Do not persist the override into clinical synthesis/provenance; this is
+    # only a runtime admission decision for the existing saved state.
+    return {**requested, "source_hashes": existing_hashes}

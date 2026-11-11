@@ -12,20 +12,263 @@ import config
 import httpx
 
 import threading
+import time
 from functools import lru_cache
 from langchain_core.callbacks import BaseCallbackHandler
 
-class BoyueChatOpenAI(ChatOpenAI):
+class LLMStallTimeout(TimeoutError):
+    """A bounded provider-request watchdog expired before any transport activity."""
+
+
+def _is_retryable_transport_error(exc):
+    """The SDK already retries network/429/5xx; only watchdog stalls need us."""
+    return isinstance(exc, LLMStallTimeout)
+
+
+class _RequestRecoveryMixin:
+    """Bounded recovery for a watchdog-closed non-streaming request."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        # A stalled socket can bypass the SDK's usual retry exception classes.
+        # Only that case gets an extra bounded retry. Preserve the SDK's native
+        # network/status retries and all non-transport exception behavior.
+        attempts = self.max_retries or 0
+        for attempt in range(attempts + 1):
+            try:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            except Exception as exc:
+                # BaseChatModel.generate owns the sole terminal error callback.
+                # Calling it here too would finish the watchdog before its typed
+                # timeout reaches that outer boundary and would double notifications.
+                if attempt >= attempts or not _is_retryable_transport_error(exc):
+                    raise
+                for handler in self.callbacks or []:
+                    if (isinstance(handler, LLMRequestWatchdogCallback)
+                            and handler.consume_model_replacement(self)):
+                        self._replace_stalled_http_client()
+                delay = 2 ** attempt
+                print(
+                    f"  ⏳ provider transport {type(exc).__name__}; "
+                    f"retry {attempt + 1}/{attempts} after {delay:g}s.", flush=True)
+                time.sleep(delay)
+
+        raise AssertionError("bounded provider retry exhausted without a result")
+
+    def _replace_stalled_http_client(self):
+        """Replace a watchdog-closed HTTP client, not a closed connection."""
+        timeout = getattr(
+            self.http_client, "_mdt_read_timeout", self.request_timeout or 300)
+        replacement = _bounded_http_client(timeout, max_connections=1)
+        replacement._mdt_read_timeout = timeout
+        self.http_client = replacement
+        self.root_client._client = replacement
+
+
+class BoyueChatOpenAI(_RequestRecoveryMixin, ChatOpenAI):
     """Boyue supports function tools, not OpenAI json_schema response_format.
 
     DeepAgents uses function tools directly. This class makes the independent
     ``with_structured_output`` calls use the same compatible transport instead
     of sending the provider's unsupported response_format payload.
     """
+
     def with_structured_output(self, schema=None, *, method="function_calling", **kwargs):
         if method != "function_calling":
             raise ValueError("Boyue structured output supports function_calling only")
         return super().with_structured_output(schema, method=method, **kwargs)
+
+
+class AzureRequestRecoveryChatOpenAI(_RequestRecoveryMixin, AzureChatOpenAI):
+    """Apply request bounds to the Azure specialist transport."""
+
+
+class OpenAIRequestRecoveryChatOpenAI(_RequestRecoveryMixin, ChatOpenAI):
+    """Apply request bounds to a non-Azure OpenAI-compatible specialist."""
+
+
+class _RequestStallWatchdog:
+    """Stop one inactive HTTP/1.1 request without waiting for its pool lock."""
+
+    def __init__(self, idle_seconds: float, close_transport):
+        self._idle_seconds = idle_seconds
+        self._close_transport = close_transport
+        self._activity = threading.Condition()
+        self._finished = False
+        self._last_activity = time.monotonic()
+        self._agent = "unknown"
+        self._thread = threading.Thread(
+            target=self._watch, name="mdt-llm-request-watchdog", daemon=True)
+        self._thread.start()
+
+    def start(self, agent: str):
+        with self._activity:
+            self._agent = agent
+            self._last_activity = time.monotonic()
+            self._activity.notify_all()
+        print(f"  ⏱ [{agent}] provider request started.", flush=True)
+
+    def active(self):
+        with self._activity:
+            self._last_activity = time.monotonic()
+            self._activity.notify_all()
+
+    def finish(self):
+        with self._activity:
+            self._finished = True
+            self._activity.notify_all()
+        self._thread.join(timeout=5)
+
+    def _watch(self):
+        with self._activity:
+            while True:
+                if self._finished:
+                    return
+                remaining = self._idle_seconds - (time.monotonic() - self._last_activity)
+                if remaining > 0:
+                    self._activity.wait(timeout=remaining)
+                    continue
+                try:
+                    self._close_transport()
+                    self._finished = True
+                    return
+                except Exception as exc:
+                    print(
+                        f"  ⚠️ [{self._agent}] watchdog could not close the transport: "
+                        f"{type(exc).__name__}", flush=True)
+                    self._last_activity = time.monotonic()
+
+
+class LLMRequestWatchdogCallback(BaseCallbackHandler):
+    """Install one watchdog on the model, not on global mutable agent state.
+
+    A request is inactive when neither response chunks, retries, nor terminal
+    callbacks arrive for ``idle_seconds``. Response progress resets the timer;
+    a silent non-streaming connection therefore cannot wait for hours.
+    """
+
+    def __init__(self, model, idle_seconds: float):
+        self._model = model
+        self._idle_seconds = idle_seconds
+        self._watchdogs = {}
+        self._closed_run_ids = set()
+        self._agents = {}
+        self._closing_run_ids = set()
+        self._closed_model_ids = set()
+        self._lock = threading.RLock()
+        # LangChain otherwise logs and swallows exceptions from error callbacks.
+        # The typed stall must reach the graph's bounded transport recovery.
+        self.raise_error = True
+
+    def _watchdog(self, run_id):
+        with self._lock:
+            watchdog = self._watchdogs.get(run_id)
+            if watchdog is None:
+                watchdog = _RequestStallWatchdog(
+                    self._idle_seconds, lambda: self._close_transport(run_id))
+                self._watchdogs[run_id] = watchdog
+            return watchdog
+
+    def _close_transport(self, run_id):
+        with self._lock:
+            self._closed_model_ids.discard(id(self._model))
+            if run_id in self._closing_run_ids or self._watchdogs.pop(run_id, None) is None:
+                return
+            self._closed_run_ids.add(run_id)
+            self._closing_run_ids.add(run_id)
+            self._closed_model_ids.add(id(self._model))
+        try:
+            client = self._model.root_client._client
+            print(
+                f"  ⏳ [{self._agent_name_for_run(run_id)}] no provider transport activity for "
+                f"{self._idle_seconds:g}s; closing the HTTP/1.1 connection.", flush=True)
+            if self._model.streaming:
+                # In streaming mode the callback runs after a received chunk, while
+                # the request owns the pool connection. Interrupt its socket only;
+                # the SDK stream then unwinds and the graph can resume its checkpoint.
+                pool = getattr(client._transport, "_pool", None)
+                if pool is None:
+                    raise RuntimeError("streaming watchdog requires an HTTP/1.1 connection pool")
+                connections = list(getattr(pool, "_connections", []) or [])
+                if not connections:
+                    raise RuntimeError("inactive stream has no closable HTTP connection")
+                for connection in connections:
+                    # httpcore HTTP/1.1 close is unilateral. Pool/client close
+                    # would instead wait for the active request's lock.
+                    connection.close()
+                return
+            # Non-streaming LangChain parses the full response before returning.
+            # Its HTTPX response has been released even if provider generation is
+            # still ongoing. Swap the entire SDK transport; a new request can never
+            # reuse the old in-flight connection. One-connection clients prevent
+            # disruption of a concurrent specialist sharing this model instance.
+            client._state = httpx._client.ClientState.CLOSED
+            self._model._replace_stalled_http_client()
+        finally:
+            self._clear_closing(run_id)
+
+    def _take(self, run_id):
+        with self._lock:
+            if run_id in self._closing_run_ids:
+                # Keep the timeout marker while transport replacement is in
+                # progress. on_llm_error must still raise the typed exception.
+                return None
+            self._agents.pop(run_id, None)
+            self._closed_run_ids.discard(run_id)
+            return self._watchdogs.pop(run_id, None)
+
+    def _clear_closing(self, run_id):
+        with self._lock:
+            self._closing_run_ids.discard(run_id)
+
+    def consume_model_replacement(self, model):
+        """Coordinate replacement before the first retry enters the SDK."""
+        with self._lock:
+            return self._closed_model_ids.pop(id(model), None)
+
+    def _agent_name_for_run(self, run_id):
+        with self._lock:
+            return self._agents.get(run_id, "unknown")
+
+    @staticmethod
+    def _agent_name(kwargs):
+        metadata = kwargs.get("metadata") or {}
+        return str(metadata.get("langgraph_node") or metadata.get("run_name")
+                   or kwargs.get("run_name") or "unknown")
+
+    def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        agent = self._agent_name(kwargs)
+        with self._lock:
+            self._agents[run_id] = agent
+            self._closed_run_ids.discard(run_id)
+        self._watchdog(run_id).start(agent)
+
+    def on_llm_new_token(self, token, *, run_id, **kwargs):
+        with self._lock:
+            watchdog = self._watchdogs.get(run_id)
+        if watchdog is not None:
+            watchdog.active()
+
+    def on_llm_error(self, error, *, run_id, **kwargs):
+        with self._lock:
+            # Preserve expiry even if transport closure is still unwinding.
+            timed_out = run_id in self._closed_run_ids
+        watchdog = self._take(run_id)
+        if watchdog is not None:
+            watchdog.finish()
+        with self._lock:
+            if timed_out and self.raise_error:
+                self._closed_run_ids.discard(run_id)
+        if timed_out and self.raise_error:
+            raise LLMStallTimeout(
+                f"No provider transport activity for {self._idle_seconds:g}s; "
+                "the inactive request was closed") from error
+
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        watchdog = self._take(run_id)
+        if watchdog is not None:
+            watchdog.finish()
+        with self._lock:
+            self._agents.pop(run_id, None)
 
 
 class RetryMonitorCallback(BaseCallbackHandler):
@@ -92,12 +335,13 @@ def _is_azure_openai(base_url: str) -> bool:
     return bool(base_url and "cognitiveservices.azure.com" in base_url)
 
 
-def _bounded_http_client(read_timeout):
+def _bounded_http_client(read_timeout, max_connections=20):
     """Keep the injected SDK client and LangChain timeout on the same bound."""
     return httpx.Client(
         http2=False,
         timeout=httpx.Timeout(read_timeout, connect=30.0, read=read_timeout, pool=10.0),
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
+        limits=httpx.Limits(max_connections=max_connections,
+                            max_keepalive_connections=min(5, max_connections)),
         verify=True,
         trust_env=True,
     )
@@ -105,7 +349,19 @@ def _bounded_http_client(read_timeout):
 
 @lru_cache(maxsize=8)
 def _shared_client_for_timeout(read_timeout):
+    """Brain traffic may pool independent requests on its long-lived client."""
     return _bounded_http_client(read_timeout)
+
+
+def _specialist_http_client(read_timeout):
+    """One transport per specialist model, never shared by concurrent SAs.
+
+    A watchdog therefore cannot close an unrelated request or exhaust a shared
+    one-connection pool while another specialist is using the same model route.
+    """
+    client = _bounded_http_client(read_timeout, max_connections=1)
+    client._mdt_read_timeout = read_timeout
+    return client
 
 
 # Brain traffic preserves its long read allowance. Specialist traffic gets a
@@ -138,6 +394,9 @@ def brain_transport_settings():
 def subagent_transport_settings():
     """Bound specialist transport; do not inherit the shared 1800s HTTP read."""
     default_timeout = 300 if _is_azure_openai(config.SUBAGENT_BASE_URL) else 1800
+    # Long non-streaming generations need an inactivity watchdog, not a
+    # multi-hour socket wait. Streaming responses reset the watchdog on chunks.
+    default_timeout = min(default_timeout, 300)
     try:
         timeout = float(os.getenv("SUBAGENT_REQUEST_TIMEOUT_SECONDS", str(default_timeout)))
     except ValueError:
@@ -237,12 +496,14 @@ def get_subagent_client_langchain():
     # v8.5.3 (F1, R1): SA 默认 streaming=False。LangChain AIMessageChunk 合并对带
     # tool_calls 的结构化输出是 O(N²) (参见 docs/ROOT_CAUSE_HANG_AND_CPU.md §R1)。
     # 调试需要时设 MDT_SA_STREAMING=1 临时打开。
+    # Provider liveness is monitored separately; a silent stream can be closed
+    # without forcing every large tool call through the chunk-merge path.
     _sa_streaming = os.environ.get("MDT_SA_STREAMING", "0") == "1"
 
     transport = subagent_transport_settings()
-    subagent_http_client = _shared_client_for_timeout(transport["request_timeout_seconds"])
+    subagent_http_client = _specialist_http_client(transport["request_timeout_seconds"])
     if _is_azure_openai(config.SUBAGENT_BASE_URL):
-        return AzureChatOpenAI(
+        client = AzureRequestRecoveryChatOpenAI(
             azure_deployment=config.SUBAGENT_MODEL_NAME,
             azure_endpoint=config.SUBAGENT_BASE_URL,
             api_version=getattr(config, "SUBAGENT_API_VERSION", None) or os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
@@ -255,6 +516,12 @@ def get_subagent_client_langchain():
             callbacks=[_retry_monitor],
             **chat_model_compatibility(config.SUBAGENT_MODEL_NAME),
         )
+        callbacks = client.callbacks or []
+        if not isinstance(callbacks, list):
+            callbacks = [callbacks]
+        client.callbacks = [*callbacks,
+                            LLMRequestWatchdogCallback(client, transport["request_timeout_seconds"])]
+        return client
 
     if not config.SUBAGENT_API_KEY:
         raise ValueError("❌ MISSING: API KEY for SubAgent")
@@ -276,8 +543,15 @@ def get_subagent_client_langchain():
     elif "azure.com" in config.SUBAGENT_BASE_URL:
         kwargs["default_query"] = {"api-version": "2024-05-01-preview"}
 
-    model_class = BoyueChatOpenAI if _is_boyue(config.SUBAGENT_BASE_URL) else ChatOpenAI
-    return model_class(**kwargs)
+    model_class = (BoyueChatOpenAI if _is_boyue(config.SUBAGENT_BASE_URL)
+                   else OpenAIRequestRecoveryChatOpenAI)
+    client = model_class(**kwargs)
+    callbacks = client.callbacks or []
+    if not isinstance(callbacks, list):
+        callbacks = [callbacks]
+    client.callbacks = [*callbacks,
+                        LLMRequestWatchdogCallback(client, transport["request_timeout_seconds"])]
+    return client
 
 
 def get_vlm_client():

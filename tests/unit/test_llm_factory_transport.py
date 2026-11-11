@@ -1,5 +1,13 @@
 """Transport configuration is checked on real SDK clients without API calls."""
+import json
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
 from core.evidence_policy import build_fingerprint
 from utils import llm_factory
 
@@ -98,6 +106,204 @@ def test_invalid_retries_fails_clearly(azure, value):
     azure.setenv("BRAIN_MAX_RETRIES", value)
     with pytest.raises(ValueError, match="BRAIN_MAX_RETRIES"):
         llm_factory.get_brain_client_langchain()
+
+
+def test_concurrent_specialists_do_not_share_an_interruptible_transport(azure):
+    first = llm_factory.get_subagent_client_langchain()
+    second = llm_factory.get_subagent_client_langchain()
+    assert first.http_client is not second.http_client
+    assert first.http_client is not llm_factory._shared_client
+    first.root_client.close()
+    second.root_client.close()
+
+
+def test_specialist_watchdog_is_installed_and_preserves_normal_errors(azure):
+    azure.setattr(llm_factory.config, "SUBAGENT_BASE_URL", "https://synthetic.boyuerichdata.com/v1")
+    azure.setenv("SUBAGENT_REQUEST_TIMEOUT_SECONDS", "240.5")
+    client = llm_factory.get_subagent_client_langchain()
+    watchdog = next(h for h in client.callbacks if isinstance(h, llm_factory.LLMRequestWatchdogCallback))
+    run_id = uuid.uuid4()
+    watchdog.on_chat_model_start({}, [], run_id=run_id, metadata={"langgraph_node": "test"})
+    watchdog.on_llm_new_token("", run_id=run_id)
+    watchdog.on_llm_end(ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))]), run_id=run_id)
+    assert not client.root_client.is_closed()
+    # An ordinary provider failure must not be rewritten as a stall timeout.
+    watchdog.on_chat_model_start({}, [], run_id=run_id, metadata={})
+    watchdog.on_llm_error(RuntimeError("provider response error"), run_id=run_id)
+    assert not client.root_client.is_closed()
+
+
+def test_specialist_watchdog_closes_an_inactive_request_and_types_timeout(azure):
+    azure.setattr(llm_factory.config, "SUBAGENT_BASE_URL", "https://synthetic.boyuerichdata.com/v1")
+    azure.setenv("SUBAGENT_REQUEST_TIMEOUT_SECONDS", "0.05")
+    client = llm_factory.get_subagent_client_langchain()
+    watchdog = next(h for h in client.callbacks if isinstance(h, llm_factory.LLMRequestWatchdogCallback))
+    run_id = uuid.uuid4()
+    watchdog.on_chat_model_start({}, [], run_id=run_id, metadata={"langgraph_node": "test"})
+    # The production callback closes this same request's SDK transport. In the
+    # test, invoke the terminal callback once closure has actually happened.
+    import time
+    deadline = time.monotonic() + 2
+    while not watchdog._closed_run_ids and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert run_id in watchdog._closed_run_ids
+    with pytest.raises(llm_factory.LLMStallTimeout):
+        watchdog.on_llm_error(RuntimeError("socket closed"), run_id=run_id)
+
+
+def test_boyue_transport_retries_only_bounded_transport_failures(monkeypatch):
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key",
+        base_url="https://synthetic.boyuerichdata.com/v1", max_retries=2)
+    failures = iter([llm_factory.LLMStallTimeout("inactive"), llm_factory.LLMStallTimeout("inactive"), llm_factory.LLMStallTimeout("inactive")])
+    monkeypatch.setattr(llm_factory.time, "sleep", lambda _: None)
+    def fail(*a, **k):
+        raise next(failures)
+    monkeypatch.setattr(llm_factory.ChatOpenAI, "_generate", fail)
+    with pytest.raises(llm_factory.LLMStallTimeout):
+        client.invoke("synthetic")
+    monkeypatch.setattr(llm_factory.ChatOpenAI, "_generate", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad payload")))
+    with pytest.raises(ValueError, match="bad payload"):
+        client.invoke("synthetic")
+    client.root_client.close()
+
+
+def test_terminal_error_during_transport_close_retains_typed_timeout():
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key",
+        base_url="http://127.0.0.1:1/v1", max_retries=0)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 30)
+    run_id = uuid.uuid4()
+    watchdog.on_chat_model_start({}, [], run_id=run_id, metadata={})
+    watchdog._closing_run_ids.add(run_id)
+    watchdog._closed_run_ids.add(run_id)
+    # A terminal callback may arrive in the narrow socket-close window. It must
+    # not turn an actual watchdog expiry into an untyped provider/socket error.
+    watchdog.on_llm_end(ChatResult(generations=[]), run_id=run_id)
+    with pytest.raises(llm_factory.LLMStallTimeout):
+        watchdog.on_llm_error(RuntimeError("socket closed"), run_id=run_id)
+    client.root_client.close()
+
+
+def test_watchdog_wakes_real_socket_and_retries_on_a_fresh_connection():
+    """No provider call: a controlled local HTTP server stalls its first request."""
+    received = []
+    release_first = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            received.append(self.path)
+            if len(received) == 1:
+                release_first.wait(timeout=10)
+                self.close_connection = True
+                return
+            payload = json.dumps({
+                "id": "local-1", "object": "chat.completion", "created": 1,
+                "model": "synthetic", "choices": [{"index": 0, "message": {
+                    "role": "assistant", "content": "recovered",
+                }, "finish_reason": "stop"}],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = None
+    try:
+        client = llm_factory.BoyueChatOpenAI(
+            model="synthetic", api_key="synthetic-key",
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            http_client=llm_factory._bounded_http_client(10, max_connections=1),
+            max_retries=1)
+        watchdog = llm_factory.LLMRequestWatchdogCallback(client, 0.1)
+        client.callbacks = [watchdog]
+        old_http_client = client.root_client._client
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(llm_factory.time, "sleep", lambda _: None)
+        try:
+            response = client.invoke("synthetic")
+        finally:
+            monkeypatch.undo()
+        assert response.content == "recovered"
+        assert len(received) == 2
+        assert client.root_client._client is not old_http_client
+        assert old_http_client.is_closed
+        assert not client.root_client.is_closed()
+        assert not watchdog._watchdogs
+    finally:
+        if client is not None:
+            client.root_client.close()
+        release_first.set()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_watchdog_does_not_rewrite_an_ordinary_transport_error():
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key",
+        base_url="http://127.0.0.1:1/v1", max_retries=0)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 30)
+    client.callbacks = [watchdog]
+    # The typed classification only applies when this request actually expired.
+    try:
+        with pytest.raises(Exception) as exc_info:
+            client.invoke("synthetic")
+        assert not isinstance(exc_info.value, llm_factory.LLMStallTimeout)
+        assert not watchdog._watchdogs
+    finally:
+        client.root_client.close()
+
+
+def test_resume_only_allows_reviewed_execution_repair():
+    from core.execution_resume import execution_compatible_resume_context
+    saved = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": "old-graph", "utils/llm_factory.py": "old-transport"}}
+    requested = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": "new-graph", "utils/llm_factory.py": "new-transport"}}
+    assert execution_compatible_resume_context(saved, requested, None) is None
+    assert execution_compatible_resume_context(saved, {
+        **requested, "pharmacy_review_v1": False}, "commit") is None
+    assert execution_compatible_resume_context(saved, {
+        **requested, "source_hashes": {**requested["source_hashes"],
+        "schemas/pharmacy.py": "changed-clinical-schema"}}, "commit") is None
+
+
+def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from core.execution_resume import execution_compatible_resume_context
+
+    saved = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": "old-graph",
+        "utils/llm_factory.py": "old-transport"}}
+    requested = {"pharmacy_review_v1": True, "source_hashes": {
+        "core/v9_orchestrator_graph.py": hashlib.sha256(b"new graph").hexdigest(),
+        "utils/llm_factory.py": hashlib.sha256(b"new transport").hexdigest()}}
+    calls = []
+
+    def reviewed_source(command, **kwargs):
+        calls.append(command[2])
+        content = b"new graph" if command[2].endswith("v9_orchestrator_graph.py") else b"new transport"
+        return SimpleNamespace(stdout=content)
+
+    monkeypatch.setattr("core.execution_resume.subprocess.run", reviewed_source)
+    result = execution_compatible_resume_context(saved, requested, "reviewed-commit")
+    assert result == {**requested, "source_hashes": saved["source_hashes"]}
+    assert sorted(calls) == [
+        "reviewed-commit:core/v9_orchestrator_graph.py",
+        "reviewed-commit:utils/llm_factory.py",
+    ]
 
 
 def test_transport_factory_is_pinned_in_source_context():

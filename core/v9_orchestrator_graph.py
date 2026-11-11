@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from pathlib import Path
 from copy import deepcopy
 from core.evidence_policy import with_run_evidence, current_context, validate_context, build_fingerprint, temporal_context
+from core.execution_resume import execution_compatible_resume_context
 from core.revision_tracking import prepare_tasks, evaluate_tasks, open_tasks, apply_audit_resolutions, source_repair_requests
 from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, systemic_gaps, validate_evidence_links
 from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
@@ -874,39 +875,52 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # Use stable, unique thread_id per SA during the entire run to allow context resume in revisions
                 sa_thread_config = {"configurable": {"thread_id": f"{run_id}/{agent_name}"}}
 
-                # If this is a revision, the SA's prior thread state should
-                # already exist in the checkpointer. Read it to (a) confirm
-                # resume will work, (b) seed the dedup history so re-issued
-                # tool_calls hit the TERMINAL guard immediately.
+                # Read an already-progressed SA thread: a revision needs its
+                # clinical context, while an interrupted initial execution must
+                # not receive a duplicate patient prompt. Only the fresh-Output
+                # boundary below distinguishes these cases during extraction.
                 prior_tool_calls: list = []
+                prior_msgs: list = []
                 prior_thread_exists = False
-                if is_revision:
-                    try:
-                        prior_state = agent_instance.get_state(sa_thread_config)
-                        prior_msgs = (prior_state.values or {}).get("messages") or []
-                        if prior_msgs:
-                            prior_thread_exists = True
-                            if prior_output_ids is None:
-                                prior_output_ids = {tc.get("id") for m in prior_msgs
-                                                    for tc in (getattr(m, "tool_calls", None) or [])
-                                                    if "Output" in tc.get("name", "")}
-                            for m in prior_msgs:
-                                for tc in (getattr(m, "tool_calls", None) or []):
-                                    prior_tool_calls.append((tc.get("name", ""), tc.get("args", {}) or {}))
+                try:
+                    prior_state = agent_instance.get_state(sa_thread_config)
+                    prior_msgs = (prior_state.values or {}).get("messages") or []
+                    if prior_msgs:
+                        prior_thread_exists = True
+                        if prior_output_ids is None:
+                            prior_output_ids = {tc.get("id") for m in prior_msgs
+                                                for tc in (getattr(m, "tool_calls", None) or [])
+                                                if "Output" in tc.get("name", "")}
+                        for m in prior_msgs:
+                            for tc in (getattr(m, "tool_calls", None) or []):
+                                prior_tool_calls.append((tc.get("name", ""), tc.get("args", {}) or {}))
+                        if is_revision:
                             print(
                                 f"  ↩ [{agent_name}] Resuming checkpointed thread "
                                 f"({len(prior_msgs)} prior msgs, {len(prior_tool_calls)} prior tool calls)."
                             )
-                        else:
-                            print(
-                                f"  ⚠️ [{agent_name}] Revision requested but no prior "
-                                f"checkpoint found; treating as initial pass."
-                            )
-                    except Exception as _e:
-                        print(f"  ⚠️ [{agent_name}] Could not read prior SA state: {_e}; "
-                              "treating as initial pass.")
+                    elif is_revision:
+                        print(
+                            f"  ⚠️ [{agent_name}] Revision requested but no prior "
+                            f"checkpoint found; treating as initial pass."
+                        )
+                except Exception as _e:
+                    print(f"  ⚠️ [{agent_name}] Could not read prior SA state: {_e}; "
+                          "treating as initial pass.")
 
                 effective_revision = is_revision and prior_thread_exists
+
+                # A process can stop after the graph has checkpointed a rejected
+                # Output but before call_specialist returns an SA record. Resume
+                # that unfinished initial execution from its own checkpoint; a
+                # fresh HumanMessage would replay evidence retrieval and an old
+                # structured_response would not be a newly validated generation.
+                resumed_initial_checkpoint = bool(prior_msgs) if not is_revision else False
+                if resumed_initial_checkpoint:
+                    print(
+                        f"  ↩ [{agent_name}] Resuming unfinished initial checkpoint "
+                        f"({len(prior_msgs)} prior msgs; cached Output is not a new admission)."
+                    )
 
                 # Build the stream input. Initial pass → full patient record.
                 # Revision pass → a single targeted message; the prior history
@@ -970,7 +984,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # If a previous attempt of this same call_specialist already
                 # progressed the checkpoint, resume rather than re-adding the
                 # HumanMessage. Otherwise pass the full stream_input.
-                actual_input = None if _thread_has_progressed else stream_input
+                actual_input = (
+                    None if _thread_has_progressed or resumed_initial_checkpoint
+                    else stream_input
+                )
 
                 _dedup_token = enter_dedup_session()
                 try:
@@ -1082,12 +1099,17 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # 1. Check structured_response first — deepagents sets this when response_format
                 #    is configured and the model successfully called the Output schema tool.
                 sr = response.get("structured_response")
-                if effective_revision:
+                if effective_revision or resumed_initial_checkpoint:
                     fresh = fresh_structured_output(all_messages, prior_output_ids or set())
                     if fresh is not None:
                         final_output, extraction_method = fresh, "tool_calls"
                     else:
-                        final_output = {"_error": "Revision produced no newly validated structured output; cached checkpoint output is not a repair."}
+                        final_output = {
+                            "_error": (
+                                "Resumed execution produced no newly validated structured output; "
+                                "cached checkpoint output is not a repair or a fresh admission."
+                            )
+                        }
                         extraction_method = "error"
                 elif sr is not None:
                     final_output = sr.model_dump() if hasattr(sr, "model_dump") else dict(sr)
@@ -7116,6 +7138,10 @@ if __name__ == "__main__":
         help="Opt-in legacy session index writer. Disabled by default because evaluation treats every case independently.",
     )
     parser.add_argument(
+        "--resume-execution-repair-commit",
+        help="Reviewed commit containing only bounded execution recovery changes; all clinical fingerprints must still match",
+    )
+    parser.add_argument(
         "--trace-dir",
         type=str,
         default="workspace/traces",
@@ -7263,8 +7289,11 @@ if __name__ == "__main__":
     if has_prior_state:
         print(f"↩️ Resuming existing session '{thread_id}' from checkpoint...")
         existing_context = state.values.get("run_contract_context") or {}
-        if (existing_context or validate_context({"systemic_contract_v2": False, "contract_version": None, "payload_version": "1.0.0", "clinical_as_of": None, "knowledge_cutoff": None})) != run_contract_context:
-            parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread")
+        baseline_context = existing_context or validate_context({"systemic_contract_v2": False, "contract_version": None, "payload_version": "1.0.0", "clinical_as_of": None, "knowledge_cutoff": None})
+        if execution_compatible_resume_context(
+                baseline_context, run_contract_context,
+                args.resume_execution_repair_commit) is None:
+            parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread. An execution repair must be committed and explicitly named with --resume-execution-repair-commit.")
         stream_input = None
     else:
         print(f"🆕 Initializing new session '{thread_id}'...")

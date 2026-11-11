@@ -11,8 +11,11 @@ from core.v9_orchestrator_graph import _bounded_arbitration_audit, _bounded_repo
 
 class FakeAgent:
     """Stop with a duplicate tool call while an Output ToolMessage exists only in checkpoint."""
+    preexisting = False
+
     def __init__(self, output_call):
         self.output_call = output_call
+        self.preexisting = False
         self.output_messages = [AIMessage(content="", tool_calls=[output_call]),
                                 ToolMessage(content="Output accepted", tool_call_id=output_call["id"])]
         self.pending_only = False
@@ -40,9 +43,9 @@ class FakeAgent:
                             ToolMessage(content="result", tool_call_id="q3")]}
 
     def get_state(self, config):
-        assert not self.pending_only, "No early stop: pending Output must finish in-stream"
+        if not self.preexisting:
+            return SimpleNamespace(values={})
         return SimpleNamespace(values={"messages": self.output_messages})
-
 
 class StructuredCall:
     def __init__(self, response):
@@ -76,11 +79,18 @@ def test_pending_output_stream_finishes_tool_before_guard_decision(monkeypatch):
     call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "new"}}
 
     class PendingOutputAgent(FakeAgent):
+        def get_state(self, config):
+            if not self.preexisting:
+                return SimpleNamespace(values={})
+            return super().get_state(config)
+
         def stream(self, *args, **kwargs):
             yield {"messages": [AIMessage(content="", tool_calls=[call])]}
             yield {"messages": self.output_messages}
 
-    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: PendingOutputAgent(call))
+    agent = PendingOutputAgent(call)
+    agent.preexisting = False
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: agent)
     monkeypatch.setattr(graph, "clinical_middleware_stack", lambda model, backend, extra: extra or [])
     monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
         "model": None, "system_prompt": "Submit FakeOutput",
@@ -94,7 +104,10 @@ def test_pending_output_stream_finishes_tool_before_guard_decision(monkeypatch):
 def test_early_stop_preserves_confirmed_output_from_final_checkpoint(monkeypatch):
     import core.v9_orchestrator_graph as graph
     call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "new"}}
-    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: FakeAgent(call))
+    agent = FakeAgent(call)
+    # Reproduce a completed SA node whose confirmed Output only becomes visible
+    # in the final checkpoint after the stream's duplicate-call early stop.
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: agent)
     monkeypatch.setattr(graph, "clinical_middleware_stack", lambda model, backend, extra: extra or [])
     monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
         "model": None, "system_prompt": "Submit FakeOutput",
@@ -104,6 +117,38 @@ def test_early_stop_preserves_confirmed_output_from_final_checkpoint(monkeypatch
     assert record["output"] == {"assessment": "new"}
     assert record["status"] == "success"
     assert record["extraction_method"] == "tool_calls"
+
+
+def test_interrupted_initial_execution_resumes_without_reinjecting_patient(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    old_call = {"name": "FakeOutput", "id": "old-output", "args": {"assessment": "rejected"}}
+    new_call = {"name": "FakeOutput", "id": "new-output", "args": {"assessment": "fresh"}}
+    old_messages = [
+        AIMessage(content="", tool_calls=[old_call]),
+        ToolMessage(content="Error: missing required fields", tool_call_id="old-output"),
+    ]
+
+    class InterruptedInitialAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": old_messages})
+
+        def stream(self, payload, **kwargs):
+            assert payload is None, "Resume must not replay the original patient HumanMessage"
+            yield {"messages": [*old_messages, AIMessage(content="", tool_calls=[new_call])]}
+            yield {"messages": [*old_messages, AIMessage(content="", tool_calls=[new_call]),
+                                ToolMessage(content="Output accepted", tool_call_id="new-output")],
+                   "structured_response": {"assessment": "stale cache cannot substitute for Output"}}
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: InterruptedInitialAgent())
+    monkeypatch.setattr(graph, "clinical_middleware_stack", lambda model, backend, extra: extra or [])
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["output"] == {"assessment": "fresh"}
+    assert record["extraction_method"] == "tool_calls"
+    assert record["status"] == "success"
 
 
 def test_raw_text_gets_one_schema_aware_completion_not_unstructured_llm(monkeypatch):
