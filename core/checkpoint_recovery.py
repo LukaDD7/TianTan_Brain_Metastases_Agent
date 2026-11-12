@@ -24,6 +24,8 @@ def _full_sha(value):
 
 
 def _identity(task):
+    # An unchecked new binding may omit checked fields or store them as null.
+    # Both representations mean that no source Output has been approved yet.
     return {
         key: task.get(key) for key in (
             "owner", "finding_id", "checked_output_id", "checked_revision",
@@ -106,17 +108,26 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     if not all(isinstance(task, dict) for task in tasks):
         raise ValueError("Checkpoint recovery requires a valid task ledger")
     if any(not task.get("owner") or not task.get("finding_id")
-           or not isinstance(task.get("checked_output_id"), str)
-           or not task["checked_output_id"]
-           or not isinstance(task.get("checked_revision"), int)
-           or isinstance(task.get("checked_revision"), bool)
-           or task["checked_revision"] < 0 for task in tasks):
+           or task.get("checked_revision") is not None
+           and (not isinstance(task.get("checked_revision"), int)
+                or isinstance(task.get("checked_revision"), bool)
+                or task["checked_revision"] < 0)
+           or (task.get("checked_output_id") is None) != (task.get("checked_revision") is None)
+           or (task.get("checked_output_id") is not None
+               and not task["checked_output_id"])
+           or (task.get("checked_output_id") is None
+               and not (task.get("status") == "pending"
+                        and task.get("baseline_revision") == -1
+                        and task.get("baseline_output_id") is None
+                        and task.get("acceptance_checks")))
+           for task in tasks):
         raise ValueError("Checkpoint recovery requires exact checked source-generation identities")
     source_by_identity = {
         (row["owner"], row["output_id"], row["source_revision"])
         for row in _source_identities(values)
     }
     if any(task.get("status") in {"pending", "awaiting_clinical_review"}
+           and task.get("checked_output_id") is not None
            and (task["owner"], task["checked_output_id"], task["checked_revision"])
            not in source_by_identity for task in tasks):
         raise ValueError("Checkpoint recovery pending or awaiting task is not bound to a current source Output")
@@ -138,9 +149,17 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     for task in tasks:
         identity = tuple(task.get(key) for key in (
             "owner", "finding_id", "checked_output_id", "checked_revision"))
-        source_identity = (task["owner"], task["checked_output_id"], task["checked_revision"])
+        source_identity = (task["owner"], task.get("checked_output_id"), task.get("checked_revision"))
         resolution = resolutions_by_identity.get(identity)
         clinical = task.get("clinical_review") or {}
+        if task.get("status") == "pending":
+            # A prepared repair follows a negative verdict on an earlier exact
+            # generation. It cannot erase a positive verdict for that same
+            # generation, nor turn an existing closure into a new repair.
+            if (resolution is not None and resolution.get("status") == "resolved"
+                    or clinical and clinical.get("status") not in {"unresolved", "blocked"}):
+                raise ValueError("Checkpoint recovery pending task has an invalid prior verdict")
+            continue
         if task.get("status") == "awaiting_clinical_review":
             if resolution is not None or clinical:
                 # A verdict already recorded for this generation must be applied,
@@ -161,9 +180,6 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
                 raise ValueError("Checkpoint recovery cannot reopen a resolved or admitted task")
         elif resolution is not None and resolution.get("status") == "resolved":
             raise ValueError("Checkpoint recovery refuses a resolution without its exact submission")
-        elif (task.get("status") == "pending" and clinical
-              and clinical.get("status") not in {"unresolved", "blocked"}):
-            raise ValueError("Checkpoint recovery pending task has an invalid prior verdict")
 
     sources = _source_identities(values)
     current_sources = {row["output_id"] for row in sources}
@@ -195,7 +211,11 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
             ),
         }
     if kind == PHARMACY_REVISION_RECOVERY:
-        pending = _open_identities(baseline_values, pending=True)
+        # Authorize the actual pending projection consumed by the SA, including
+        # newly observed binding tasks whose first exact checked identity is
+        # established only by evaluate_tasks(). Existing pending identities
+        # still undergo the current-Output validation above.
+        pending = _open_identities(values, pending=True)
         if not pending or any(row["owner"] != "oncology-pharmacy-specialist"
                               for row in pending):
             raise ValueError("Revision recovery requires a current pending pharmacy task")

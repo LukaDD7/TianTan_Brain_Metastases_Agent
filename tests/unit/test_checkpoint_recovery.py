@@ -204,23 +204,35 @@ def test_revision_recovery_preserves_historical_exact_closures_and_current_failu
     current["baseline_revision"] = -1
     current["baseline_output_id"] = None
     state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["status"] = "unresolved"
+    for key, task in state["sa_revision_tasks"].items():
+        if task["status"] == "unresolved":
+            task.update(baseline_output_id=None, baseline_revision=-1,
+                        checked_output_id="ph/3", checked_revision=3)
+            task.pop("clinical_review", None)
     baseline = projected(state)
+    prepared = prepare_tasks({**state, "sa_revision_requests": [{
+        "agent": OWNER, "finding_id": "pharmacy_current_findings"}]}, state["sa_outputs"])
+    state = {**baseline, "sa_revision_tasks": prepared}
+    baseline["sa_revision_tasks"] = evaluate_tasks(prepared, state["sa_outputs"])
     current = baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]
     assert current["status"] == "pending"
     assert (current["checked_output_id"], current["checked_revision"]) == ("ph/3", 3)
     assert baseline["sa_revision_tasks"][f"{OWNER}:resolved_old"] == old
-    update = plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline)
-    assert update["sa_revision_tasks"][f"{OWNER}:resolved_old"] == old
-    assert update["pharmacy_execution_recovery"]["pending_task_identities"] == [{
-        "owner": OWNER, "finding_id": "binding_ph_22",
-        "checked_output_id": "ph/3", "checked_revision": 3,
-        "baseline_output_id": None, "baseline_revision": -1, "attempts": 1,
-    }]
-    prepared = deepcopy(baseline)
-    prepared.update(update)
+    update = plan(state, PHARMACY_REVISION_RECOVERY,
+                  baseline=baseline, prepared=prepared)
+    prepared = {**baseline, **update, "sa_revision_tasks": prepared}
+    prepared_tasks = deepcopy(prepared["sa_revision_tasks"])
+    marker = update["pharmacy_execution_recovery"]["pending_task_identities"]
     assert consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY)[
         "pharmacy_execution_recovery"]["status"] == "consumed"
-
+    assert marker == [{
+        "owner": OWNER, "finding_id": finding_id,
+        "checked_output_id": "ph/3", "checked_revision": 3,
+        "baseline_output_id": None, "baseline_revision": -1, "attempts": 1,
+    } for finding_id in ("binding_ph_22", "wv_ph_22")]
+    consumed = consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY)
+    prepared.update(consumed)
+    assert consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY) == {}
     unknown = deepcopy(state)
     unknown["sa_revision_tasks"][f"{OWNER}:resolved_old"]["clinical_review"][
         "checked_output_id"] = "ph/not-in-history"
@@ -228,29 +240,123 @@ def test_revision_recovery_preserves_historical_exact_closures_and_current_failu
         plan(unknown, PHARMACY_REVISION_RECOVERY, baseline=baseline)
 
 
+def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):
+    """Exercise the real prepared-state reducer, not just dictionary overlays."""
+    import core.v9_orchestrator_graph as graph
+    saved = checkpoint()
+    old = deepcopy(saved["sa_revision_tasks"][f"{OWNER}:resolved_old"])
+    saved["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+        checked_output_id="ph/3", checked_revision=3)
+    latest = deepcopy(saved["sa_outputs"])
+    latest[0]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_35", "claim": "Current citation with an invalid binding"}]
+    latest[0]["binding_findings"] = [{
+        "claim_id": "ph_35", "reason": "missing_execution_handle",
+        "recovery": "Read and cite exact evidence", "source_handle": None}]
+    request = {"agent": OWNER, "finding_id": "pharmacy_current_findings"}
+    saved["sa_revision_tasks"].pop(f"{OWNER}:wv_ph_22")
+    pending = prepare_tasks({**saved, "sa_revision_requests": [request]}, latest)
+    baseline = {**saved, "sa_revision_tasks": evaluate_tasks(pending, latest)}
+    update = plan({**saved, "sa_revision_tasks": pending},
+                  PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=pending)
+    recovered = {**saved, **update, "sa_revision_tasks": pending,
+                 "sa_revision_requests": [request]}
+
+    monkeypatch.setattr(graph, "_latest_sa_outputs", lambda rows: latest)
+
+    def fail_before_llm(*args, **kwargs):
+        raise AssertionError("The SA generation boundary must not be crossed")
+
+    monkeypatch.setattr(graph, "call_specialist", fail_before_llm)
+    monkeypatch.setattr(graph, "node_submitted_revision_review", fail_before_llm)
+    result = graph.node_prepare_sa_revisions(recovered)
+    assert result["pharmacy_execution_recovery"]["status"] == "consumed"
+    assert result["pharmacy_execution_recovery"]["clinical_approval"] is False
+    assert result["sa_revision_tasks"] == pending
+    assert {row["finding_id"] for row in result["sa_revision_tasks"].values()
+            if row["status"] == "pending"} == {"binding_ph_22", "binding_ph_35"}
+    assert result["sa_revision_tasks"][f"{OWNER}:binding_ph_35"].get("checked_revision") is None
+
+
 def test_revision_recovery_retains_new_current_binding_findings():
-    state = checkpoint()
-    current = state["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]
-    current.update(checked_output_id="ph/3", checked_revision=3,
-                   baseline_output_id=None, baseline_revision=-1)
-    current.pop("clinical_review", None)
-    state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["status"] = "unresolved"
-    baseline = projected(state)
-    new = deepcopy(baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_22"])
-    new.update(finding_id="binding_ph_35", target_field="ph_35", status="unresolved")
-    baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_35"] = new
-    update = plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline)
-    assert update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]["status"] == "unresolved"
-    prepared = deepcopy(baseline)
-    prepared.update(update)
-    assert consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY)[
-        "pharmacy_execution_recovery"]["status"] == "consumed"
-    no_new = deepcopy(baseline)
-    no_new["sa_revision_tasks"] = deepcopy(baseline["sa_revision_tasks"])
-    no_new["sa_revision_tasks"].pop(f"{OWNER}:binding_ph_35")
+    """Authorize the prepared, not merely evaluated, pending task identities."""
+    saved = checkpoint()
+    old = deepcopy(saved["sa_revision_tasks"][f"{OWNER}:resolved_old"])
+    # The old finding was independently rejected on rev2, then mechanically
+    # checked again on rev3. Its next prepared repair retains both identities.
+    saved["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+        checked_output_id="ph/3", checked_revision=3)
+    latest = deepcopy(saved["sa_outputs"])
+    latest[0]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_35", "claim": "Current citation with an invalid binding"}]
+    latest[0]["binding_findings"] = [{
+        "claim_id": "ph_35", "reason": "missing_execution_handle",
+        "recovery": "Read and cite exact evidence", "source_handle": None}]
+    requests = [{
+        "agent": OWNER, "finding_id": finding_id, "evaluate_current": True,
+        "reason": "Current binding must be read", "instruction": "Read and cite exact evidence",
+        "acceptance_checks": [{"kind": "bound_claims", "path": "", "claim_ids": [claim_id]}],
+    } for finding_id, claim_id in (("binding_ph_22", "ph_22"), ("binding_ph_35", "ph_35"))]
+    pending = prepare_tasks({**saved, "sa_revision_requests": requests}, latest)
+    assert pending[f"{OWNER}:binding_ph_22"]["baseline_revision"] == 2
+    assert pending[f"{OWNER}:binding_ph_22"]["checked_revision"] == 3
+    assert pending[f"{OWNER}:binding_ph_35"]["baseline_revision"] == -1
+    evaluated = evaluate_tasks(pending, latest)
+    for finding_id, expected in (("binding_ph_22", "pending"),
+                                 ("binding_ph_35", "unresolved")):
+        assert pending[f"{OWNER}:{finding_id}"]["status"] == "pending"
+        # Re-evaluating an already checked current Output is a no-op. Only the
+        # newly observed binding has a first mechanical verdict in the baseline.
+        assert evaluated[f"{OWNER}:{finding_id}"]["status"] == expected
+    # A new current binding has not yet been mechanically checked. The older
+    # binding retains its exact rev3 checked identity even though its next
+    # repair baseline is the independently rejected rev2.
+    assert pending[f"{OWNER}:binding_ph_35"].get("checked_output_id") is None
+    assert pending[f"{OWNER}:binding_ph_35"].get("checked_revision") is None
+    # Mirror the actual CLI: values is the pending projection handed to the SA;
+    # baseline_values is its evaluated mechanical counterpart.
+    values = {**saved, "sa_revision_tasks": pending}
+    baseline = {**saved, "sa_revision_tasks": evaluated}
+    update = plan(values, PHARMACY_REVISION_RECOVERY,
+                  baseline=baseline, prepared=pending)
+    assert update["sa_revision_tasks"][f"{OWNER}:resolved_old"] == old
+    assert update["pharmacy_execution_recovery"]["clinical_approval"] is False
+    marker = update["pharmacy_execution_recovery"]["pending_task_identities"]
+    assert {row["finding_id"] for row in marker} == {"binding_ph_22", "binding_ph_35"}
+    assert next(row for row in marker if row["finding_id"] == "binding_ph_35") == {
+        "owner": OWNER, "finding_id": "binding_ph_35",
+        "checked_output_id": None, "checked_revision": None,
+        "baseline_output_id": None, "baseline_revision": -1, "attempts": 0,
+    }
+    consumed = consume_execution_recovery(
+        {**values, **update, "sa_revision_tasks": pending}, PHARMACY_REVISION_RECOVERY)
+    assert consumed["pharmacy_execution_recovery"]["status"] == "consumed"
+    missing = {key: row for key, row in pending.items()
+               if key != f"{OWNER}:binding_ph_35"}
     with pytest.raises(ValueError, match="cannot remove clinical tasks"):
-        plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline,
-             prepared=no_new["sa_revision_tasks"])
+        plan(values, PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=missing)
+    for finding_id in ("binding_ph_22", "binding_ph_35"):
+        invalid = deepcopy(values)
+        invalid["sa_revision_tasks"][f"{OWNER}:{finding_id}"].update(
+            checked_output_id="ph/999", checked_revision=999)
+        with pytest.raises(ValueError, match="pending or awaiting task is not bound"):
+            plan(invalid, PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=pending)
+    unbound_old = deepcopy(values)
+    unbound_old["sa_revision_tasks"][f"{OWNER}:resolved_old"].update(
+        checked_output_id=None, checked_revision=None)
+    with pytest.raises(ValueError, match="exact checked source-generation identities"):
+        plan(unbound_old, PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=pending)
+    positive = deepcopy(values)
+    positive["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+        checked_output_id="ph/3", checked_revision=3)
+    positive["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]["clinical_review"] = {
+        "status": "resolved", "checked_output_id": "ph/3", "checked_revision": 3}
+    with pytest.raises(ValueError, match="invalid prior verdict"):
+        plan(positive, PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=pending)
+    half_bound = deepcopy(values)
+    half_bound["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]["checked_revision"] = 3
+    with pytest.raises(ValueError, match="exact checked source-generation identities"):
+        plan(half_bound, PHARMACY_REVISION_RECOVERY, baseline=baseline, prepared=pending)
 
 
 def test_revision_recovery_requires_open_task_on_the_current_output():
