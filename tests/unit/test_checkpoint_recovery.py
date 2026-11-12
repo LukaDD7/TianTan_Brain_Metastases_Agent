@@ -89,11 +89,12 @@ def reviewed(state, status="unresolved"):
             "audit_result": audit}
 
 
-def plan(state, kind, baseline=None, source_repairs=[]):
+def plan(state, kind, baseline=None, source_repairs=[], prepared=None):
     return execution_recovery_plan(
         state, repair_commit=COMMIT, repair_sha256=TREE, kind=kind,
         baseline_values=deepcopy(baseline if baseline is not None else state),
-        source_repair_requests=source_repairs)
+        source_repair_requests=source_repairs,
+        prepared_tasks=deepcopy(prepared))
 
 
 def test_exact_existing_withdrawal_can_be_reviewed_once_without_new_generation():
@@ -181,6 +182,93 @@ def test_revision_recovery_is_bounded_and_preserves_resolved_and_blocked_tasks()
         for row in review["revision_resolutions"]]
     assert plan(state, PHARMACY_REVISION_RECOVERY)["pharmacy_execution_recovery"][
         "pending_task_identities"]
+
+
+def test_revision_recovery_preserves_historical_exact_closures_and_current_failures():
+    """A later Output must not invalidate earlier exact-generation verdicts."""
+    state = checkpoint()
+    old = state["sa_revision_tasks"][f"{OWNER}:resolved_old"]
+    old.update(checked_output_id="ph/1", checked_revision=1)
+    old["clinical_review"].update(checked_output_id="ph/1", checked_revision=1)
+    state["sa_outputs"].insert(0, record(1))
+    review = state["audit_result"]["submitted_revision_review"]
+    for name in ("revision_resolutions", "reviewed_submission_identities"):
+        review[name][0].update(checked_output_id="ph/1", checked_revision=1)
+
+    # The saved terminal ledger already has a negative mechanical verdict for
+    # the current revision. Projection may reset it to a pending repair request,
+    # but may neither relabel it as clinical approval nor rebind old closures.
+    current = state["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]
+    current.update(checked_output_id="ph/3", checked_revision=3)
+    current.pop("clinical_review", None)
+    current["baseline_revision"] = -1
+    current["baseline_output_id"] = None
+    state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["status"] = "unresolved"
+    baseline = projected(state)
+    current = baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]
+    assert current["status"] == "pending"
+    assert (current["checked_output_id"], current["checked_revision"]) == ("ph/3", 3)
+    assert baseline["sa_revision_tasks"][f"{OWNER}:resolved_old"] == old
+    update = plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline)
+    assert update["sa_revision_tasks"][f"{OWNER}:resolved_old"] == old
+    assert update["pharmacy_execution_recovery"]["pending_task_identities"] == [{
+        "owner": OWNER, "finding_id": "binding_ph_22",
+        "checked_output_id": "ph/3", "checked_revision": 3,
+        "baseline_output_id": None, "baseline_revision": -1, "attempts": 1,
+    }]
+    prepared = deepcopy(baseline)
+    prepared.update(update)
+    assert consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY)[
+        "pharmacy_execution_recovery"]["status"] == "consumed"
+
+    unknown = deepcopy(state)
+    unknown["sa_revision_tasks"][f"{OWNER}:resolved_old"]["clinical_review"][
+        "checked_output_id"] = "ph/not-in-history"
+    with pytest.raises(ValueError, match="cannot reopen a resolved or admitted task"):
+        plan(unknown, PHARMACY_REVISION_RECOVERY, baseline=baseline)
+
+
+def test_revision_recovery_retains_new_current_binding_findings():
+    state = checkpoint()
+    current = state["sa_revision_tasks"][f"{OWNER}:binding_ph_22"]
+    current.update(checked_output_id="ph/3", checked_revision=3,
+                   baseline_output_id=None, baseline_revision=-1)
+    current.pop("clinical_review", None)
+    state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["status"] = "unresolved"
+    baseline = projected(state)
+    new = deepcopy(baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_22"])
+    new.update(finding_id="binding_ph_35", target_field="ph_35", status="unresolved")
+    baseline["sa_revision_tasks"][f"{OWNER}:binding_ph_35"] = new
+    update = plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline)
+    assert update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]["status"] == "unresolved"
+    prepared = deepcopy(baseline)
+    prepared.update(update)
+    assert consume_execution_recovery(prepared, PHARMACY_REVISION_RECOVERY)[
+        "pharmacy_execution_recovery"]["status"] == "consumed"
+    no_new = deepcopy(baseline)
+    no_new["sa_revision_tasks"] = deepcopy(baseline["sa_revision_tasks"])
+    no_new["sa_revision_tasks"].pop(f"{OWNER}:binding_ph_35")
+    with pytest.raises(ValueError, match="cannot remove clinical tasks"):
+        plan(state, PHARMACY_REVISION_RECOVERY, baseline=baseline,
+             prepared=no_new["sa_revision_tasks"])
+
+
+def test_revision_recovery_requires_open_task_on_the_current_output():
+    state = checkpoint()
+    state["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+        status="pending", checked_output_id="ph/not-current", checked_revision=99)
+    state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["status"] = "resolved"
+    state["sa_revision_tasks"][f"{OWNER}:wv_ph_22"]["clinical_review"].update(
+        status="resolved", checked_output_id="ph/2", checked_revision=2)
+    review = state["audit_result"]["submitted_revision_review"]
+    review["revision_resolutions"].append({
+        "owner": OWNER, "finding_id": "wv_ph_22", "checked_output_id": "ph/2",
+        "checked_revision": 2, "status": "resolved", "rationale": "Exact prior Output reviewed"})
+    review["reviewed_submission_identities"].append({
+        "owner": OWNER, "finding_id": "wv_ph_22",
+        "checked_output_id": "ph/2", "checked_revision": 2})
+    with pytest.raises(ValueError, match="pending or awaiting task is not bound"):
+        plan(state, PHARMACY_REVISION_RECOVERY)
 
 
 def test_report_recovery_requires_current_sources_and_reaudits_not_approval():

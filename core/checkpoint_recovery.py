@@ -52,7 +52,7 @@ def _awaiting_identities(values):
 
 def execution_recovery_plan(values, *, repair_commit, repair_sha256,
                             kind, baseline_values=None,
-                            source_repair_requests=None):
+                            source_repair_requests=None, prepared_tasks=None):
     """Return a one-use state delta, or a fail-closed validation error.
 
     ``baseline_values`` is the projected ledger before consuming this recovery;
@@ -67,7 +67,17 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
         raise ValueError("Checkpoint recovery requires an existing revision ledger")
     if not isinstance(baseline_values, dict):
         raise ValueError("Checkpoint recovery requires a fresh mechanical baseline")
-    if (baseline_values.get("sa_revision_tasks") or {}).keys() != values["sa_revision_tasks"].keys():
+    if kind == PHARMACY_REVISION_RECOVERY:
+        # Fresh current mechanical findings are added only by the projection
+        # consumed by the SA. No finding from the evaluated baseline may vanish
+        # between admission and that projection.
+        consumed = (baseline_values.get("sa_revision_tasks") or {}) if prepared_tasks is None else prepared_tasks
+        if not isinstance(consumed, dict):
+            raise ValueError("Checkpoint recovery requires the prepared task projection")
+        removed = set(baseline_values.get("sa_revision_tasks") or {}) - set(consumed)
+        if removed:
+            raise ValueError("Checkpoint recovery baseline cannot remove clinical tasks")
+    elif (baseline_values.get("sa_revision_tasks") or {}).keys() != values["sa_revision_tasks"].keys():
         raise ValueError("Checkpoint recovery baseline cannot add or remove clinical tasks")
     if any(baseline_values.get(key) != values.get(key) for key in (
             "patient_input", "run_contract_context", "sa_outputs", "evidence_receipts")):
@@ -106,11 +116,17 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
         (row["owner"], row["output_id"], row["source_revision"])
         for row in _source_identities(values)
     }
-    if any((task["owner"], task["checked_output_id"], task["checked_revision"])
+    if any(task.get("status") in {"pending", "awaiting_clinical_review"}
+           and (task["owner"], task["checked_output_id"], task["checked_revision"])
            not in source_by_identity for task in tasks):
-        raise ValueError("Checkpoint recovery task is not bound to a current source Output")
+        raise ValueError("Checkpoint recovery pending or awaiting task is not bound to a current source Output")
     review = (values.get("audit_result") or {}).get("submitted_revision_review") or {}
     resolutions = review.get("revision_resolutions") or []
+    historical_sources = {
+        (row["agent"], row["output_id"], row["source_revision"]): row
+        for row in values.get("sa_outputs") or []
+        if isinstance(row, dict)
+    }
     if (review.get("status") != "complete" or not isinstance(resolutions, list)
             or not _submission_history_is_consistent(review)):
         raise ValueError("Checkpoint recovery requires a complete prior independent review")
@@ -122,6 +138,7 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     for task in tasks:
         identity = tuple(task.get(key) for key in (
             "owner", "finding_id", "checked_output_id", "checked_revision"))
+        source_identity = (task["owner"], task["checked_output_id"], task["checked_revision"])
         resolution = resolutions_by_identity.get(identity)
         clinical = task.get("clinical_review") or {}
         if task.get("status") == "awaiting_clinical_review":
@@ -132,7 +149,12 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
                 raise ValueError("Checkpoint recovery cannot replace an exact-generation verdict")
             continue
         if task.get("status") in {"resolved", "blocked"}:
-            if (resolution is None or resolution.get("status") != task["status"]
+            # A resolved finding legitimately belongs to an earlier submitted
+            # generation. Currentness applies to open work, not to immutable
+            # clinical history. Validate the old Output and its exact verdict;
+            # never rebind the closure to the latest generation to admit repair.
+            if (source_identity not in historical_sources
+                    or resolution is None or resolution.get("status") != task["status"]
                     or not isinstance(clinical, dict) or any(
                         clinical.get(key) != resolution.get(key) for key in (
                             "status", "rationale", "checked_output_id", "checked_revision"))):

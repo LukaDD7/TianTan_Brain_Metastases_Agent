@@ -7782,7 +7782,10 @@ if __name__ == "__main__":
                     if not request:
                         raise ValueError("No current unresolved pharmacy finding authorizes a revision recovery.")
                     update = execution_recovery_plan(
-                        baseline, kind=PHARMACY_REVISION_RECOVERY, **recovery_args,
+                        baseline, kind=PHARMACY_REVISION_RECOVERY,
+                        # Compare against the actual pending projection handed
+                        # to pharmacy; current binding findings must not vanish.
+                        prepared_tasks=pending_tasks, **recovery_args,
                     )
                     # Enter pharmacy before the ordinary preflight/repair path.
                     # It refreshes exact receipts and may route the existing
