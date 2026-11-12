@@ -26,13 +26,18 @@ import json
 import hashlib
 import os
 import re
+import subprocess
 import time
 import uuid
 from typing import Any, Dict, List, Literal, Optional, Union
 from pathlib import Path
 from copy import deepcopy
-from core.evidence_policy import with_run_evidence, current_context, validate_context, build_fingerprint, temporal_context
+from core.evidence_policy import with_run_evidence, current_context, evidence_context, validate_context, build_fingerprint, temporal_context
 from core.execution_resume import execution_compatible_resume_context
+from core.checkpoint_recovery import (
+    PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
+    consume_execution_recovery, execution_recovery_plan, recovery_sha256,
+)
 from core.revision_tracking import prepare_tasks, evaluate_tasks, open_tasks, apply_audit_resolutions, source_repair_requests
 from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, systemic_gaps, validate_evidence_links
 from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
@@ -2585,8 +2590,17 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
             "target_field": row.get("claim_id") or "pharmacy_citations",
         })
     for row in (state.get("workflow_validation") or {}).get("findings") or []:
-        if row.get("owner") == PHARMACY_AGENT:
-            candidates.setdefault(row["finding_id"], {
+        if row.get("owner") != PHARMACY_AGENT:
+            continue
+        key = PHARMACY_AGENT + ":" + str(row.get("finding_id"))
+        task = (state.get("sa_revision_tasks") or {}).get(key) or {}
+        if (task.get("status") == "resolved"
+                or (task.get("clinical_review") or {}).get("status") == "resolved"):
+            # The saved workflow snapshot may predate a completed exact review.
+            # Its finding is not a fresh execution observation and cannot undo
+            # clinical closure or manufacture another generation request.
+            continue
+        candidates.setdefault(row["finding_id"], {
                 "agent": PHARMACY_AGENT, "finding_id": row["finding_id"],
                 "reason": row.get("description"),
                 "instruction": row.get("repair_instruction"),
@@ -3520,6 +3534,7 @@ def node_submitted_revision_review(state: MDTState):
     print(f"🔎 [Submitted Revision Review] {review['status']}: "
           f"{len(review['revision_resolutions'])}/{len(review['expected_task_identities'])}")
     return {
+        **consume_execution_recovery(state, SUBMITTED_REVIEW_RECOVERY),
         # The audit update returns the exact reduced task delta. A complete
         # idempotent retry can carry only new verdicts; the reducer preserves
         # already-closed historical generations instead of reopening them from
@@ -3542,6 +3557,7 @@ def node_prepare_sa_revisions(state: MDTState):
     )
     print(f"🔁 [SA Revision] Preparing targeted SA revision pass #{revision_count} for {len(requests)} request(s).")
     return {
+        **consume_execution_recovery(state, PHARMACY_REVISION_RECOVERY),
         "sa_revision_count": revision_count,
         "sa_preflight_revision_count": (state.get("sa_preflight_revision_count", 0) or 0)
             + int(any(r.get("severity") == "orchestrator_review" for r in requests)),
@@ -5074,6 +5090,7 @@ def node_orchestrator_review(state: MDTState):
     evidence auditor has real PMIDs/guideline refs to verify (EGR pipeline).
     """
     from core.run_artifacts import source_output_identities as _source_output_identities
+    recovery_update = consume_execution_recovery(state, REPORT_RECOVERY)
     context_messages = state.get("messages", [])
     sa_outputs = _latest_sa_outputs(state.get("sa_outputs", []))
     clinical_outputs = [row for row in sa_outputs if _valid_clinical_output(row)]
@@ -5396,6 +5413,7 @@ def node_orchestrator_review(state: MDTState):
             status='incomplete', error_kind='structured_report_output_truncated',
             retryable=True)
         return {
+            **recovery_update,
             'final_report': None,
             # Execution failures (truncation/parse/missing report) never
             # consumed clinical review capacity: no report was produced, so
@@ -5462,6 +5480,7 @@ def node_orchestrator_review(state: MDTState):
         if parsing_error is not None:
             report_request_receipt.setdefault('error', str(parsing_error))
         return {
+            **recovery_update,
             'final_report': None,
             # Execution failure — see the truncation branch: not a clinical revision.
             'revision_count': revision_count,
@@ -5495,6 +5514,7 @@ def node_orchestrator_review(state: MDTState):
         report_request_receipt['status'] = 'incomplete'
         report_request_receipt['error_kind'] = 'missing_structured_report'
         return {
+            **recovery_update,
             'final_report': None,
             # Execution failure — see the truncation branch: not a clinical revision.
             'revision_count': revision_count,
@@ -5554,6 +5574,7 @@ def node_orchestrator_review(state: MDTState):
     handoff_gaps = duration_handoff_gaps(report_dict, citations, state.get("audit_result")) if current_context().get("evidence_handoff_version") else []
     msg = AIMessage(content=f"# MDT Draft Report\n{report_json}", name="orchestrator")
     return {
+        **recovery_update,
         "final_report": report_json,
         "messages": [msg],
         "revision_count": revision_count + 1,
@@ -6903,7 +6924,8 @@ def _sa_revision_budget_allows(state: MDTState) -> bool:
     count = state.get("sa_revision_count", 0) or 0
     if count < SA_REVISION_BUDGET:
         return True
-    if count < SA_REVISION_BUDGET + SA_REVIEWED_REVISION_BUDGET:
+    if count < SA_REVISION_BUDGET + SA_REVIEWED_REVISION_BUDGET + int(
+            (state.get("pharmacy_execution_recovery") or {}).get("extra_revision_budget", 0)):
         return any(
             (task.get("status") == "unresolved"
              and isinstance(task.get("clinical_review") or {}, dict)
@@ -7555,7 +7577,14 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--resume-execution-repair-commit",
-        help="Reviewed commit containing only bounded execution recovery changes; all clinical fingerprints must still match",
+        help="Reviewed full commit SHA containing only bounded execution recovery changes; all clinical fingerprints must still match",
+    )
+    parser.add_argument(
+        "--recover-terminal-checkpoint",
+        choices=[SUBMITTED_REVIEW_RECOVERY, PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY],
+        help=("Authorize one explicit terminal-checkpoint recovery from the reviewed repair commit. "
+              "Requires the matching --resume-execution-repair-commit and a terminal graph; "
+              "clinical findings and gate thresholds are unchanged."),
     )
     parser.add_argument(
         "--trace-dir",
@@ -7675,6 +7704,7 @@ if __name__ == "__main__":
         "sa_evidence_review_decision": None,
         "sa_preflight_warnings": [],
         "sa_preflight_decision": None,
+        "pharmacy_execution_recovery": None,
         "failure_arbitration_decision": None,
         "failure_arbitration_count": 0,
         "failure_arbitration_stage_counts": {},
@@ -7711,6 +7741,74 @@ if __name__ == "__main__":
                 args.resume_execution_repair_commit) is None:
             parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread. An execution repair must be committed and explicitly named with --resume-execution-repair-commit.")
         stream_input = None
+        if args.recover_terminal_checkpoint:
+            if not args.resume_execution_repair_commit:
+                parser.error("Terminal recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
+            if state.next:
+                parser.error("Terminal recovery requires a terminal checkpoint; do not interrupt or replay an active graph.")
+            saved = dict(state.values)
+            try:
+                with evidence_context(run_contract_context):
+                    latest = _latest_sa_outputs(saved.get("sa_outputs") or [])
+                    # Use a fresh workflow projection. A saved pre-review snapshot
+                    # cannot reopen a resolved finding or conceal a current defect.
+                    refreshed = {
+                        **saved, "workflow_validation": _current_pharmacy_findings(saved),
+                    }
+                    request = _current_pharmacy_repair_request(refreshed, pending_request=True)
+                    pending_tasks = prepare_tasks({
+                        **refreshed, "sa_revision_requests": [request] if request else [],
+                    }, latest)
+                    baseline = {
+                        **refreshed,
+                        "sa_revision_tasks": evaluate_tasks(pending_tasks, latest),
+                    }
+                    source_repairs = _source_repair_requests(baseline)
+                recovery_args = {
+                    "repair_commit": args.resume_execution_repair_commit,
+                    "repair_sha256": recovery_sha256(args.resume_execution_repair_commit),
+                    "baseline_values": baseline,
+                    "source_repair_requests": source_repairs,
+                }
+                if args.recover_terminal_checkpoint == SUBMITTED_REVIEW_RECOVERY:
+                    # Admission can be replayed on the exact baseline; the live
+                    # pharmacy node may then recover persisted read receipts.
+                    # Only the actual independent review supplies a verdict.
+                    update = execution_recovery_plan(
+                        baseline, kind=SUBMITTED_REVIEW_RECOVERY, **recovery_args,
+                    )
+                    app.update_state(config, update, as_node="node_workflow_validation")
+                elif args.recover_terminal_checkpoint == PHARMACY_REVISION_RECOVERY:
+                    if not request:
+                        raise ValueError("No current unresolved pharmacy finding authorizes a revision recovery.")
+                    update = execution_recovery_plan(
+                        baseline, kind=PHARMACY_REVISION_RECOVERY, **recovery_args,
+                    )
+                    # Enter pharmacy before the ordinary preflight/repair path.
+                    # It refreshes exact receipts and may route the existing
+                    # awaiting submission to review instead of generating again.
+                    app.update_state(config, {
+                        **update, "sa_revision_requests": [request],
+                        "sa_revision_tasks": pending_tasks,
+                        "workflow_validation": refreshed["workflow_validation"],
+                    }, as_node="node_submitted_revision_review")
+                else:
+                    update = execution_recovery_plan(
+                        baseline, kind=REPORT_RECOVERY, **recovery_args,
+                    )
+                    app.update_state(config, {
+                        **update,
+                        "failure_arbitration_decision": {
+                            "failure_stage": "clinical_source_repair", "action": "admit_limitations",
+                            "rationale": "Reviewed execution recovery requires one current report synthesis and complete downstream audit.",
+                            "warning_disclosure": update["failure_arbitration_warning"],
+                            "report_revision_instruction": "", "revision_requests": [],
+                        },
+                        "sa_revision_requests": [],
+                    }, as_node="node_orchestrator_failure_arbitration")
+                print(f"↪ Authorized one terminal recovery: {args.recover_terminal_checkpoint}; no clinical task was auto-resolved.")
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                parser.error(f"Terminal checkpoint recovery refused: {exc}")
     else:
         print(f"🆕 Initializing new session '{thread_id}'...")
         stream_input = initial_state

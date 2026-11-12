@@ -266,6 +266,21 @@ def test_awaiting_review_survives_workflow_validation_without_new_generation():
     assert graph_module.dispatch_sa_revisions(state) == "node_submitted_revision_review"
 
 
+def test_stale_workflow_projection_cannot_reopen_a_reviewed_resolved_finding():
+    from core.v9_orchestrator_graph import _current_pharmacy_repair_request
+    state = _state()
+    state["sa_outputs"] = [_pharmacy_record(binding=False)]
+    state["sa_revision_tasks"] = {PHARMACY_AGENT + ":fact-1": {
+        "description": "Old patient fact defect", "required_action": "Correct the quote",
+        "target_field": "fact_checks.neutrophils", "acceptance_checks": [],
+        "checked_output_id": state["sa_outputs"][0]["output_id"],
+        "clinical_review": {"status": "resolved", "rationale": "Exact Output reviewed"},
+    }}
+    assert _current_pharmacy_repair_request(state, pending_request=True) is None
+    refreshed = {**state, "workflow_validation": {"status": "clear", "findings": []}}
+    assert _current_pharmacy_repair_request(refreshed, pending_request=True) is None
+
+
 def test_quality_repair_cannot_overwrite_an_awaiting_exact_output_review():
     import core.v9_orchestrator_graph as graph
     state = _state()

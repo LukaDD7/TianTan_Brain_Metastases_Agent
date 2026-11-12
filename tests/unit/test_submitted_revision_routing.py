@@ -1148,6 +1148,59 @@ def assert_malformed_review_is_incomplete(review):
     assert "incomplete" in review_message(merged)
 
 
+def test_withdrawal_disclosure_is_visible_to_binding_reviewer_without_auto_closure():
+    from core.audit_identity import _task_source_projection, revision_review_input
+    withdrawn = {**task("binding_ph_22"), "target_field": "ph_22",
+                 "withdrawn_claim_ids": ["ph_22"],
+                 "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["ph_22"]}]}
+    output = {
+        "pharmacy_citations": [{"claim_id": "other", "claim": "Unrelated claim",
+                                "evidence_handle": "unrelated"}],
+        "pharmacy_assessment": {
+            "findings": [{"finding_id": "ph_f10", "assessment":
+                          "Withdraw ph_22: the source does not support the prior recommendation; "
+                          "do not use it for treatment selection. Reassess only with new direct evidence."}],
+            "limitations": "ph_22 was withdrawn; no direct supporting source was obtained.",
+        },
+    }
+    projected = _task_source_projection(output, withdrawn)
+    assert "pharmacy_citations" not in projected
+    assert "ph_f10" in json.dumps(projected)
+    assert "Withdraw ph_22" in json.dumps(projected)
+    assert "Unrelated claim" not in json.dumps(projected)
+    record = {"agent": OWNER, "output_id": "output-2", "source_revision": 2,
+              "status": "success", "extraction_method": "tool_calls", "output": output}
+    batches = revision_review_input([record], [withdrawn])
+    assert batches[0]["submitted_outputs"][
+        (OWNER, "output-2", 2, "bound_claims")] == projected
+    # Merely omitting the claim does not reveal an adequate withdrawal rationale.
+    undisclosed = _task_source_projection({"pharmacy_citations": []}, withdrawn)
+    assert undisclosed == {}
+
+
+def test_binding_and_workflow_findings_review_the_same_withdrawn_generation():
+    from core.revision_tracking import evaluate_tasks
+    current = state(("awaiting_clinical_review", "awaiting_clinical_review"))
+    rows = submitted_tasks(current)
+    binding, workflow = rows
+    binding.update(target_field="repair-0", acceptance_checks=[
+        {"kind": "bound_claims", "claim_ids": ["repair-0"]}])
+    workflow.update(target_field="oncology_citations.repair-0")
+    current["sa_outputs"][0]["output"] = {
+        "oncology_citations": [],
+        "limitations": "repair-0 withdrawn because the source does not support its prior wording.",
+    }
+    ledger = evaluate_tasks(current["sa_revision_tasks"], current["sa_outputs"])
+    assert all(row["status"] == "awaiting_clinical_review" for row in ledger.values())
+    current["sa_revision_tasks"] = ledger
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "complete"
+    assert {row["checked_output_id"] for row in review["revision_resolutions"]} == {"output-2"}
+    assert all(row["status"] == "resolved" for row in review["sa_revision_tasks"].values())
+
+
 def test_bound_scope_batching_never_reclassifies_a_single_task_as_unbound(monkeypatch):
     import core.audit_identity as audit_identity
     current = state(("awaiting_clinical_review", "awaiting_clinical_review"))

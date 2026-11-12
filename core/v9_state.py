@@ -69,6 +69,7 @@ class MDTState(TypedDict):
     sa_preflight_revision_count: Optional[int]
     submitted_revision_review_retry_count: Optional[int]
     submitted_revision_review_recovery: Optional[Dict[str, Any]]
+    pharmacy_execution_recovery: Optional[Dict[str, Any]]
     sa_revision_tasks: Annotated[Dict[str, Any], merge_dict_state]
     failure_arbitration_decision: Optional[Dict[str, Any]]
     failure_arbitration_count: Optional[int]

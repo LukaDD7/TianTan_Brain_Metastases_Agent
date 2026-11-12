@@ -1,0 +1,256 @@
+"""Explicit, bounded recovery of a terminal reviewed-execution checkpoint.
+
+The recovery marker authorizes routing only. It never supplies clinical text,
+reopens a resolved task, manufactures a receipt or approves a submitted Output.
+A normal graph replay consumes the marker before invoking the destination node.
+"""
+import subprocess
+from copy import deepcopy
+from pathlib import Path
+
+from core.revision_review import _submission_history_is_consistent, submitted_review_is_current
+from core.revision_tracking import open_tasks
+from core.run_artifacts import source_output_identities
+
+
+SUBMITTED_REVIEW_RECOVERY = "review_current_exact_submissions"
+PHARMACY_REVISION_RECOVERY = "one_bounded_pharmacy_revision"
+REPORT_RECOVERY = "regenerate_current_report"
+
+
+def _full_sha(value):
+    return (isinstance(value, str) and len(value) == 40
+            and all(character in "0123456789abcdef" for character in value.lower()))
+
+
+def _identity(task):
+    return {
+        key: task.get(key) for key in (
+            "owner", "finding_id", "checked_output_id", "checked_revision",
+            "baseline_output_id", "baseline_revision", "attempts",
+        )
+    }
+
+
+def _source_identities(values):
+    return source_output_identities(values.get("sa_outputs") or [])
+
+
+def _open_identities(values, *, pending=False):
+    return sorted([
+        _identity(task) for task in open_tasks(values.get("sa_revision_tasks"))
+        if not pending or task.get("status") == "pending"
+    ], key=lambda row: (str(row["owner"]), str(row["finding_id"])))
+
+
+def _awaiting_identities(values):
+    return sorted([
+        _identity(task) for task in (values.get("sa_revision_tasks") or {}).values()
+        if isinstance(task, dict) and task.get("status") == "awaiting_clinical_review"
+    ], key=lambda row: (str(row["owner"]), str(row["finding_id"])))
+
+
+def execution_recovery_plan(values, *, repair_commit, repair_sha256,
+                            kind, baseline_values=None,
+                            source_repair_requests=None):
+    """Return a one-use state delta, or a fail-closed validation error.
+
+    ``baseline_values`` is the projected ledger before consuming this recovery;
+    it makes the no-new-generation review leg explicit rather than inferred from
+    a caller-controlled counter. Only terminal checkpoints are admitted.
+    """
+    if kind not in {SUBMITTED_REVIEW_RECOVERY, PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY}:
+        raise ValueError("Unknown checkpoint recovery kind")
+    if not _full_sha(repair_commit) or not _full_sha(repair_sha256):
+        raise ValueError("Checkpoint recovery requires a full reviewed commit and tree identity")
+    if not isinstance(values, dict) or not values.get("sa_revision_tasks"):
+        raise ValueError("Checkpoint recovery requires an existing revision ledger")
+    if not isinstance(baseline_values, dict):
+        raise ValueError("Checkpoint recovery requires a fresh mechanical baseline")
+    if (baseline_values.get("sa_revision_tasks") or {}).keys() != values["sa_revision_tasks"].keys():
+        raise ValueError("Checkpoint recovery baseline cannot add or remove clinical tasks")
+    if any(baseline_values.get(key) != values.get(key) for key in (
+            "patient_input", "run_contract_context", "sa_outputs", "evidence_receipts")):
+        raise ValueError("Checkpoint recovery must use the exact saved patient and execution state")
+    if values.get("pharmacy_execution_recovery"):
+        raise ValueError("Checkpoint recovery has already been authorized")
+    if any(task.get("status") == "awaiting_clinical_review"
+           for task in baseline_values["sa_revision_tasks"].values()):
+        # A partially admitted Output still needs review, but a separate current
+        # mechanical failure cannot be bypassed merely because another task is
+        # awaiting. Revision recovery refreshes the whole current pharmacy Output.
+        if kind not in {SUBMITTED_REVIEW_RECOVERY, PHARMACY_REVISION_RECOVERY}:
+            raise ValueError("An awaiting exact Output must be reviewed before another recovery")
+        if kind == SUBMITTED_REVIEW_RECOVERY and any(
+                task.get("status") in {"pending", "unresolved"}
+                for task in baseline_values["sa_revision_tasks"].values()):
+            raise ValueError("Review recovery cannot skip an unreviewed mechanical failure")
+    elif kind == SUBMITTED_REVIEW_RECOVERY:
+        raise ValueError("Review recovery requires an exact current awaiting submission")
+    if _source_identities(baseline_values) != _source_identities(values):
+        raise ValueError("Checkpoint recovery baseline changed the source Output identities")
+    context = values.get("run_contract_context") or {}
+    if not context.get("pharmacy_review_v1"):
+        raise ValueError("Checkpoint recovery requires the pharmacy review contract")
+    tasks = list((values.get("sa_revision_tasks") or {}).values())
+    if not all(isinstance(task, dict) for task in tasks):
+        raise ValueError("Checkpoint recovery requires a valid task ledger")
+    if any(not task.get("owner") or not task.get("finding_id")
+           or not isinstance(task.get("checked_output_id"), str)
+           or not task["checked_output_id"]
+           or not isinstance(task.get("checked_revision"), int)
+           or isinstance(task.get("checked_revision"), bool)
+           or task["checked_revision"] < 0 for task in tasks):
+        raise ValueError("Checkpoint recovery requires exact checked source-generation identities")
+    source_by_identity = {
+        (row["owner"], row["output_id"], row["source_revision"])
+        for row in _source_identities(values)
+    }
+    if any((task["owner"], task["checked_output_id"], task["checked_revision"])
+           not in source_by_identity for task in tasks):
+        raise ValueError("Checkpoint recovery task is not bound to a current source Output")
+    review = (values.get("audit_result") or {}).get("submitted_revision_review") or {}
+    resolutions = review.get("revision_resolutions") or []
+    if (review.get("status") != "complete" or not isinstance(resolutions, list)
+            or not _submission_history_is_consistent(review)):
+        raise ValueError("Checkpoint recovery requires a complete prior independent review")
+    resolutions_by_identity = {
+        tuple(row.get(key) for key in (
+            "owner", "finding_id", "checked_output_id", "checked_revision")): row
+        for row in resolutions
+    }
+    for task in tasks:
+        identity = tuple(task.get(key) for key in (
+            "owner", "finding_id", "checked_output_id", "checked_revision"))
+        resolution = resolutions_by_identity.get(identity)
+        clinical = task.get("clinical_review") or {}
+        if task.get("status") == "awaiting_clinical_review":
+            if resolution is not None or clinical:
+                # A verdict already recorded for this generation must be applied,
+                # not erased by a recovery review. Older rejected generations do
+                # not appear here because their identities differ.
+                raise ValueError("Checkpoint recovery cannot replace an exact-generation verdict")
+            continue
+        if task.get("status") in {"resolved", "blocked"}:
+            if (resolution is None or resolution.get("status") != task["status"]
+                    or not isinstance(clinical, dict) or any(
+                        clinical.get(key) != resolution.get(key) for key in (
+                            "status", "rationale", "checked_output_id", "checked_revision"))):
+                raise ValueError("Checkpoint recovery cannot reopen a resolved or admitted task")
+        elif resolution is not None and resolution.get("status") == "resolved":
+            raise ValueError("Checkpoint recovery refuses a resolution without its exact submission")
+        elif (task.get("status") == "pending" and clinical
+              and clinical.get("status") not in {"unresolved", "blocked"}):
+            raise ValueError("Checkpoint recovery pending task has an invalid prior verdict")
+
+    sources = _source_identities(values)
+    current_sources = {row["output_id"] for row in sources}
+    marker = {
+        "version": "1.0.0", "kind": kind,
+        "reviewed_repair_commit": repair_commit,
+        "reviewed_repair_sha256": repair_sha256,
+        "source_output_identities": sources,
+        "attempt": 1, "max_attempts": 1, "status": "pending",
+        "clinical_approval": False,
+    }
+    if kind == SUBMITTED_REVIEW_RECOVERY:
+        awaiting = [task for task in tasks if task.get("status") == "awaiting_clinical_review"]
+        if not awaiting or any(task.get("checked_output_id") not in current_sources for task in awaiting):
+            raise ValueError("Review recovery requires an exact current awaiting Output")
+        if any(task.get("status") in {"pending", "unresolved"} for task in tasks):
+            raise ValueError("Review recovery cannot skip an unreviewed mechanical failure")
+        # The fresh baseline must also identify this exact submission. This
+        # blocks a replayed old Output from being relabelled as a repair.
+        if _awaiting_identities(values) != _awaiting_identities(baseline_values):
+            raise ValueError("Review recovery requires a newly admitted exact mechanical submission")
+        return {
+            "pharmacy_execution_recovery": {
+                **marker, "awaiting_task_identities": _awaiting_identities(values)},
+            "sa_revision_requests": [],
+            "failure_arbitration_warning": (
+                "One reviewed execution-recovery review was authorized for an existing exact Output; "
+                "it does not reset clinical, revision or arbitration budgets and is not approval."
+            ),
+        }
+    if kind == PHARMACY_REVISION_RECOVERY:
+        pending = _open_identities(baseline_values, pending=True)
+        if not pending or any(row["owner"] != "oncology-pharmacy-specialist"
+                              for row in pending):
+            raise ValueError("Revision recovery requires a current pending pharmacy task")
+        marker["pending_task_identities"] = pending
+        marker["prior_sa_revision_count"] = values.get("sa_revision_count", 0) or 0
+        marker["extra_revision_budget"] = 1
+        return {
+            "pharmacy_execution_recovery": marker,
+            # prepare_sa_revisions consumes this marker before incrementing its
+            # normal historical counter; the pre-recovery count is not erased.
+            "sa_revision_count": max(0, marker["prior_sa_revision_count"] - 1),
+            "sa_revision_tasks": baseline_values.get("sa_revision_tasks") or {},
+            "workflow_validation": baseline_values.get("workflow_validation"),
+            "failure_arbitration_warning": (
+                "One additional pharmacy Output was authorized by reviewed execution recovery. "
+                "It remains subject to mechanical checks and exact independent clinical review."
+            ),
+        }
+    execution = values.get("report_execution_receipt") or {}
+    if (execution.get("status") != "complete"
+            or not values.get("final_report") or not isinstance(sources, list) or not sources):
+        raise ValueError("Report recovery requires a complete prior report and current SA identities")
+    if open_tasks(values.get("sa_revision_tasks")):
+        raise ValueError("Report recovery cannot skip open clinical source tasks")
+    if source_repair_requests is None or source_repair_requests:
+        raise ValueError("Report recovery requires a fresh baseline without actionable source repairs")
+    if not submitted_review_is_current(values):
+        raise ValueError("Report recovery requires complete exact-generation source closure")
+    from core.run_artifacts import report_source_is_current
+    if report_source_is_current(values):
+        raise ValueError("Report recovery requires a stale report after a newer source submission")
+    marker["prior_revision_count"] = values.get("revision_count", 0) or 0
+    return {
+        "pharmacy_execution_recovery": marker,
+        "revision_count": max(0, marker["prior_revision_count"] - 1),
+        "failure_arbitration_warning": (
+            "One current report synthesis was authorized by reviewed execution recovery; "
+            "all citation, evidence and safety gates must run again."
+        ),
+    }
+
+
+def consume_execution_recovery(state, kind):
+    """Consume a pending marker before running its authorized graph node."""
+    recovery = state.get("pharmacy_execution_recovery") or {}
+    if (recovery.get("status") != "pending" or recovery.get("kind") != kind
+            or recovery.get("attempt") != 1 or recovery.get("max_attempts") != 1
+            or recovery.get("clinical_approval") is not False):
+        return {}
+    if _source_identities(state) != recovery.get("source_output_identities"):
+        raise ValueError("Recovered execution requires the exact authorized source Outputs")
+    if kind == SUBMITTED_REVIEW_RECOVERY:
+        if _awaiting_identities(state) != recovery.get("awaiting_task_identities"):
+            raise ValueError("Recovered review tasks differ from the authorized exact submissions")
+    if kind == PHARMACY_REVISION_RECOVERY:
+        if _open_identities(state, pending=True) != recovery.get("pending_task_identities"):
+            raise ValueError("Recovered revision tasks differ from the authorized current findings")
+    consumed = {
+        **deepcopy(recovery), "status": "consumed",
+        "consumed_by": {
+            SUBMITTED_REVIEW_RECOVERY: "node_submitted_revision_review",
+            PHARMACY_REVISION_RECOVERY: "node_prepare_sa_revisions",
+            REPORT_RECOVERY: "node_orchestrator_review",
+        }[kind],
+    }
+    return {"pharmacy_execution_recovery": consumed}
+
+
+def recovery_sha256(commit):
+    """Bind admission to the reviewed commit's complete immutable tree."""
+    if not _full_sha(commit):
+        raise ValueError("Recovery commit must be a full Git commit SHA")
+    root = Path(__file__).resolve().parents[1]
+    tree = subprocess.run(
+        ["git", "rev-parse", "--verify", commit + "^{tree}"], cwd=root,
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if not _full_sha(tree):
+        raise ValueError("Recovery commit did not resolve to a complete Git tree")
+    return tree

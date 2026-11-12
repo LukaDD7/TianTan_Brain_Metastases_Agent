@@ -57,7 +57,8 @@ _BINDING_REASONS = {
 
 def open_tasks(ledger, owner=None):
     return [deepcopy(row) for row in (ledger or {}).values()
-            if row.get("status") != "resolved" and (owner is None or row.get("owner") == owner)]
+            if row.get("status") not in {"resolved", "blocked"}
+            and (owner is None or row.get("owner") == owner)]
 
 
 def prepare_tasks(state, latest):
@@ -66,6 +67,25 @@ def prepare_tasks(state, latest):
     requests = state.get("sa_revision_requests") or []
     agents = {r.get("agent") for r in requests}
     additions = list(requests)
+    # An aggregate pharmacy envelope authorizes one new revision of its current
+    # unresolved members. Without this expansion, an already reviewed task stays
+    # bound to its rejected generation and never receives the later Output for
+    # exact independent review. Awaiting submissions, resolved and blocked tasks
+    # retain their existing state and exact identities.
+    for req in requests:
+        if req.get("finding_id") != "pharmacy_current_findings":
+            continue
+        for task in open_tasks(ledger, req.get("agent")):
+            if task.get("status") != "unresolved":
+                continue
+            additions.append({
+                "agent": task["owner"], "finding_id": task["finding_id"],
+                "reason": task.get("description"),
+                "instruction": task.get("required_action") or task.get("description"),
+                "target_field": task.get("target_field") or "",
+                "acceptance_checks": task.get("acceptance_checks") or [],
+                "description": task.get("description"),
+            })
     for record in latest:
         if record.get("agent") in agents:
             for row in record.get("binding_findings", []):
@@ -111,6 +131,11 @@ def prepare_tasks(state, latest):
         finding_id = req.get("finding_id") or "repair_" + digest([owner, req.get("reason"), req.get("instruction")])[:16]
         key = owner + ":" + finding_id
         prior = ledger.get(key, {})
+        if prior.get("status") == "resolved":
+            # A saved workflow snapshot can replay the finding that created an
+            # already closed task. Clinical closure is terminal for this task
+            # identity; a genuinely new defect must have its own finding ID.
+            continue
         # Existing target identity is authoritative. Older ledgers left it
         # empty; never infer an output-wide matrix scope from an empty target
         # when the finding belongs to a specific claim/fact/obligation.
@@ -136,6 +161,14 @@ def prepare_tasks(state, latest):
                 checks.append(deepcopy(check))
         baseline_output_id = prior.get("baseline_output_id", record.get("output_id"))
         baseline_revision = prior.get("baseline_revision", record.get("source_revision", -1))
+        if (prior.get("status") in {"pending", "unresolved"}
+                and isinstance(prior.get("clinical_review"), dict)
+                and prior["clinical_review"].get("checked_revision") is not None):
+            # A deliberate new repair follows the reviewed generation, not the
+            # initial SA baseline. Otherwise a rejected rev2 could be rebound
+            # to rev4 as though every intermediate generation had been reviewed.
+            baseline_output_id = prior["clinical_review"].get("checked_output_id")
+            baseline_revision = prior["clinical_review"]["checked_revision"]
         if not prior and req.get("evaluate_current"):
             # Only a request built after the current physical rebind may opt
             # into a one-time mechanical submission check. Ordinary prepare/

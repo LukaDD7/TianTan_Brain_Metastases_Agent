@@ -114,6 +114,10 @@ required_action and acceptance checks. Mechanical submission alone is not clinic
 Use resolved only when the submission addresses the repair; unresolved when it does not; blocked
 only when a submitted repair cannot be completed. Never omit a task, copy an unrelated task ID,
 or fabricate evidence/closure. Put your comparison in rationale.
+When withdrawn_claim_ids is present, require a claim-specific withdrawal or qualification disclosure
+in the submitted clinical findings/limitations, including why the prior wording lacked support and
+its remaining limitation/next step. Simply deleting the citation, leaving a dangling evidence reference,
+or emitting an unsupported withdrawal citation is not resolved.
 Contract conventions: when a schema-typed numeric field whose required_action demanded
 REMOVING an unsupported numeric value is submitted as null (the schema-typed
 "not computed / no score" state) together with the substituted qualitative wording in a
@@ -164,6 +168,14 @@ def _task_source_projection(output, task, scope_tasks=None):
             claim_ids.update({scope_target, scope_target.removeprefix('binding_')})
     claim_ids.discard('')
     projected = {}
+    if any(scope_task.get('withdrawn_claim_ids') for scope_task in scope_tasks or [task]):
+        # A claim can disappear from *_citations while its withdrawal rationale
+        # lives in the source-owned clinical findings/limitations. Preserve that
+        # exact text for the independent reviewer; omission alone is not proof
+        # that the unsupported recommendation was withdrawn responsibly.
+        clinical = submitted_clinical_observation(output)
+        projected.update({key: value for key, value in clinical.items()
+                          if not key.endswith('_citations') and key != 'surgical_rationale'})
     for key, value in (output or {}).items():
         if key.endswith('_citations') and isinstance(value, list):
             # This batch's binding scope is the union of only its own tasks.
@@ -239,6 +251,7 @@ def revision_review_input(latest_source_outputs, tasks):
             'checked_output_id': task.get('checked_output_id'),
             'target_field': task.get('target_field'), 'required_action': task.get('required_action'),
             'description': task.get('description'), 'acceptance_checks': task.get('acceptance_checks'),
+            'withdrawn_claim_ids': task.get('withdrawn_claim_ids') or [],
             'mechanical_failures': task.get('mechanical_failures'), 'attempts': task.get('attempts'),
         })
     batches = []

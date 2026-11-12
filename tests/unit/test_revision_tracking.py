@@ -48,6 +48,93 @@ def test_new_revision_can_be_evaluated_after_an_admitted_limitation():
     assert row["attempts"] == 2
 
 
+def test_negative_reviewed_task_rebinds_only_an_explicit_new_revision():
+    reviewed = apply_audit_resolutions(task(), [{
+        "owner": "primary-oncology-specialist", "finding_id": "duration",
+        "status": "unresolved", "rationale": "The submitted Output still lacks matched evidence.",
+    }])
+    # A later generation must not silently erase the exact negative verdict.
+    rebound = evaluate_tasks(reviewed, [output(3, "output-3")])
+    assert rebound == reviewed
+    prepared = prepare_tasks({
+        "sa_revision_tasks": reviewed,
+        "sa_revision_requests": [{"agent": "primary-oncology-specialist",
+                                   "finding_id": "duration", "reason": "Repair reviewed defect",
+                                   "instruction": "Provide matched evidence or disclose withdrawal"}],
+    }, [output(2, "output-2")])
+    rebound = evaluate_tasks(prepared, [output(3, "output-3")])
+    row = rebound["primary-oncology-specialist:duration"]
+    assert row["status"] == "awaiting_clinical_review"
+    assert row["checked_output_id"] == "output-3"
+    assert row["checked_revision"] == 3
+    assert row["attempts"] == 2
+    assert row["clinical_review"]["checked_output_id"] == "output-2"
+
+
+def test_pharmacy_aggregate_revision_rebinds_reviewed_open_members_only():
+    owner = "oncology-pharmacy-specialist"
+    rows = {}
+    for finding_id, status in (("binding_ph_22", "unresolved"),
+                               ("wv_ph_22", "unresolved"),
+                               ("old_resolved", "resolved"),
+                               ("old_blocked", "blocked")):
+        rows[f"{owner}:{finding_id}"] = {
+            "owner": owner, "finding_id": finding_id, "status": status,
+            "baseline_revision": 1, "checked_revision": 2,
+            "checked_output_id": "ph/2", "attempts": 1,
+            "target_field": finding_id, "required_action": "Repair or disclose withdrawal",
+            "description": "Previous submission did not close the finding",
+            "acceptance_checks": ([{"kind": "bound_claims", "claim_ids": ["ph_22"]}]
+                                  if finding_id == "binding_ph_22" else []),
+            "clinical_review": {"status": status, "rationale": "Exact generation reviewed",
+                                "checked_output_id": "ph/2", "checked_revision": 2},
+        }
+    record = {"agent": owner, "source_revision": 2, "output_id": "ph/2",
+              "status": "success", "extraction_method": "tool_calls",
+              "output": {"pharmacy_citations": []}}
+    envelope = {"agent": owner, "finding_id": "pharmacy_current_findings",
+                "reason": "Current member findings require one bounded revision"}
+    prepared = prepare_tasks({"sa_revision_tasks": rows, "sa_revision_requests": [envelope]}, [record])
+    assert {key.rsplit(":", 1)[1] for key, row in prepared.items()
+            if row["status"] == "pending"} == {"binding_ph_22", "wv_ph_22"}
+    assert all(prepared[f"{owner}:{finding_id}"]["baseline_revision"] == 2
+               for finding_id in ("binding_ph_22", "wv_ph_22"))
+    assert prepared[f"{owner}:old_resolved"]["status"] == "resolved"
+    assert prepared[f"{owner}:old_blocked"]["status"] == "blocked"
+    # Replaying the already reviewed Output cannot buy a second review attempt.
+    assert evaluate_tasks(prepared, [record]) == prepared
+    newer = {**record, "source_revision": 3, "output_id": "ph/3",
+             "output": {"pharmacy_citations": [],
+                        "pharmacy_assessment": {"limitations":
+                        "ph_22 withdrawn because its recommendation lacked direct support."}}}
+    evaluated = evaluate_tasks(prepared, [newer])
+    for finding_id in ("binding_ph_22", "wv_ph_22"):
+        row = evaluated[f"{owner}:{finding_id}"]
+        assert row["status"] == "awaiting_clinical_review"
+        assert row["checked_output_id"] == "ph/3"
+        assert row["checked_revision"] == 3
+        assert row["attempts"] == 2
+    assert evaluated[f"{owner}:old_resolved"]["status"] == "resolved"
+    assert evaluated[f"{owner}:old_blocked"]["status"] == "blocked"
+
+
+def test_resolved_task_cannot_be_reopened_by_replaying_its_old_finding():
+    owner = "primary-oncology-specialist"
+    closed = apply_audit_resolutions(task(), [{
+        "owner": owner, "finding_id": "duration", "status": "resolved",
+        "rationale": "The exact submitted Output addressed the defect.",
+    }])
+    replayed = prepare_tasks({
+        "sa_revision_tasks": closed,
+        "workflow_validation": {"findings": [{
+            "owner": owner, "finding_id": "duration", "description": "Old workflow snapshot",
+            "repair_instruction": "Old repair instruction", "location": "duration",
+        }]},
+        "sa_revision_requests": [{"agent": owner, "reason": "Unrelated current repair"}],
+    }, [output()])
+    assert replayed[f"{owner}:duration"]["status"] == "resolved"
+
+
 def test_unresolved_task_remains_open_and_cannot_be_resolved_without_review():
     assert len(open_tasks(task("unresolved"))) == 1
     result = apply_audit_resolutions(task("unresolved"), [{
