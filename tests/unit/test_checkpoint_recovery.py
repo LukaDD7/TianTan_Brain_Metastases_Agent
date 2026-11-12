@@ -5,7 +5,7 @@ import pytest
 
 from core.checkpoint_recovery import (
     PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
-    consume_execution_recovery, execution_recovery_plan,
+    consume_execution_recovery, execution_recovery_plan, reconcile_execution_recovery,
 )
 from core.revision_review import submitted_review_audit_update
 from core.revision_tracking import evaluate_tasks, prepare_tasks
@@ -238,6 +238,144 @@ def test_revision_recovery_preserves_historical_exact_closures_and_current_failu
         "checked_output_id"] = "ph/not-in-history"
     with pytest.raises(ValueError, match="cannot reopen a resolved or admitted task"):
         plan(unknown, PHARMACY_REVISION_RECOVERY, baseline=baseline)
+
+
+def pending_reconciliation_fixture():
+    saved = checkpoint()
+    saved["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+        checked_output_id="ph/3", checked_revision=3)
+    saved["sa_revision_tasks"][f"{OWNER}:wv_ph_22"].update(
+        checked_output_id="ph/3", checked_revision=3,
+        baseline_output_id=None, baseline_revision=-1)
+    saved["sa_revision_tasks"][f"{OWNER}:wv_ph_22"].pop("clinical_review")
+    latest = deepcopy(saved["sa_outputs"])
+    latest[0]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_35", "claim": "Current citation with an invalid binding"}]
+    latest[0]["binding_findings"] = [{
+        "claim_id": "ph_35", "reason": "missing_execution_handle",
+        "recovery": "Read and cite exact evidence", "source_handle": None}]
+    request = {"agent": OWNER, "finding_id": "pharmacy_current_findings"}
+    prepared = prepare_tasks({**saved, "sa_revision_requests": [request]}, latest)
+    baseline = {**saved, "sa_revision_tasks": evaluate_tasks(prepared, latest)}
+    return saved, baseline, prepared
+
+
+def test_pending_recovery_reconciliation_keeps_one_budget_and_new_bindings():
+    saved, baseline, prepared = pending_reconciliation_fixture()
+    original = plan({**baseline, "sa_revision_tasks": {
+        key: row for key, row in prepared.items()
+        if row["finding_id"] != "binding_ph_35"}},
+        PHARMACY_REVISION_RECOVERY, baseline={**baseline, "sa_revision_tasks": {
+            key: row for key, row in baseline["sa_revision_tasks"].items()
+            if row["finding_id"] != "binding_ph_35"}}, prepared={
+            key: row for key, row in prepared.items()
+            if row["finding_id"] != "binding_ph_35"})
+    active = {**saved, **original, "sa_revision_requests": [
+        {"agent": OWNER, "finding_id": "pharmacy_current_findings"}],
+              "sa_revision_tasks": {key: row for key, row in prepared.items()
+                                    if row["finding_id"] != "binding_ph_35"}}
+    old_history = deepcopy(active["audit_result"])
+    old_sources = deepcopy(active["sa_outputs"])
+    old_receipts = deepcopy(active["evidence_receipts"])
+    update = reconcile_execution_recovery(
+        active, PHARMACY_REVISION_RECOVERY, repair_commit=COMMIT,
+        repair_sha256=TREE, baseline_values=baseline, prepared_tasks=prepared)
+    marker = update["pharmacy_execution_recovery"]
+    assert marker["status"] == "pending"
+    assert marker["attempt"] == marker["max_attempts"] == 1
+    assert marker["extra_revision_budget"] == 1
+    assert marker["prior_sa_revision_count"] == saved["sa_revision_count"]
+    assert update["sa_revision_count"] == saved["sa_revision_count"] - 1
+    assert len(marker["pending_task_identities"]) == 3
+    assert {row["finding_id"] for row in marker["pending_task_identities"]} == {
+        "binding_ph_22", "wv_ph_22", "binding_ph_35"}
+    assert next(row for row in marker["pending_task_identities"]
+                if row["finding_id"] == "binding_ph_35")["checked_revision"] is None
+    assert active["audit_result"] == old_history
+    assert active["sa_outputs"] == old_sources
+    assert active["evidence_receipts"] == old_receipts
+    assert update["sa_revision_tasks"] == prepared
+    consumed = consume_execution_recovery(
+        {**active, **update}, PHARMACY_REVISION_RECOVERY)
+    assert consumed["pharmacy_execution_recovery"]["status"] == "consumed"
+    assert consume_execution_recovery(
+        {**active, **update, **consumed}, PHARMACY_REVISION_RECOVERY) == {}
+    with pytest.raises(ValueError, match="existing unused"):
+        reconcile_execution_recovery(
+            {**active, **consumed}, PHARMACY_REVISION_RECOVERY,
+            repair_commit=COMMIT, repair_sha256=TREE,
+            baseline_values=baseline, prepared_tasks=prepared)
+
+
+def test_pending_recovery_reconciliation_refuses_tampering_or_second_budget():
+    saved, baseline, prepared = pending_reconciliation_fixture()
+    active = {**saved, "sa_revision_count": saved["sa_revision_count"] - 1,
+              "sa_revision_requests": [
+        {"agent": OWNER, "finding_id": "pharmacy_current_findings"}],
+              "sa_revision_tasks": prepared,
+              "pharmacy_execution_recovery": {
+                  "version": "1.0.0", "kind": PHARMACY_REVISION_RECOVERY,
+                  "reviewed_repair_commit": COMMIT, "reviewed_repair_sha256": TREE,
+                  "source_output_identities": [
+                      {"owner": OWNER, "output_id": "ph/3", "source_revision": 3}],
+                  "attempt": 1, "max_attempts": 1, "status": "pending",
+                  "clinical_approval": False, "extra_revision_budget": 1,
+                  "prior_sa_revision_count": saved["sa_revision_count"],
+                  "pending_task_identities": [
+                      {"owner": OWNER, "finding_id": "binding_ph_22"},
+                      {"owner": OWNER, "finding_id": "wv_ph_22"}]}}
+
+    def reconcile(state=active, prepared=prepared, baseline=baseline):
+        return reconcile_execution_recovery(
+            state, PHARMACY_REVISION_RECOVERY, repair_commit=COMMIT,
+            repair_sha256=TREE, baseline_values=baseline, prepared_tasks=prepared)
+
+    assert len(reconcile()["pharmacy_execution_recovery"]["pending_task_identities"]) == 3
+    for field, value in (("status", "consumed"), ("attempt", 2),
+                         ("max_attempts", 2), ("clinical_approval", True)):
+        invalid = deepcopy(active)
+        invalid["pharmacy_execution_recovery"][field] = value
+        with pytest.raises(ValueError, match="existing unused"):
+            reconcile(state=invalid)
+    for field, value in (("extra_revision_budget", 2), ("prior_sa_revision_count", 0)):
+        invalid = deepcopy(active)
+        invalid["pharmacy_execution_recovery"][field] = value
+        with pytest.raises(ValueError, match="generation budget"):
+            reconcile(state=invalid)
+    changed_sources = deepcopy(active)
+    changed_sources["sa_outputs"] = [record(4)]
+    with pytest.raises(ValueError, match="source Outputs"):
+        reconcile(state=changed_sources)
+    changed_baseline = deepcopy(baseline)
+    changed_baseline["evidence_receipts"] = [{"receipt_id": "unauthorized"}]
+    with pytest.raises(ValueError, match="exact saved patient and execution state"):
+        reconcile(baseline=changed_baseline)
+    without_request = deepcopy(active)
+    without_request["sa_revision_requests"] = []
+    with pytest.raises(ValueError, match="current pharmacy repair request"):
+        reconcile(state=without_request)
+    missing = {key: row for key, row in prepared.items()
+               if row["finding_id"] != "binding_ph_35"}
+    with pytest.raises(ValueError, match="cannot remove clinical tasks"):
+        reconcile(prepared=missing)
+    forged = deepcopy(prepared)
+    forged[f"{OWNER}:binding_ph_35"].update(
+        checked_output_id="ph/3", checked_revision=3)
+    with pytest.raises(ValueError, match="unchecked current binding"):
+        reconcile(prepared=forged)
+    forged[f"{OWNER}:binding_ph_35"].update(
+        checked_output_id="ph/999", checked_revision=999)
+    with pytest.raises(ValueError, match="unchecked current binding"):
+        reconcile(prepared=forged)
+    rewritten = deepcopy(prepared)
+    rewritten[f"{OWNER}:resolved_old"]["status"] = "pending"
+    with pytest.raises(ValueError, match="unchecked current binding|invalid prior verdict"):
+        reconcile(prepared=rewritten)
+    changed_history = deepcopy(active)
+    changed_history["audit_result"]["submitted_revision_review"][
+        "revision_resolutions"] = []
+    with pytest.raises(ValueError, match="complete prior independent review"):
+        reconcile(state=changed_history)
 
 
 def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):

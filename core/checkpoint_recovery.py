@@ -258,6 +258,96 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     }
 
 
+def reconcile_execution_recovery(state, kind, *, repair_commit,
+                                 repair_sha256, baseline_values,
+                                 source_repair_requests=None,
+                                 prepared_tasks=None):
+    """Revalidate an unused authorization against its real destination projection.
+
+    This cannot authorize a consumed marker or buy another generation. The
+    original source identities, clinical history and one-use budget are pinned;
+    only the pending projection used by the destination node may be refreshed.
+    """
+    recovery = state.get("pharmacy_execution_recovery") or {}
+    if (not state.get("sa_revision_tasks") or not recovery
+            or recovery.get("status") != "pending" or recovery.get("kind") != kind
+            or recovery.get("attempt") != 1 or recovery.get("max_attempts") != 1
+            or recovery.get("clinical_approval") is not False):
+        raise ValueError("Recovery replay requires an existing unused one-use authorization")
+    if _source_identities(state) != recovery.get("source_output_identities"):
+        raise ValueError("Recovery replay cannot change the authorized source Outputs")
+    if kind != PHARMACY_REVISION_RECOVERY:
+        if (recovery.get("reviewed_repair_commit") != repair_commit
+                or recovery.get("reviewed_repair_sha256") != repair_sha256):
+            raise ValueError("Recovery replay requires its original reviewed repair identity")
+        return {}
+    if _source_identities(baseline_values) != recovery.get("source_output_identities"):
+        raise ValueError("Recovery replay baseline changed the source Output identities")
+    if any(baseline_values.get(key) != state.get(key) for key in (
+            "patient_input", "run_contract_context", "sa_outputs", "evidence_receipts")):
+        raise ValueError("Recovery replay must use the exact saved patient and execution state")
+    request = next((row for row in state.get("sa_revision_requests") or []
+                    if row.get("finding_id") == "pharmacy_current_findings"), None)
+    if request is None:
+        raise ValueError("Recovery replay requires its current pharmacy repair request")
+    if not isinstance(prepared_tasks, dict):
+        raise ValueError("Recovery replay requires the real prepared destination projection")
+    # The saved ledger was already admitted; only a newly observed, unchecked
+    # current binding may be added to its prepared repair projection.
+    old_pending = {row["finding_id"]: row for row in
+                   recovery.get("pending_task_identities") or []
+                   if isinstance(row, dict) and row.get("finding_id")}
+    if (not old_pending
+            or len(old_pending) != len(recovery.get("pending_task_identities") or [])
+            or any(row.get("owner") != "oncology-pharmacy-specialist"
+                   for row in old_pending.values())):
+        raise ValueError("Recovery replay requires valid original pending identities")
+    added = {key: row for key, row in prepared_tasks.items()
+             if row.get("finding_id") not in old_pending
+             and row.get("status") == "pending"}
+    if any(row.get("checked_output_id") is not None
+           or row.get("checked_revision") is not None
+           or row.get("status") != "pending"
+           or row.get("baseline_revision") != -1
+           or row.get("baseline_output_id") is not None
+           or not row.get("acceptance_checks") for row in added.values()):
+        raise ValueError("Recovery replay may add only unchecked current binding findings")
+    # Re-run all original identity and exact-history invariants without relying
+    # on a new authorization. Temporarily removing the marker does not change
+    # the saved clinical ledger, generation history or independent verdicts.
+    admitted_state = {key: value for key, value in state.items()
+                      if key != "pharmacy_execution_recovery"}
+    admitted_state["sa_revision_tasks"] = prepared_tasks
+    admission = execution_recovery_plan(
+        admitted_state,
+        repair_commit=repair_commit, repair_sha256=repair_sha256, kind=kind,
+        baseline_values=baseline_values, source_repair_requests=source_repair_requests,
+        prepared_tasks=prepared_tasks)
+    # Preserve all immutable history and the originally authorized budget. The
+    # fresh marker is merely the checked projection of that same authorization.
+    marker = {**admission["pharmacy_execution_recovery"], **recovery}
+    marker["pending_task_identities"] = admission[
+        "pharmacy_execution_recovery"]["pending_task_identities"]
+    if (recovery.get("extra_revision_budget") != 1
+            or recovery.get("prior_sa_revision_count")
+            != (state.get("sa_revision_count", 0) or 0) + 1):
+        raise ValueError("Recovery replay cannot change the authorized generation budget")
+    if marker.get("pending_task_identities") != _open_identities(
+            {**baseline_values, "sa_revision_tasks": prepared_tasks}, pending=True):
+        raise ValueError("Recovery replay cannot change the prepared pending projection")
+    update = {
+        "pharmacy_execution_recovery": marker,
+        "sa_revision_count": state.get("sa_revision_count", 0) or 0,
+        "sa_revision_tasks": prepared_tasks,
+        "workflow_validation": baseline_values.get("workflow_validation"),
+        "failure_arbitration_warning": (
+            "The existing unused pharmacy recovery was revalidated against the current prepared "
+            "findings; no additional generation or clinical approval was granted."
+        ),
+    }
+    return update
+
+
 def consume_execution_recovery(state, kind):
     """Consume a pending marker before running its authorized graph node."""
     recovery = state.get("pharmacy_execution_recovery") or {}

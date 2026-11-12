@@ -37,6 +37,7 @@ from core.execution_resume import execution_compatible_resume_context
 from core.checkpoint_recovery import (
     PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
     consume_execution_recovery, execution_recovery_plan, recovery_sha256,
+    reconcile_execution_recovery,
 )
 from core.revision_tracking import prepare_tasks, evaluate_tasks, open_tasks, apply_audit_resolutions, source_repair_requests
 from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, systemic_gaps, validate_evidence_links
@@ -7741,6 +7742,36 @@ if __name__ == "__main__":
                 args.resume_execution_repair_commit) is None:
             parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread. An execution repair must be committed and explicitly named with --resume-execution-repair-commit.")
         stream_input = None
+        recovery = state.values.get("pharmacy_execution_recovery") or {}
+        if recovery and recovery.get("status") == "pending":
+            if not args.resume_execution_repair_commit:
+                parser.error("An unused recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
+            if recovery.get("kind") != PHARMACY_REVISION_RECOVERY:
+                parser.error("Only the pending pharmacy recovery projection can be revalidated; review/report recovery requires its original admission.")
+            request = next((row for row in state.values.get("sa_revision_requests") or []
+                            if row.get("finding_id") == "pharmacy_current_findings"), None)
+            if not request:
+                parser.error("No current pharmacy repair request authorizes this replay.")
+            saved = dict(state.values)
+            try:
+                with evidence_context(run_contract_context):
+                    latest = _latest_sa_outputs(saved.get("sa_outputs") or [])
+                    refreshed = {**saved, "workflow_validation": _current_pharmacy_findings(saved)}
+                    pending_tasks = prepare_tasks({
+                        **refreshed, "sa_revision_requests": [request]}, latest)
+                    baseline = {**refreshed,
+                                "sa_revision_tasks": evaluate_tasks(pending_tasks, latest)}
+                    source_repairs = _source_repair_requests(baseline)
+                update = reconcile_execution_recovery(
+                    saved, PHARMACY_REVISION_RECOVERY,
+                    repair_commit=args.resume_execution_repair_commit,
+                    repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
+                    baseline_values=baseline, source_repair_requests=source_repairs,
+                    prepared_tasks=pending_tasks)
+                app.update_state(config, update, as_node="node_submitted_revision_review")
+                print("↪ Revalidated the existing one-use pharmacy recovery; no additional generation was authorized.")
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                parser.error(f"Pending recovery revalidation refused: {exc}")
         if args.recover_terminal_checkpoint:
             if not args.resume_execution_repair_commit:
                 parser.error("Terminal recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
