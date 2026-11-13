@@ -2332,9 +2332,38 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         current_context()["_receipt_store"] = ReceiptStore(
             current_context(), f"{run_id}/{PHARMACY_AGENT}", state["evidence_receipts"])
     prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
-    pending_tasks = prepare_tasks(state, outputs)
-    pharmacy_request = _current_pharmacy_repair_request(state, pending_request=True)
     pending_request = state.get("sa_revision_requests") or []
+    if recovered_receipts and current_review(outputs, state.get("patient_input", "")) is not None:
+        # Recovered reads are a new physical observation, not a new SA
+        # generation. Rebuild the destination projection after that observation
+        # instead of carrying a stale routing request or replaying a repair
+        # against the pre-recovery ledger. evaluate_tasks establishes the exact
+        # current submission identity; awaiting review still blocks generation.
+        refreshed = {**state, "sa_revision_requests": []}
+        pending_tasks = evaluate_tasks(prepare_tasks(refreshed, outputs), outputs)
+        pharmacy_request = _current_pharmacy_repair_request(
+            {**refreshed, "sa_revision_tasks": pending_tasks})
+        awaiting = any(
+            task.get("status") == "awaiting_clinical_review"
+            and task.get("checked_output_id") == prior.get("output_id")
+            for task in open_tasks(pending_tasks, PHARMACY_AGENT))
+        if not pharmacy_request or awaiting:
+            return {
+                "pharmacy_context_sha256": context["source_context_sha256"],
+                "workflow_validation": state["workflow_validation"],
+                "sa_revision_tasks": pending_tasks,
+                "sa_revision_requests": [pharmacy_request] if pharmacy_request else [],
+                "messages": [SystemMessage(content=(
+                    "[Pharmacy] Recovered physical evidence was rebound before revision routing; "
+                    + ("the exact current Output awaits independent clinical review."
+                       if awaiting else "the current review is reused without another generation."
+                       if not pharmacy_request else "remaining current findings require bounded repair."
+                   )))],
+                "evidence_receipts": recovered_receipts,
+            }
+    else:
+        pending_tasks = prepare_tasks(state, outputs)
+        pharmacy_request = _current_pharmacy_repair_request(state, pending_request=True)
     if not pharmacy_request and not pending_request and prior is not None:
         pending_tasks = evaluate_tasks(pending_tasks, outputs)
         awaiting = any(

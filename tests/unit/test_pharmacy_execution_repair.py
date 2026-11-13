@@ -623,6 +623,51 @@ def test_recovered_current_receipts_replace_stale_workflow_projection(monkeypatc
     assert result["sa_revision_requests"] == []
 
 
+def test_recovered_current_submission_replaces_stale_repair_with_exact_review(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from core.revision_tracking import prepare_tasks
+    store, context = _store()
+    source = next(row for row in store.rows() if row["tool_name"] == "pharmacy_label_lookup")
+    messages = _read_messages(store, context)
+    read = next(row for row in store.rows() if row["tool_name"] == "fetch_evidence_receipt")
+    checkpoint = SimpleNamespace(checkpoint={"channel_values": {"messages": messages}})
+    monkeypatch.setattr("core.trace_recorder.get_sa_checkpointer",
+                        lambda *args: SimpleNamespace(get_tuple=lambda config: checkpoint))
+    record = _pharmacy_record()
+    record["output"]["pharmacy_assessment"] = _minimal_assessment()
+    record["review_context_sha256"] = "a" * 64
+    record["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_01", "claim": "Synthetic label warning",
+        "citation": "Synthetic label", "evidence_level": "Drug label",
+        "evidence_handle": receipt_handle(read),
+    }]
+    monkeypatch.setattr(graph, "current_review", lambda outputs, patient: {"unchanged": True})
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+        "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"]})
+    monkeypatch.setattr(graph, "call_specialist", lambda *args: (_ for _ in ()).throw(
+        AssertionError("A mechanically admitted current Output must be reviewed, not regenerated")))
+    ledger = prepare_tasks({"sa_outputs": [record], "workflow_validation": {"findings": []},
+                            "sa_revision_requests": [{"agent": PHARMACY_AGENT,
+                                                     "finding_id": "pharmacy_current_findings"}]}, [record])
+    with evidence_context(context):
+        result = graph.node_pharmacy_review({
+            "patient_input": "synthetic", "sa_outputs": [record],
+            "evidence_receipts": [source], "run_contract_context": context,
+            "sa_revision_tasks": ledger,
+            "sa_revision_requests": [{"agent": PHARMACY_AGENT,
+                                      "finding_id": "pharmacy_current_findings"}],
+            "workflow_validation": {"findings": []},
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+    task = result["sa_revision_tasks"][f"{PHARMACY_AGENT}:binding_ph_01"]
+    assert task["status"] == "awaiting_clinical_review"
+    assert task["checked_output_id"] == record["output_id"]
+    assert task["checked_revision"] == 0
+    assert not task["mechanical_failures"]
+    assert result["sa_revision_requests"] == []
+    assert graph.route_after_workflow_validation({**result, "sa_outputs": [record]}) == "node_submitted_revision_review"
+    assert len(result["evidence_receipts"]) == 1
+
 def test_current_matrix_gap_still_authorizes_bounded_repair_after_receipt_recovery(monkeypatch):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
