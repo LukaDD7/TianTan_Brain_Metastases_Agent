@@ -7379,6 +7379,11 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
         return END
     if action == "revise_sa" and state.get("sa_revision_requests"):
         return "node_prepare_sa_revisions"
+    if action == "revise_sa" and (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
+        # A previous physical replay invalidated the exhausted routing that
+        # reached this arbitration. Re-enter current mechanical evaluation
+        # rather than ending with no current report or buying another Output.
+        return "node_pharmacy_review"
     if action == "stop":
         if (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
             # Physical replay has refreshed the execution observation that
