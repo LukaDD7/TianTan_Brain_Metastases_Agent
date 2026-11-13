@@ -7827,7 +7827,7 @@ if __name__ == "__main__":
                 app.update_state(config, update, as_node="node_submitted_revision_review")
                 state = app.get_state(config)
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
-        if recovery and recovery.get("status") == "pending":
+        if recovery and recovery.get("status") == "pending" and not recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("An existing recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
             if recovery.get("kind") != PHARMACY_REVISION_RECOVERY:
