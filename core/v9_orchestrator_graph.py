@@ -7806,7 +7806,7 @@ if __name__ == "__main__":
         if recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
-            if state.next and state.next != ("node_pharmacy_review",):
+            if state.next and state.next not in {("node_pharmacy_review",), ("node_orchestrator_failure_arbitration",)}:
                 parser.error("A completed physical replay can only resume its pharmacy destination.")
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
             if not state.next:
