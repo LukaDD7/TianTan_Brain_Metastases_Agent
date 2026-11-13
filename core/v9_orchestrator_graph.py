@@ -2341,6 +2341,18 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         # current submission identity; awaiting review still blocks generation.
         refreshed = {**state, "sa_revision_requests": []}
         pending_tasks = evaluate_tasks(prepare_tasks(refreshed, outputs), outputs)
+        if not pending_request and any(
+                task.get("status") == "pending" and task.get("checked_revision") is None
+                for task in pending_tasks.values()):
+            # A prepared workflow finding was created for this exact current
+            # Output. Its first mechanical verdict belongs in the destination
+            # ledger now; otherwise replay leaves it pending forever and falls
+            # into the exhausted-arbitration stop without an exact review.
+            pharmacy_request = _current_pharmacy_repair_request(
+                {**refreshed, "sa_revision_tasks": pending_tasks}, pending_request=True)
+            if pharmacy_request:
+                pending_tasks = evaluate_tasks(prepare_tasks({
+                    **refreshed, "sa_revision_requests": [pharmacy_request]}, outputs), outputs)
         pharmacy_request = _current_pharmacy_repair_request(
             {**refreshed, "sa_revision_tasks": pending_tasks})
         awaiting = any(
@@ -2594,9 +2606,9 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
     record = next((row for row in latest if row.get("agent") == PHARMACY_AGENT), {})
     if not _valid_clinical_output(record):
         return None
-    if (not pending_request and any(
+    if not pending_request and any(
             task.get("status") == "awaiting_clinical_review"
-            for task in open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT))):
+            for task in open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)):
         # Mechanical admission is not clinical closure; review this exact Output
         # before authorizing another generation.
         return None
