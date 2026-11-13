@@ -7380,6 +7380,12 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     if action == "revise_sa" and state.get("sa_revision_requests"):
         return "node_prepare_sa_revisions"
     if action == "stop":
+        if (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
+            # Physical replay has refreshed the execution observation that
+            # caused the exhausted stop. A terminal CLI replay may route this
+            # once to current mechanical evaluation; it cannot close a task.
+            print("↪ Stale stop invalidated by physical replay; route to current pharmacy evaluation on next replay.")
+            return "node_pharmacy_review"
         return END
 
     if state.get("duration_handoff_gaps"):
@@ -7523,6 +7529,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
             "node_gate_3",
             "node_orchestrator_review",
             "node_prepare_sa_revisions",
+            "node_pharmacy_review",
             END,
         ],
     )
