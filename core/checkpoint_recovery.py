@@ -332,6 +332,7 @@ def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
                 or task.get("checked_revision") != current_revisions.get(task["checked_output_id"])):
             raise ValueError("Physical replay cannot bind another pharmacy generation")
     return {"sa_revision_tasks": evaluated,
+            "sa_revision_requests": [],
             "pharmacy_execution_recovery": {**deepcopy(recovery),
                 "physical_rebind_count": 1,
                 "physical_rebind_repair_commit": repair_commit,
