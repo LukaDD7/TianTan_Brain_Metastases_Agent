@@ -7784,7 +7784,7 @@ if __name__ == "__main__":
             parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread. An execution repair must be committed and explicitly named with --resume-execution-repair-commit.")
         stream_input = None
         recovery = state.values.get("pharmacy_execution_recovery") or {}
-        if (not recovery or recovery.get("status") == "consumed"):
+        if (not recovery or recovery.get("status") == "consumed") and not recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("Physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
             saved = dict(state.values)
@@ -7803,6 +7803,12 @@ if __name__ == "__main__":
                 print("↪ Rebound exact saved pharmacy reads; no additional generation was authorized.")
             except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                 parser.error(f"Physical pharmacy replay refused: {exc}")
+        if recovery.get("physical_rebind_count"):
+            if not args.resume_execution_repair_commit:
+                parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
+            if state.next != ("node_pharmacy_review",):
+                parser.error("A completed physical replay can only resume its pharmacy destination.")
+            print("↩ Resuming the existing physical replay; no additional generation was authorized.")
         if recovery and recovery.get("status") == "pending":
             if not args.resume_execution_repair_commit:
                 parser.error("An existing recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
