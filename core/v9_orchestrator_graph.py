@@ -7824,7 +7824,7 @@ if __name__ == "__main__":
                     repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
                     baseline_values=baseline, prepared_tasks=pending_tasks,
                     route_refresh=True)
-                app.update_state(config, update, as_node="node_orchestrator_failure_arbitration")
+                app.update_state(config, update, as_node="node_submitted_revision_review")
                 state = app.get_state(config)
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
         if recovery and recovery.get("status") == "pending":
