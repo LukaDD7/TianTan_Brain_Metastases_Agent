@@ -7822,7 +7822,8 @@ if __name__ == "__main__":
                 update = physical_rebind_execution_recovery(
                     saved, repair_commit=args.resume_execution_repair_commit,
                     repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
-                    baseline_values=baseline, prepared_tasks=pending_tasks)
+                    baseline_values=baseline, prepared_tasks=pending_tasks,
+                    route_refresh=True)
                 app.update_state(config, update, as_node="node_orchestrator_failure_arbitration")
                 state = app.get_state(config)
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")

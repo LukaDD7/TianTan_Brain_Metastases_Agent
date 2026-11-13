@@ -259,7 +259,8 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
 
 
 def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
-                                       baseline_values, prepared_tasks):
+                                       baseline_values, prepared_tasks,
+                                       route_refresh=False):
     """Re-evaluate exact recovered reads of the current Output at a terminal stop.
 
     No pending/consumed generation authorization is changed. Awaiting tasks are
@@ -288,7 +289,7 @@ def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
         raise ValueError("Physical replay requires the original consumed pharmacy recovery")
     if any(task.get("status") == "awaiting_clinical_review" for task in tasks.values()):
         raise ValueError("Physical replay cannot replace an exact-generation verdict")
-    if recovery.get("physical_rebind_count"):
+    if recovery.get("physical_rebind_count") and not route_refresh:
         raise ValueError("Physical replay has already been consumed")
     if not _full_sha(repair_commit) or not _full_sha(repair_sha256):
         raise ValueError("Physical replay requires the original reviewed repair and sources")
