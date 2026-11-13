@@ -7370,6 +7370,10 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
             return "node_orchestrator_review"
         return END
     if action in {"revise_report", "revise_sa"} and arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
+        if (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
+            # Physical replay re-established current execution facts; recompute
+            # mechanical admission instead of reusing the exhausted route.
+            return "node_pharmacy_review"
         return END
     if action == "revise_report":
         # A transport recovery authorization is consumed by its next execution
