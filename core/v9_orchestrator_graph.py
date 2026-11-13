@@ -7360,6 +7360,12 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     execution = state.get('report_execution_receipt') or {}
 
     if not state.get('final_report') or execution.get('status') != 'complete':
+        if ((state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count")
+                and state.get("sa_completion_passed")):
+            # A completed SA execution with recovered receipts must be
+            # re-evaluated mechanically before a report-less terminal stop.
+            # The pharmacy node, not the arbitrator, owns the next generation.
+            return "node_pharmacy_review"
         # Each incomplete request has at most one extra synthesis, including a
         # new failure after a successful recovery. Clinical budgets stay intact.
         if (not state.get('final_report')
