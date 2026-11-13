@@ -305,6 +305,8 @@ def test_pending_recovery_reconciliation_keeps_one_budget_and_new_bindings():
             {**active, **consumed}, PHARMACY_REVISION_RECOVERY,
             repair_commit=COMMIT, repair_sha256=TREE,
             baseline_values=baseline, prepared_tasks=prepared)
+    assert consume_execution_recovery(
+        {**active, **update, **consumed}, PHARMACY_REVISION_RECOVERY) == {}
 
 
 def test_pending_recovery_reconciliation_refuses_tampering_or_second_budget():
@@ -335,7 +337,7 @@ def test_pending_recovery_reconciliation_refuses_tampering_or_second_budget():
                          ("max_attempts", 2), ("clinical_approval", True)):
         invalid = deepcopy(active)
         invalid["pharmacy_execution_recovery"][field] = value
-        with pytest.raises(ValueError, match="existing unused"):
+        with pytest.raises(ValueError, match="one-use authorization|Physical replay requires"):
             reconcile(state=invalid)
     for field, value in (("extra_revision_budget", 2), ("prior_sa_revision_count", 0)):
         invalid = deepcopy(active)
@@ -376,6 +378,54 @@ def test_pending_recovery_reconciliation_refuses_tampering_or_second_budget():
         "revision_resolutions"] = []
     with pytest.raises(ValueError, match="complete prior independent review"):
         reconcile(state=changed_history)
+
+
+def test_consumed_recovery_rebinds_same_output_without_another_generation():
+    saved, baseline, prepared = pending_reconciliation_fixture()
+    original = plan({**baseline, "sa_revision_tasks": {
+        key: row for key, row in prepared.items()
+        if row["finding_id"] != "binding_ph_35"}},
+        PHARMACY_REVISION_RECOVERY, baseline={**baseline, "sa_revision_tasks": {
+            key: row for key, row in baseline["sa_revision_tasks"].items()
+            if row["finding_id"] != "binding_ph_35"}}, prepared={
+            key: row for key, row in prepared.items()
+            if row["finding_id"] != "binding_ph_35"})
+    consumed = consume_execution_recovery({**saved, **original}, PHARMACY_REVISION_RECOVERY)
+    active = {**saved, **original, **consumed, "sa_revision_requests": [
+        {"agent": OWNER, "finding_id": "pharmacy_current_findings"}],
+              "sa_revision_tasks": {key: row for key, row in prepared.items()
+                                    if row["finding_id"] != "binding_ph_35"}}
+    active["sa_revision_count"] = saved["sa_revision_count"]
+    from core.checkpoint_recovery import physical_rebind_execution_recovery
+    active["sa_revision_tasks"] = prepared
+    active["sa_revision_tasks"][f"{OWNER}:binding_ph_35"].update(
+        status="unresolved", checked_output_id="ph/3", checked_revision=3,
+        mechanical_failures=["Claim lacks a valid executed read/source binding: ph_35"])
+    active["sa_outputs"][0]["binding_findings"] = []
+    baseline["sa_outputs"] = active["sa_outputs"]
+    update = physical_rebind_execution_recovery(
+        active, repair_commit=COMMIT, repair_sha256=TREE,
+        baseline_values=baseline, prepared_tasks=prepared)
+    assert update["pharmacy_execution_recovery"]["status"] == "consumed"
+    assert update["pharmacy_execution_recovery"]["physical_rebind_count"] == 1
+    assert update["pharmacy_execution_recovery"]["extra_revision_budget"] == 1
+    assert "sa_revision_count" not in update
+    rebound = update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]
+    assert rebound["status"] == "unresolved"
+    assert rebound["mechanical_failures"] == ["Claim lacks a valid executed read/source binding: ph_35"]
+    assert consume_execution_recovery(
+        {**active, **update}, PHARMACY_REVISION_RECOVERY) == {}
+    with pytest.raises(ValueError, match="already been consumed"):
+        physical_rebind_execution_recovery(
+            {**active, **update}, repair_commit=COMMIT, repair_sha256=TREE,
+            baseline_values=baseline, prepared_tasks=prepared)
+    tampered = deepcopy(prepared)
+    tampered[f"{OWNER}:binding_ph_22"].update(status="unresolved",
+        checked_output_id="ph/another-generation", checked_revision=999)
+    with pytest.raises(ValueError, match="another pharmacy generation|auto-resolve"):
+        physical_rebind_execution_recovery(
+            active, repair_commit=COMMIT, repair_sha256=TREE,
+            baseline_values=baseline, prepared_tasks=tampered)
 
 
 def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):

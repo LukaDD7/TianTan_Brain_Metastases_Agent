@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from core.revision_review import _submission_history_is_consistent, submitted_review_is_current
-from core.revision_tracking import open_tasks
+from core.revision_tracking import evaluate_tasks, open_tasks
 from core.run_artifacts import source_output_identities
 
 
@@ -258,6 +258,98 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     }
 
 
+def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
+                                       baseline_values, prepared_tasks):
+    """Re-evaluate exact recovered reads of the current Output at a terminal stop.
+
+    No pending/consumed generation authorization is changed. Awaiting tasks are
+    never altered, and only an original consumed pharmacy recovery may use this
+    bounded terminal entry point.
+    """
+    recovery = state.get("pharmacy_execution_recovery")
+    if recovery is None:
+        # A frozen run that stopped before the recovery framework has the same
+        # no-new-generation physical replay slot, explicitly marked below.
+        recovery = {"version": "1.0.0", "kind": PHARMACY_REVISION_RECOVERY,
+                    "reviewed_repair_commit": repair_commit,
+                    "reviewed_repair_sha256": repair_sha256,
+                    "physical_rebind_repair_sha256": repair_sha256,
+                "source_output_identities": _source_identities(state),
+                    "attempt": 1, "max_attempts": 1, "extra_revision_budget": 0,
+                    "status": "consumed", "consumed_by": "node_prepare_sa_revisions",
+                    "clinical_approval": False}
+    tasks = state.get("sa_revision_tasks") or {}
+    if (not tasks or recovery.get("kind") != PHARMACY_REVISION_RECOVERY
+            or recovery.get("status") != "consumed"
+            or recovery.get("consumed_by") != "node_prepare_sa_revisions"
+            or recovery.get("attempt") != 1 or recovery.get("max_attempts") != 1
+            or recovery.get("extra_revision_budget") not in {0, 1}
+            or recovery.get("clinical_approval") is not False):
+        raise ValueError("Physical replay requires the original consumed pharmacy recovery")
+    if any(task.get("status") == "awaiting_clinical_review" for task in tasks.values()):
+        raise ValueError("Physical replay cannot replace an exact-generation verdict")
+    if recovery.get("physical_rebind_count"):
+        raise ValueError("Physical replay has already been consumed")
+    if not _full_sha(repair_commit) or not _full_sha(repair_sha256):
+        raise ValueError("Physical replay requires the original reviewed repair and sources")
+    original_sources = {row["owner"]: row for row in recovery["source_output_identities"]}
+    current_sources = {row["owner"]: row for row in _source_identities(state)}
+    if (set(current_sources) != set(original_sources)
+            or any(current_sources[owner] != row
+                   for owner, row in original_sources.items()
+                   if owner != "oncology-pharmacy-specialist")
+            or current_sources.get("oncology-pharmacy-specialist", {}).get("source_revision", -1)
+            < original_sources.get("oncology-pharmacy-specialist", {}).get("source_revision", -1)):
+        raise ValueError("Physical replay cannot change non-pharmacy sources or rewind pharmacy")
+    if not isinstance(prepared_tasks, dict):
+        raise ValueError("Physical replay requires a prepared current ledger")
+    current_ids = {row["output_id"] for row in current_sources.values()}
+    current_revisions = {row["output_id"]: row["source_revision"]
+                         for row in current_sources.values()}
+    evaluated = evaluate_tasks(prepared_tasks, _latest_source_records(state["sa_outputs"]))
+    for key, task in evaluated.items():
+        before = tasks.get(key)
+        if before is not None and before.get("status") in {"resolved", "blocked"}:
+            continue
+        if before is not None and before.get("status") == "unresolved":
+            # Replaying an identical rejected generation must not convert its
+            # failure into a fresh submission without a new SA Output.
+            if (task.get("checked_output_id"), task.get("checked_revision")) != (
+                    before.get("checked_output_id"), before.get("checked_revision")):
+                raise ValueError("Physical replay cannot bind another pharmacy generation")
+            continue
+        if before is not None and before.get("status") == "pending" and task.get(
+                "checked_output_id") == before.get("checked_output_id"):
+            # An already checked generation has no new evaluation to perform.
+            continue
+        if before is None and task.get("status") == "pending":
+            # A newly observed workflow finding has no prior mechanical verdict
+            # to rewrite; the destination node evaluates it before review.
+            continue
+        if task.get("status") not in {"pending", "awaiting_clinical_review"}:
+            raise ValueError("Physical replay cannot auto-resolve a clinical task")
+        if (task.get("checked_output_id") not in current_ids
+                or task.get("checked_revision") != current_revisions.get(task["checked_output_id"])):
+            raise ValueError("Physical replay cannot bind another pharmacy generation")
+    return {"sa_revision_tasks": evaluated,
+            "pharmacy_execution_recovery": {**deepcopy(recovery),
+                "physical_rebind_count": 1,
+                "physical_rebind_repair_commit": repair_commit,
+                "physical_rebind_repair_sha256": repair_sha256},
+            "workflow_validation": baseline_values.get("workflow_validation"),
+            "failure_arbitration_warning": (
+                "Exact saved reads were rebound to the current pharmacy Output; no additional "
+                "generation, verdict or clinical approval was granted.")}
+
+
+def _latest_source_records(outputs):
+    latest = {}
+    for row in outputs or []:
+        if isinstance(row, dict) and row.get("agent"):
+            latest[row["agent"]] = row
+    return list(latest.values())
+
+
 def reconcile_execution_recovery(state, kind, *, repair_commit,
                                  repair_sha256, baseline_values,
                                  source_repair_requests=None,
@@ -274,6 +366,7 @@ def reconcile_execution_recovery(state, kind, *, repair_commit,
             or recovery.get("attempt") != 1 or recovery.get("max_attempts") != 1
             or recovery.get("clinical_approval") is not False):
         raise ValueError("Recovery replay requires an existing unused one-use authorization")
+    consumed_physical_repair = False
     if _source_identities(state) != recovery.get("source_output_identities"):
         raise ValueError("Recovery replay cannot change the authorized source Outputs")
     if kind != PHARMACY_REVISION_RECOVERY:
@@ -329,14 +422,36 @@ def reconcile_execution_recovery(state, kind, *, repair_commit,
     marker["pending_task_identities"] = admission[
         "pharmacy_execution_recovery"]["pending_task_identities"]
     if (recovery.get("extra_revision_budget") != 1
-            or recovery.get("prior_sa_revision_count")
-            != (state.get("sa_revision_count", 0) or 0) + 1):
+            or (not consumed_physical_repair
+                and recovery.get("prior_sa_revision_count")
+                != (state.get("sa_revision_count", 0) or 0) + 1)):
         raise ValueError("Recovery replay cannot change the authorized generation budget")
     if marker.get("pending_task_identities") != _open_identities(
             {**baseline_values, "sa_revision_tasks": prepared_tasks}, pending=True):
         raise ValueError("Recovery replay cannot change the prepared pending projection")
+    if consumed_physical_repair:
+        # The original generation was already purchased. This path admits only
+        # exact recovered reads and fresh mechanical evaluation of the same
+        # Output; it never reopens the consumed generation budget.
+        if recovery.get("consumed_by") != "node_prepare_sa_revisions":
+            raise ValueError("Physical replay requires the original consumed pharmacy recovery")
+        current_output_ids = {row["output_id"] for row in recovery["source_output_identities"]}
+        if any(row.get("status") == "pending"
+               and row.get("checked_output_id") is not None
+               and row["checked_output_id"] not in current_output_ids
+               for row in marker["pending_task_identities"]):
+            raise ValueError("Physical replay cannot bind another pharmacy generation")
+        update = {
+            "pharmacy_execution_recovery": recovery,
+            "sa_revision_tasks": prepared_tasks,
+            "workflow_validation": baseline_values.get("workflow_validation"),
+            "failure_arbitration_warning": (
+                "Exact saved reads were rebound to the already-submitted pharmacy Output; "
+                "no additional generation or clinical approval was granted."),
+        }
+        return update
     update = {
-        "pharmacy_execution_recovery": marker,
+        "pharmacy_execution_recovery": recovery if consumed_physical_repair else marker,
         "sa_revision_count": state.get("sa_revision_count", 0) or 0,
         "sa_revision_tasks": prepared_tasks,
         "workflow_validation": baseline_values.get("workflow_validation"),
