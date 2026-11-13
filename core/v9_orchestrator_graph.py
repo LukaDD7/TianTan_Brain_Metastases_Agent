@@ -7828,7 +7828,7 @@ if __name__ == "__main__":
         if recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
-            if state.next and state.next not in {("node_pharmacy_review",), ("node_orchestrator_failure_arbitration",)}:
+            if state.next and state.next not in {("node_pharmacy_review",), ("node_orchestrator_failure_arbitration",), ("node_evidence_audit",), ("node_gate_1",), ("node_gate_2",), ("node_gate_3",), ("node_orchestrator_review",), ("node_citation_verify",), ("node_inline_citation_audit",)}:
                 parser.error("A completed physical replay can only resume its pharmacy destination.")
             if not state.next or (state.values.get("failure_arbitration_decision") or {}).get("action") == "stop":
                 # The physical projection invalidated the stale exhausted-stop
