@@ -7799,16 +7799,21 @@ if __name__ == "__main__":
                     saved, repair_commit=args.resume_execution_repair_commit,
                     repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
                     baseline_values=baseline, prepared_tasks=pending_tasks)
-                app.update_state(config, update, as_node="node_submitted_revision_review")
+                app.update_state(config, update, as_node="node_orchestrator_failure_arbitration")
                 print("↪ Rebound exact saved pharmacy reads; no additional generation was authorized.")
             except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                 parser.error(f"Physical pharmacy replay refused: {exc}")
         if recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
-            if state.next != ("node_pharmacy_review",):
+            if state.next and state.next != ("node_pharmacy_review",):
                 parser.error("A completed physical replay can only resume its pharmacy destination.")
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
+            if not state.next:
+                # A terminal recovery update was recorded before its first
+                # destination execution. Recreate that same authorized route;
+                # do not create another physical-replay slot or SA generation.
+                app.update_state(config, {}, as_node="node_orchestrator_failure_arbitration")
         if recovery and recovery.get("status") == "pending":
             if not args.resume_execution_repair_commit:
                 parser.error("An existing recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
