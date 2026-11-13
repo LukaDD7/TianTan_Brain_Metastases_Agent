@@ -7784,7 +7784,7 @@ if __name__ == "__main__":
             parser.error("Checkpoint evidence/schema context differs; use its original options or a new --thread. An execution repair must be committed and explicitly named with --resume-execution-repair-commit.")
         stream_input = None
         recovery = state.values.get("pharmacy_execution_recovery") or {}
-        if (not recovery or recovery.get("status") == "consumed") and not recovery.get("physical_rebind_count"):
+        if (not recovery or recovery.get("status") == "consumed") and not recovery.get("physical_rebind_count") and recovery.get("kind") == PHARMACY_REVISION_RECOVERY:
             if not args.resume_execution_repair_commit:
                 parser.error("Physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
             saved = dict(state.values)
