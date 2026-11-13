@@ -7808,12 +7808,29 @@ if __name__ == "__main__":
                 parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
             if state.next and state.next not in {("node_pharmacy_review",), ("node_orchestrator_failure_arbitration",)}:
                 parser.error("A completed physical replay can only resume its pharmacy destination.")
+            if (state.values.get("failure_arbitration_decision") or {}).get("action") == "stop":
+                # The physical projection invalidated the stale exhausted-stop
+                # decision. Recompute the actual current destination before any
+                # LLM generation; no clinical task is closed by this routing.
+                saved = dict(state.values)
+                with evidence_context(run_contract_context):
+                    latest = _latest_sa_outputs(saved.get("sa_outputs") or [])
+                    refreshed = {**saved, "workflow_validation": _current_pharmacy_findings(saved)}
+                    pending_tasks = prepare_tasks(refreshed, latest)
+                    baseline = {**refreshed,
+                                "sa_revision_tasks": evaluate_tasks(pending_tasks, latest)}
+                update = physical_rebind_execution_recovery(
+                    saved, repair_commit=args.resume_execution_repair_commit,
+                    repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
+                    baseline_values=baseline, prepared_tasks=pending_tasks)
+                app.update_state(config, update, as_node="node_orchestrator_failure_arbitration")
+                state = app.get_state(config)
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
             if not state.next:
                 # A terminal recovery update was recorded before its first
                 # destination execution. Recreate that same authorized route;
                 # do not create another physical-replay slot or SA generation.
-                app.update_state(config, {}, as_node="node_submitted_revision_review")
+                app.update_state(config, {}, as_node="node_orchestrator_failure_arbitration")
         if recovery and recovery.get("status") == "pending":
             if not args.resume_execution_repair_commit:
                 parser.error("An existing recovery requires --resume-execution-repair-commit with a full reviewed commit SHA.")
