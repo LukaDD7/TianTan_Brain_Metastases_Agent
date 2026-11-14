@@ -428,6 +428,26 @@ def test_consumed_recovery_rebinds_same_output_without_another_generation():
             baseline_values=baseline, prepared_tasks=tampered)
 
 
+def test_physical_replay_does_not_bypass_terminal_stop_or_incomplete_audit():
+    from langgraph.graph import END
+    from core.v9_orchestrator_graph import route_after_failure_arbitration
+    state = {
+        "final_report": "{}", "sa_completion_passed": True,
+        "report_execution_receipt": {"status": "complete"},
+        "failure_arbitration_stage_counts": {"clinical_source_repair": 2},
+        "failure_arbitration_decision": {
+            "failure_stage": "clinical_source_repair", "action": "stop"},
+        "pharmacy_execution_recovery": {"physical_rebind_count": 1},
+        "audit_result": {"audit_execution_status": "complete"},
+    }
+    assert route_after_failure_arbitration(state) == END
+    no_report = {**state, "final_report": None,
+                 "failure_arbitration_decision": {
+                     "failure_stage": "report_execution", "action": "stop"},
+                 "report_execution_receipt": {"status": "incomplete"}}
+    assert route_after_failure_arbitration(no_report) == END
+
+
 def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):
     """Exercise the real prepared-state reducer, not just dictionary overlays."""
     import core.v9_orchestrator_graph as graph

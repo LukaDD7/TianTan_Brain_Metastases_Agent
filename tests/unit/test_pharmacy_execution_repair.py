@@ -710,6 +710,31 @@ def test_current_matrix_gap_still_authorizes_bounded_repair_after_receipt_recove
     assert result["sa_revision_requests"][0]["agent"] == PHARMACY_AGENT
 
 
+def test_current_reviewed_workflow_findings_cannot_regenerate_pharmacy():
+    from core.v9_orchestrator_graph import _current_pharmacy_repair_request
+    record = _pharmacy_record(binding=False)
+    key = f"{PHARMACY_AGENT}:wv_replayed"
+    state = _state()
+    state["sa_outputs"] = [record]
+    state["workflow_validation"] = {"findings": [{
+        "finding_id": "wv_replayed", "owner": PHARMACY_AGENT,
+        "location": "fact_checks.current_medications",
+        "description": "Mechanically replayed finding",
+        "repair_instruction": "Recheck exact patient quote",
+    }]}
+    state["sa_revision_tasks"] = {key: {
+        "owner": PHARMACY_AGENT, "finding_id": "wv_replayed", "status": "resolved",
+        "checked_output_id": record["output_id"], "checked_revision": 0,
+        "clinical_review": {"status": "resolved", "checked_output_id": record["output_id"],
+                            "checked_revision": 0},
+    }}
+    assert _current_pharmacy_repair_request(state) is None
+    assert _current_pharmacy_repair_request(state, pending_request=True) is None
+    state["sa_revision_tasks"][key]["status"] = "unresolved"
+    state["sa_revision_tasks"][key]["clinical_review"]["status"] = "unresolved"
+    assert _current_pharmacy_repair_request(state) is not None
+
+
 def test_pharmacy_reuse_refreshes_current_ledger_before_review(monkeypatch):
     import core.v9_orchestrator_graph as graph
     contexts = []

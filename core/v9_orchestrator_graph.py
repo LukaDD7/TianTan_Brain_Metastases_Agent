@@ -2606,6 +2606,25 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
     record = next((row for row in latest if row.get("agent") == PHARMACY_AGENT), {})
     if not _valid_clinical_output(record):
         return None
+    current_output_id = record.get("output_id")
+    reviewed_current_ids = {
+        task.get("checked_output_id")
+        for task in (state.get("sa_revision_tasks") or {}).values()
+        if task.get("status") == "resolved"
+        and (task.get("clinical_review") or {}).get("status") == "resolved"
+    }
+    if current_output_id and current_output_id in reviewed_current_ids:
+        for row in (state.get("workflow_validation") or {}).get("findings") or []:
+            if row.get("owner") != PHARMACY_AGENT:
+                continue
+            task = (state.get("sa_revision_tasks") or {}).get(
+                PHARMACY_AGENT + ":" + str(row.get("finding_id"))) or {}
+            if task.get("status") == "resolved":
+                # The exact current Output was independently admitted. A later
+                # mechanical replay of the same field-level finding cannot reopen
+                # that verdict or purchase another generation. New findings or
+                # changed output identities remain actionable below.
+                continue
     if not pending_request and any(
             task.get("status") == "awaiting_clinical_review"
             for task in open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)):
@@ -7360,12 +7379,6 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     execution = state.get('report_execution_receipt') or {}
 
     if not state.get('final_report') or execution.get('status') != 'complete':
-        if ((state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count")
-                and state.get("sa_completion_passed")):
-            # A completed SA execution with recovered receipts must be
-            # re-evaluated mechanically before a report-less terminal stop.
-            # The pharmacy node, not the arbitrator, owns the next generation.
-            return "node_pharmacy_review"
         # Each incomplete request has at most one extra synthesis, including a
         # new failure after a successful recovery. Clinical budgets stay intact.
         if (not state.get('final_report')
@@ -7376,10 +7389,6 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
             return "node_orchestrator_review"
         return END
     if action in {"revise_report", "revise_sa"} and arbitration_count > FAILURE_ARBITRATION_OVERRIDE_BUDGET:
-        if (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
-            # Physical replay re-established current execution facts; recompute
-            # mechanical admission instead of reusing the exhausted route.
-            return "node_pharmacy_review"
         return END
     if action == "revise_report":
         # A transport recovery authorization is consumed by its next execution
@@ -7389,18 +7398,7 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
         return END
     if action == "revise_sa" and state.get("sa_revision_requests"):
         return "node_prepare_sa_revisions"
-    if action == "revise_sa" and (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
-        # A previous physical replay invalidated the exhausted routing that
-        # reached this arbitration. Re-enter current mechanical evaluation
-        # rather than ending with no current report or buying another Output.
-        return "node_pharmacy_review"
     if action == "stop":
-        if (state.get("pharmacy_execution_recovery") or {}).get("physical_rebind_count"):
-            # Physical replay has refreshed the execution observation that
-            # caused the exhausted stop. A terminal CLI replay may route this
-            # once to current mechanical evaluation; it cannot close a task.
-            print("↪ Stale stop invalidated by physical replay; route to current pharmacy evaluation on next replay.")
-            return "node_pharmacy_review"
         return END
 
     if state.get("duration_handoff_gaps"):
