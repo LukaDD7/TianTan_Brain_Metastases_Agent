@@ -1,5 +1,6 @@
 """Terminal audit statuses must be inspectable without a report artifact."""
 import json
+import hashlib
 
 from core.run_artifacts import (
     artifact_checks_passed,
@@ -184,7 +185,7 @@ def test_stale_synthesis_cli_does_not_publish_report_or_mix_new_sa_outputs(tmp_p
     vals = {
         'run_contract_context': {'evidence_handoff_version': '1.0.0'},
         'final_report': json.dumps(report), 'patient_input': 'synthetic record',
-        'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+        'gate_1_passed': False, 'gate_2_passed': True, 'gate_3_passed': None,
         'report_execution_receipt': {'status': 'complete'},
         'audit_result': {'audit_execution_status': 'complete',
                          'submitted_revision_review': {'status': 'complete'}},
@@ -203,6 +204,35 @@ def test_stale_synthesis_cli_does_not_publish_report_or_mix_new_sa_outputs(tmp_p
     output = capsys.readouterr().out
     assert 'STALE PRE-REPAIR DRAFT' in output
     assert 'Saved structured JSON report' not in output
+
+def test_completed_gate1_failure_saves_research_report_without_approval(tmp_path, monkeypatch):
+    from skills.evidence_reliability.scripts import report as report_checks_module
+    from skills.universal_bm_mdt_skill.scripts import format_report as formatter
+    monkeypatch.setattr(report_checks_module, 'final_report_checks', lambda *args: {
+        'schema_valid': True, 'physical_citation_counts': {'failed': 0},
+        'legacy_full_report_rules': {'critical_violations': []},
+        'structured_action_coverage': 'available'})
+    monkeypatch.setattr(formatter, 'generate_markdown_report', lambda **kwargs: '# research-only report')
+    monkeypatch.setattr(formatter, 'generate_html_report', lambda **kwargs: '<html>research-only</html>')
+    report = {'report_metadata': {}, 'patient_summary': {}, 'claim_citations': []}
+    vals = {
+        'run_contract_context': {'evidence_handoff_version': '1.0.0'},
+        'final_report': json.dumps(report), 'patient_input': 'synthetic record',
+        'gate_1_passed': False, 'gate_2_passed': None, 'gate_3_passed': None,
+        'report_execution_receipt': {'status': 'complete'},
+        'audit_result': {'audit_execution_status': 'complete',
+                         'audited_report_sha256': 'current'},
+    }
+    vals['audit_result']['audited_report_sha256'] = hashlib.sha256(vals['final_report'].encode()).hexdigest()
+    result = write_terminal_artifacts(tmp_path, 'research-thread', vals)
+    assert result['published'] is True
+    assert result['completion_status'] == 'research_report_saved_with_unresolved_gates'
+    assert result['report_md_path'].read_text() == '# research-only report'
+    checks = json.loads(result['checks_path'].read_text())
+    assert checks['final_artifact_status'] == 'unresolved'
+    assert checks['clinical_approval'] is False
+    assert checks['execution_reasons'] == ['artifact_checks_failed']
+
 
 def test_blocked_terminal_quarantines_prior_report_artifacts(tmp_path):
     directory = tmp_path / 'reused-thread'
