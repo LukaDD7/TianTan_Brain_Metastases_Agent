@@ -118,7 +118,11 @@ def report_source_is_current(vals):
 def has_unavailable_clinical_output(outputs):
     """No rejected, empty or provenance-less record can be a current source."""
     from core.clinical_output_admission import valid_clinical_output
-    return any(not valid_clinical_output(row) for row in outputs or [])
+    latest = {}
+    for row in outputs or []:
+        if isinstance(row, dict) and row.get('agent'):
+            latest[row['agent']] = row
+    return any(not valid_clinical_output(row) for row in latest.values())
 
 
 def terminal_execution_reasons(vals):

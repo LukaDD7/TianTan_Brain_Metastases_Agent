@@ -428,6 +428,16 @@ def test_consumed_recovery_rebinds_same_output_without_another_generation():
             baseline_values=baseline, prepared_tasks=tampered)
 
 
+def test_terminal_source_availability_uses_latest_output_per_specialist():
+    from core.run_artifacts import has_unavailable_clinical_output
+    failed_history = record()
+    failed_history.update(status='degraded', extraction_method='error')
+    assert not has_unavailable_clinical_output([failed_history, record(4)])
+    latest_failed = record(4)
+    latest_failed.update(status='degraded', extraction_method='error')
+    assert has_unavailable_clinical_output([record(3), latest_failed])
+
+
 def test_physical_replay_does_not_bypass_terminal_stop_or_incomplete_audit():
     from langgraph.graph import END
     from core.v9_orchestrator_graph import route_after_failure_arbitration
