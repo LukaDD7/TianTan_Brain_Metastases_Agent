@@ -197,7 +197,9 @@ def _build_sa_config(
         "system_prompt": system_prompt,
         "response_format": make_tool_strategy(response_schema),
         "skills": [skills_path],
-        "debug": True,  # enables per-step tool call logging in deepagents
+        # SQLite traces and execution receipts preserve auditability without
+        # dumping every clinical/tool payload into the console log by default.
+        "debug": os.environ.get("TIANTAN_SA_DEBUG", "0") == "1",
     }
 
     # Unified retrieval skill: one tool, per-SA scope. SA model generates a
@@ -366,6 +368,7 @@ def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, 
             f"Unknown SA '{agent_name}'. Registered: {sorted(SA_CONFIGS.keys())}"
         )
     config = dict(SA_CONFIGS[agent_name])
+    config["debug"] = os.environ.get("TIANTAN_SA_DEBUG", "0") == "1"
     # Resolve credentials only when executing an SA. Schema inspection and
     # offline replay must remain available without a model API key.
     if resolve_model:

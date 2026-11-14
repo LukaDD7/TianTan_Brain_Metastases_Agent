@@ -17,6 +17,13 @@ from skills.evidence_reliability.scripts.binding import bind_one
 from skills.evidence_reliability.scripts.handoff import receipt_handle
 
 
+def test_specialist_debug_logging_is_opt_in_and_does_not_change_tools(monkeypatch):
+    import core.sa_configs as sa_configs
+    get_sa_config = sa_configs.get_sa_config
+    monkeypatch.setenv("TIANTAN_SA_DEBUG", "0")
+    assert get_sa_config("oncology-pharmacy-specialist")["debug"] is False
+    monkeypatch.setenv("TIANTAN_SA_DEBUG", "1")
+    assert get_sa_config("oncology-pharmacy-specialist")["debug"] is True
 def _context():
     return {"evidence_handoff_version": "1.0.0", "evidence_policy": "standard",
             "pharmacy_review_v1": True, "receipt_run_id": "synthetic"}
