@@ -149,7 +149,7 @@ def terminal_execution_reasons(vals):
     if vals.get('final_report') and not reasons and vals.get('gate_3_passed') is not True:
         if not (audit.get('audit_execution_status') == 'complete'
                 and audit.get('audited_report_sha256')
-                and vals.get('gate_1_passed') is False
+                and vals.get('gate_1_passed') is not None
                 and vals.get('gate_2_passed') is None
                 and vals.get('gate_3_passed') is None):
             reasons.append('pre_repair_synthesis_not_current_final')
