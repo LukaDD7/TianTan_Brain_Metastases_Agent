@@ -45,7 +45,7 @@ from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
 from core.evidence_receipts import ReceiptStore, bind_claim_receipts
 from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
 from core.revision_context import revision_source_context, revision_task_instructions
-from core.clinical_sa_middleware import clinical_middleware_stack
+from core.clinical_sa_middleware import clinical_middleware_stack, configure_clinical_model_profile
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
     PHARMACY_AGENT, pharmacy_receipt_index, source_context as pharmacy_source_context, validate_review, current_review,
 )
@@ -869,6 +869,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
             try:
                 sa_config = get_sa_config(agent_name, resolve_model=True)
+                configure_clinical_model_profile(sa_config["model"])
                 agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
                 if sa_checkpointer is not None:
                     agent_kwargs["checkpointer"] = sa_checkpointer
