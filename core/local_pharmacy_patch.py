@@ -18,15 +18,13 @@ class PharmacyEvidencePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["evidence_handle", "source_quote"]
-    evidence_handle: Optional[str] = Field(
-        default=None,
-        description="For kind=evidence_handle, copy the candidate's full evidence_handle exactly; never null.")
-    evidence_receipt_id: Optional[str] = Field(
-        default=None,
-        description="For kind=evidence_handle, copy the matching candidate receipt_id exactly; otherwise null.")
+    evidence_handle: str = Field(
+        description="Required for kind=evidence_handle: copy the selected candidate's full evidence_handle exactly; do not omit. Use an empty string only for kind=source_quote.")
+    evidence_receipt_id: str = Field(
+        description="Required for kind=evidence_handle: copy the matching candidate receipt_id exactly; do not omit. Use an empty string only for kind=source_quote.")
     source_quote: Optional[str] = Field(
         default=None,
-        description="For kind=source_quote, copy one verbatim patient-record substring or null if unavailable.")
+        description="For kind=source_quote, copy one verbatim patient-record substring or null if unavailable; otherwise null.")
 
     @model_validator(mode="after")
     def required_identity(self):
