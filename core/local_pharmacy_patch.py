@@ -80,13 +80,15 @@ def _candidate_receipts(receipts, claim):
         terms = [term for term in claim.get("claim", "").casefold().split()
                  if len(term) > 5]
         score = sum(term in text for term in terms)
+        excerpt = body.get("text", "")
         candidates.append((score, {
             "receipt_id": row["receipt_id"], "evidence_handle": handle,
             "parent_receipt_id": body.get("parent_receipt_id"),
             "source_selector": body.get("source_selector"),
             "source_kind": body.get("source_kind"),
-            "text_chars": len(body.get("text") or ""),
-            "instruction": "Read this exact receipt before using its handle; do not copy handles without reading.",
+            "text_chars": len(excerpt),
+            "evidence_excerpt": excerpt[:1200],
+            "instruction": "Read this exact excerpt before selecting its returned evidence_handle; do not copy an unrelated handle.",
         }))
     return [row for _, row in sorted(candidates, key=lambda item: (-item[0], item[1]["receipt_id"]))[:5]]
 
@@ -105,7 +107,7 @@ def pharmacy_patch_prompt(task, record, patient_input, receipts):
             "finding_id": task.get("finding_id"), "claim": claim,
             "mechanical_failure": task.get("mechanical_failures") or task.get("description"),
             "candidate_read_receipts": _candidate_receipts(receipts, claim),
-            "return": {"evidence_handle": "actual returned evidence_handle", "evidence_receipt_id": "matching actual receipt_id"},
+            "return": {"kind": "evidence_handle", "evidence_handle": "actual returned evidence_handle", "evidence_receipt_id": "matching actual receipt_id", "source_quote": None},
         }, ensure_ascii=False)
     parameter = task["target_field"].split(".", 1)[1]
     fact = _fact_target(output, parameter)
@@ -117,7 +119,7 @@ def pharmacy_patch_prompt(task, record, patient_input, receipts):
         "finding_id": task.get("finding_id"), "fact_check": fact,
         "mechanical_failure": task.get("mechanical_failures") or task.get("description"),
         "patient_record_excerpt": context,
-        "return": {"source_quote": "exact substring or null when no verbatim fact is available"},
+        "return": {"kind": "source_quote", "source_quote": "exact substring or null when no verbatim fact is available", "evidence_handle": None, "evidence_receipt_id": None},
     }, ensure_ascii=False)
 
 
