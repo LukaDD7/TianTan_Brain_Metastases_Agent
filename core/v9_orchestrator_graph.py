@@ -34,6 +34,10 @@ from pathlib import Path
 from copy import deepcopy
 from core.evidence_policy import with_run_evidence, current_context, evidence_context, validate_context, build_fingerprint, temporal_context
 from core.execution_resume import execution_compatible_resume_context
+from core.local_pharmacy_patch import (
+    PharmacyEvidencePatch, apply_pharmacy_evidence_patch, eligible_pharmacy_patch_task,
+    pharmacy_patch_prompt,
+)
 from core.checkpoint_recovery import (
     PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
     consume_execution_recovery, execution_recovery_plan, recovery_sha256,
@@ -3611,6 +3615,46 @@ def node_submitted_revision_review(state: MDTState):
     }
 
 
+@with_run_evidence
+def node_local_pharmacy_evidence_patch(state: MDTState, config: RunnableConfig = None):
+    """One bounded local evidence repair, never a whole clinical rewrite."""
+    tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
+    prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                  if row.get("agent") == PHARMACY_AGENT), None)
+    if prior is None or len(tasks) != 1:
+        return node_prepare_sa_revisions(state)
+    task = tasks[0]
+    if eligible_pharmacy_patch_task(task, prior) is None:
+        return node_prepare_sa_revisions(state)
+    run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+    current_context()["_receipt_store"] = ReceiptStore(
+        current_context(), f"{run_id}/{PHARMACY_AGENT}", state.get("evidence_receipts", []))
+    kind, prompt = pharmacy_patch_prompt(
+        task, prior, state.get("patient_input", ""), state.get("evidence_receipts", []))
+    model = get_subagent_client_langchain().with_structured_output(PharmacyEvidencePatch)
+    patch = _invoke_llm_with_retry(model.invoke, [
+        SystemMessage(content=(
+            "You repair one execution-owned pharmacy evidence identity, not a treatment plan. "
+            "Read actual supplied evidence only. Return exactly the requested local patch; "
+            "never invent handles, evidence, patient values or clinical judgments.")),
+        HumanMessage(content=prompt),
+    ], node_label="node_local_pharmacy_evidence_patch")
+    updated = apply_pharmacy_evidence_patch(
+        prior, task, patch.model_dump(), state.get("patient_input", ""),
+        state.get("evidence_receipts", []), current_context())
+    evaluated = evaluate_tasks(state.get("sa_revision_tasks"), [updated])
+    refreshed = {**state, "sa_outputs": [updated], "workflow_validation": _current_pharmacy_findings(
+        {**state, "sa_outputs": [updated]})}
+    return {
+        "sa_outputs": [updated],
+        "sa_revision_tasks": evaluated,
+        "workflow_validation": refreshed["workflow_validation"],
+        "sa_revision_requests": [],
+        "messages": [SystemMessage(content=(
+            f"[Local pharmacy evidence patch] {kind}; new exact Output submitted for independent review, not approval."))],
+    }
+
+
 def node_prepare_sa_revisions(state: MDTState):
 
     requests = state.get("sa_revision_requests") or []
@@ -7015,6 +7059,12 @@ def route_after_sa_completion(state: MDTState) -> Union[List[str], str]:
 
 
 def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[str], str]:
+    tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
+    prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                  if row.get("agent") == PHARMACY_AGENT), None)
+    if (not state.get("sa_revision_requests") and len(tasks) == 1
+            and eligible_pharmacy_patch_task(tasks[0], prior)):
+        return "node_local_pharmacy_evidence_patch"
     reserved = ((state.get("run_contract_context") or {}).get("pharmacy_review_v1")
                 and (state.get("sa_preflight_revision_count", 0) or 0) >= SA_PREFLIGHT_REVISION_BUDGET)
     if _can_redelegate_sa(state) and (
@@ -7468,6 +7518,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_node("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review)
     builder.add_node("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration)
     builder.add_node("node_submitted_revision_review", node_submitted_revision_review)
+    builder.add_node("node_local_pharmacy_evidence_patch", node_local_pharmacy_evidence_patch)
     builder.add_node("node_prepare_sa_revisions", node_prepare_sa_revisions)
     builder.add_node("call_specialist_revision", call_specialist)
     builder.add_node("aggregate_sa_revisions", lambda state: None)
@@ -7527,7 +7578,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     builder.add_conditional_edges(
         "node_orchestrator_sa_preflight_review",
         route_after_orchestrator_sa_preflight_review,
-        ["node_cross_validate", "node_conflict_calculate", "node_prepare_sa_revisions", END],
+        ["node_local_pharmacy_evidence_patch", "node_cross_validate", "node_conflict_calculate", "node_prepare_sa_revisions", END],
     )
     builder.add_conditional_edges(
         "node_prepare_sa_revisions",
@@ -7549,6 +7600,7 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
             END,
         ],
     )
+    builder.add_edge("node_local_pharmacy_evidence_patch", "node_workflow_validation")
     builder.add_edge("call_specialist_revision", "aggregate_sa_revisions")
     builder.add_edge("aggregate_sa_revisions", "node_sa_completion_gate")
     builder.add_edge("node_cross_validate", "aggregate_phase_1_5")
