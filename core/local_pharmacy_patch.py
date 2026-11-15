@@ -71,7 +71,11 @@ def _fact_target(output, parameter):
 def _candidate_receipts(receipts, claim):
     """Small discovery list; full text stays behind actual receipt reads."""
     candidates = []
+    seen = set()
     for row in receipts or []:
+        if row.get("receipt_id") in seen:
+            continue
+        seen.add(row.get("receipt_id"))
         if row.get("tool_name") != "fetch_evidence_receipt":
             continue
         body = json.loads(row.get("result_json") or "{}")
@@ -85,8 +89,22 @@ def _candidate_receipts(receipts, claim):
         text = body.get("text", "").casefold()
         terms = [term for term in claim.get("claim", "").casefold().split()
                  if len(term) > 5]
-        score = sum(term in text for term in terms)
+        # Prefer complete, claim-relevant source windows over unrelated sections.
+        # This is a discovery heuristic only, never semantic support approval.
+        required_terms = []
+        for phrase in ("100 mg", "75 mg", "50 mg", "once daily", "swallow", "missed", "vomiting"):
+            if phrase in claim.get("claim", "").casefold():
+                required_terms.append(phrase)
+        score = sum(term in text for term in terms) + 5 * sum(term in text for term in required_terms)
+        if required_terms and not all(term in text for term in required_terms):
+            score -= 100
+        if body.get("source_selector") == "section:dosage_administration":
+            score += 10
+        if body.get("offset") == 0:
+            score += 5
         excerpt = body.get("text", "")
+        if score < 0:
+            continue
         candidates.append((score, {
             "receipt_id": row["receipt_id"], "evidence_handle": handle,
             "parent_receipt_id": body.get("parent_receipt_id"),
