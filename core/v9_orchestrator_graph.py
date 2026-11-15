@@ -2607,12 +2607,14 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
     if not _valid_clinical_output(record):
         return None
     current_output_id = record.get("output_id")
-    reviewed_current_ids = {
-        task.get("checked_output_id")
-        for task in (state.get("sa_revision_tasks") or {}).values()
-        if task.get("status") == "resolved"
-        and (task.get("clinical_review") or {}).get("status") == "resolved"
-    }
+    reviewed_current_ids = set()
+    for task in (state.get("sa_revision_tasks") or {}).values():
+        review = task.get("clinical_review") or {}
+        if (task.get("status") == "resolved"
+                and review.get("status") == "resolved"
+                and task.get("checked_output_id") == record.get("output_id")
+                and task.get("checked_revision") == record.get("source_revision")):
+            reviewed_current_ids.add(task.get("checked_output_id"))
     if current_output_id and current_output_id in reviewed_current_ids:
         for row in (state.get("workflow_validation") or {}).get("findings") or []:
             if row.get("owner") != PHARMACY_AGENT:
