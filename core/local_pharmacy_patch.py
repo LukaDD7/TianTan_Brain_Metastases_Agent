@@ -7,7 +7,7 @@ independent exact-generation review is still required before clinical closure.
 from copy import deepcopy
 import json
 from typing import Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import bind_claim_receipts
@@ -15,10 +15,18 @@ from skills.evidence_reliability.scripts.handoff import receipt_handle
 
 
 class PharmacyEvidencePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: Literal["evidence_handle", "source_quote"]
-    evidence_handle: Optional[str] = None
-    evidence_receipt_id: Optional[str] = None
-    source_quote: Optional[str] = None
+    evidence_handle: Optional[str] = Field(
+        default=None,
+        description="For kind=evidence_handle, copy the candidate's full evidence_handle exactly; never null.")
+    evidence_receipt_id: Optional[str] = Field(
+        default=None,
+        description="For kind=evidence_handle, copy the matching candidate receipt_id exactly; otherwise null.")
+    source_quote: Optional[str] = Field(
+        default=None,
+        description="For kind=source_quote, copy one verbatim patient-record substring or null if unavailable.")
 
     @model_validator(mode="after")
     def required_identity(self):
