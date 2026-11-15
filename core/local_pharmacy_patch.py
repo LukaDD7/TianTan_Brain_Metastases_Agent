@@ -81,8 +81,7 @@ def _candidate_receipts(receipts, claim):
         body = json.loads(row.get("result_json") or "{}")
         handle = receipt_handle(row)
         if (body.get("status") != "success"
-                or not isinstance(body.get("text"), str)
-                or body.get("continuation_offset") is not None):
+                or not isinstance(body.get("text"), str)):
             continue
         # Existing executed identities only, not semantic endorsements. Claim
         # terms order the directory; the model must still read the source.
@@ -96,6 +95,8 @@ def _candidate_receipts(receipts, claim):
             if phrase in claim.get("claim", "").casefold():
                 required_terms.append(phrase)
         score = sum(term in text for term in terms) + 5 * sum(term in text for term in required_terms)
+        if required_terms and not all(term in text for term in required_terms):
+            continue
         if required_terms and not all(term in text for term in required_terms):
             score -= 100
         if body.get("source_selector") == "section:dosage_administration":
