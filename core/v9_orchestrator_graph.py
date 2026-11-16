@@ -3621,11 +3621,12 @@ def node_local_pharmacy_evidence_patch(state: MDTState, config: RunnableConfig =
     tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
     prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
                   if row.get("agent") == PHARMACY_AGENT), None)
-    if prior is None or len(tasks) != 1:
+    eligible = [task for task in tasks if eligible_pharmacy_patch_task(task, prior)]
+    if prior is None or not eligible:
         return node_prepare_sa_revisions(state)
-    task = tasks[0]
-    if eligible_pharmacy_patch_task(task, prior) is None:
-        return node_prepare_sa_revisions(state)
+    # Other unresolved findings remain canonical; selecting one local patch
+    # never drops them from the ledger or authorizes a clinical shortcut.
+    task = eligible[0]
     run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
     current_context()["_receipt_store"] = ReceiptStore(
         current_context(), f"{run_id}/{PHARMACY_AGENT}", state.get("evidence_receipts", []))
@@ -7062,8 +7063,9 @@ def route_after_orchestrator_sa_preflight_review(state: MDTState) -> Union[List[
     tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
     prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
                   if row.get("agent") == PHARMACY_AGENT), None)
-    if (not state.get("sa_revision_requests") and len(tasks) == 1
-            and eligible_pharmacy_patch_task(tasks[0], prior)):
+    if (not state.get("sa_revision_requests")
+            and any(eligible_pharmacy_patch_task(task, prior) for task in tasks)
+            and all(eligible_pharmacy_patch_task(task, prior) for task in tasks)):
         return "node_local_pharmacy_evidence_patch"
     reserved = ((state.get("run_contract_context") or {}).get("pharmacy_review_v1")
                 and (state.get("sa_preflight_revision_count", 0) or 0) >= SA_PREFLIGHT_REVISION_BUDGET)
