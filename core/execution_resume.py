@@ -18,6 +18,9 @@ import subprocess
 EXECUTION_ONLY_RESUME_SOURCES = frozenset({
     "core/v9_orchestrator_graph.py",
     "core/revision_tracking.py",
+    "core/run_artifacts.py",
+    "core/clinical_sa_middleware.py",
+    "core/sa_configs.py",
     "utils/llm_factory.py",
 })
 
