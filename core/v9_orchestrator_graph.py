@@ -2931,6 +2931,32 @@ def node_orchestrator_sa_preflight_review(state: MDTState):
     revision passes, or whether the workflow should continue with warnings.
     Current pharmacy findings are already observed defects, not scanner hunches.
     """
+    tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
+    prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                  if row.get("agent") == PHARMACY_AGENT), None)
+    if tasks and all(eligible_pharmacy_patch_task(task, prior) for task in tasks):
+        # Binding/verbatim repairs are local execution corrections, not a reason
+        # to regenerate the entire clinical review. Other findings still block
+        # this shortcut and retain the ordinary bounded SA repair path.
+        return {
+            "sa_evidence_density_passed": True,
+            "sa_evidence_density_errors": [],
+            "sa_evidence_density_warnings": [],
+            "sa_preflight_warnings": [],
+            "sa_revision_requests": [],
+            "sa_evidence_review_decision": {
+                "scanner_false_positive": False, "continue_pipeline": True,
+                "rationale": "Only local evidence identity/verbatim findings; patch each and independently review.",
+                "revision_requests": [],
+            },
+            "sa_preflight_decision": {
+                "scanner_false_positive": False, "continue_pipeline": True,
+                "rationale": "Local evidence patch path preserves all other findings.",
+                "revision_requests": [],
+            },
+            "messages": [SystemMessage(content=(
+                "[Pharmacy Local Patch] Evidence identity or verbatim repairs only; no whole clinical rewrite."))],
+        }
     pharmacy_repair = _current_pharmacy_repair_request(state)
     if pharmacy_repair is not None:
         print("🔎 [SA Evidence Coverage Scan] Current pharmacy findings require a bounded submission.")
