@@ -284,6 +284,16 @@ def test_resume_only_allows_reviewed_execution_repair():
         "schemas/pharmacy.py": "changed-clinical-schema"}}, "commit") is None
 
 
+def test_execution_only_repair_modules_are_fingerprinted_and_allowlisted():
+    from core.evidence_policy import build_fingerprint
+    from core.execution_resume import EXECUTION_ONLY_RESUME_SOURCES
+    from pathlib import Path
+    expected = {"core/schema_repair.py", "core/schema_recovery.py",
+                "core/audit_reuse.py", "core/harness_observability.py"}
+    assert expected <= set(build_fingerprint(Path(__file__).resolve().parents[2]))
+    assert expected <= EXECUTION_ONLY_RESUME_SOURCES
+
+
 def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
     import hashlib
     from types import SimpleNamespace

@@ -20,6 +20,8 @@ EXECUTION_ONLY_RESUME_SOURCES = frozenset({
     "core/revision_tracking.py",
     "core/run_artifacts.py",
     "core/clinical_sa_middleware.py",
+    "core/schema_repair.py", "core/schema_recovery.py",
+    "core/audit_reuse.py", "core/harness_observability.py",
     "core/sa_configs.py",
     "utils/llm_factory.py",
 })

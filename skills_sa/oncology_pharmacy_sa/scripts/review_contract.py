@@ -7,6 +7,7 @@ import re
 
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest, validate_receipt
+from skills.evidence_reliability.scripts.handoff import envelope, receipt_handle
 from schemas.pharmacy import PharmacyAssessment, ReviewFinding, WorkflowValidation
 
 PHARMACY_AGENT = "oncology-pharmacy-specialist"
@@ -85,37 +86,144 @@ def _project_clinical_output(row):
     }
 
 
-def pharmacy_receipt_index(receipts):
-    """Compact discovery snapshot; use list_run_receipts for filtered handles.
+def _receipt_drug_names(receipt, body):
+    """Use executed arguments and source identity, not claim-text inference."""
+    try:
+        arguments = json.loads(receipt.get("tool_args_json") or "{}")
+    except (TypeError, ValueError):
+        arguments = {}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    identity = body.get("identity") or {}
+    if not isinstance(identity, dict):
+        identity = {}
+    names = [identity.get("canonical_name"), body.get("canonical_drug_name")]
+    for key in ("drug_name", "medications", "medication_list", "drugs"):
+        value = arguments.get(key)
+        names.extend(value if isinstance(value, list) else [value])
+    return {str(name).strip().casefold() for name in names
+            if isinstance(name, str) and name.strip()}
 
-    The physical receipt rows retain full arguments/results for replay. Sending
-    every tool argument and all section aliases to the model duplicates that
-    audit store and has triggered whole-message history offload in live runs.
+
+def _task_drug_names(tasks, outputs=None):
+    """Resolve explicit task-to-drug links from the structured clinical Output.
+
+    Free-text finding prose is not a reliable drug registry. Use option
+    components, obligation component identities, and actual citation text;
+    absence of a match remains an unknown identity, not a clinical conclusion.
     """
-    rows = []
-    for receipt in receipts:
+    outputs = outputs or []
+    pharmacy = next((row.get("output") or {} for row in outputs
+                     if row.get("agent") == PHARMACY_AGENT), {})
+    assessment = pharmacy.get("pharmacy_assessment") or {}
+    obligations = assessment.get("evidence_obligations") or []
+    primary = next((row.get("output") or {} for row in outputs
+                    if row.get("agent") == "primary-oncology-specialist"), {})
+    options = ((primary.get("systemic_assessment") or {}).get("systemic_options") or [])
+    option_drugs = {component.get("drug_name") for option in options
+                    for component in option.get("components") or []
+                    if component.get("drug_name")}
+    obligation_drugs = {name for row in obligations for name in [
+        row.get("canonical_drug"), row.get("drug_or_regimen"),
+        *(row.get("regimen_components") or [])] if name}
+    candidates = option_drugs | obligation_drugs
+    names = set()
+    for task in tasks or []:
+        target = str(task.get("target_field") or "")
+        if target.startswith("pharmacy_assessment."):
+            target = target.split(".", 1)[1]
+        if target.startswith("evidence_obligations."):
+            obligation_id = target.split(".", 1)[1]
+            selected = [row for row in obligations if row.get("obligation_id") == obligation_id]
+            names.update(name for row in selected for name in [
+                row.get("canonical_drug"), row.get("drug_or_regimen"),
+                *(row.get("regimen_components") or [])] if name)
+        elif target in {"option_reviews", "evidence_support_matrix", "pharmacy_assessment"}:
+            names.update(option_drugs)
+        elif target.startswith("ph_"):
+            claim = next((row for row in pharmacy.get("pharmacy_citations") or []
+                          if row.get("claim_id") == target), {})
+            text = str(claim.get("claim") or "").casefold()
+            names.update(name for name in candidates if name.casefold() in text)
+    return names
+
+
+def pharmacy_receipt_index(receipts, tasks=None, task_drugs=None, outputs=None):
+    """Small discovery metadata; full text requires an executed receipt read.
+
+    Initial calls retain a compact directory of actual source/read identities.
+    A revision retains task drug sources, their reads and explicitly cited read
+    handles. Unknown identities remain discoverable with list_run_receipts;
+    a missing projection is never evidence that a source does not exist.
+    """
+    bodies = {}
+    for row in receipts or []:
         try:
-            body = json.loads(receipt.get("result_json") or "{}")
+            body = json.loads(row.get("result_json") or "{}")
         except (TypeError, ValueError):
             body = {}
-        if not isinstance(body, dict):
-            body = {}
+        bodies[row.get("receipt_id")] = body if isinstance(body, dict) else {}
+    targets = set()
+    if task_drugs is not None or tasks is not None:
+        from skills.evidence_reliability.scripts.identity import drug_key
+        task_drugs = set(task_drugs or []) | _task_drug_names(tasks, outputs)
+        targets = {drug_key(name)[0] for name in task_drugs if drug_key(name)[0]}
+    if tasks is not None or targets:
+        handles = set()
+        for task in tasks or []:
+            handles.update(re.findall(
+                r"\bE[0-9a-f]{16}(?::(?:section|hit):[\w.-]+)?",
+                json.dumps(task, ensure_ascii=False)))
+        selected = {receipt_handle(row): row["receipt_id"] for row in receipts or []}
+        cited_ids = {selected[handle.split(":", 1)[0]] for handle in handles
+                     if handle.split(":", 1)[0] in selected}
+        source_ids = set()
+        if targets:
+            for row in receipts or []:
+                if row.get("tool_name") == "fetch_evidence_receipt":
+                    continue
+                names = _receipt_drug_names(row, bodies.get(row.get("receipt_id"), {}))
+                keys = {drug_key(name)[0] for name in names}
+                if targets & {key for key in keys if key}:
+                    source_ids.add(row["receipt_id"])
+        read_ids = {rid for rid, body in bodies.items()
+                    if body.get("parent_receipt_id") in source_ids
+                    or rid in {bodies.get(cited_id, {}).get("parent_receipt_id")
+                               for cited_id in cited_ids}}
+        receipts = [row for row in receipts or []
+                    if row.get("receipt_id") in source_ids | read_ids | cited_ids]
+
+    rows = []
+    for receipt in receipts:
+        body = bodies.get(receipt.get("receipt_id"), {})
         row = {key: deepcopy(receipt[key]) for key in (
             "receipt_id", "tool_name", "scope_id", "attempt_ordinal",
         ) if key in receipt}
-        for key in ("status", "retrieval_status", "available_sections", "body_chars"):
+        row["receipt_handle"] = receipt_handle(receipt)
+        row["discovery_only"] = True
+        row["read_instruction"] = "Call fetch_evidence_receipt with this exact handle; cite only its returned evidence_handle."
+        for key in ("status", "retrieval_status", "reason", "available_sections", "body_chars"):
             if key in body:
                 row[key] = deepcopy(body[key])
+        if receipt.get("tool_name") in {"pharmacy_label_lookup", "drug_label_lookup_skill"}:
+            directory = envelope(receipt, {"evidence_handoff_version": "1.0.0"})
+            row["section_handles"] = directory.get("section_handles", {})
+            row["section_chars"] = directory.get("section_chars", {})
         identity = body.get("identity") or {}
         if isinstance(identity, dict):
             row["identity"] = {key: identity[key] for key in (
                 "canonical_name", "route", "jurisdiction", "source_version",
             ) if key in identity}
+        if receipt.get("tool_name") == "fetch_evidence_receipt":
+            for key in ("parent_receipt_id", "source_selector", "source_kind",
+                        "offset", "continuation_offset", "read_required", "source_is_excerpt"):
+                if key in body:
+                    row[key] = deepcopy(body[key])
         rows.append(row)
     return rows
 
 
-def source_context(outputs, patient_input=""):
+def source_context(outputs, patient_input="", tasks=None, receipts=None):
     """Bind full upstream content/revisions; expose a task-scoped model projection."""
     upstream = sorted((r for r in outputs if r.get("agent") != PHARMACY_AGENT
                        and valid_clinical_output(r)), key=lambda r: r.get("agent", ""))
@@ -124,7 +232,7 @@ def source_context(outputs, patient_input=""):
              "output": r.get("output") or {}} for r in upstream]
     primary = next((r for r in rows if r["agent"] == "primary-oncology-specialist"), {})
     options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get("systemic_options", [])
-    return {
+    projected = {
         "source_context_sha256": digest({"clinical_outputs": rows, "patient_input": patient_input}),
         "source_option_ids": [o["option_id"] for o in options],
         "projection_contract": {
@@ -135,10 +243,18 @@ def source_context(outputs, patient_input=""):
                 "citation replay arguments/results/verification metadata; evidence_alignment "
                 "duplicating source claim text; surgical citation tool payloads"
             ),
-            "evidence_access": "Use list_run_receipts and fetch_evidence_receipt for full source text. Never invent missing options or handles.",
+            "evidence_access": (
+                "The available_evidence_receipts directory is task-scoped discovery metadata, "
+                "not the complete evidence pool or clinical support. Use list_run_receipts for "
+                "other actual sources and fetch_evidence_receipt for full text. Never invent "
+                "missing options or handles."
+            ),
         },
         "latest_clinical_outputs": [_project_clinical_output(row) for row in rows],
     }
+    if receipts is not None:
+        projected["available_evidence_receipts"] = pharmacy_receipt_index(receipts, tasks, outputs=outputs)
+    return projected
 
 
 def fact_candidates(patient):

@@ -20,6 +20,7 @@ from core.audit_identity import (
 )
 from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
 from core.revision_tracking import apply_audit_resolutions, open_tasks
+from core.local_pharmacy_patch import require_complete_withdrawal_disclosure
 
 
 SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET = 1
@@ -182,6 +183,19 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
     latest = {}
     for record in state.get("sa_outputs") or []:
         latest[record.get("agent")] = record
+    # A withdrawn claim no longer exists as an active citation. Do not reject
+    # the exact Output for lacking that claim; do require visible withdrawal
+    # disclosure before the independent reviewer can judge the task.
+    for task in tasks:
+        withdrawn = task.get("withdrawn_claim_ids") or []
+        if not withdrawn:
+            continue
+        output = (latest.get(task.get("owner")) or {}).get("output") or {}
+        if any(not require_complete_withdrawal_disclosure(output, claim_id)["complete"]
+               for claim_id in withdrawn):
+            result["errors"].append(
+                f"withdrawal_disclosure_required: {task.get('owner')}:{task.get('finding_id')}")
+            return result
     try:
         batches = revision_review_input(list(latest.values()), tasks)
     except Exception as exc:

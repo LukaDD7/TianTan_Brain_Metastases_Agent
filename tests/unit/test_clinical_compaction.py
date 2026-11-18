@@ -20,6 +20,16 @@ def test_custom_provider_gets_bounded_profile_for_deepagents():
     assert defaults["truncate_args_settings"]["trigger"] == ("fraction", 0.85)
 
 
+def test_missing_optional_model_profile_does_not_disable_structured_execution():
+    class StructuredOnlyModel:
+        def with_structured_output(self, schema):
+            return self
+
+    model = StructuredOnlyModel()
+    assert configure_clinical_model_profile(model) is model
+    assert model.profile["max_input_tokens"] == 128000
+
+
 def test_existing_provider_profile_is_not_overwritten():
     model = SimpleNamespace(profile={"max_input_tokens": 64000})
     configure_clinical_model_profile(model)

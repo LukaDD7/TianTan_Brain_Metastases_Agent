@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.clinical_output_admission import valid_clinical_output
-from core.evidence_receipts import bind_claim_receipts
+from core.evidence_receipts import bind_claim_receipts, _fetch_v1
 from skills.evidence_reliability.scripts.handoff import receipt_handle
 
 
@@ -34,6 +34,54 @@ class PharmacyEvidencePatch(BaseModel):
 
 
 PATCH_KINDS = {"evidence_handle", "source_quote"}
+MAX_LOCAL_CONTINUATION_READS = 12
+
+
+def require_complete_withdrawal_disclosure(output, claim_id):
+    """Mechanical visibility of withdrawal rationale, never automatic approval."""
+    assessment = (output or {}).get("pharmacy_assessment") or {}
+    disclosure = json.dumps({
+        "findings": assessment.get("findings") or [],
+        "limitations": assessment.get("limitations") or "",
+    }, ensure_ascii=False)
+    if claim_id not in disclosure:
+        return {"complete": False, "reason": "withdrawal_disclosure_required"}
+    lowered = disclosure.casefold()
+    if not any(marker in lowered for marker in (
+            "withdraw", "撤回", "lack", "unsupported", "not support", "不支持", "缺乏")):
+        return {"complete": False, "reason": "withdrawal_disclosure_required"}
+    if not any(marker in lowered for marker in (
+            "limitation", "remaining", "next", "reassess", "re-evaluate",
+            "限制", "后续", "重新评估", "待", "未能", "不能")):
+        return {"complete": False, "reason": "withdrawal_disclosure_required"}
+    return {"complete": True, "reason": None}
+
+
+def complete_label_section_reads(store, context, claims):
+    """Replay exact unread windows before asking a model for a handle patch."""
+    added = []
+    for claim in claims or []:
+        if not bind_claim_receipts([claim], store.rows(), context):
+            # Existing reads already cover the selected source; no new evidence
+            # execution or patch generation should be purchased.
+            continue
+        handle = claim.get("evidence_handle") or claim.get("evidence_receipt_id")
+        if not handle:
+            continue
+        offset = 0
+        for _ in range(MAX_LOCAL_CONTINUATION_READS):
+            current = json.loads(_fetch_v1(store, context, handle, offset, 6000, ""))
+            if current.get("status") != "success":
+                break
+            row = store.get(current["evidence_receipt_id"])
+            if not any(existing["receipt_id"] == row["receipt_id"] for existing in added):
+                added.append(row)
+            next_offset = current.get("continuation_offset")
+            if next_offset is None:
+                break
+            offset = next_offset
+            handle = current.get("continuation_handle") or handle
+    return added
 
 
 def eligible_pharmacy_patch_task(task, record):

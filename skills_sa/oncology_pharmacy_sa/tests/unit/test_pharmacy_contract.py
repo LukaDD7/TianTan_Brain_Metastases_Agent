@@ -102,6 +102,31 @@ def test_pharmacy_projection_has_no_source_missing_placeholder():
     assert primary["output"]["systemic_assessment"]["systemic_options"][0]["option_id"] == "o1"
 
 
+def test_pharmacy_receipt_index_keeps_relevant_discovery_without_read_text():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_receipt_index
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test",
+                                "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(context, "test/oncology-pharmacy-specialist")
+    parent = store.record("pharmacy_label_lookup", {"drug_name": "synthetic-drug"}, {
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "synthetic-drug", "route": "oral"},
+        "safety_sections": {"warnings_precautions": "private source text"},
+    })
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    # Use the public read tool with its actual execution context. No source text
+    # may be copied into the task's discovery directory.
+    with evidence_context({**context, "_receipt_store": store}):
+        json.loads(fetch_evidence_receipt(
+            receipt_handle(parent) + ":section:warnings_precautions", max_chars=6000))
+    rows = pharmacy_receipt_index(store.rows(), task_drugs=["synthetic-drug"])
+    assert len(rows) == 2
+    directory = json.dumps(rows)
+    assert "private source text" not in directory
+    assert "receipt_handle" in directory and "section_handles" in directory
+    assert rows[1]["source_selector"] == "section:warnings_precautions"
+    assert pharmacy_receipt_index(store.rows(), task_drugs=["another-drug"]) == []
+
+
 def test_pharmacy_receipt_index_preserves_identity_without_source_bodies():
     from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_receipt_index
     rows = [{"receipt_id": "er_test", "tool_name": "pharmacy_label_lookup",
@@ -114,6 +139,32 @@ def test_pharmacy_receipt_index_preserves_identity_without_source_bodies():
     assert row["identity"]["canonical_name"] == "synthetic"
     assert row["available_sections"] == ["warnings_precautions"]
     assert "large evidence body" not in json.dumps(row)
+
+
+def test_receipt_revision_scope_uses_structured_drug_links_not_prose():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_receipt_index
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test",
+                                "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(context, "test/oncology-pharmacy-specialist")
+    relevant = store.record("pharmacy_label_lookup", {"drug_name": "synthetic-drug"}, {
+        "status": "success", "identity": {"canonical_name": "synthetic-drug"}})
+    store.record("pharmacy_label_lookup", {"drug_name": "unrelated-drug"}, {
+        "status": "success", "identity": {"canonical_name": "unrelated-drug"}})
+    primary = {"agent": "primary-oncology-specialist", "output": {
+        "systemic_assessment": {"systemic_options": [{"option_id": "o1", "components": [
+            {"drug_name": "synthetic-drug"}]}]}}}
+    pharmacy = {"agent": "oncology-pharmacy-specialist", "output": {"pharmacy_assessment": {
+        "evidence_obligations": [{"obligation_id": "e1", "canonical_drug": "synthetic-drug"}]},
+        "pharmacy_citations": [{"claim_id": "ph_1", "claim": "synthetic-drug is being reviewed"}]}}
+    tasks = [{"target_field": "evidence_obligations.e1"},
+             {"target_field": "ph_1"}, {"target_field": "fact_checks.neutrophils"}]
+    rows = pharmacy_receipt_index(store.rows(), tasks, outputs=[primary, pharmacy])
+    assert [row["receipt_id"] for row in rows] == [relevant["receipt_id"]]
+    rows = pharmacy_receipt_index(store.rows(), tasks[:1], outputs=[primary, pharmacy])
+    assert [row["receipt_id"] for row in rows] == [relevant["receipt_id"]]
+    # The unrelated patient-fact finding must not enlarge a binding-only patch.
+    rows = pharmacy_receipt_index(store.rows(), tasks[2:], outputs=[primary, pharmacy])
+    assert rows == []
 
 
 @pytest.mark.parametrize("mutation", ["revision", "content", "local_plan"])

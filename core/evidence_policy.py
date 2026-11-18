@@ -101,6 +101,8 @@ def build_fingerprint(root: Path) -> dict:
              "skills_orchestrator/sa_preflight_review_skill/SKILL.md",
              "skills/safety_invariants_audit_skill/SKILL.md",
              "skills_sa/oncology_pharmacy_sa/SKILL.md", "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",
+             "core/schema_repair.py", "core/schema_recovery.py", "core/audit_reuse.py",
+             "core/harness_observability.py",
              "skills/universal_bm_mdt_skill/scripts/format_report.py", "utils/llm_factory.py", "config.py"]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills/full_pdf_evidence/scripts").glob("*.py"))]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills_sa").glob("*/SKILL.md")) if str(p.relative_to(root)) not in files]

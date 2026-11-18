@@ -32,10 +32,17 @@ def configure_clinical_model_profile(model):
     limit = clinical_context_token_limit()
     if model is None:
         return model
-    profile = dict(model.profile or {})
+    profile = dict(getattr(model, "profile", None) or {})
     if not isinstance(profile.get("max_input_tokens"), int):
         profile["max_input_tokens"] = limit
-    model.profile = profile
+    try:
+        model.profile = profile
+    except (AttributeError, TypeError, ValueError):
+        # Provider adapters that expose a read-only computed profile cannot be
+        # configured locally. The graph preserves its separate execution bounds;
+        # do not turn a model with structured output into an unintended direct
+        # LLM fallback merely because its optional profile is immutable.
+        return model
     return model
 
 

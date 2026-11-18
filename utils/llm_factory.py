@@ -20,6 +20,27 @@ class LLMStallTimeout(TimeoutError):
     """A bounded provider-request watchdog expired before any transport activity."""
 
 
+def retryable_transport_error(exc):
+    """Typed transport classification; clinical text cannot mint a retry."""
+    from openai import APIConnectionError, APITimeoutError, RateLimitError, InternalServerError
+    return isinstance(exc, (LLMStallTimeout, APIConnectionError, APITimeoutError,
+                            RateLimitError, InternalServerError))
+
+
+class LLMTransportRetryBudget:
+    """Per-call retry receipt; provider retries cannot duplicate a repair loop."""
+    def __init__(self, *, large_request=False, max_retries=1):
+        self.large_request = large_request
+        self.max_retries = 0 if large_request else max_retries
+        self.attempts = 0
+
+    def allow(self, exc):
+        if self.attempts >= self.max_retries or not retryable_transport_error(exc):
+            return False
+        self.attempts += 1
+        return True
+
+
 def _is_retryable_transport_error(exc):
     """The SDK already retries network/429/5xx; only watchdog stalls need us."""
     return isinstance(exc, LLMStallTimeout)
@@ -32,11 +53,21 @@ class _RequestRecoveryMixin:
         # A stalled socket can bypass the SDK's usual retry exception classes.
         # Only that case gets an extra bounded retry. Preserve the SDK's native
         # network/status retries and all non-transport exception behavior.
-        attempts = self.max_retries or 0
-        for attempt in range(attempts + 1):
+        # Only a repeated no-progress stall earns one retry. A large request
+        # cannot repeatedly resend the same payload across provider layers.
+        request_chars = sum(len(str(getattr(message, "content", "") or ""))
+                            for message in messages)
+        large_request = request_chars > 60000
+        budget = LLMTransportRetryBudget(
+            large_request=large_request, max_retries=self.max_retries or 0)
+        while True:
             try:
                 return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
             except Exception as exc:
+                if not budget.allow(exc):
+                    raise
+                attempt = budget.attempts
+                attempts = budget.max_retries
                 # BaseChatModel.generate owns the sole terminal error callback.
                 # Calling it here too would finish the watchdog before its typed
                 # timeout reaches that outer boundary and would double notifications.
@@ -154,6 +185,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         self._agents = {}
         self._closing_run_ids = set()
         self._closed_model_ids = set()
+        self._observations = {}
         self._lock = threading.RLock()
         # LangChain otherwise logs and swallows exceptions from error callbacks.
         # The typed stall must reach the graph's bounded transport recovery.
@@ -237,6 +269,33 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         agent = self._agent_name(kwargs)
+        # DeepAgents owns its inner model turns; the outer graph's fallback
+        # helper cannot see them. Keep only numeric telemetry, scoped through
+        # the current node's ContextVar and never a global counter.
+        try:
+            from core.harness_observability import (
+                request_observation_enabled, llm_observation_writer,
+                request_text_chars, response_token_usage,
+            )
+            if request_observation_enabled():
+                with self._lock:
+                    self._observations[run_id] = {
+                        "request_id": str(run_id), "node_label": agent,
+                        "request_text_chars": request_text_chars(messages),
+                        "started_at": time.monotonic(),
+                    }
+                llm_observation_writer()({"harness_observability": {
+                    "llm_request_count": 1,
+                    "llm_requests": [{
+                        "request_id": str(run_id),
+                        "node_label": agent, "request_text_chars": request_text_chars(messages),
+                        "status": "started", "duration_ms": 0, "token_usage": {},
+                    }],
+                }})
+        except (ImportError, RuntimeError):
+            # Observation is optional outside an executing graph node; it never
+            # changes the provider call or clinical error semantics.
+            pass
         with self._lock:
             self._agents[run_id] = agent
             self._closed_run_ids.discard(run_id)
@@ -248,7 +307,34 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         if watchdog is not None:
             watchdog.active()
 
+    def _observe_terminal(self, status, error_type=None, response=None, run_id=None):
+        """Complete the same request record; never persist message contents."""
+        with self._lock:
+            observation = self._observations.pop(run_id, None) or {}
+            started = observation.pop("started_at", None)
+            duration = ((time.monotonic() - started) * 1000
+                        if started is not None else 0)
+        try:
+            from core.harness_observability import (
+                request_observation_enabled, llm_observation_writer, response_token_usage,
+            )
+            if request_observation_enabled():
+                llm_observation_writer()({"harness_observability": {
+                    "llm_request_count": 0,
+                    "llm_requests": [{
+                        **observation,
+                        "request_id": observation.get("request_id", str(run_id)),
+                        "node_label": observation.get("node_label", "unknown"),
+                        "status": status, "error_type": error_type,
+                        "duration_ms": round(duration, 3),
+                        "token_usage": response_token_usage(response) if response is not None else {},
+                    }],
+                }})
+        except (ImportError, RuntimeError):
+            pass
+
     def on_llm_error(self, error, *, run_id, **kwargs):
+        self._observe_terminal("error", type(error).__name__, run_id=run_id)
         with self._lock:
             # Preserve expiry even if transport closure is still unwinding.
             timed_out = run_id in self._closed_run_ids
@@ -264,6 +350,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                 "the inactive request was closed") from error
 
     def on_llm_end(self, response, *, run_id, **kwargs):
+        self._observe_terminal("complete", response=response, run_id=run_id)
         watchdog = self._take(run_id)
         if watchdog is not None:
             watchdog.finish()

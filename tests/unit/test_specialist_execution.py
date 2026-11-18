@@ -1,4 +1,5 @@
 """Regression tests for real deepagent stream and structured completion boundaries."""
+import json
 from types import SimpleNamespace
 
 import sqlite3
@@ -60,6 +61,9 @@ class StructuredCall:
 class FallbackModel:
     def __init__(self, response):
         self.call = StructuredCall(response)
+
+    def invoke(self, messages):
+        raise AssertionError("A fake model with only structured output must not enter direct LLM fallback")
 
     def with_structured_output(self, schema):
         assert schema.__name__ == "FakeOutput"
@@ -149,6 +153,119 @@ def test_interrupted_initial_execution_resumes_without_reinjecting_patient(monke
     assert record["output"] == {"assessment": "fresh"}
     assert record["extraction_method"] == "tool_calls"
     assert record["status"] == "success"
+
+
+def test_schema_completion_uses_rejected_output_not_large_placeholder_context(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from langchain_core.messages import ToolMessage
+    output_call = {"name": "FakeOutput", "id": "out-rejected", "args": {
+        "assessment": "existing incomplete clinical output",
+        "systemic_assessment": {"large_but_actual": "x" * 30000,
+                                "cns_penetrance_level": None},
+    }}
+    messages = [
+        AIMessage(content="initial analysis " + "z" * 12000),
+        AIMessage(content="", tool_calls=[output_call]),
+        ToolMessage(content="Error: Failed to parse structured output: cns_penetrance_level literal",
+                    tool_call_id="out-rejected"),
+    ]
+
+    class RejectedAgent:
+        def stream(self, *args, **kwargs):
+            yield {"messages": messages}
+
+    model = FallbackModel({"assessment": "schema corrected"})
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: RejectedAgent())
+    monkeypatch.setattr(graph, "clinical_middleware_stack", lambda model, backend, extra: [])
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": model, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["status"] == "success"
+    prompt = model.call.calls[0][-1].content
+    payload = json.loads(prompt.split("Do not call tools or reconstruct conversation-history artifacts.\n\n", 1)[1])
+    assert payload["recovery_kind"] == "checkpoint_rejected_output_schema_repair"
+    assert payload["rejected_output"]["systemic_assessment"]["cns_penetrance_level"] is None
+    assert "literal" in payload["tool_contract_error"]
+    assert len(prompt) < 55000
+
+
+def test_case21_rejected_output_schema_repair_stays_bounded():
+    from pathlib import Path
+    from core.schema_repair import schema_repair_checkpoint_context, serialized_schema_repair_context
+    from scripts.dump_sa_trace import dump_agent
+    trace = Path("synthetic/harness_case21_worktree_20261116/traces")
+    if not trace.exists():
+        import pytest
+        pytest.skip("Optional saved Case21 execution trace is not installed")
+    record = dump_agent("harness-case21-worktree-20261116-r1",
+                        "primary-oncology-specialist", trace)
+    context = schema_repair_checkpoint_context(record["messages"], "PrimaryOncologyOutputV2")
+    assert context is not None
+    assert context["rejected_output"]["payload_version"] == "2.0.0"
+    assert "treatment_history" in context["tool_contract_error"]
+    assert len(serialized_schema_repair_context(context)) < 80000
+    assert not any("evidence_receipt_id" in message
+                   for message in context["recent_checkpoint_messages"])
+
+
+def test_stopped_revision_can_use_new_confirmed_output_without_tool_message(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    call = {"name": "FakeOutput", "id": "new-output", "args": {"assessment": "fresh corrected"}}
+    prior = [AIMessage(content="", tool_calls=[
+        {"name": "FakeOutput", "id": "old-output", "args": {"assessment": "old"}}]),
+        ToolMessage(content="Error: invalid output", tool_call_id="old-output")]
+
+    class StoppedAgent(FakeAgent):
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": [*prior, AIMessage(content="", tool_calls=[call])]})
+
+        def stream(self, *args, **kwargs):
+            yield {"messages": [*prior, AIMessage(content="", tool_calls=[call])]}
+
+        def confirmed_structured_outputs(messages):
+            return [(call["id"], call["args"])]
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: StoppedAgent(call))
+    monkeypatch.setattr(graph, "clinical_middleware_stack", lambda model, backend, extra: [])
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    # Simulate a harness stopping before tool-node confirmation, not an agent
+    # silently accepting cached clinical content.
+    monkeypatch.setattr(graph, "confirmed_structured_outputs", lambda messages: [])
+    record = call_specialist({"agent_name": "imaging-specialist", "is_revision": True,
+                              "patient_input": "synthetic", "source_revision": 1})["sa_outputs"][0]
+    assert record["output"]["_error"]
+
+
+def test_schema_repair_recovery_plan_is_execution_only_and_stage_bounded():
+    import core.v9_orchestrator_graph as graph
+    state = {
+        "sa_outputs": [{"agent": "imaging-specialist", "status": "degraded",
+                        "error_type": "SchemaContractValidationError",
+                        "output": {"_error": "missing fields"},
+                        "output_id": "run/imaging/0", "source_revision": 0,
+                        "extraction_method": "error"}],
+        "stage_1_agents": ["imaging-specialist"], "stage_2_agents": [],
+        "sa_revision_count": 2, "sa_revision_requests": [{"agent": "imaging-specialist",
+                                                          "reason": "fix schema"}],
+        "sa_completion_passed": False, "sa_completion_errors": ["schema error"],
+        "failure_arbitration_decision": {
+            "failure_stage": "clinical_source_repair", "action": "revise_sa",
+            "revision_requests": [{"agent": "imaging-specialist", "reason": "fix schema"}],
+        },
+        "run_contract_context": {"pharmacy_review_v1": True},
+    }
+    assert graph._schema_repair_recovery_requests(state)[0]["target_field"] == "structured_output"
+    assert graph.route_after_failure_arbitration(state) == "node_prepare_sa_revisions"
+
+
+def test_revision_without_prior_generation_keeps_legacy_checkpoint_path():
+    from core.schema_repair import rejected_output_attempts
+    assert rejected_output_attempts([], "FakeOutput") == []
 
 
 def test_raw_text_gets_one_schema_aware_completion_not_unstructured_llm(monkeypatch):
@@ -362,7 +479,7 @@ def test_pharmacy_revision_input_contains_current_context_exactly_once(monkeypat
         return {"sa_outputs": []}
 
     monkeypatch.setattr(graph, "call_specialist", capture)
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
         "latest_clinical_outputs": [{"output": {"large": "x" * 10000}}],
     })

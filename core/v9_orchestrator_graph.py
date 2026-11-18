@@ -34,9 +34,10 @@ from pathlib import Path
 from copy import deepcopy
 from core.evidence_policy import with_run_evidence, current_context, evidence_context, validate_context, build_fingerprint, temporal_context
 from core.execution_resume import execution_compatible_resume_context
+from core.harness_observability import observed_graph_node
 from core.local_pharmacy_patch import (
-    PharmacyEvidencePatch, apply_pharmacy_evidence_patch, eligible_pharmacy_patch_task,
-    pharmacy_patch_prompt,
+    PharmacyEvidencePatch, apply_pharmacy_evidence_patch, complete_label_section_reads,
+    eligible_pharmacy_patch_task, pharmacy_patch_prompt,
 )
 from core.checkpoint_recovery import (
     PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
@@ -48,10 +49,20 @@ from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessment
 from schemas.pharmacy import PharmacyAssessment, WorkflowValidation
 from core.evidence_receipts import ReceiptStore, bind_claim_receipts
 from core.structured_revision import confirmed_structured_outputs, fresh_structured_output
+from core.schema_repair import (
+    SchemaContractValidationError, rejected_output_validation_error,
+    schema_only_recovery_requested,
+    schema_repair_checkpoint_context, serialized_schema_repair_context,
+    validate_specialist_output,
+)
+from core.schema_recovery import (
+    schema_repair_recovery_allows, schema_repair_recovery_plan,
+    schema_repair_recovery_requests, schema_repair_task_identity,
+)
 from core.revision_context import revision_source_context, revision_task_instructions
 from core.clinical_sa_middleware import clinical_middleware_stack, configure_clinical_model_profile
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
-    PHARMACY_AGENT, pharmacy_receipt_index, source_context as pharmacy_source_context, validate_review, current_review,
+    PHARMACY_AGENT, source_context as pharmacy_source_context, validate_review, current_review,
 )
 
 from langgraph.graph import StateGraph, START, END
@@ -869,6 +880,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     # the checkpoint (input=None) instead of re-injecting the HumanMessage.
     _thread_has_progressed = False
     prior_output_ids = None
+    direct_recovery_attempted = False
+    direct_recovery_error = None
+    direct_recovery_messages = None
+    direct_recovery_schema = None
     if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
             try:
@@ -920,6 +935,64 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                           "treating as initial pass.")
 
                 effective_revision = is_revision and prior_thread_exists
+                direct_schema_recovery = schema_only_recovery_requested(state)
+                if not direct_schema_recovery:
+                    candidate_schema = getattr(sa_config.get("response_format"), "schema", None)
+                    candidate_error = rejected_output_validation_error(
+                        prior_msgs, candidate_schema.__name__, candidate_schema)
+                    direct_schema_recovery = candidate_error is not None
+                    if direct_schema_recovery:
+                        direct_recovery_attempted = True
+                        direct_recovery_error = candidate_error
+                        direct_recovery_messages = prior_msgs
+                        direct_recovery_schema = candidate_schema
+                        print(f"  🔧 [{agent_name}] Formal Output rejection detected; "
+                              "repairing it directly before any clinical continuation.")
+                if direct_schema_recovery:
+                    # The rejected Output is already the clinical submission. Do
+                    # not resume a 40-step DeepAgent merely to repair its contract.
+                    path_taken = "direct_schema_repair"
+                    all_messages = prior_msgs
+                    internal_message_count = len(prior_msgs)
+                    final_output = {
+                        "_error": "No validated structured Output was produced by schema recovery."
+                    }
+                    extraction_method = "error"
+                    try:
+                        if not prior_thread_exists:
+                            raise SchemaContractValidationError(
+                                "Schema recovery requires the rejected Output checkpoint")
+                        schema = direct_recovery_schema or getattr(
+                            sa_config.get("response_format"), "schema", None)
+                        context = schema_repair_checkpoint_context(
+                            direct_recovery_messages or prior_msgs, schema.__name__,
+                            validation_error=(getattr(direct_recovery_error, "validation_error", None)
+                                              if direct_recovery_error is not None else None))
+                        if context is None:
+                            raise SchemaContractValidationError(
+                                "No rejected Output with deterministic tool feedback is available")
+                        prompt = serialized_schema_repair_context(context)
+                        print(f"  🔧 [{agent_name}] One direct rejected-Output repair; "
+                              "no DeepAgent continuation or retrieval retry.")
+                        repaired = _invoke_llm_with_retry(
+                            sa_config["model"].with_structured_output(schema).invoke,
+                            [SystemMessage(content=sa_config["system_prompt"]),
+                             HumanMessage(content=(
+                                 "Correct only the rejected Output's deterministic tool-contract "
+                                 "error. Preserve existing evidence, facts, IDs and unknowns. Do not "
+                                 "call tools or reconstruct omitted history.\n\n" + prompt))],
+                            node_label=f"{agent_name}:schema_repair",
+                            max_attempts=0,
+                            transport_retry=False)
+                        final_output = validate_specialist_output(repaired, schema)
+                        extraction_method = "direct_structured_completion"
+                        error_type = None
+                        error_message = None
+                    except Exception as exc:
+                        error_type = exc.__class__.__name__
+                        error_message = str(exc)
+                        print(f"  ⚠️ [{agent_name}] Direct schema recovery failed: {exc}")
+                    break
 
                 # A process can stop after the graph has checkpointed a rejected
                 # Output but before call_specialist returns an SA record. Resume
@@ -1137,6 +1210,37 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 # 3. Preserve bounded execution diagnostics before the optional
                 #    one-call schema-aware completion attempt. A raw_text dict
                 #    is not a clinical assessment and must not bypass fallback.
+                response_schema = getattr(sa_config.get("response_format"), "schema", None)
+                direct_recovery_error = rejected_output_validation_error(
+                    all_messages, response_schema.__name__, response_schema)
+                if direct_recovery_error is not None and not direct_recovery_attempted:
+                    direct_recovery_attempted = True
+                    direct_recovery_messages = all_messages
+                    direct_recovery_schema = response_schema
+                    path_taken = "direct_schema_repair"
+                    try:
+                        context = schema_repair_checkpoint_context(
+                            all_messages, response_schema.__name__,
+                            validation_error=getattr(direct_recovery_error, "validation_error", None))
+                        prompt = serialized_schema_repair_context(context)
+                        repaired = _invoke_llm_with_retry(
+                            sa_config["model"].with_structured_output(response_schema).invoke,
+                            [SystemMessage(content=sa_config["system_prompt"]),
+                             HumanMessage(content=(
+                                 "Correct only the rejected Output's deterministic tool-contract "
+                                 "error. Preserve existing evidence, facts, IDs and unknowns. Do not "
+                                 "call tools or reconstruct omitted history.\n\n" + prompt))],
+                            node_label=f"{agent_name}:schema_repair",
+                            max_attempts=0, transport_retry=False)
+                        final_output = validate_specialist_output(repaired, response_schema)
+                        extraction_method = "direct_structured_completion"
+                        error_type = None
+                        error_message = None
+                    except Exception as exc:
+                        error_type = exc.__class__.__name__
+                        error_message = str(exc)
+                        print(f"  ⚠️ [{agent_name}] Direct schema recovery failed: {exc}")
+                    break
                 if not final_output:
                     last = all_messages[-1] if all_messages else None
                     content = (last.content if last and hasattr(last, "content") else "") or ""
@@ -1167,8 +1271,13 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         schema = getattr(sa_config.get("response_format"), "schema", None)
                         if schema is None:
                             raise ValueError("SA has no structured-output schema")
+                        rejected_context = schema_repair_checkpoint_context(
+                            all_messages, schema.__name__)
                         structured_llm = sa_config["model"].with_structured_output(schema)
-                        fallback_context = json.dumps({
+                        if rejected_context is not None:
+                            fallback_context = serialized_schema_repair_context(rejected_context)
+                        else:
+                            fallback_context = json.dumps({
                             "patient_record": patient_input,
                             "derived_clinical_context": state.get("clinical_context", ""),
                             "revision_request": revision_reason if effective_revision else "",
@@ -1193,13 +1302,22 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                             )),
                         ], node_label=f"{agent_name}:structured_completion")
                         final_output = fallback.model_dump() if hasattr(fallback, "model_dump") else dict(fallback)
+                        final_output = validate_specialist_output(final_output, schema)
                         extraction_method = "direct_structured_completion"
                         path_taken = "deepagent+direct_structured_completion"
                         error_type = None
                         error_message = None
                     except Exception as _e:
                         print(f"  ⚠️ [{agent_name}] Bounded structured completion failed: {_e}")
-                        if not error_type:
+                        if isinstance(_e, SchemaContractValidationError):
+                            error_type = ("SystemicContractValidationError"
+                                          if (state.get("run_contract_context") or current_context()).get("systemic_contract_v2")
+                                          and agent_name == "primary-oncology-specialist"
+                                          else "PharmacyContractValidationError"
+                                          if agent_name == PHARMACY_AGENT
+                                          else "SchemaContractValidationError")
+                            error_message = str(_e)
+                        elif not error_type:
                             error_type = _e.__class__.__name__
                             error_message = str(_e)
                 break
@@ -1210,6 +1328,11 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             except Exception as e:
                 error_type = e.__class__.__name__
                 error_message = str(e)
+                if direct_schema_recovery:
+                    print(f"  ⚠️ [{agent_name}] Direct schema recovery stopped: {e}")
+                    final_output = {"_error": str(e), "agent": agent_name}
+                    extraction_method = "error"
+                    break
                 if _is_retryable_llm_error(e) and attempt < SA_RATE_LIMIT_RETRIES:
                     rate_limit_retries += 1
                     wait_s = _rate_limit_backoff(attempt)
@@ -1220,6 +1343,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 break
 
     # ── Path B: Direct LLM call (no deepagents or Path A failed) ────────
+    if final_output is None and direct_recovery_attempted:
+        # One formal attempt is the total per call_specialist; no provider,
+        # graph or direct-LLM fallback may silently repeat the same repair.
+        final_output = {
+            "_error": error_message or "Direct schema recovery did not produce a valid Output"
+        }
+        extraction_method = "error"
+        path_taken = "direct_schema_repair"
     if final_output is None:
         path_taken = "direct_llm"
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
@@ -1300,22 +1431,25 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         f"tools={len(tool_calls_made)} msgs={internal_message_count} tokens={total_tokens}"
     )
     status = "success" if extraction_method in {"structured_response", "tool_calls", "direct_structured_completion"} else "degraded"
+    if error_type in {"SchemaContractValidationError", "SystemicContractValidationError", "PharmacyContractValidationError"}:
+        status = "failed"
     if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
         status = "failed"
 
-    if current_context().get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
+    if ((state.get("run_contract_context") or current_context()).get("systemic_contract_v2")
+            and agent_name == "primary-oncology-specialist"
+            and isinstance(final_output, dict) and final_output.get("payload_version") == "2.0.0"):
         from schemas.v6_expert_schemas import read_primary_oncology_output
         try:
             final_output = read_primary_oncology_output(final_output).model_dump()
-            if final_output.get("payload_version") != "2.0.0":
-                raise ValueError("V2 run returned a legacy systemic payload")
         except (ValueError, TypeError) as exc:
-            status = "degraded"
+            status = "failed"
             error_type = "SystemicContractValidationError"
             error_message = str(exc)
     binding_findings = []
     if current_context().get("pharmacy_review_v1"):
-        if agent_name == PHARMACY_AGENT:
+        if agent_name == PHARMACY_AGENT and status == "success" and error_type not in {
+                "SchemaContractValidationError", "PharmacyContractValidationError"}:
             from schemas.v6_expert_schemas import OncologyPharmacyOutput
             try:
                 if not state.get("review_context_sha256"):
@@ -1335,6 +1469,8 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             for name, claims in final_output.items():
                 if name.endswith("_citations") and isinstance(claims, list):
                     binding_findings.extend(bind_claim_receipts(claims, rows, current_context()))
+    # Exact Output provenance remains the existing run/agent/revision identity.
+    output_id = f"{run_id}/{agent_name}/{state.get('source_revision', 0)}"
     sa_message = AIMessage(
         content=f"Report from {agent_name}:\n{json.dumps(final_output, indent=2, ensure_ascii=False)}",
         name=agent_name,
@@ -1342,7 +1478,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     sa_record = {
         "replayed_read_receipt_ids": recovered_read_receipts,
         "binding_findings": binding_findings,
-        "output_id": f"{run_id}/{agent_name}/{state.get('source_revision', 0)}",
+        "output_id": output_id,
         "source_revision": state.get("source_revision", 0),
         **({"review_context_sha256": state.get("review_context_sha256")} if agent_name == PHARMACY_AGENT else {}),
         "evidence_policy_events": deepcopy(current_context().get("policy_events", [])),
@@ -1361,6 +1497,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             if isinstance(final_output, dict) else None
         ),
         "rate_limit_retries": rate_limit_retries,
+        "formal_repair_attempted": direct_recovery_attempted,
         "tool_calls_made": tool_calls_made,
         "internal_message_count": internal_message_count,
         "token_usage": token_usage,
@@ -1793,21 +1930,48 @@ def _invoke_llm_with_retry(
     invoke_fn, payload: Any, *, node_label: str,
     max_attempts: int = LLM_NODE_RETRIES,
     backoff_seconds: tuple[float, ...] = SA_RATE_LIMIT_BACKOFF_SECONDS,
+    transport_retry: bool = True,
 ) -> Any:
-    """Retry only transient transport/rate-limit failures inside graph nodes.
+    """Retry transport failures and record numeric request metadata in state.
 
     ``max_attempts`` is the retry allowance *after* the first provider request.
-    Bounds are per graph invocation, not clinical-revision allowances.  A
-    structured report may therefore recover from a disconnected gateway without
-    discarding its current draft or spending an arbitration stage override.
+    Bounds are per graph invocation, not clinical-revision allowances. Numeric
+    request metadata never includes prompt/report text. When called inside a
+    node, ``observed_graph_node`` aggregates these receipt deltas without
+    changing this function's response or original exceptions. Outside a graph
+    (read-only inspection/unit probes) emission is a no-op.
     """
+    # Telemetry is enabled only by ``observed_graph_node`` through its scoped
+    # context variable; no ambient global counter or default debug flag exists.
+    from core.harness_observability import (
+        request_observation_enabled, request_text_chars, response_token_usage,
+    )
+    in_graph = request_observation_enabled()
+    def emit(request):
+        if in_graph:
+            from core.harness_observability import llm_observation_writer
+            llm_observation_writer()({"harness_observability": {
+                "llm_request_count": 1, "llm_requests": [request],
+            }})
     last_exc: Exception | None = None
     for attempt in range(max_attempts + 1):
         try:
-            return invoke_fn(payload)
+            started = time.perf_counter()
+            response = invoke_fn(payload)
+            emit({
+                "node_label": node_label, "request_text_chars": request_text_chars(payload),
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "status": "complete", "token_usage": response_token_usage(response),
+            })
+            return response
         except Exception as exc:
+            emit({
+                "node_label": node_label, "request_text_chars": request_text_chars(payload),
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "status": "error", "error_type": type(exc).__name__,
+            })
             last_exc = exc
-            if attempt >= max_attempts or not _is_retryable_llm_error(exc):
+            if attempt >= max_attempts or not transport_retry or not _is_retryable_llm_error(exc):
                 raise
             wait_s = backoff_seconds[min(attempt, len(backoff_seconds) - 1)]
             print(
@@ -2412,8 +2576,10 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         pending_tasks = prepare_tasks({
             **state, "sa_revision_requests": [pharmacy_request, *pending_request],
         }, outputs)
-    receipt_index = pharmacy_receipt_index(state["evidence_receipts"])
-    clinical_context = json.dumps({**context, "available_evidence_receipts": receipt_index}, ensure_ascii=False)
+    clinical_context = json.dumps(pharmacy_source_context(
+        outputs, state.get("patient_input", ""),
+        tasks=open_tasks(pending_tasks, PHARMACY_AGENT),
+        receipts=state["evidence_receipts"]), ensure_ascii=False)
     revision_tasks = revision_task_instructions(open_tasks(pending_tasks, PHARMACY_AGENT))
     # The current clinical_context is already in the new HumanMessage. Do not
     # append an identical second copy to a resumed checkpoint: long upstream
@@ -3388,6 +3554,42 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "failure_arbitration_stage_count": stage_count,
     }
 
+    if not state.get("final_report") and not _sa_revision_budget_allows(state):
+        # An exhausted SA execution is a machine-state decision. It does not
+        # need the patient record or another clinical arbitration purchase.
+        latest_records = {row.get("agent"): row
+                          for row in _latest_sa_outputs(state.get("sa_outputs", []))}
+        candidates = [{
+            "agent": row["agent"],
+            "reason": row.get("error_message") or row.get("error_type"),
+            "error_type": row.get("error_type"),
+        } for row in latest_records.values() if row.get("error_type") in {
+            "SystemicContractValidationError", "PharmacyContractValidationError",
+            "SchemaContractValidationError"}]
+        recovery_plan = schema_repair_recovery_plan({
+            **state, "sa_revision_requests": candidates,
+            "failure_arbitration_decision": {"action": "revise_sa"}})
+        requests = candidates if recovery_plan["authorized"] else []
+        action = "revise_sa" if requests else "stop"
+        rationale = (
+            "One bounded execution-only schema repair is authorized for the recorded formal Output error."
+            if requests else "SA execution is incomplete and its bounded repair budget is exhausted.")
+        print(f"🧭 [Failure Arbitration] stage={failure_stage}, action={action}, "
+              f"deterministic_execution_recovery={bool(requests)}.")
+        return {
+            "failure_arbitration_count": arbitration_count,
+            **budget_metadata,
+            "failure_arbitration_decision": {
+                "failure_stage": failure_stage, "action": action,
+                "rationale": rationale, "warning_disclosure": "",
+                "report_revision_instruction": "", "revision_requests": [],
+            },
+            "failure_arbitration_warning": "",
+            "sa_revision_requests": requests,
+            "messages": [SystemMessage(content=(
+                f"[Failure Arbitration] Deterministic execution decision: {action}; {rationale}"))],
+        }
+
     execution = state.get('report_execution_receipt') or {}
     if not state.get('final_report') and execution.get('status') == 'incomplete':
         # A missing report is never a clinical quality decision. Retry only an
@@ -3656,6 +3858,15 @@ def node_local_pharmacy_evidence_patch(state: MDTState, config: RunnableConfig =
     run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
     current_context()["_receipt_store"] = ReceiptStore(
         current_context(), f"{run_id}/{PHARMACY_AGENT}", state.get("evidence_receipts", []))
+    continuation_receipts = []
+    if eligible_pharmacy_patch_task(task, prior) == "evidence_handle":
+        # Continue the existing source, not a new evidence query. This closes
+        # the mechanical read gap before buying a small local model patch.
+        continuation_receipts = complete_label_section_reads(
+            current_context()["_receipt_store"], current_context(),
+            [claim for claims in prior["output"].values() if isinstance(claims, list)
+             for claim in claims if isinstance(claim, dict)
+             and claim.get("claim_id") == task.get("target_field")])
     kind, prompt = pharmacy_patch_prompt(
         task, prior, state.get("patient_input", ""), state.get("evidence_receipts", []))
     model = get_subagent_client_langchain().with_structured_output(PharmacyEvidencePatch)
@@ -3669,11 +3880,21 @@ def node_local_pharmacy_evidence_patch(state: MDTState, config: RunnableConfig =
     updated = apply_pharmacy_evidence_patch(
         prior, task, patch.model_dump(), state.get("patient_input", ""),
         state.get("evidence_receipts", []), current_context())
+    # Existing replayed reads become new physical receipts only after exact
+    # validation; they do not alter the clinical claim or reviewer judgment.
+    receipt_delta = [row for row in continuation_receipts
+                     if row["receipt_id"] not in {r.get("receipt_id")
+                                                 for r in state.get("evidence_receipts", [])}]
+    if receipt_delta:
+        updated = apply_pharmacy_evidence_patch(
+            updated, task, patch.model_dump(), state.get("patient_input", ""),
+            [*state.get("evidence_receipts", []), *receipt_delta], current_context())
     evaluated = evaluate_tasks(state.get("sa_revision_tasks"), [updated])
     refreshed = {**state, "sa_outputs": [updated], "workflow_validation": _current_pharmacy_findings(
         {**state, "sa_outputs": [updated]})}
     return {
         "sa_outputs": [updated],
+        **({"evidence_receipts": receipt_delta} if receipt_delta else {}),
         "sa_revision_tasks": evaluated,
         "workflow_validation": refreshed["workflow_validation"],
         "sa_revision_requests": [],
@@ -3685,7 +3906,24 @@ def node_local_pharmacy_evidence_patch(state: MDTState, config: RunnableConfig =
 def node_prepare_sa_revisions(state: MDTState):
 
     requests = state.get("sa_revision_requests") or []
+    recovery_plan = schema_repair_recovery_plan(state)
+    schema_recovery = (not _sa_revision_budget_allows(state)
+                       and (state.get("sa_schema_recovery_count", 0) or 0) == 0
+                       and not (_has_local_pharmacy_repair(state)
+                                and not requests)
+                       and recovery_plan["authorized"])
+    if schema_recovery:
+        requests = recovery_plan["requests"]
     revision_count = (state.get("sa_revision_count", 0) or 0) + 1
+    if schema_recovery:
+        # Replace the failed source execution's derived tasks, while retaining
+        # every unrelated owner's canonical clinical ledger.
+        state = {**state, "sa_revision_requests": requests,
+                 "sa_revision_tasks": {
+                     **recovery_plan["retained_tasks"],
+                     **{key: task for owner_tasks in recovery_plan["owner_tasks"].values()
+                        for key, task in owner_tasks.items()},
+                 }}
     request_lines = "\n".join(
         f"  - {r.get('agent')} [{r.get('severity', 'hard')}]: {r.get('reason')}"
         for r in requests if isinstance(r, dict)
@@ -3694,6 +3932,9 @@ def node_prepare_sa_revisions(state: MDTState):
     return {
         **consume_execution_recovery(state, PHARMACY_REVISION_RECOVERY),
         "sa_revision_count": revision_count,
+        "sa_schema_recovery_count": (state.get("sa_schema_recovery_count", 0) or 0)
+            + int(schema_recovery),
+        "sa_revision_requests": requests,
         "sa_preflight_revision_count": (state.get("sa_preflight_revision_count", 0) or 0)
             + int(any(r.get("severity") == "orchestrator_review" for r in requests)),
         "sa_revision_tasks": prepare_tasks(state, _latest_sa_outputs(state.get("sa_outputs", []))),
@@ -6261,10 +6502,31 @@ def node_evidence_audit(state: MDTState):
                 coverage['recovered_from_claim_ids'] = previous_ids
                 audit_output = {**audit_output, **claim_audit}
             else:
-                # Holistic findings retain their clinical/safety role; only the bounded
-                # active-claim path may supply audit_findings and EGR/SCR judgments.
-                claim_audit = audit_active_claims(
-                    report_dict, patient_input, temporal_context(current_context()), request_claim_batch)
+                # P4: a completed prior audit can be reused only for claims
+                # whose exact evidence and report wording context is unchanged.
+                # New/changed claims still go through independent active-claim
+                # review; partial/transport recovery uses the exact-ID path.
+                from core.audit_reuse import audit_reuse_plan, merge_reused_audit
+                reuse_plan = audit_reuse_plan(previous_audit, report_dict)
+                if reuse_plan['pending']:
+                    claim_audit = audit_active_claims(
+                        report_dict, patient_input, temporal_context(current_context()),
+                        request_claim_batch,
+                        claim_ids=[claim['claim_id'] for claim in reuse_plan['pending']],
+                        batch_id_prefix='active_claims')
+                    claim_audit['audit_request_receipts'] = deepcopy(
+                        audit_output.get('audit_request_receipts') or [])
+                    claim_audit = merge_reused_audit(
+                        previous_audit, reuse_plan, claim_audit, report_dict, report_sha256)
+                else:
+                    claim_audit = merge_reused_audit(
+                        previous_audit, reuse_plan, {'audit_findings': [], 'audit_coverage': {}},
+                        report_dict, report_sha256)
+                    claim_audit['audit_request_receipts'] = [{
+                        'batch_id': 'active_claims_reused',
+                        'status': 'not_invoked_for_exact_unchanged_claims',
+                        'claim_ids': claim_audit['audit_reuse']['reused_claim_ids'],
+                    }]
                 audit_output = {**audit_output, **claim_audit}
         audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
         from skills.evidence_reliability.scripts.report import (
@@ -6276,12 +6538,52 @@ def node_evidence_audit(state: MDTState):
         normalized_findings, enum_repairs = normalize_audit_finding_enums(
             audit_output.get('audit_findings') or [])
         audit_output['audit_findings'] = normalized_findings
+        if audit_output.get('audit_reuse'):
+            reused_ids = set(audit_output['audit_reuse'].get('reused_claim_ids') or [])
+            old_by_id = {
+                row.get('claim_id'): row
+                for row in (previous_audit.get('audit_findings') or [])
+                if isinstance(row, dict)
+            }
+            audit_output['audit_findings'] = [
+                {**row,
+                 'audit_context_fingerprint': audit_output['audit_reuse']['fingerprints'][row['claim_id']],
+                 'audited_report_sha256': report_sha256,
+                 **({'audit_reuse_status': 'exact_claim_and_context_reused'}
+                    if row.get('claim_id') in reused_ids else {})}
+                for row in normalized_findings
+            ]
         audit_output['audit_enum_normalization'] = {
             'status': 'applied' if enum_repairs else 'not_needed',
             'changes': enum_repairs,
             'policy': 'vocabulary_only_no_support_relaxation',
         }
         audit_output['audited_report_sha256'] = report_sha256
+        if active_claims(report_dict) and previous_ids is not None:
+            from core.audit_reuse import audit_claim_fingerprint
+            recovered_ids = set(previous_ids)
+            audit_output['audit_findings'] = [{
+                **finding,
+                'audit_context_fingerprint': audit_claim_fingerprint(report_dict, claim),
+                'audited_report_sha256': report_sha256,
+                **({'audit_reuse_status': 'exact_claim_and_context_reused'}
+                   if claim['claim_id'] not in recovered_ids
+                   and (previous_audit.get('audit_reuse') or {}).get('reused_claim_ids')
+                   and claim['claim_id'] in previous_audit['audit_reuse']['reused_claim_ids'] else {}),
+            } for claim in active_claims(report_dict)
+                for finding in audit_output.get('audit_findings') or []
+                if finding.get('claim_id') == claim['claim_id']]
+            audit_output['audit_reuse'] = {
+                'status': 'applied',
+                'reused_claim_ids': [claim['claim_id'] for claim in active_claims(report_dict)
+                                     if claim['claim_id'] not in recovered_ids],
+                'freshly_audited_claim_ids': previous_ids,
+                'fingerprints': {
+                    claim['claim_id']: audit_claim_fingerprint(report_dict, claim)
+                    for claim in active_claims(report_dict)
+                },
+                'unchanged_evidence_and_report_context_only': True,
+            }
         recovery_execution_error = audit_output.get('audit_execution_error')
         recovery_identity_error = (
             recovery_execution_error if isinstance(recovery_execution_error, dict)
@@ -6951,6 +7253,29 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
         r for r in (state.get("sa_revision_requests") or [])
         if isinstance(r, dict) and r.get("agent")
     ]
+    if not _sa_revision_budget_allows(state) and (
+            state.get("sa_schema_recovery_count", 0) or 0) < 1:
+        if _has_local_pharmacy_repair(state) and not requests:
+            requests = []
+        elif _has_local_pharmacy_repair(state) and any(
+                request.get("agent") == PHARMACY_AGENT for request in requests):
+            requests = [{
+                "agent": PHARMACY_AGENT, "finding_id": "pharmacy_current_findings",
+                "reason": "Reviewed local evidence defect remains open",
+                "instruction": "Patch only execution-owned evidence or exact patient quote; do not regenerate clinical review.",
+            }]
+        else:
+            recovery_plan = schema_repair_recovery_plan(state)
+            requests = recovery_plan["requests"]
+            if not requests:
+                print("🛑 [SA Revision] Formal recovery unavailable or already consumed; no new generation.")
+                return END
+            state = {**state, "sa_revision_requests": requests,
+                     "sa_revision_tasks": {
+                         **recovery_plan["retained_tasks"],
+                         **{key: task for owner_tasks in recovery_plan["owner_tasks"].values()
+                            for key, task in owner_tasks.items()},
+                     }}
     awaiting_output_ids = {
         task.get("checked_output_id")
         for task in open_tasks(state.get("sa_revision_tasks"))
@@ -6967,6 +7292,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
               "routing to independent review instead of another generation.")
         return "node_submitted_revision_review"
     if not requests:
+        print("🛑 [SA Revision] No authorized clinical revision remains; local-only paths do not regenerate.")
         return END
     grouped = {}
     for request in requests:
@@ -7003,6 +7329,9 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
             },
         }
         tasks = open_tasks(prepare_tasks(owner_state, latest_outputs), agent)
+        if all(schema_repair_task_identity(request)
+               for request in owner_requests):
+            tasks = [task for task in tasks if schema_repair_task_identity(task)]
         reason = ""
         instruction = revision_task_instructions(tasks)
 
@@ -7011,7 +7340,9 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
 
         pharmacy_fields = {}
         if agent == PHARMACY_AGENT:
-            pharmacy_context = pharmacy_source_context(latest_outputs, state.get("patient_input", ""))
+            pharmacy_context = pharmacy_source_context(
+                latest_outputs, state.get("patient_input", ""),
+                tasks=tasks, receipts=state.get("evidence_receipts", []))
             pharmacy_fields = {"review_context_sha256": pharmacy_context["source_context_sha256"],
                                "review_option_ids": pharmacy_context["source_option_ids"],
                                "clinical_context": json.dumps(pharmacy_context, ensure_ascii=False)}
@@ -7043,8 +7374,17 @@ def route_after_phase_1_5(state: MDTState) -> str:
     return "node_orchestrator_review"
 
 
+def _has_local_pharmacy_repair(state):
+    prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                  if row.get("agent") == PHARMACY_AGENT), None)
+    return any(eligible_pharmacy_patch_task(task, prior)
+               for task in open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT))
+
+
 def _can_redelegate_sa(state: MDTState) -> bool:
-    return bool(state.get("sa_revision_requests")) and _sa_revision_budget_allows(state)
+    return bool(state.get("sa_revision_requests")) and (
+        _sa_revision_budget_allows(state) or schema_repair_recovery_allows(state)
+        or _has_local_pharmacy_repair(state))
 
 
 def _sa_revision_budget_allows(state: MDTState) -> bool:
@@ -7152,6 +7492,8 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
         # mechanical failures the SA can act on. Route it back through the same
         # bounded repair/arbitration path instead of silently ending with
         # budget unspent.
+        if _has_local_pharmacy_repair(state):
+            return "node_prepare_quality_repair"
         if _source_repair_requests(state):
             if _sa_revision_budget_allows(state):
                 return "node_prepare_quality_repair"
@@ -7171,6 +7513,8 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
         return END
     # A complete negative clinical review is actionable source feedback. Reuse
     # the existing bounded repair/arbitration path instead of dropping it.
+    if _has_local_pharmacy_repair(state):
+        return "node_prepare_quality_repair"
     if _source_repair_requests(state):
         if _sa_revision_budget_allows(state):
             return "node_prepare_quality_repair"
@@ -7302,9 +7646,12 @@ def _scr_repair_requests(state):
     return requests
 
 
+# Backward-compatible name for node-level schema recovery tests/callers.
+_schema_repair_recovery_requests = schema_repair_recovery_requests
+
+
 def _source_repair_requests(state):
     """Return actionable source defects, excluding admitted review states.
-
     Awaiting review and blocked limitations remain visible in report warnings.
     They are not silently marked resolved and cannot force repeated SA calls.
     """
@@ -7354,7 +7701,26 @@ def _source_repair_requests(state):
 
 
 def node_prepare_quality_repair(state: MDTState):
-    return {"sa_revision_requests": _source_repair_requests(state),
+    requests = _source_repair_requests(state)
+    tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
+    prior = next((row for row in _latest_sa_outputs(state.get("sa_outputs", []))
+                  if row.get("agent") == PHARMACY_AGENT), None)
+    local = [task for task in tasks if eligible_pharmacy_patch_task(task, prior)]
+    if prior is not None and local:
+        # A locally repairable finding goes to the patch node. Other owners or
+        # genuinely clinical findings retain the ordinary bounded revision path.
+        if all(eligible_pharmacy_patch_task(task, prior) for task in tasks):
+            return {
+                "sa_revision_requests": [],
+                "messages": [SystemMessage(content=(
+                    "[Pharmacy Local Patch] Reviewed local evidence findings routed without whole-SA regeneration."))],
+            }
+        return {
+            "sa_revision_requests": requests,
+            "messages": [SystemMessage(content=(
+                "[Clinical Audit] Repair source SA; local evidence patch remains available for eligible pharmacy findings."))],
+        }
+    return {"sa_revision_requests": requests,
             "messages": [SystemMessage(content="[Clinical Audit] Repair source SA before rewriting report.")]}
 
 
@@ -7459,7 +7825,10 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
     arbitration_count = _arbitration_stage_counts(state).get(stage, 0)
     execution = state.get('report_execution_receipt') or {}
 
-    if not state.get('final_report') or execution.get('status') != 'complete':
+    if (not state.get('final_report') or execution.get('status') != 'complete') \
+            and not (action == "revise_sa" and state.get("sa_revision_requests")):
+        # A source schema repair has no report execution to retry; route only
+        # the exact formal defect through its bounded execution-only recovery.
         # Each incomplete request has at most one extra synthesis, including a
         # new failure after a successful recovery. Clinical budgets stay intact.
         if (not state.get('final_report')
@@ -7478,7 +7847,10 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
             return "node_orchestrator_review"
         return END
     if action == "revise_sa" and state.get("sa_revision_requests"):
-        return "node_prepare_sa_revisions"
+        if (_sa_revision_budget_allows(state) or schema_repair_recovery_allows(state)
+                or _has_local_pharmacy_repair(state)):
+            return "node_prepare_sa_revisions"
+        return END
     if action == "stop":
         return END
 
@@ -7530,48 +7902,12 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
                  Use 'workspace/traces/mdt_sessions.db' for production.
     """
     builder = StateGraph(MDTState)
-
-    # Phase 0
-    builder.add_node("node_triage", node_triage)
-
-    # Phase 1 — SA execution
-    builder.add_node("call_specialist_stage_1", call_specialist)
-    builder.add_node("aggregate_stage_1", lambda state: None)
-    builder.add_node("call_specialist_stage_2", call_specialist)
-    builder.add_node("aggregate_stage_2", lambda state: None)
-    builder.add_node("node_sa_completion_gate", node_sa_completion_gate)
-    builder.add_node("node_pharmacy_review", node_pharmacy_review)
-    builder.add_node("node_workflow_validation", node_workflow_validation)
-    builder.add_node("node_prepare_quality_repair", node_prepare_quality_repair)
-    builder.add_node("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review)
-    builder.add_node("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration)
-    builder.add_node("node_submitted_revision_review", node_submitted_revision_review)
-    builder.add_node("node_local_pharmacy_evidence_patch", node_local_pharmacy_evidence_patch)
-    builder.add_node("node_prepare_sa_revisions", node_prepare_sa_revisions)
-    builder.add_node("call_specialist_revision", call_specialist)
-    builder.add_node("aggregate_sa_revisions", lambda state: None)
-
-    # Phase 1.5 — parallel cross-validate + conflict-calculate
-    builder.add_node("node_cross_validate", node_cross_validate)
-    builder.add_node("node_conflict_calculate", node_conflict_calculate)
-    builder.add_node("aggregate_phase_1_5", lambda state: None)
-
-    # Phase 1.6 — debate (deferred)
-    builder.add_node("node_debate", node_debate)
-
-    # Draft report
-    builder.add_node("node_orchestrator_review", node_orchestrator_review)
-    builder.add_node("node_citation_verify", node_citation_verify)
-    builder.add_node("node_inline_citation_audit", node_inline_citation_audit)
-    builder.add_node("node_inline_citation_patch", node_inline_citation_patch)
-
-    # Phase 2 — evidence audit
-    builder.add_node("node_evidence_audit", node_evidence_audit)
-
-    # Phase 3 — three gates
-    builder.add_node("node_gate_1", node_gate_1)
-    builder.add_node("node_gate_2", node_gate_2)
-    builder.add_node("node_gate_3", node_gate_3)
+    # Register every executing graph node with concurrency-local counters.
+    # Aggregate joins remain zero-LLM nodes and are intentionally not timed.
+    _install_observed_graph_nodes(builder)
+    for name in ("aggregate_stage_1", "aggregate_stage_2",
+                 "aggregate_sa_revisions", "aggregate_phase_1_5"):
+        builder.add_node(name, lambda state: None)
 
     # ── Edges ──────────────────────────────────────────────
     builder.add_edge(START, "node_triage")
@@ -7673,6 +8009,41 @@ def build_v9_mdt_graph(db_path: Optional[str] = None):
     else:
         checkpointer = MemorySaver()
     return builder.compile(checkpointer=checkpointer)
+
+
+# Each node is registered once, with its concurrency-local execution telemetry.
+_OBSERVED_NODE_SPECS = [
+    ("node_triage", node_triage),
+    ("call_specialist_stage_1", call_specialist),
+    ("call_specialist_stage_2", call_specialist),
+    ("node_sa_completion_gate", node_sa_completion_gate),
+    ("node_pharmacy_review", node_pharmacy_review),
+    ("node_workflow_validation", node_workflow_validation),
+    ("node_prepare_quality_repair", node_prepare_quality_repair),
+    ("node_orchestrator_sa_preflight_review", node_orchestrator_sa_preflight_review),
+    ("node_orchestrator_failure_arbitration", node_orchestrator_failure_arbitration),
+    ("node_submitted_revision_review", node_submitted_revision_review),
+    ("node_local_pharmacy_evidence_patch", node_local_pharmacy_evidence_patch),
+    ("node_prepare_sa_revisions", node_prepare_sa_revisions),
+    ("call_specialist_revision", call_specialist),
+    ("node_cross_validate", node_cross_validate),
+    ("node_conflict_calculate", node_conflict_calculate),
+    ("node_debate", node_debate),
+    ("node_orchestrator_review", node_orchestrator_review),
+    ("node_citation_verify", node_citation_verify),
+    ("node_inline_citation_audit", node_inline_citation_audit),
+    ("node_inline_citation_patch", node_inline_citation_patch),
+    ("node_evidence_audit", node_evidence_audit),
+    ("node_gate_1", node_gate_1),
+    ("node_gate_2", node_gate_2),
+    ("node_gate_3", node_gate_3),
+]
+
+
+def _install_observed_graph_nodes(builder):
+    """Keep registration declarative instead of repeating wrapper calls."""
+    for name, node in _OBSERVED_NODE_SPECS:
+        builder.add_node(name, observed_graph_node(name, node))
 
 
 if __name__ == "__main__":
@@ -7845,7 +8216,7 @@ if __name__ == "__main__":
         "workflow_validation": None,
         "sa_revision_requests": [],
         "sa_revision_count": 0,
-        "sa_evidence_density_warnings": [],
+        "sa_schema_recovery_count": 0,
         "sa_evidence_review_decision": None,
         "sa_preflight_warnings": [],
         "sa_preflight_decision": None,

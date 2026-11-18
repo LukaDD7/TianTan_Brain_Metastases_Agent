@@ -303,6 +303,48 @@ def write_terminal_artifacts(trace_dir, thread_id, vals, *, latest_checkpoint_id
 
 
 
+def public_harness_observability(vals):
+    """Numeric execution counters only; no prompts, report text or model errors."""
+    metrics = vals.get('harness_observability') or {}
+    latest = {}
+    generations = {}
+    for row in vals.get('sa_outputs') or []:
+        if isinstance(row, dict) and row.get('agent'):
+            latest[row['agent']] = row
+            generations[row['agent']] = generations.get(row['agent'], 0) + 1
+    return {
+        'node_executions': {
+            str(name): {
+                'execution_count': row.get('execution_count'),
+                'total_duration_ms': row.get('total_duration_ms'),
+                'last_duration_ms': row.get('last_duration_ms'),
+            } for name, row in (metrics.get('node_executions') or {}).items()
+            if isinstance(row, dict)
+        },
+        'llm_request_count': metrics.get('llm_request_count')
+            if isinstance(metrics.get('llm_request_count'), int) else 0,
+        'llm_requests': [{
+            'node_label': row.get('node_label'),
+            'request_id': row.get('request_id'),
+            'request_text_chars': row.get('request_text_chars'),
+            'duration_ms': row.get('duration_ms'),
+            'status': row.get('status'),
+            'error_type': row.get('error_type'),
+            'token_usage': row.get('token_usage') or {},
+        } for row in metrics.get('llm_requests') or [] if isinstance(row, dict)],
+        'sa_generation_counts': generations,
+        'sa_tool_call_counts': {name: len(row.get('tool_calls_made') or [])
+                                for name, row in latest.items()},
+        'local_pharmacy_patch_count': sum(
+            isinstance(row.get('local_evidence_patch'), dict) for row in latest.values()),
+        'sa_schema_recovery_count': vals.get('sa_schema_recovery_count') or 0,
+        'sa_revision_count': vals.get('sa_revision_count') or 0,
+        'sa_preflight_revision_count': vals.get('sa_preflight_revision_count') or 0,
+        'report_revision_count': vals.get('revision_count') or 0,
+        'evidence_receipt_count': len(vals.get('evidence_receipts') or []),
+    }
+
+
 def write_execution_checks(trace_dir, thread_id, vals):
     if not trace_dir or not thread_id:
         return None
@@ -351,6 +393,7 @@ def write_execution_checks(trace_dir, thread_id, vals):
         'latest_checkpoint_id': ((vals.get('_latest_checkpoint_config') or {})
                                  .get('configurable', {}) or {}).get('checkpoint_id'),
         'execution_reasons': terminal_execution_reasons(vals),
+        'harness_observability': public_harness_observability(vals),
         'report_request_receipts': [{
             'batch_id': row.get('batch_id'), 'request_id': row.get('request_id'),
             'status': row.get('status'),

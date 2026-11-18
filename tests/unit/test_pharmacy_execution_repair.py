@@ -324,7 +324,7 @@ def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(m
         return {"sa_outputs": [], "evidence_receipts": [new_read]}
 
     monkeypatch.setattr(graph, "call_specialist", capture)
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
     })
     record = _pharmacy_record()
@@ -379,7 +379,7 @@ def test_checkpoint_recovery_completes_exact_review_graph_without_second_generat
     # fixture rather than retaining the deliberately incomplete initial output.
     monkeypatch.setattr(graph, "validate_review", lambda patient, outputs, receipts, run_context:
                         {"status": "clear", "findings": []})
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
     })
     monkeypatch.setattr(graph, "current_review", lambda outputs, patient: next((
@@ -610,7 +610,7 @@ def test_recovered_current_receipts_replace_stale_workflow_projection(monkeypatc
         return {"status": "clear", "findings": []}
 
     monkeypatch.setattr(graph, "validate_review", validate)
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
     })
     with patch("core.trace_recorder.get_sa_checkpointer",
@@ -650,7 +650,7 @@ def test_recovered_current_submission_replaces_stale_repair_with_exact_review(mo
         "evidence_handle": receipt_handle(read),
     }]
     monkeypatch.setattr(graph, "current_review", lambda outputs, patient: {"unchanged": True})
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"]})
     monkeypatch.setattr(graph, "call_specialist", lambda *args: (_ for _ in ()).throw(
         AssertionError("A mechanically admitted current Output must be reviewed, not regenerated")))
@@ -747,7 +747,7 @@ def test_pharmacy_reuse_refreshes_current_ledger_before_review(monkeypatch):
     contexts = []
     monkeypatch.setattr(graph, "call_specialist", lambda state, config=None:
         contexts.append(state) or {"sa_outputs": []})
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
     })
     monkeypatch.setattr(graph, "current_review", lambda outputs, patient: {"unchanged": True})
@@ -767,7 +767,7 @@ def test_unclosed_pharmacy_task_forces_real_submission_not_context_reuse(monkeyp
         return {"sa_outputs": []}
 
     monkeypatch.setattr(graph, "call_specialist", capture)
-    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient: {
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda outputs, patient, **projection: {
         "source_context_sha256": "a" * 64, "source_option_ids": ["option-1"],
     })
     monkeypatch.setattr(graph, "current_review", lambda outputs, patient: {"unchanged": True})

@@ -19,6 +19,11 @@ def merge_dict_state(left: Optional[Dict[str, Any]], right: Optional[Dict[str, A
     return merged
 
 
+def merge_harness_observability(left, right):
+    from core.harness_observability import merge_observability
+    return merge_observability(left, right)
+
+
 class MDTState(TypedDict):
     """
     Global State for the MDT Orchestration Graph (V9).
@@ -66,6 +71,7 @@ class MDTState(TypedDict):
     sa_preflight_decision: Optional[Dict[str, Any]]
     sa_revision_requests: Optional[List[Dict[str, Any]]]
     sa_revision_count: Optional[int]
+    sa_schema_recovery_count: Optional[int]
     sa_preflight_revision_count: Optional[int]
     submitted_revision_review_retry_count: Optional[int]
     submitted_revision_review_recovery: Optional[Dict[str, Any]]
@@ -75,6 +81,7 @@ class MDTState(TypedDict):
     failure_arbitration_count: Optional[int]
     failure_arbitration_stage_counts: Optional[Dict[str, int]]
     failure_arbitration_warning: Optional[str]
+    harness_observability: Annotated[Dict[str, Any], merge_harness_observability]
 
     # 5. Cross-Validation & Consistency Metrics (Phase 1.5)
     # These are populated by the cross_agent_validator script.

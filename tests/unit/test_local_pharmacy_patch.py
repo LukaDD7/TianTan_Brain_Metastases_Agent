@@ -129,6 +129,141 @@ def test_live_local_patch_node_uses_single_small_prompt_and_exact_submission(mon
     assert result["sa_revision_requests"] == []
 
 
+def test_mixed_pharmacy_findings_stay_on_bounded_clinical_revision_path():
+    import core.v9_orchestrator_graph as graph
+    context, _, _, record = fixture()
+    record["review_context_sha256"] = "a" * 64
+    ledger = {"oncology-pharmacy-specialist:binding_ph_1": {
+        "owner": "oncology-pharmacy-specialist", "finding_id": "binding_ph_1",
+        "target_field": "ph_1", "status": "pending",
+        "acceptance_checks": [{"kind": "bound_claims", "path": "", "claim_ids": ["ph_1"]}],
+    }, "oncology-pharmacy-specialist:wv_matrix": {
+        "owner": "oncology-pharmacy-specialist", "finding_id": "wv_matrix",
+        "target_field": "pharmacy_assessment.evidence_support_matrix",
+        "status": "unresolved", "description": "Clinical review is incomplete",
+    }}
+    state = {"patient_input": "synthetic", "run_contract_context": context,
+             "sa_outputs": [record], "sa_revision_tasks": ledger,
+             "workflow_validation": {"findings": []}}
+    state["sa_revision_tasks"] = graph.prepare_tasks(state, [record])
+    state.update(graph.node_orchestrator_sa_preflight_review(state))
+    assert state["sa_revision_requests"]
+    assert graph.route_after_orchestrator_sa_preflight_review(state) == "node_prepare_sa_revisions"
+    send = graph.dispatch_sa_revisions(state)[0]
+    context_payload = json.loads(send.arg["clinical_context"])
+    assert "available_evidence_receipts" in context_payload
+    assert len(send.arg["revision_tasks"]) == 2
+
+
+def test_local_patch_full_graph_admits_then_reviews_exact_generation(monkeypatch):
+    """Local patch -> mechanical admission -> exact independent clinical review."""
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from core.local_pharmacy_patch import PharmacyEvidencePatch
+    from langgraph.graph import END, START, StateGraph
+    from core.v9_state import MDTState
+
+    context, store, read, record = fixture()
+    assessment = record["output"]["pharmacy_assessment"]
+    assessment.update(source_context_sha256="a" * 64, option_reviews=[{
+        "source_option_id": "option-1", "status": "unresolved",
+        "assessment": "Synthetic routing fixture", "limitations": "No clinical conclusion",
+    }], evidence_support_matrix=[{
+        "clinical_question": "Synthetic coverage", "option_ids": ["option-1"],
+        "component_names": [], "evidence_ids": ["ph_1"], "support": "uncertain",
+        "patient_applicability": "Not assessed", "limitations_and_next_step": "No conclusion",
+    }])
+    for fact in assessment["fact_checks"]:
+        if fact["parameter"] == "current_medications":
+            fact["source_quote"] = "synthetic"
+        elif fact["parameter"] in {"neutrophils", "platelets"}:
+            fact["status"] = "needs_recent_value"
+    primary = {"agent": "primary-oncology-specialist", "output_id": "test/primary/0",
+               "source_revision": 0, "status": "success", "extraction_method": "structured_response",
+               "output": {"systemic_assessment": {"systemic_options": [{
+                   "option_id": "option-1", "components": []}]}}}
+    source_hash = graph.pharmacy_source_context([primary, record], "synthetic")["source_context_sha256"]
+    record["review_context_sha256"] = source_hash
+    assessment["source_context_sha256"] = source_hash
+    record["binding_findings"] = [{
+        "claim_id": "ph_1", "reason": "unknown_or_ambiguous_run_handle",
+        "source_handle": "Eunknown", "recovery": "read exact receipt",
+    }]
+    ledger = {"oncology-pharmacy-specialist:binding_ph_1": {
+        "owner": "oncology-pharmacy-specialist", "finding_id": "binding_ph_1",
+        "target_field": "ph_1", "status": "pending",
+        "baseline_revision": 3, "baseline_output_id": record["output_id"],
+        "acceptance_checks": [{"kind": "bound_claims", "path": "", "claim_ids": ["ph_1"]}],
+    }}
+    generations = []
+    reviews = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            generations.append(messages)
+            return PharmacyEvidencePatch(
+                kind="evidence_handle", evidence_handle=receipt_handle(read),
+                evidence_receipt_id=read["receipt_id"])
+
+    def review(state):
+        from core.revision_review import submitted_tasks
+        tasks = submitted_tasks(state)
+        reviews.append([task["checked_output_id"] for task in tasks])
+        resolutions = [{
+            "owner": task["owner"], "finding_id": task["finding_id"],
+            "status": "resolved", "rationale": "Synthetic independent exact-output review",
+        } for task in tasks]
+        from core.revision_tracking import apply_audit_resolutions
+        return {"sa_revision_tasks": apply_audit_resolutions(
+            state["sa_revision_tasks"], resolutions)}
+
+    monkeypatch.setattr(graph, "get_subagent_client_langchain", lambda: Model())
+    monkeypatch.setattr(graph, "call_specialist", lambda state, config=None: (_ for _ in ()).throw(
+        AssertionError("A valid local patch must not regenerate the whole clinical review: "
+                       + json.dumps(state.get("revision_tasks"), ensure_ascii=False))))
+    builder = StateGraph(MDTState)
+    builder.add_node("workflow", graph.node_workflow_validation)
+    builder.add_node("preflight", graph.node_orchestrator_sa_preflight_review)
+    builder.add_node("patch", graph.node_local_pharmacy_evidence_patch)
+    builder.add_node("review", review)
+    builder.add_node("pharmacy", graph.node_pharmacy_review)
+    builder.add_node("finish", lambda state: {"messages": []})
+    builder.add_edge(START, "workflow")
+    builder.add_conditional_edges("workflow", graph.route_after_workflow_validation,
+                                  {"node_orchestrator_sa_preflight_review": "preflight",
+                                   "node_submitted_revision_review": "review"})
+    builder.add_conditional_edges("preflight", graph.route_after_orchestrator_sa_preflight_review,
+                                  {"node_local_pharmacy_evidence_patch": "patch",
+                                   "node_cross_validate": "finish",
+                                   "node_conflict_calculate": "finish",
+                                   "node_prepare_sa_revisions": END})
+    builder.add_edge("patch", "workflow")
+    builder.add_edge("finish", END)
+    builder.add_edge("review", "pharmacy")
+    builder.add_edge("pharmacy", "workflow")
+    app = builder.compile()
+    config = {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}}
+    with evidence_context(context):
+        result = app.invoke({
+            "patient_input": "synthetic", "run_contract_context": context,
+            "sa_outputs": [primary, record], "sa_revision_tasks": ledger,
+            "evidence_receipts": store.rows(), "workflow_validation": {"findings": []},
+        }, {**config, "recursion_limit": 12})
+    assert len(generations) == 1 and len(reviews) == 1
+    assert reviews == [["synthetic/oncology-pharmacy-specialist/4"]]
+    assert result["sa_revision_tasks"]["oncology-pharmacy-specialist:binding_ph_1"]["status"] == "resolved"
+    latest = graph._latest_sa_outputs(result["sa_outputs"])[0]
+    assert latest["agent"] == "primary-oncology-specialist"
+    patched = next(row for row in graph._latest_sa_outputs(result["sa_outputs"])
+                   if row["agent"] == graph.PHARMACY_AGENT)
+    assert patched["binding_findings"] == []
+    assert patched["output"]["pharmacy_assessment"]["fact_checks"] == [
+        {**row, "observed_at": None} for row in record["output"]["pharmacy_assessment"]["fact_checks"]]
+
+
 def test_bad_handle_and_clinical_rewrite_are_rejected():
     context, store, _, record = fixture()
     task = {"finding_id": "binding_ph_1", "target_field": "ph_1", "acceptance_checks": []}
