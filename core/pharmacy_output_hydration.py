@@ -368,7 +368,7 @@ def reject_new_unattempted_obligations(prior_output, candidate_output):
 
 
 def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipts,
-                            context, pharmacy_scope) -> dict:
+                            context, pharmacy_scope, require_complete_matrix=True) -> dict:
     """Hydrate mechanical fields without changing clinical text or source hash."""
     hydrated = deepcopy(output)
     assessment = hydrated["pharmacy_assessment"]
@@ -376,6 +376,17 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
     for index, row in enumerate(assessment.get("evidence_support_matrix") or []):
         row["component_names"] = _component_names(
             row.get("option_ids") or [], table, f"evidence_support_matrix.{index}")
+    if require_complete_matrix:
+        expected_option_ids = set(table)
+        covered_option_ids = {
+            option_id
+            for row in assessment.get("evidence_support_matrix") or []
+            for option_id in row.get("option_ids") or []
+        }
+        missing_option_ids = sorted(expected_option_ids - covered_option_ids)
+        if missing_option_ids:
+            raise ValueError(
+                "evidence_support_matrix_missing_options:" + ",".join(missing_option_ids))
 
     ledger = build_pharmacy_execution_ledger(receipts, context, pharmacy_scope)
     rows = {row["receipt_id"]: row for row in receipts or ()

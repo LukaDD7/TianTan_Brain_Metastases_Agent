@@ -310,6 +310,33 @@ def test_matrix_exactly_copies_combination_and_hold_components(r13_hydration):
     assert matrix["opt_B"]["patient_applicability"] == "unchanged clinical text"
 
 
+@pytest.mark.parametrize("omitted_option_ids", [
+    ("opt_A", "opt_B", "opt_C", "opt_D"),
+    ("opt_B",),
+])
+def test_full_output_recovery_rejects_incomplete_matrix_before_review(
+        r13_hydration, omitted_option_ids):
+    output, _, _, _, _ = r13_hydration
+    output["pharmacy_assessment"]["evidence_support_matrix"] = [
+        row for row in output["pharmacy_assessment"]["evidence_support_matrix"]
+        if not set(row["option_ids"]) & set(omitted_option_ids)
+    ]
+    with pytest.raises(ValueError) as caught:
+        _hydrate(r13_hydration)
+    assert str(caught.value) == (
+        "evidence_support_matrix_missing_options:" + ",".join(omitted_option_ids))
+
+
+def test_matrix_coverage_uses_the_validated_table_for_one_shot_sources(r13_hydration):
+    output, upstream, options, store, context = r13_hydration
+    output["pharmacy_assessment"]["evidence_support_matrix"] = []
+    with pytest.raises(ValueError, match="evidence_support_matrix_missing_options:opt_A"):
+        hydrate_pharmacy_output(
+            output, upstream_outputs=upstream,
+            source_options=(option for option in options),
+            receipts=store.rows(), context=context, pharmacy_scope=SCOPE)
+
+
 def test_unknown_option_unselected_drug_and_incomplete_combination_fail_closed(r13_hydration):
     output, _, _, _, _ = r13_hydration
     baseline = deepcopy(output)

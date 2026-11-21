@@ -354,7 +354,9 @@ def _hydrate_submitted_execution_fields(output, patch, hydration_context):
     for field in submitted:
         candidate["pharmacy_assessment"][field] = deepcopy(patch[field])
     from core.pharmacy_output_hydration import hydrate_pharmacy_output
-    hydrated = hydrate_pharmacy_output(candidate, **hydration_context)
+    hydrated = hydrate_pharmacy_output(
+        candidate, **hydration_context,
+        require_complete_matrix="evidence_support_matrix" in submitted)
     for field in submitted:
         patch[field] = deepcopy(hydrated["pharmacy_assessment"][field])
 

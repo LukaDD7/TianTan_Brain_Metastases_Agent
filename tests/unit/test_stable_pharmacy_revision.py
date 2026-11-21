@@ -319,6 +319,31 @@ def test_recovery_projection_uses_same_sparse_matrix_hydration_and_preserves_pri
     assert metadata["changed_fields"] == ["evidence_support_matrix"]
 
 
+@pytest.mark.parametrize("handoff", [True, False])
+@pytest.mark.parametrize("matrix", [
+    [],
+    [{
+        "clinical_question": "Cross-cutting question without option coverage",
+        "option_ids": [], "evidence_ids": [], "support": "uncertain",
+        "patient_applicability": "Synthetic", "limitations_and_next_step": "Read evidence",
+    }],
+])
+def test_stable_matrix_patch_cannot_submit_incomplete_coverage(
+        matrix, handoff):
+    from core.evidence_policy import validate_context
+
+    record, hydration_context = _hydratable_record()
+    if not handoff:
+        hydration_context["context"] = validate_context({
+            key: value for key, value in hydration_context["context"].items()
+            if key != "evidence_handoff_version"
+        })
+    with pytest.raises(ValueError, match="evidence_support_matrix_missing_options:o1"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_support_matrix=matrix),
+            [_task("evidence_support_matrix")], hydration_context=hydration_context)
+
+
 def test_sparse_hydration_validates_against_claims_added_in_the_same_patch():
     record, hydration_context = _hydratable_record()
     claim = deepcopy(record["output"]["pharmacy_citations"][0])
@@ -1206,8 +1231,9 @@ def test_note_only_rejected_patch_uses_bounded_clinical_completion(monkeypatch, 
 
 @pytest.mark.parametrize("valid_completion", [True, False])
 @pytest.mark.parametrize("introduce_unattempted", [False, True])
+@pytest.mark.parametrize("empty_matrix_with_options", [False, True])
 def test_invalid_prior_output_uses_complete_structured_rebuild(
-        monkeypatch, valid_completion, introduce_unattempted):
+        monkeypatch, valid_completion, introduce_unattempted, empty_matrix_with_options):
     import core.v9_orchestrator_graph as graph
     from types import SimpleNamespace
     from langchain_core.messages import AIMessage, ToolMessage
@@ -1233,6 +1259,24 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(
             "drug_or_regimen": "给药前安全参数核验", "purpose": "monitoring",
             "explanation": "A patient-data gap must not become a new external evidence task.",
         })
+    options = []
+    upstream = []
+    if valid_completion and empty_matrix_with_options:
+        options = [{
+            "option_id": "o1", "action": "contingent", "title": "Synthetic option",
+            "components": [{"drug_name": "synthetic", "route": "oral"}],
+        }]
+        upstream = [{
+            "agent": "primary-oncology-specialist",
+            "output_id": "synthetic/primary/0", "source_revision": 0,
+            "status": "success", "extraction_method": "structured_response",
+            "output": {"systemic_assessment": {"systemic_options": options}},
+        }]
+        completion["pharmacy_assessment"]["option_reviews"] = [{
+            "source_option_id": "o1", "status": "reviewed",
+            "assessment": "Synthetic review", "limitations": "None", "evidence_ids": [],
+        }]
+        completion["pharmacy_assessment"]["evidence_support_matrix"] = []
     messages = [
         AIMessage(content="", tool_calls=[{
             "id": "rebuilt-output", "name": "OncologyPharmacyOutput", "args": completion,
@@ -1282,7 +1326,9 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(
             "run_contract_context": context,
             "evidence_receipts": store.rows(),
             "review_context_sha256": "a" * 64,
-            "review_option_ids": [],
+            "review_option_ids": [option["option_id"] for option in options],
+            "review_source_options": options,
+            "review_upstream_outputs": upstream,
             "is_revision": True,
             "source_revision": 1,
             "prior_output": {
@@ -1299,9 +1345,16 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(
     assert captured["response_format"].schema.__name__ == OncologyPharmacyOutput.__name__
     assert captured["response_format"].schema is not OncologyPharmacyOutput
     assert "stable_revision" not in output_record
-    if valid_completion and not introduce_unattempted:
+    if valid_completion and not introduce_unattempted and not empty_matrix_with_options:
         assert output_record["status"] == "success"
         assert output_record["output"]["pharmacy_assessment"]["source_context_sha256"] == "a" * 64
+    elif valid_completion and empty_matrix_with_options:
+        assert output_record["status"] == "failed"
+        assert output_record["error_type"] == "PharmacyContractValidationError"
+        assert output_record["error_message"] == "evidence_support_matrix_missing_options:o1"
+        assert graph._stable_pharmacy_revision_exhausted({
+            "run_contract_context": context, "sa_outputs": [output_record],
+        }) is True
     elif valid_completion:
         assert output_record["status"] == "failed"
         assert output_record["error_type"] == "PharmacyContractValidationError"
