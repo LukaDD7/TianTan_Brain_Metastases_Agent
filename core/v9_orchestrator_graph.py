@@ -1987,6 +1987,14 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         status = "failed"
     if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
         status = "failed"
+    if status == "success":
+        try:
+            final_output = validate_specialist_output(final_output, response_schema)
+        except SchemaContractValidationError as exc:
+            status = "failed"
+            error_type = _specialist_contract_error_type(agent_name, state)
+            error_message = str(exc)
+            schema_recovery_available = False
 
     receipt_rows = [
         *state.get("evidence_receipts", []),

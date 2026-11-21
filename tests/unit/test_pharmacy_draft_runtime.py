@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import get_args
 
 from langchain_core.messages import AIMessage, ToolMessage
+import pytest
 
 from core.evidence_policy import evidence_context, validate_context
 from core.evidence_receipts import ReceiptStore, _fetch_v1
@@ -11,7 +12,8 @@ from skills.evidence_reliability.scripts.handoff import receipt_handle
 from skills_sa.oncology_pharmacy_sa.tests.fixtures import pharmacy_output
 
 
-def test_stable_draft_uses_replayed_reads_for_deterministic_hydration(monkeypatch):
+@pytest.mark.parametrize("obligation_ids", [(None,), ("P", "P")])
+def test_stable_draft_uses_replayed_reads_for_deterministic_hydration(monkeypatch, obligation_ids):
     import core.v9_orchestrator_graph as graph
     import core.trace_recorder as trace_recorder
 
@@ -77,12 +79,12 @@ def test_stable_draft_uses_replayed_reads_for_deterministic_hydration(monkeypatc
         "limitations_and_next_step": "synthetic only",
     }]
     assessment["evidence_obligations"] = [{
-        "obligation_id": "ob_1",
+        **({"obligation_id": obligation_id} if obligation_id is not None else {}),
         "option_ids": ["o1"],
         "drug_or_regimen": "osimertinib",
         "purpose": "safety",
         "explanation": "synthetic clinical explanation",
-    }]
+    } for obligation_id in obligation_ids]
     output_call = {
         "id": "output-1",
         "name": "OncologyPharmacyOutput",
@@ -148,18 +150,91 @@ def test_stable_draft_uses_replayed_reads_for_deterministic_hydration(monkeypatc
     assert set(obligation_schema.model_fields) == {
         "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
     }
+    assert not obligation_schema.model_fields["obligation_id"].is_required()
     assert "component_names" not in matrix_schema.model_fields
     assert config["response_format"] is original_strategy
 
     record = result["sa_outputs"][0]
     assert record["status"] == "success", record.get("error_message")
-    obligation = record["output"]["pharmacy_assessment"]["evidence_obligations"][0]
-    assert obligation["status"] == "fulfilled"
-    assert obligation["regimen_components"] == ["osimertinib"]
-    assert obligation["required_sections"] == ["warnings_precautions"]
-    assert len(obligation["receipt_ids"]) == 2
+    for index, obligation in enumerate(record["output"]["pharmacy_assessment"]["evidence_obligations"], start=1):
+        assert obligation["obligation_id"] == f"P-{index:02d}"
+        assert obligation["status"] == "fulfilled"
+        assert obligation["regimen_components"] == ["osimertinib"]
+        assert obligation["required_sections"] == ["warnings_precautions"]
+        assert len(obligation["receipt_ids"]) == 2
     replayed_read = result["evidence_receipts"][0]
     assert record["replayed_read_receipt_ids"] == [replayed_read["receipt_id"]]
     assert obligation["receipt_ids"][-1] == receipt_handle(replayed_read)
     assert record["output"]["pharmacy_assessment"]["evidence_support_matrix"][0][
         "component_names"] == ["osimertinib"]
+
+
+def test_initial_draft_assigns_execution_owned_obligation_ids_without_mutating_input():
+    from schemas.pharmacy import EvidenceObligationDraft
+    from schemas.v6_expert_schemas import pharmacy_output_draft_schema
+
+    draft = pharmacy_output()
+    draft["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "P",
+        "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic-first",
+        "purpose": "safety",
+        "explanation": "First clinical obligation",
+    }, {
+        "obligation_id": "P",
+        "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic-second",
+        "purpose": "implementation",
+        "explanation": "Second clinical obligation",
+    }]
+
+    validated = pharmacy_output_draft_schema().model_validate(draft)
+    rows = validated.pharmacy_assessment.evidence_obligations
+    assert [row.obligation_id for row in rows] == ["P-01", "P-02"]
+    assert [row["obligation_id"] for row in draft["pharmacy_assessment"]["evidence_obligations"]] == ["P", "P"]
+    with pytest.raises(ValueError):
+        EvidenceObligationDraft.model_validate({
+            "option_ids": ["o1"],
+            "drug_or_regimen": "synthetic-revision",
+            "purpose": "safety",
+            "explanation": "Stable revisions must identify their existing target",
+        })
+
+
+def test_draft_preserves_unique_revision_identities_and_rejects_ambiguous_references():
+    from schemas.v6_expert_schemas import pharmacy_output_draft_schema
+
+    draft = pharmacy_output()
+    draft["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": obligation_id,
+        "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic-" + obligation_id,
+        "purpose": "safety",
+        "explanation": "Preserve this object across a complete revision",
+    } for obligation_id in ("OB-1", "OB-2")]
+    draft["pharmacy_assessment"]["findings"] = [{
+        "finding_id": "F-1",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "location": "evidence_obligations.OB-1",
+        "description": "Synthetic limitation",
+        "repair_instruction": "Read the required source",
+        "option_ids": ["o1"],
+    }]
+    validated = pharmacy_output_draft_schema().model_validate(draft)
+    assert [row.obligation_id for row in validated.pharmacy_assessment.evidence_obligations] == ["OB-1", "OB-2"]
+    assert validated.pharmacy_assessment.findings[0].location == "evidence_obligations.OB-1"
+
+    draft["pharmacy_assessment"]["evidence_obligations"][1]["obligation_id"] = "OB-1"
+    for location in (
+            "evidence_obligations.OB-1",
+            "pharmacy_assessment.evidence_obligations.OB-1",
+            "pharmacy_assessment.evidence_obligations.OB-1.explanation"):
+        draft["pharmacy_assessment"]["findings"][0]["location"] = location
+        with pytest.raises(ValueError, match="Ambiguous pharmacy obligation reference"):
+            pharmacy_output_draft_schema().model_validate(draft)
+
+    draft["pharmacy_assessment"]["evidence_obligations"][0]["obligation_id"] = " OB-1 "
+    draft["pharmacy_assessment"]["evidence_obligations"][1]["obligation_id"] = "OB-2"
+    with pytest.raises(ValueError, match="surrounding whitespace"):
+        pharmacy_output_draft_schema().model_validate(draft)

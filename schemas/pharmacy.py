@@ -86,6 +86,11 @@ class EvidenceObligationDraft(BaseModel):
     explanation: str
 
 
+class EvidenceObligationInitialDraft(EvidenceObligationDraft):
+    obligation_id: str | None = Field(default=None, description=(
+        "Execution-owned identity assigned deterministically by Python; omit from the initial draft."))
+
+
 class EvidenceSupportRowDraft(BaseModel):
     clinical_question: str
     option_ids: list[str]
@@ -146,7 +151,50 @@ class PharmacyAssessment(BaseModel):
 
 class PharmacyAssessmentDraft(PharmacyAssessment):
     evidence_support_matrix: list[EvidenceSupportRowDraft] = Field(default_factory=list)
-    evidence_obligations: list[EvidenceObligationDraft]
+    evidence_obligations: list[EvidenceObligationInitialDraft]
+
+    @model_validator(mode="before")
+    @classmethod
+    def assign_obligation_ids(cls, value):
+        if not isinstance(value, dict) or not isinstance(value.get("evidence_obligations"), list):
+            return value
+        rows = value["evidence_obligations"]
+        identities = [row.get("obligation_id") if isinstance(row, dict) else None for row in rows]
+        if any(isinstance(identity, str) and identity.strip()
+               and identity != identity.strip() for identity in identities):
+            raise ValueError("Pharmacy obligation IDs must not contain surrounding whitespace")
+        valid = [identity.strip() for identity in identities
+                 if isinstance(identity, str) and identity.strip()]
+        if len(valid) == len(rows) and len(set(valid)) == len(valid):
+            return value
+        duplicated = {identity for identity in valid if valid.count(identity) > 1}
+        for finding in value.get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            location = finding.get("location")
+            if isinstance(location, str):
+                location = location.removeprefix("pharmacy_assessment.")
+            if isinstance(location, str) and any(
+                    location == f"evidence_obligations.{identity}"
+                    or location.startswith(f"evidence_obligations.{identity}.")
+                    for identity in duplicated):
+                raise ValueError("Ambiguous pharmacy obligation reference: " + location)
+        reserved = {identity for identity in valid if identity not in duplicated}
+        rows_with_ids = []
+        next_id = 1
+        for row, identity in zip(rows, identities):
+            if not isinstance(row, dict):
+                rows_with_ids.append(row)
+                continue
+            if isinstance(identity, str) and identity.strip() in reserved:
+                rows_with_ids.append(row)
+                continue
+            while f"P-{next_id:02d}" in reserved:
+                next_id += 1
+            assigned = f"P-{next_id:02d}"
+            next_id += 1
+            rows_with_ids.append({**row, "obligation_id": assigned})
+        return {**value, "evidence_obligations": rows_with_ids}
 
 
 class WorkflowValidation(BaseModel):
