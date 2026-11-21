@@ -41,7 +41,14 @@ Request a targeted SA revision only when the defect is material:
   structured citations when present.
 
 Do not request revision merely to increase citation count. If the scanner signal
-is a false positive, say so and continue.
+is a false positive, say so and continue. This discretion applies to heuristic
+signals, not executor-confirmed `hard` structural repairs: Python preserves those
+requests even when your `revision_requests` is empty and ignores a conflicting
+request with the same `(agent, finding_id)`. Requests without a finding ID remain
+distinct until Python derives their stable identities. When upstream option identity
+is invalid, Python routes the source-owner repair first and defers pharmacy work
+until the pharmacy source context has been rebuilt; do not request a parallel
+pharmacy regeneration against the malformed context.
 
 Treat "the SA probably reasoned correctly" as insufficient when the issue is a
 missing structured citation for a drug label, OncoKB result, CNS penetrance

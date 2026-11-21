@@ -752,11 +752,23 @@ class OncologyPharmacyOutput(BaseModel):
         for claim in self.pharmacy_citations:
             if not claim.claim_id or not claim.claim_id.startswith("ph_"):
                 raise ValueError("Pharmacy claim_id must start with ph_")
-        # Findings can point to another specialist's existing claim. Only the
-        # pharmacy's own rules/options/reconciliation must use local ph_ IDs.
-        assessment = self.pharmacy_assessment.model_dump(exclude={"findings"})
-        validate_evidence_links(assessment, {},
-                                [c.model_dump() for c in self.pharmacy_citations])
+        # Findings and safety rules can point to another specialist's claim.
+        # Cross-specialty existence is checked against the complete Output set
+        # by workflow validation; local ph_ references remain self-contained.
+        assessment = self.pharmacy_assessment.model_dump(
+            exclude={"findings", "eligibility_and_safety"})
+        citations = [c.model_dump() for c in self.pharmacy_citations]
+        validate_evidence_links(assessment, {}, citations)
+        local_ids = {c.claim_id for c in self.pharmacy_citations}
+        for condition in self.pharmacy_assessment.eligibility_and_safety:
+            unknown_local = {
+                claim_id for claim_id in condition.rule_evidence_ids
+                if claim_id.startswith("ph_") and claim_id not in local_ids
+            }
+            if unknown_local:
+                raise ValueError(
+                    "Unknown pharmacy evidence claim_id in safety rule: "
+                    + str(sorted(unknown_local)))
         return self
 
 

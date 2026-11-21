@@ -2,14 +2,57 @@
 from __future__ import annotations
 
 from functools import wraps
+from contextlib import contextmanager
 import time
 import contextvars
 
 _OBSERVATION_WRITER = contextvars.ContextVar("tiantan_observation_writer", default=None)
+_PROVIDER_OBSERVATION = contextvars.ContextVar("tiantan_provider_observation", default=None)
 
 
 def request_observation_enabled():
     return _OBSERVATION_WRITER.get() is not None
+
+
+def provider_observation_checkpoint():
+    scope = _PROVIDER_OBSERVATION.get()
+    if scope is None:
+        return 0, 0, None
+    return scope["activity"], scope["terminal"], scope["request_id"]
+
+
+@contextmanager
+def provider_observation_scope():
+    parent = _PROVIDER_OBSERVATION.get()
+    scope = {"activity": 0, "terminal": 0, "request_id": None}
+    token = _PROVIDER_OBSERVATION.set(scope)
+    try:
+        yield
+    finally:
+        _PROVIDER_OBSERVATION.reset(token)
+        if parent is not None:
+            parent["activity"] += scope["activity"]
+            parent["terminal"] += scope["terminal"]
+            if scope["request_id"]:
+                parent["request_id"] = scope["request_id"]
+
+
+def _mutable_provider_observation():
+    scope = _PROVIDER_OBSERVATION.get()
+    if scope is None:
+        scope = {"activity": 0, "terminal": 0, "request_id": None}
+        _PROVIDER_OBSERVATION.set(scope)
+    return scope
+
+
+def note_provider_activity_observation(request_id):
+    scope = _mutable_provider_observation()
+    scope["activity"] += 1
+    scope["request_id"] = str(request_id)
+
+
+def note_provider_terminal_observation():
+    _mutable_provider_observation()["terminal"] += 1
 
 
 MAX_RECORDED_LLM_REQUESTS = 256
@@ -92,31 +135,31 @@ def observed_graph_node(name, node):
             stream_writer=capture)
         token = graph_config.var_child_runnable_config.set(child_config)
         writer_token = _OBSERVATION_WRITER.set(capture)
+        started = time.perf_counter()
         try:
-            started = time.perf_counter()
             result = node(state, *args, **kwargs)
         finally:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
             _OBSERVATION_WRITER.reset(writer_token)
             graph_config.var_child_runnable_config.reset(token)
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+            previous = merge_observability(*(event["harness_observability"]
+                                            for event in events))
+            merged = merge_observability(previous, {
+                "node_executions": {name: {"execution_count": 1,
+                                           "total_duration_ms": elapsed_ms}},
+            })
+            # ``last_duration_ms`` is latest per node, not a sum of last samples.
+            merged["node_executions"][name]["last_duration_ms"] = elapsed_ms
+            # Child/local states may not declare the global MDT telemetry channel.
+            # Emit the same numeric delta as a custom event too, without adding
+            # prompt/report text or relying on a mutable process-wide sink.
+            try:
+                from langgraph.config import get_stream_writer
+                get_stream_writer()({"harness_observability": merged})
+            except Exception:
+                pass
         if not isinstance(result, dict):
             result = {}
-        previous = merge_observability(*(event["harness_observability"]
-                                        for event in events))
-        merged = merge_observability(previous, {
-            "node_executions": {name: {"execution_count": 1,
-                                       "total_duration_ms": elapsed_ms}},
-        })
-        # ``last_duration_ms`` is latest per node, not a sum of last samples.
-        merged["node_executions"][name]["last_duration_ms"] = elapsed_ms
-        # Child/local states may not declare the global MDT telemetry channel.
-        # Emit the same numeric delta as a custom event too, without adding
-        # prompt/report text or relying on a mutable process-wide sink.
-        try:
-            from langgraph.config import get_stream_writer
-            get_stream_writer()({"harness_observability": merged})
-        except RuntimeError:
-            pass
         return {**result, "harness_observability": merged}
     # LangGraph preserves the function name as its default retry policy cache
     # key; the runtime metrics key above is the actual graph node name.

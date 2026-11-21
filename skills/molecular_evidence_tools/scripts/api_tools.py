@@ -858,7 +858,11 @@ def drug_label_lookup_skill(
         if cutoff:
             version = re.sub(r"[^0-9]", "", str(metadata.get("source_version") or ""))
             if len(version) != 8 or version > cutoff.replace("-", ""):
-                label.update({"status": "error", "retrieval_status": "error", "reason": "label_date_outside_or_unknown_at_knowledge_cutoff",
+                after_cutoff = len(version) == 8
+                label.update({"status": "blocked_by_policy" if after_cutoff else "error",
+                              "retrieval_status": "error",
+                              "reason": ("label_date_outside_or_unknown_at_knowledge_cutoff" if after_cutoff
+                                         else "label_date_unknown_at_knowledge_cutoff"),
                               "missing_sections": required, "safety_sections": {}, "sections": [], "source": source})
                 label["identity"].update(metadata)
                 return label

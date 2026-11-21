@@ -6,6 +6,7 @@ another repair generation. It never computes report EGR/SCR or invents closure.
 """
 import hashlib
 import json
+from copy import deepcopy
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -19,7 +20,11 @@ from core.audit_identity import (
     validate_revision_review_batch,
 )
 from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
-from core.revision_tracking import apply_audit_resolutions, open_tasks
+from core.revision_tracking import (
+    apply_audit_resolutions, contradictory_mechanical_closure, evaluate_tasks,
+    live_task_ledger, open_tasks, reconcile_mechanical_resolution, valid_binding_findings,
+)
+from core.clinical_output_admission import valid_clinical_output
 from core.local_pharmacy_patch import require_complete_withdrawal_disclosure
 
 
@@ -158,6 +163,61 @@ def _reviewed_submission_identities(tasks):
     } for task in tasks]
 
 
+def _pharmacy_revision_context(state, tasks, latest):
+    from core.revision_context import submitted_clinical_observation
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+        PHARMACY_AGENT, source_context,
+    )
+    stale = [task for task in tasks
+             if task.get("owner") == PHARMACY_AGENT
+             and task.get("target_field") == "source_context_sha256"]
+    if not stale:
+        return {}
+    baselines = {(task.get("baseline_output_id"), task.get("baseline_revision"))
+                 for task in stale}
+    if len(baselines) != 1:
+        raise ValueError("Stale pharmacy review requires one exact baseline generation")
+    current = latest.get(PHARMACY_AGENT) or {}
+    prior = next((record for record in reversed(state.get("sa_outputs") or [])
+                  if isinstance(record, dict)
+                  and record.get("agent") == PHARMACY_AGENT
+                  and record.get("output_id") == stale[0].get("baseline_output_id")
+                  and record.get("source_revision") == stale[0].get("baseline_revision")), None)
+    if prior is None:
+        raise ValueError("Stale pharmacy review requires its exact baseline Output")
+    prior_output = submitted_clinical_observation(prior.get("output") or {})
+    current_output = submitted_clinical_observation(current.get("output") or {})
+    differences = []
+    prior_assessment = prior_output.get("pharmacy_assessment") or {}
+    current_assessment = current_output.get("pharmacy_assessment") or {}
+    for field in sorted(set(prior_assessment) | set(current_assessment)):
+        if prior_assessment.get(field) != current_assessment.get(field):
+            differences.append({"field": "pharmacy_assessment." + field,
+                                "prior": prior_assessment.get(field),
+                                "current": current_assessment.get(field)})
+    prior_claims = {row.get("claim_id"): row for row in prior_output.get("pharmacy_citations") or []}
+    current_claims = {row.get("claim_id"): row for row in current_output.get("pharmacy_citations") or []}
+    for claim_id in sorted(set(prior_claims) | set(current_claims)):
+        if prior_claims.get(claim_id) != current_claims.get(claim_id):
+            differences.append({"field": "pharmacy_citations." + str(claim_id),
+                                "prior": prior_claims.get(claim_id),
+                                "current": current_claims.get(claim_id)})
+    return {PHARMACY_AGENT: {
+        "purpose": "Reassess stale pharmacy conclusions against the current upstream; identical resubmission is not evidence of applicability.",
+        "finding_ids": [task["finding_id"] for task in stale],
+        "current_upstream": source_context(
+            list(latest.values()), state.get("patient_input", "")),
+        "prior_pharmacy_output": prior_output,
+        "current_pharmacy_output": current_output,
+        "prior_identity": {"output_id": prior.get("output_id"),
+                           "source_revision": prior.get("source_revision")},
+        "current_identity": {"output_id": current.get("output_id"),
+                             "source_revision": current.get("source_revision")},
+        "declared_stable_revision": deepcopy(current.get("stable_revision") or {}),
+        "clinical_differences": differences,
+    }}
+
+
 def review_submitted_revisions(state, *, auditor_config, invoke,
                                previous_receipts=None, transport_classifier=None):
     """Return a fail-closed ledger update and full request/transport receipts.
@@ -167,7 +227,55 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
     full append-only receipt ledger and receives a delta with new receipts;
     the audit merge appends that delta exactly once.
     """
-    tasks = submitted_tasks(state)
+    latest = {}
+    for record in state.get("sa_outputs") or []:
+        if (isinstance(record, dict) and isinstance(record.get("agent"), str)
+                and record["agent"].strip()):
+            latest[record["agent"]] = record
+    review_ledger = deepcopy(state.get("sa_revision_tasks") or {})
+    mechanical_tasks = [task for task in review_ledger.values()
+                        if isinstance(task, dict)
+                        and task.get("closure_policy") == "mechanical_absence"]
+    fresh_workflow_validation = None
+    pharmacy_valid = valid_clinical_output(latest.get("oncology-pharmacy-specialist"))
+    if pharmacy_valid and any(task.get("owner") == "oncology-pharmacy-specialist"
+                              and not str(task.get("finding_id") or "").startswith("binding_")
+                              for task in mechanical_tasks):
+        from core.evidence_policy import current_context, evidence_context
+        from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+        with evidence_context(state.get("run_contract_context") or current_context()):
+            fresh_workflow_validation = validate_review(
+                state.get("patient_input", ""), list(latest.values()),
+                state.get("evidence_receipts") or [], current_context())
+    if fresh_workflow_validation is not None or any(
+            str(task.get("finding_id") or "").startswith("binding_")
+            for task in mechanical_tasks):
+        # Reconcile the full mechanical ledger before choosing this review's
+        # submissions. A resolved old task can reopen; an absent old finding can
+        # join this exact review. Unknown/invalid observations change neither.
+        review_ledger = evaluate_tasks(
+            review_ledger, list(latest.values()), fresh_workflow_validation or {})
+    tasks = [task for task in open_tasks(review_ledger)
+             if task.get("status") == "awaiting_clinical_review"]
+    legacy_review_identities = {
+        submitted_review_identity(task) for task in tasks
+        if isinstance(task.get("legacy_withdrawal_reconciliation"), dict)
+        and task["legacy_withdrawal_reconciliation"].get("checked_output_id")
+        == task.get("checked_output_id")
+        and task["legacy_withdrawal_reconciliation"].get("checked_revision")
+        == task.get("checked_revision")}
+    for task in tasks:
+        if task.get("closure_policy") != "mechanical_absence":
+            continue
+        is_binding = str(task.get("finding_id") or "").startswith("binding_")
+        record = latest.get(task.get("owner")) or {}
+        observed = (valid_clinical_output(record)
+                    and valid_binding_findings(record) is not None) if is_binding else (
+                        task.get("owner") == "oncology-pharmacy-specialist"
+                        and pharmacy_valid and fresh_workflow_validation is not None)
+        if not observed:
+            task["current_workflow_finding_present"] = True
+            review_ledger[f"{task['owner']}:{task['finding_id']}"] = deepcopy(task)
     result = {
         "status": "not_required" if not tasks else "incomplete",
         "expected_task_identities": [(task["owner"], task["finding_id"]) for task in tasks],
@@ -175,29 +283,49 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
         "revision_resolutions": [],
         "audit_request_receipts": [],
         "errors": [],
-        "sa_revision_tasks": state.get("sa_revision_tasks") or {},
+        **({"workflow_validation": fresh_workflow_validation}
+           if fresh_workflow_validation is not None else {}),
+        "sa_revision_tasks": review_ledger,
+        "_mechanical_reconciled_sa_revision_tasks": deepcopy(review_ledger),
+        "_pre_review_sa_revision_tasks": deepcopy(state.get("sa_revision_tasks") or {}),
     }
     if not tasks:
         return result
 
-    latest = {}
-    for record in state.get("sa_outputs") or []:
-        latest[record.get("agent")] = record
     # A withdrawn claim no longer exists as an active citation. Do not reject
     # the exact Output for lacking that claim; do require visible withdrawal
     # disclosure before the independent reviewer can judge the task.
+    disclosure_errors = []
     for task in tasks:
         withdrawn = task.get("withdrawn_claim_ids") or []
         if not withdrawn:
             continue
         output = (latest.get(task.get("owner")) or {}).get("output") or {}
-        if any(not require_complete_withdrawal_disclosure(output, claim_id)["complete"]
-               for claim_id in withdrawn):
-            result["errors"].append(
-                f"withdrawal_disclosure_required: {task.get('owner')}:{task.get('finding_id')}")
+        try:
+            incomplete = [claim_id for claim_id in withdrawn
+                          if not require_complete_withdrawal_disclosure(output, claim_id)["complete"]]
+        except (TypeError, ValueError) as exc:
+            result["errors"].append(f"Withdrawal disclosure projection failed: {exc}")
+            result["reviewed_submission_identities"] = []
             return result
+        if incomplete:
+            key = f"{task['owner']}:{task['finding_id']}"
+            disclosure_errors.append(f"withdrawal_disclosure_required: {key}")
+            task["status"] = "unresolved"
+            task["mechanical_failures"] = list(task.get("mechanical_failures") or []) + [
+                "withdrawal_disclosure_required: " + claim_id for claim_id in incomplete]
+            review_ledger[key] = deepcopy(task)
+    if disclosure_errors:
+        result["errors"].extend(disclosure_errors)
+        result["status"] = "not_required"
+        result["reviewed_submission_identities"] = []
+        result["sa_revision_tasks"] = review_ledger
+        result["_mechanical_reconciled_sa_revision_tasks"] = deepcopy(review_ledger)
+        return result
     try:
-        batches = revision_review_input(list(latest.values()), tasks)
+        batches = revision_review_input(
+            list(latest.values()), tasks,
+            supplemental_context=_pharmacy_revision_context(state, tasks, latest))
     except Exception as exc:
         result["errors"].append(f"Submitted revision projection failed: {type(exc).__name__}: {exc}")
         return result
@@ -263,6 +391,11 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
                 receipt["initial_identity_error"] = str(exc)
                 receipt["identity_repair_attempted"] = True
                 resolutions = validate_revision_review_batch(request(repair=True), batch_tasks)
+            resolutions = [reconcile_mechanical_resolution(task, resolution)
+                           for task, resolution in zip(batch_tasks, resolutions)]
+            for task, resolution in zip(batch_tasks, resolutions):
+                if submitted_review_identity(task) in legacy_review_identities:
+                    resolution["legacy_withdrawal_reconciliation"] = True
             if len(resolutions) != len(expected):
                 raise ValueError(f"Incomplete submitted-revision review: expected={expected}")
             if any(not _valid_submission_identity(identity)
@@ -291,7 +424,7 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
             submitted_review_identity(task) for task in reviewed_tasks] == [
             submitted_review_identity(task) for task in tasks]:
         result["sa_revision_tasks"] = apply_audit_resolutions(
-            state.get("sa_revision_tasks"), result["revision_resolutions"])
+            review_ledger, result["revision_resolutions"])
         result["status"] = "complete"
     return result
 
@@ -391,6 +524,8 @@ def merge_submission_reviews(audit_result, review):
             }
         seen = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
                  row.get("checked_revision")): _submission_verdict(row) for row in resolutions}
+        indices = {(row.get("owner"), row.get("finding_id"), row.get("checked_output_id"),
+                    row.get("checked_revision")): index for index, row in enumerate(resolutions)}
         for row in rows:
             if not _valid_submission_resolution(row):
                 return {
@@ -403,6 +538,18 @@ def merge_submission_reviews(audit_result, review):
                    row.get("checked_revision"))
             if key in seen:
                 if seen[key] != _submission_verdict(row):
+                    previous_row = resolutions[indices[key]]
+                    legacy_withdrawal_supersession = (
+                        row.get("legacy_withdrawal_reconciliation") is True
+                        and previous_row.get("resolution_source") == "deterministic_mechanical_absence")
+                    if (legacy_withdrawal_supersession
+                            or (row.get("resolution_source") == "deterministic_mechanical_absence"
+                                and row.get("status") == "resolved")):
+                        # Fresh mechanical evidence may change on the same Output.
+                        row = {**row, "superseded_review": deepcopy(previous_row)}
+                        resolutions[indices[key]] = row
+                        seen[key] = _submission_verdict(row)
+                        continue
                     return {
                         **review, "status": "incomplete",
                         "audit_request_receipts": current_receipts,
@@ -414,6 +561,7 @@ def merge_submission_reviews(audit_result, review):
                 # Idempotent retry of a retained successful batch. Do not reject
                 # it merely because another batch previously failed transport.
                 continue
+            indices[key] = len(resolutions)
             resolutions.append(row)
             identities.append(_submission_identity(row))
             seen[key] = _submission_verdict(row)
@@ -435,7 +583,7 @@ def _valid_submission_identity(task):
     )
 
 
-def submitted_review_is_current(state):
+def submitted_review_is_current(state, allow_stable_pharmacy_blocked=False):
     """The receipt covers exactly the submissions evaluated in this review.
 
     Resolutions are applied to the returned ledger only after every batch is
@@ -445,8 +593,23 @@ def submitted_review_is_current(state):
     review = (state.get("audit_result") or {}).get("submitted_revision_review") or {}
     if not isinstance(review, dict) or review.get("status") != "complete":
         return False
-    ledger = state.get("sa_revision_tasks") or {}
-    if not isinstance(ledger, dict):
+    context = state.get("run_contract_context") or {}
+    allow_blocked = (allow_stable_pharmacy_blocked
+                     and context.get("pharmacy_review_v1")
+                     and context.get("pharmacy_execution_mode") == "stable_v1")
+
+    def closed(task, verdict):
+        if verdict == "resolved" and task.get("status") == "resolved":
+            return True
+        return (allow_blocked and task.get("owner") == "oncology-pharmacy-specialist"
+                and task.get("closure_policy") == "clinical_review"
+                and verdict == "blocked" and task.get("status") == "blocked")
+    raw_ledger = state.get("sa_revision_tasks") or {}
+    if not isinstance(raw_ledger, dict) or any(
+            task is not None and not isinstance(task, dict) for task in raw_ledger.values()):
+        return False
+    ledger = live_task_ledger(raw_ledger)
+    if any(contradictory_mechanical_closure(task) for task in ledger.values()):
         return False
     if not _submission_history_is_consistent(review) or not review.get("reviewed_submission_identities"):
         return False
@@ -471,11 +634,11 @@ def submitted_review_is_current(state):
         # history. Only the latest ledger row is the current submission.
         if key in by_identity:
             task = by_identity[key]
-            if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
+            if not closed(task, resolutions.get(key)):
                 return False
-    ledger = state.get("sa_revision_tasks") or {}
-    if not isinstance(ledger, dict) or not ledger or len(identities) < len(ledger) or any(
-            not isinstance(task, dict) or not _valid_submission_identity(task) for task in ledger.values()):
+    ledger = live_task_ledger(raw_ledger)
+    if not ledger or len(identities) < len(ledger) or any(
+            not _valid_submission_identity(task) for task in ledger.values()):
         return False
     # Historical receipts remain append-only when the same finding is repaired
     # again. The current ledger must be a subset of those exact identities;
@@ -487,15 +650,19 @@ def submitted_review_is_current(state):
     if len(receipt_keys) != len(identities):
         return False
     for task in ledger.values():
+        if (task.get("status") == "resolved"
+                and task.get("closure_policy") == "mechanical_absence"
+                and task.get("current_workflow_finding_present") is True):
+            return False
         key = (task["owner"], task["finding_id"], task.get("checked_output_id"),
                task.get("checked_revision"))
-        if resolutions.get(key) != "resolved" or task.get("status") != "resolved":
+        if not closed(task, resolutions.get(key)):
             return False
         clinical_review = task.get("clinical_review") or {}
         if (not isinstance(clinical_review, dict)
                 or clinical_review.get("checked_output_id") != task.get("checked_output_id")
                 or clinical_review.get("checked_revision") != task.get("checked_revision")
-                or clinical_review.get("status") != "resolved"):
+                or clinical_review.get("status") != task.get("status")):
             return False
     return not submitted_tasks(state)
 
@@ -508,11 +675,19 @@ def submitted_review_audit_update(audit_result, review):
     merge the full reconstructed ledger a second time as an append event.
     """
     merged = merge_submission_reviews(audit_result, review)
-    # Partial review is observation history only. Keep the entire ledger open
-    # until one complete event covers every awaited generation; otherwise the
-    # next retry would omit successful tasks and evade the conflict check.
-    tasks = review.get("sa_revision_tasks") or {}
-    if review.get("status") == "complete":
+    # Preserve deterministic reconciliation independently of model transport.
+    # Only a complete merged review may apply clinical verdicts to this baseline.
+    baseline = review.get("_mechanical_reconciled_sa_revision_tasks")
+    if not isinstance(baseline, dict):
+        baseline = review.get("_pre_review_sa_revision_tasks")
+    tasks = deepcopy(baseline if isinstance(baseline, dict)
+                     else review.get("sa_revision_tasks") or {})
+    for key, current in tasks.items():
+        observed = (review.get("sa_revision_tasks") or {}).get(key) or {}
+        for field in ("closure_policy", "current_workflow_finding_present"):
+            if field in observed and isinstance(current, dict):
+                current[field] = deepcopy(observed[field])
+    if merged.get("status") == "complete":
         for row in review.get("revision_resolutions") or []:
             key = str(row.get("owner")) + ":" + str(row.get("finding_id"))
             current = tasks.get(key) or {}
@@ -523,16 +698,24 @@ def submitted_review_audit_update(audit_result, review):
                 # An event cannot close another generation by owner/finding alone.
                 continue
             tasks = apply_audit_resolutions(tasks, [row])
-    return {
+    updated = {
         **(audit_result or {}),
         "submitted_revision_review": {
-            key: value for key, value in merged.items() if key != "sa_revision_tasks"
+            key: value for key, value in merged.items()
+            if key not in {"sa_revision_tasks", "_pre_review_sa_revision_tasks",
+                           "_mechanical_reconciled_sa_revision_tasks"}
         },
         "submitted_revision_request_receipts": (
             ((audit_result or {}).get("submitted_revision_request_receipts") or [])
             + (review.get("audit_request_receipts") or [])),
         "sa_revision_tasks": tasks,
     }
+    if review.get("status") == "not_required" and not open_tasks(tasks):
+        previous = (audit_result or {}).get("submitted_revision_review") or {}
+        if (previous.get("status") == "complete" and submitted_review_is_current({
+                "sa_revision_tasks": tasks, "audit_result": audit_result})):
+            updated["submitted_revision_review"]["status"] = "complete"
+    return updated
 
 
 def review_message(review):

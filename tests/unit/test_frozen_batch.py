@@ -92,6 +92,25 @@ def test_sleep_can_delay_but_cannot_bypass_wall_clock_deadline(tmp_path):
     killpg.assert_called_once_with(12345, 15)
 
 
+def test_wall_clock_rollback_cannot_bypass_monotonic_deadline(tmp_path):
+    times = iter([100.0, 100.0, 131.0, 131.0])
+    started = dt.datetime(2026, 11, 5, tzinfo=dt.timezone.utc)
+    with patch("scripts.run_frozen_field_packet_batch.subprocess.Popen") as popen, \
+         patch("scripts.run_frozen_field_packet_batch.os.killpg") as killpg, \
+         patch("scripts.run_frozen_field_packet_batch.time.monotonic", side_effect=lambda: next(times)), \
+         patch("scripts.run_frozen_field_packet_batch.dt.datetime", wraps=dt.datetime) as clock:
+        clock.now.side_effect = [started, started - dt.timedelta(hours=7), started]
+        process = popen.return_value
+        process.pid = 12345
+        process.wait.side_effect = [subprocess.TimeoutExpired("cmd", 30), -15]
+        process.returncode = -15
+        result = run_case("/python", case_path(19), tmp_path, 19, "frozen", 30)
+    assert result["timed_out"] is True
+    assert result["execution_status"] == "timeout"
+    assert process.wait.call_args_list[0].kwargs["timeout"] == pytest.approx(30)
+    killpg.assert_called_once_with(12345, 15)
+
+
 def test_resume_after_sleep_before_timeout_uses_remaining_not_new_budget(tmp_path):
     times = iter([100.0, 100.01, 100.02, 100.03, 100.04])
     with patch("scripts.run_frozen_field_packet_batch.subprocess.Popen") as popen, \

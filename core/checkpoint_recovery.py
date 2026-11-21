@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from core.revision_review import _submission_history_is_consistent, submitted_review_is_current
-from core.revision_tracking import evaluate_tasks, open_tasks
+from core.revision_tracking import evaluate_tasks, live_task_ledger, open_tasks
 from core.run_artifacts import source_output_identities
 
 
@@ -86,8 +86,11 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
         raise ValueError("Checkpoint recovery must use the exact saved patient and execution state")
     if values.get("pharmacy_execution_recovery"):
         raise ValueError("Checkpoint recovery has already been authorized")
+    baseline_tasks = live_task_ledger(baseline_values["sa_revision_tasks"])
+    if any(not isinstance(task, dict) for task in baseline_tasks.values()):
+        raise ValueError("Checkpoint recovery requires a valid task ledger")
     if any(task.get("status") == "awaiting_clinical_review"
-           for task in baseline_values["sa_revision_tasks"].values()):
+           for task in baseline_tasks.values()):
         # A partially admitted Output still needs review, but a separate current
         # mechanical failure cannot be bypassed merely because another task is
         # awaiting. Revision recovery refreshes the whole current pharmacy Output.
@@ -95,7 +98,7 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
             raise ValueError("An awaiting exact Output must be reviewed before another recovery")
         if kind == SUBMITTED_REVIEW_RECOVERY and any(
                 task.get("status") in {"pending", "unresolved"}
-                for task in baseline_values["sa_revision_tasks"].values()):
+                for task in baseline_tasks.values()):
             raise ValueError("Review recovery cannot skip an unreviewed mechanical failure")
     elif kind == SUBMITTED_REVIEW_RECOVERY:
         raise ValueError("Review recovery requires an exact current awaiting submission")
@@ -104,7 +107,7 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     context = values.get("run_contract_context") or {}
     if not context.get("pharmacy_review_v1"):
         raise ValueError("Checkpoint recovery requires the pharmacy review contract")
-    tasks = list((values.get("sa_revision_tasks") or {}).values())
+    tasks = list(live_task_ledger(values.get("sa_revision_tasks")).values())
     if not all(isinstance(task, dict) for task in tasks):
         raise ValueError("Checkpoint recovery requires a valid task ledger")
     if any(not task.get("owner") or not task.get("finding_id")
@@ -279,7 +282,7 @@ def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
                     "attempt": 1, "max_attempts": 1, "extra_revision_budget": 0,
                     "status": "consumed", "consumed_by": "node_prepare_sa_revisions",
                     "clinical_approval": False}
-    tasks = state.get("sa_revision_tasks") or {}
+    tasks = live_task_ledger(state.get("sa_revision_tasks"))
     if (not tasks or recovery.get("kind") != PHARMACY_REVISION_RECOVERY
             or recovery.get("status") != "consumed"
             or recovery.get("consumed_by") != "node_prepare_sa_revisions"
@@ -287,6 +290,8 @@ def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
             or recovery.get("extra_revision_budget") not in {0, 1}
             or recovery.get("clinical_approval") is not False):
         raise ValueError("Physical replay requires the original consumed pharmacy recovery")
+    if any(not isinstance(task, dict) for task in tasks.values()):
+        raise ValueError("Physical replay requires a valid task ledger")
     if any(task.get("status") == "awaiting_clinical_review" for task in tasks.values()):
         raise ValueError("Physical replay cannot replace an exact-generation verdict")
     if recovery.get("physical_rebind_count") and not route_refresh:
@@ -309,6 +314,8 @@ def physical_rebind_execution_recovery(state, *, repair_commit, repair_sha256,
                          for row in current_sources.values()}
     evaluated = evaluate_tasks(prepared_tasks, _latest_source_records(state["sa_outputs"]))
     for key, task in evaluated.items():
+        if task is None:
+            continue
         before = tasks.get(key)
         if before is not None and before.get("status") in {"resolved", "blocked"}:
             continue
@@ -402,7 +409,7 @@ def reconcile_execution_recovery(state, kind, *, repair_commit,
                    for row in old_pending.values())):
         raise ValueError("Recovery replay requires valid original pending identities")
     added = {key: row for key, row in prepared_tasks.items()
-             if row.get("finding_id") not in old_pending
+             if isinstance(row, dict) and row.get("finding_id") not in old_pending
              and row.get("status") == "pending"}
     if any(row.get("checked_output_id") is not None
            or row.get("checked_revision") is not None

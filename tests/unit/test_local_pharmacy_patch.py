@@ -129,6 +129,45 @@ def test_live_local_patch_node_uses_single_small_prompt_and_exact_submission(mon
     assert result["sa_revision_requests"] == []
 
 
+def test_invalid_local_patch_is_failed_execution_not_graph_exception(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from core.local_pharmacy_patch import PharmacyEvidencePatch
+    from core.run_artifacts import terminal_execution_reasons
+
+    context, store, _, record = fixture()
+    key = "oncology-pharmacy-specialist:wv_quote"
+    task = {"owner": "oncology-pharmacy-specialist", "finding_id": "wv_quote",
+            "target_field": "fact_checks.current_medications", "status": "unresolved",
+            "baseline_revision": 2, "attempts": 0, "acceptance_checks": []}
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is PharmacyEvidencePatch
+            return self
+
+        def invoke(self, messages):
+            return PharmacyEvidencePatch(
+                kind="source_quote", evidence_handle="", evidence_receipt_id="",
+                source_quote="This sentence is absent from the patient record")
+
+    monkeypatch.setattr(graph, "get_subagent_client_langchain", lambda: Model())
+    state = {"patient_input": "actual patient medication text", "run_contract_context": context,
+             "sa_outputs": [record], "sa_revision_tasks": {key: task},
+             "evidence_receipts": store.rows(), "workflow_validation": {"findings": []}}
+    with evidence_context(context):
+        result = graph.node_local_pharmacy_evidence_patch(
+            state, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+    failed = result["sa_outputs"][0]
+    assert failed["status"] == "failed"
+    assert failed["error_type"] == "LocalPharmacyPatchValidationError"
+    assert failed["source_revision"] == 4
+    assert result["sa_revision_tasks"][key]["status"] == "unresolved"
+    terminal_state = {**state, **result}
+    assert graph.route_after_workflow_validation(terminal_state) == "node_orchestrator_failure_arbitration"
+    assert "missing_clinical_execution_provenance" in terminal_execution_reasons(terminal_state)
+
+
 def test_mixed_pharmacy_findings_stay_on_bounded_clinical_revision_path():
     import core.v9_orchestrator_graph as graph
     context, _, _, record = fixture()
@@ -272,3 +311,66 @@ def test_bad_handle_and_clinical_rewrite_are_rejected():
     updated = apply_pharmacy_evidence_patch(
         record, task, {"evidence_handle": "Eunknown"}, "record", store.rows(), context)
     assert updated["binding_findings"][0]["reason"] == "unknown_or_ambiguous_run_handle"
+
+
+def test_missing_patch_target_is_failed_execution_before_model_call(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    context, store, _, record = fixture()
+    key = "oncology-pharmacy-specialist:binding_missing"
+    task = {"owner": "oncology-pharmacy-specialist", "finding_id": "binding_missing",
+            "target_field": "ph_missing", "status": "unresolved", "attempts": 0,
+            "baseline_revision": 2, "acceptance_checks": []}
+    monkeypatch.setattr(graph, "get_subagent_client_langchain", lambda: pytest.fail(
+        "A missing exact claim identity must fail before purchasing a model patch"))
+    with evidence_context(context):
+        result = graph.node_local_pharmacy_evidence_patch({
+            "patient_input": "synthetic", "run_contract_context": context,
+            "sa_outputs": [record], "sa_revision_tasks": {key: task},
+            "evidence_receipts": store.rows(), "workflow_validation": {"findings": []},
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+    assert result["sa_outputs"][0]["status"] == "failed"
+    assert result["sa_outputs"][0]["error_type"] == "LocalPharmacyPatchValidationError"
+    assert result["sa_revision_tasks"][key]["status"] == "unresolved"
+    assert result["sa_revision_tasks"][key]["attempts"] == 1
+    assert "evidence_receipts" not in result
+
+
+def test_local_patch_attempts_are_charged_only_to_the_selected_task(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from core.local_pharmacy_patch import PharmacyEvidencePatch
+    context, store, read, record = fixture()
+    claim_key = "oncology-pharmacy-specialist:binding_ph_1"
+    fact_key = "oncology-pharmacy-specialist:wv_quote"
+    ledger = {
+        claim_key: {"owner": "oncology-pharmacy-specialist", "finding_id": "binding_ph_1",
+                    "target_field": "ph_1", "status": "unresolved", "attempts": 0,
+                    "baseline_revision": 2, "acceptance_checks": []},
+        fact_key: {"owner": "oncology-pharmacy-specialist", "finding_id": "wv_quote",
+                   "target_field": "fact_checks.current_medications", "status": "unresolved",
+                   "attempts": 0, "baseline_revision": 2, "acceptance_checks": []},
+    }
+
+    class Model:
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            return PharmacyEvidencePatch(
+                kind="evidence_handle", evidence_handle=receipt_handle(read),
+                evidence_receipt_id=read["receipt_id"])
+
+    monkeypatch.setattr(graph, "get_subagent_client_langchain", lambda: Model())
+    state = {"patient_input": "synthetic", "run_contract_context": context,
+             "sa_outputs": [record], "sa_revision_tasks": ledger,
+             "evidence_receipts": store.rows(), "workflow_validation": {"findings": []}}
+    with evidence_context(context):
+        for expected in (1, 2):
+            result = graph.node_local_pharmacy_evidence_patch(
+                state, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+            state = {**state, **result}
+            assert state["sa_revision_tasks"][claim_key]["attempts"] == expected
+            assert state["sa_revision_tasks"][fact_key]["attempts"] == 0
+    assert eligible_pharmacy_patch_task(state["sa_revision_tasks"][fact_key],
+                                        state["sa_outputs"][0]) == "source_quote"

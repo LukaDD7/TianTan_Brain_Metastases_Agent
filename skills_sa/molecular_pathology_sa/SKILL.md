@@ -61,10 +61,9 @@ This SA applies a strict separation between latent LLM judgment and deterministi
   - GOOD: `"Lung Adenocarcinoma"`, `"Non-Small Cell Lung Cancer"`, `"Colorectal Cancer"`, `"Breast Cancer"`, `"Melanoma"`.
   - BAD: `"nsclc_oncogene"`, `"cns_general"`；这些不是 OncoKB tumor type，不应传给 OncoKB。
 - 如果 OncoKB 返回 `status=success` 但没有 `therapy_options`、`highest_sensitive_level` 或
-  `highest_resistance_level`，先检查 `attempted_queries`。若怀疑是 endpoint、alteration
-  或 tumor type 不精确，可进行一次更明确的修复查询，例如使用
-  `endpoint_hint="protein_change"`、`alteration_candidates="E746_A750del;L747_A750delinsP"`
-  或 `tumor_type_candidates="Non-Small Cell Lung Cancer"`。不要把空结果解释成“无治疗证据”。
+  `highest_resistance_level`，先检查 `attempted_queries`。endpoint、常见别名和候选写法回退由工具内部完成；
+  只用更准确的病历变异原文或本病例 tumor type 补一次查询，不手工传 endpoint/候选修复参数。
+  不要把空结果解释成“无治疗证据”。
 - 不要查询未知、未提供、野生型、阴性或纯描述性 biomarker 的 OncoKB；应记录为待补检测或已知阴性。
 - 不要把 IHC-only/受体状态当作 OncoKB 分子变异查询，例如 ER(+)、PR(+)、MMR 蛋白表达、MSS、HER2 IHC 1+/2+/3+。HER2 IHC 3+ 应由乳腺/胃癌指南和病理判读标准支持；只有 FISH/ISH/NGS 明确 ERBB2 amplification/mutation 时才调用 OncoKB。
 - 如果没有明确可操作靶点，仍必须查询原发肿瘤指南证据来支持“应补检测项目”：
@@ -162,7 +161,7 @@ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/�
 
 当run启用evidence_handoff_version=1.0.0时：
 1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
-2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。**被引用章节必须读完**：若该section的读取返回read_required=true（continuation_offset非空），必须用同一continuation_handle+continuation_offset续读，直到continuation_offset为null，才可对该section整体内容作CitedClaim；未读完就引用整节会被binding判为read_remaining_section_before_citing_label_section退回。超长章节（>24000字符）允许窗口化引用，但claim措辞必须只覆盖实际读到的窗口。
+2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=12000)，有continuation_offset则使用continuation_handle与该offset继续读本题必需正文；不要用新生成的evidence_handle代替翻页源。**具体窗口结论可直接引用**：CitedClaim只覆盖实际读到的窗口时，不为装配引用读完整节；只有整节性结论必须读完，即用同一continuation_handle+continuation_offset续读至continuation_offset为null。需要整节覆盖而未读完时保持窗口化表述或披露限制，不反复重读旧窗口。
 3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
 4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
 5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。

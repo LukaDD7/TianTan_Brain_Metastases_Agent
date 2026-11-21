@@ -1,17 +1,28 @@
-"""Bounded execution-only schema repair after DeepAgents reaches its limit.
+"""Bounded execution-only schema repair for rejected specialist candidates.
 
 This module extracts actual rejected Output arguments and deterministic tool
-feedback from the already executed checkpoint. It never invents clinical fields
-or treats a fallback completion as an approved clinical revision.
+feedback from the already executed checkpoint or bounded completion. It never
+invents clinical fields or treats a fallback completion as an approved clinical
+revision.
 """
 from __future__ import annotations
 
 import json
+from typing import Any
+
+from pydantic import BaseModel
+
+from core.structured_revision import structured_output_acknowledgement_error
 
 
 MAX_SCHEMA_REPAIR_MESSAGES = 12
 MAX_SCHEMA_REPAIR_CHARS = 6000
 MAX_SCHEMA_REPAIR_RECORD_CHARS = 120000
+EVIDENCE_REFERENCE_KEYS = {"evidence_ids", "rule_evidence_ids"}
+
+
+class SchemaRepairEnvelope(BaseModel):
+    output: dict[str, Any]
 
 
 class SchemaContractValidationError(ValueError):
@@ -36,12 +47,13 @@ def rejected_output_attempts(messages, schema_name):
         if call_id in calls:
             # A later successful tool acknowledgement replaces an earlier error;
             # never repair a stale rejection after that Output was admitted.
-            results[call_id] = str(_message_value(message, "content", "") or "")
+            results[call_id] = structured_output_acknowledgement_error(
+                _message_value(message, "content", "") or "",
+                _message_value(message, "status", "success"))
     return [{
         "tool_call_id": call_id, "arguments": arguments,
         "tool_error": results[call_id][:MAX_SCHEMA_REPAIR_CHARS],
-    } for call_id, arguments in calls.items()
-        if "Error:" in results.get(call_id, "") or "Failed" in results.get(call_id, "")]
+    } for call_id, arguments in calls.items() if results.get(call_id) is not None]
 
 
 def _relevant_checkpoint_feedback(messages, attempts):
@@ -88,6 +100,146 @@ def _error_locations(validation_error, output):
     return locations
 
 
+def citation_claim_ids(output):
+    return {
+        claim.get("claim_id") for name, claims in (output or {}).items()
+        if (name.endswith("_citations") or name == "citations") and isinstance(claims, list)
+        for claim in claims if isinstance(claim, dict) and isinstance(claim.get("claim_id"), str)
+        and claim["claim_id"]
+    }
+
+
+def _is_pharmacy_output(output):
+    return isinstance(output, dict) and (
+        output.get("contract_id") == "TTBM-MDT-PHARMACY"
+        or "pharmacy_assessment" in output)
+
+
+def _cross_specialty_finding_path(output, path):
+    return (_is_pharmacy_output(output)
+            and len(path) >= 2 and path[0] == "pharmacy_assessment" and path[1] == "findings")
+
+
+def _cross_specialty_safety_path(output, path):
+    return (_is_pharmacy_output(output)
+            and len(path) >= 2 and path[0] == "pharmacy_assessment"
+            and path[1] == "eligibility_and_safety")
+
+
+def dangling_evidence_references(output):
+    """Enumerate every locally invalid reference, including all validator occurrences."""
+    known = citation_claim_ids(output)
+    rows = []
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                walk(child, (*path, key))
+        elif isinstance(value, list):
+            if path and path[-1] in EVIDENCE_REFERENCE_KEYS:
+                if not _cross_specialty_finding_path(output, path):
+                    safety_path = _cross_specialty_safety_path(output, path)
+                    unknown = list(dict.fromkeys(
+                        item for item in value if isinstance(item, str) and item not in known
+                        and (not safety_path or item.startswith("ph_"))))
+                    if unknown:
+                        rows.append({"path": ".".join(str(part) for part in path),
+                                     "unknown_claim_ids": unknown})
+            else:
+                for index, child in enumerate(value):
+                    walk(child, (*path, index))
+
+    walk(output, ())
+    return rows
+
+
+def prune_rejected_unknown_evidence_references(output, recovery_error):
+    validation_error = getattr(recovery_error, "validation_error", None)
+    errors = getattr(validation_error, "errors", lambda: [])()
+    if (not isinstance(output, dict) or not errors
+            or any("unknown" not in str(row.get("msg") or "").lower()
+                   or "claim_id" not in str(row.get("msg") or "").lower()
+                   for row in errors)):
+        return None
+    dangling = dangling_evidence_references(output)
+    if not dangling:
+        return None
+    from copy import deepcopy
+    candidate = deepcopy(output)
+    for row in dangling:
+        path = tuple(int(part) if part.isdigit() else part
+                     for part in row["path"].split("."))
+        parent = candidate
+        for part in path[:-1]:
+            parent = parent[part]
+        key = path[-1]
+        unknown = set(row["unknown_claim_ids"])
+        parent[key] = [item for item in parent[key]
+                       if not (isinstance(item, str) and item in unknown)]
+    return candidate
+
+
+def clinical_completion_required(output, schema):
+    """Identify required clinical content that an immutable-list patch cannot create."""
+    schema_name = getattr(schema, "__name__", "")
+    if not isinstance(output, dict):
+        return None
+    if schema_name == "StablePharmacyRevisionOutput":
+        metadata_fields = {"revision_note", "withdraw_claim_ids", "withdrawal_disclosure"}
+        clinical_fields = set(getattr(schema, "model_fields", {})) - metadata_fields
+        if not output.get("withdraw_claim_ids") and all(
+                output.get(field) is None for field in clinical_fields):
+            return ("Stable pharmacy revision requires clinical completion of an authorized "
+                    "field update or claim withdrawal; formal schema repair cannot create either")
+        return None
+    if schema_name != "OncologyPharmacyOutput":
+        return None
+    assessment = output.get("pharmacy_assessment")
+    if not isinstance(assessment, dict):
+        return ("Pharmacy assessment has an invalid clinical container type; "
+                "formal schema repair cannot reconstruct it")
+    expected = {"current_medications", "neutrophils", "platelets", "renal_function",
+                "hepatic_function", "prior_toxicity", "patient_preferences"}
+    checks = assessment.get("fact_checks") or []
+    if not isinstance(checks, list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("parameter"), str)
+            or not row.get("parameter").strip()
+            for row in checks):
+        return ("Pharmacy fact_checks require seven named clinical parameters; "
+                "formal schema repair cannot reconstruct malformed parameter entries")
+    actual = {row["parameter"] for row in checks}
+    if actual != expected or len(checks) != len(actual):
+        return ("Pharmacy fact_checks require clinical completion of all seven parameters; "
+                "formal schema repair cannot add, remove, or reorder those items")
+    reviews = assessment.get("option_reviews")
+    if (not isinstance(reviews, list) or not reviews
+            or any(not isinstance(row, dict) for row in reviews)):
+        return ("Pharmacy option_reviews require clinical completion against current source options; "
+                "formal schema repair cannot create or reconstruct those items")
+    if any(not isinstance(row.get("source_option_id"), str) or not row["source_option_id"]
+           for row in reviews):
+        return ("Pharmacy option identities require clinical completion; formal schema repair "
+                "cannot reconstruct malformed option_reviews")
+    declared = {row["source_option_id"] for row in reviews}
+    for field in ("eligibility_and_safety", "monitoring_and_reassessment", "findings", "evidence_obligations"):
+        rows = assessment.get(field, [])
+        if not isinstance(rows, list):
+            return (f"Pharmacy {field} requires clinical completion; formal schema repair "
+                    "cannot reconstruct a malformed clinical container")
+        for row in rows:
+            if not isinstance(row, dict):
+                return (f"Pharmacy {field} requires clinical completion; formal schema repair "
+                        "cannot reconstruct malformed clinical rows")
+            option_ids = row.get("option_ids", [])
+            if (not isinstance(option_ids, list)
+                    or any(not isinstance(item, str) or not item for item in option_ids)
+                    or not set(option_ids).issubset(declared)):
+                return ("Pharmacy option references require clinical completion against the declared "
+                        "option_reviews; formal schema repair cannot rename option identities")
+    return None
+
+
 def project_rejected_output_for_repair(output, validation_error, schema):
     """Keep exact error paths and referenced identities, not evidence prose.
 
@@ -101,13 +253,16 @@ def project_rejected_output_for_repair(output, validation_error, schema):
     locations = _error_locations(validation_error, output)
     if not locations:
         return deepcopy(output)
+    dangling = dangling_evidence_references(output)
+    errors = getattr(validation_error, "errors", lambda: [])()
+    if (all(not location for location in locations) and dangling and errors
+            and all("unknown" in str(row.get("msg") or "").lower()
+                    and "claim_id" in str(row.get("msg") or "").lower()
+                    for row in errors)):
+        locations = [tuple(int(part) if part.isdigit() else part
+                           for part in row["path"].split("."))
+                     for row in dangling]
     selected = {}
-    serialized_input = json.dumps(output, ensure_ascii=False)
-    if len(serialized_input) > 80000:
-        # A large rejected artifact is retained only in its checkpoint. Never
-        # select a few fields and pretend that is the complete clinical Output.
-        raise SchemaContractValidationError(
-            "Rejected Output exceeds the bounded repair projection limit")
     for location in locations:
         if not location:
             # Model-level cross-field validators need the complete Output. An
@@ -152,6 +307,46 @@ def project_rejected_output_for_repair(output, validation_error, schema):
     return result
 
 
+def schema_repair_output_context(output, validation_error, schema, *, tool_error,
+                                 recovery_kind="checkpoint_rejected_output_schema_repair"):
+    from copy import deepcopy
+    is_projection = validation_error is not None
+    rejected_output = (project_rejected_output_for_repair(output, validation_error, schema)
+                       if is_projection else deepcopy(output))
+    repairable_keys = None
+    if is_projection and isinstance(output, dict):
+        roots = {location[0] for location in _error_locations(validation_error, output)
+                 if location and isinstance(location[0], str)}
+        repairable_keys = sorted(roots) if roots else None
+    return {
+        "recovery_kind": recovery_kind,
+        "rejected_output": rejected_output,
+        "rejected_output_is_projection": is_projection,
+        "rejected_output_repairable_keys": repairable_keys,
+        "dangling_evidence_references": dangling_evidence_references(output),
+        "tool_contract_error": str(tool_error)[:MAX_SCHEMA_REPAIR_CHARS],
+        "recent_checkpoint_messages": [],
+        "recovery_limit": (
+            "Correct the actual rejected Output using only its existing values and "
+            "the shown deterministic tool error. Return {'output': {...}} with the corrected "
+            "fields. Omitted fields are restored exactly from the rejected Output. Do not "
+            "create new evidence, clinical facts, options, claims or claims of execution. "
+            "Preserve exact IDs, unknowns, clinical object list lengths, and list item "
+            "identities. Return complete ordered list items. For a conditional/unresolved "
+            "coverage item whose gap_ids is empty, you may link existing decision_gaps by "
+            "their exact gap_id or remove gap_ids not declared in decision_gaps; do not "
+            "create gap objects or other list items. dangling_evidence_references enumerates "
+            "every invalid evidence_ids/rule_evidence_ids path in one pass. At those paths only, "
+            "you may remove exactly the listed unknown IDs; preserve every valid ID and its order. "
+            "evidence_ids/rule_evidence_ids accept declared citation claim_id values only, never "
+            "finding_id, obligation_id, condition_id or receipt_id values. Pharmacy findings and "
+            "safety rules may reference real upstream claim IDs. Those external IDs are preserved; "
+            "only undeclared local ph_ IDs are listed for safety-rule pruning. Do not call "
+            "tools or reconstruct omitted history."
+        ),
+    }
+
+
 def schema_repair_checkpoint_context(messages, schema_name, *, schema=None, validation_error=None):
     """Use the latest rejected tool contract, not fabricated unavailable output."""
     attempts = rejected_output_attempts(messages, schema_name)
@@ -159,25 +354,10 @@ def schema_repair_checkpoint_context(messages, schema_name, *, schema=None, vali
         return None
     latest = attempts[-1]
     evidence = _relevant_checkpoint_feedback(messages, attempts)
-    if validation_error is not None:
-        rejected_output = project_rejected_output_for_repair(
-            latest["arguments"], validation_error, schema)
-    else:
-        rejected_output = latest["arguments"]
-    return {
-        "recovery_kind": "checkpoint_rejected_output_schema_repair",
-        "rejected_output": rejected_output,
-        "rejected_output_is_projection": validation_error is not None,
-        "tool_contract_error": latest["tool_error"],
-        "recent_checkpoint_messages": evidence,
-        "recovery_limit": (
-            "Correct the actual rejected Output using only its existing values and "
-            "the shown deterministic tool error. Return a complete Output, not a fragment. "
-            "Do not create new evidence, clinical "
-            "facts, options, claims or claims of execution. Preserve exact IDs and "
-            "unknowns. Do not call tools or reconstruct omitted history."
-        ),
-    }
+    context = schema_repair_output_context(
+        latest["arguments"], validation_error, schema, tool_error=latest["tool_error"])
+    context["recent_checkpoint_messages"] = evidence
+    return context
 
 
 def serialized_schema_repair_context(context):
@@ -188,23 +368,135 @@ def serialized_schema_repair_context(context):
     return text
 
 
-def repair_specialist_output(repaired, rejected, schema, *, projected=False):
+def repair_specialist_output(repaired, rejected, schema, *, projected=False, projection=None,
+                             repairable_keys=None):
     """Reconcile a scoped correction with the immutable rejected Output.
 
-    Full payloads are validated directly. For an explicitly scoped projection,
-    omitted fields are restored exactly; evidence citations cannot be rewritten
-    by the repair model. No Python clinical defaults or conclusions are added.
+    Omitted fields and top-level fields outside an authoritative projection are
+    restored exactly from the rejected Output; evidence citations cannot be
+    rewritten by the repair model. Coverage items may link existing decision
+    gaps or drop undeclared gap references, subject to schema validation. No
+    Python clinical defaults or conclusions are added.
     """
     from copy import deepcopy
+    if isinstance(repaired, SchemaRepairEnvelope):
+        repaired = repaired.output
+    elif isinstance(repaired, dict) and set(repaired) == {"output"} and isinstance(repaired["output"], dict):
+        repaired = repaired["output"]
+    if hasattr(repaired, "model_dump"):
+        repaired = repaired.model_dump(exclude_unset=True)
     candidate = deepcopy(repaired) if isinstance(repaired, dict) else repaired
-    if projected and isinstance(candidate, dict) and isinstance(rejected, dict):
-        projected_keys = set(candidate)
+    if isinstance(candidate, dict) and isinstance(rejected, dict):
+        authoritative_keys = (set(repairable_keys) if repairable_keys is not None
+                              else set(projection) if projected and isinstance(projection, dict) else None)
+        systemic_assessment = rejected.get("systemic_assessment") or {}
+        known_gap_ids = {
+            row.get("gap_id") for row in systemic_assessment.get("decision_gaps") or []
+            if isinstance(row, dict) and isinstance(row.get("gap_id"), str)}
+        known_citation_ids = citation_claim_ids(rejected)
+
+        def merge(repair_value, original_value, path=()):
+            if isinstance(repair_value, list) and not isinstance(original_value, list):
+                raise SchemaContractValidationError(
+                    "Schema repair cannot add, remove, or replace a clinical list at "
+                    + (".".join(str(part) for part in path) or "<root>"))
+            if isinstance(original_value, list):
+                field_name = path[-1] if path else None
+                if (field_name in EVIDENCE_REFERENCE_KEYS and isinstance(repair_value, list)
+                        and not _cross_specialty_finding_path(rejected, path)):
+                    safety_path = _cross_specialty_safety_path(rejected, path)
+                    expected = [item for item in original_value
+                                if isinstance(item, str) and (item in known_citation_ids
+                                    or (safety_path and not item.startswith("ph_")))]
+                    if repair_value == expected and repair_value != original_value:
+                        return deepcopy(repair_value)
+                    if repair_value != original_value:
+                        raise SchemaContractValidationError(
+                            "Schema repair may only prune unknown evidence references at "
+                            + ".".join(str(part) for part in path))
+                if not isinstance(repair_value, list) or len(repair_value) != len(original_value):
+                    raise SchemaContractValidationError(
+                        "Schema repair cannot add, remove, or replace a clinical list at "
+                        + (".".join(str(part) for part in path) or "<root>"))
+                if any(not isinstance(original_item, (dict, list)) and repair_item != original_item
+                       for repair_item, original_item in zip(repair_value, original_value)):
+                    raise SchemaContractValidationError(
+                        "Schema repair cannot add, remove, or replace a clinical list at "
+                        + (".".join(str(part) for part in path) or "<root>"))
+                merged_items = []
+                for repair_item, original_item in zip(repair_value, original_value):
+                    if isinstance(repair_item, dict) and isinstance(original_item, dict):
+                        identity_keys = [key for key, value in original_item.items()
+                                         if (key == "id" or (key.endswith("_id")
+                                             and key not in {"claim_id", "evidence_id"}))
+                                         and isinstance(value, (str, int))]
+                        if identity_keys:
+                            if any(repair_item.get(key) != original_item[key] for key in identity_keys):
+                                raise SchemaContractValidationError(
+                                    "Schema repair cannot reorder or mix identified clinical list items at "
+                                    + ".".join(str(part) for part in (*path, len(merged_items))))
+                        elif set(original_item) - set(repair_item):
+                            raise SchemaContractValidationError(
+                                "Unidentified clinical list items must be returned in full at "
+                                + ".".join(str(part) for part in (*path, len(merged_items))))
+                    merged_items.append(merge(repair_item, original_item, (*path, len(merged_items))))
+                return merged_items
+            if isinstance(repair_value, dict) and isinstance(original_value, dict):
+                merged = deepcopy(repair_value)
+                if "gap_ids" in merged and "gap_ids" not in original_value:
+                    original_value = {**original_value, "gap_ids": []}
+                for key, value in original_value.items():
+                    if key not in merged:
+                        merged[key] = deepcopy(value)
+                        continue
+                    valid_gap_ids = (
+                        key == "gap_ids" and isinstance(merged[key], list)
+                        and all(isinstance(item, str) and item for item in merged[key])
+                        and len(set(merged[key])) == len(merged[key]))
+                    gap_completion = (
+                        key == "gap_ids" and value == [] and valid_gap_ids and bool(merged[key])
+                        and original_value.get("status") in {"conditional", "unresolved"})
+                    gap_pruning = (
+                        key == "gap_ids" and valid_gap_ids and isinstance(value, list)
+                        and all(isinstance(item, str) for item in value)
+                        and bool(set(value) - known_gap_ids)
+                        and set(merged[key]).issubset(set(value))
+                        and set(merged[key]).issubset(known_gap_ids))
+                    if (key == "gap_ids" and merged[key] != value
+                            and not gap_completion and not gap_pruning):
+                        raise SchemaContractValidationError(
+                            "Schema repair cannot add, remove, or replace a clinical list at "
+                            + ".".join(str(part) for part in (*path, key)))
+                    if not gap_completion and not gap_pruning:
+                        merged[key] = merge(merged[key], value, (*path, key))
+                for key, value in list(merged.items()):
+                    if key not in original_value and isinstance(value, (dict, list)):
+                        merged[key] = merge(value, {} if isinstance(value, dict) else [], (*path, key))
+                return merged
+            return deepcopy(repair_value)
+
         for key, value in rejected.items():
-            if key.endswith("_citations") or key == "citations":
+            is_citations = key.endswith("_citations") or key == "citations"
+            if is_citations or key not in candidate or (
+                    authoritative_keys is not None and key not in authoritative_keys):
                 candidate[key] = deepcopy(value)
-            elif key not in projected_keys:
-                candidate[key] = deepcopy(value)
-    return validate_specialist_output(candidate, schema)
+            else:
+                candidate[key] = merge(candidate[key], value, (key,))
+        for key in list(candidate):
+            is_citations = key.endswith("_citations") or key == "citations"
+            if (key not in rejected and not is_citations
+                    and (authoritative_keys is None or key in authoritative_keys)
+                    and isinstance(candidate[key], (dict, list))):
+                candidate[key] = merge(
+                    candidate[key], {} if isinstance(candidate[key], dict) else [], (key,))
+            if key not in rejected and (is_citations or (
+                    authoritative_keys is not None and key not in authoritative_keys)):
+                del candidate[key]
+    try:
+        return validate_specialist_output(candidate, schema)
+    except SchemaContractValidationError as exc:
+        exc.repair_candidate = candidate
+        raise
 
 
 def validate_specialist_output(output, schema):
@@ -230,11 +522,17 @@ def rejected_output_validation_error(messages, schema_name, schema):
     if not attempts:
         return None
     from core.structured_revision import confirmed_structured_outputs
-    confirmed = {call_id for call_id, _ in confirmed_structured_outputs(messages)}
+    confirmed = confirmed_structured_outputs(messages)
     if confirmed:
-        # An admitted Output ends this schema-repair lineage. Any subsequent
-        # formal error belongs to a fresh generation, never the admitted one.
-        return None
+        latest = attempts[-1]
+        confirmed_id = confirmed[-1][0]
+        confirmed_position = max((index for index, message in enumerate(messages)
+                                  if _message_value(message, "tool_call_id") == confirmed_id), default=-1)
+        attempt_position = max((index for index, message in enumerate(messages)
+                                for call in (_message_value(message, "tool_calls", []) or [])
+                                if call.get("id") == latest["tool_call_id"]), default=-1)
+        if attempt_position < confirmed_position:
+            return None
     try:
         validate_specialist_output(attempts[-1]["arguments"], schema)
     except SchemaContractValidationError as exc:

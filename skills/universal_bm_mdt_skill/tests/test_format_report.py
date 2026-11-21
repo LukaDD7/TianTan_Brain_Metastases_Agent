@@ -208,6 +208,8 @@ def test_generate_html_report_renders_research_status_banner():
     assert "已生成报告，含研究审阅警告" in html
     assert "Inline citation: FAIL" in html
     assert "systemic_therapy_recommendation: citation format issue" in html
+    assert "会诊状态: <span class=\"unknown\">带警告完成 (REVIEW REQUIRED)</span>" in html
+    assert "会诊状态: <span class=\"passed\"" not in html
 
 
 def test_markdown_uses_metadata_status_instead_of_gate3_safety_violation_label():
@@ -238,6 +240,48 @@ def test_markdown_uses_metadata_status_instead_of_gate3_safety_violation_label()
 
     assert "**会诊状态**: ⚠️ 带警告完成 (REVIEW REQUIRED)" in markdown
     assert "Safety Violation" not in markdown
+
+
+def test_failed_audit_is_not_described_as_warning_admission():
+    report_dict = {
+        "overall_confidence": "中",
+        "mdt_consensus": "仅供研究复核。",
+        "patient_summary": {
+            "patient_demographics": "N/A",
+            "primary_diagnosis": "N/A",
+            "kps_score": "N/A",
+        },
+        "imaging_assessment": {},
+        "claim_citations": [],
+        "report_metadata": {
+            "completion_status": "research_report_saved_with_unresolved_gates",
+            "gate_1_passed": False,
+            "gate_2_passed": None,
+            "gate_3_passed": True,
+            "failure_arbitration_warning": "",
+        },
+    }
+    kwargs = dict(
+        report_dict=report_dict,
+        thread_id="test_failed_audit_status",
+        gate_3_passed=True,
+        safety_audit={},
+        sa_outputs=[],
+        conflict_records=[],
+        gate_1_passed=False,
+        gate_1_metrics={"egr": 1.0, "support_consistency_rate": 0.7, "passed": False},
+    )
+
+    markdown = generate_markdown_report(**kwargs)
+    html = generate_html_report(**kwargs)
+
+    assert "质量门未全部通过" in markdown
+    assert "未获临床批准" in markdown
+    assert "仲裁后带警示放行" not in markdown
+    assert "仲裁后带警示放行" not in html
+    assert "已生成研究报告，质量门未全通过" in html
+    assert "会诊状态: <span class=\"failed\">研究报告，质量门未全通过</span>" in html
+    assert "会诊状态: <span class=\"passed\"" not in html
 
 
 def test_html_status_banner_renders_actionability_warnings():

@@ -33,7 +33,8 @@ def test_stage_2_never_admits_rejected_stage_1_clinical_payload():
     })
     assert len(sends) == 2
     for send in sends:
-        text = send.arg["patient_input"]
+        assert send.arg["patient_input"] == "leakage-controlled synthetic input"
+        text = send.arg["clinical_context"]
         assert "REJECTED_CLINICAL_SENTINEL" not in text
         assert "recommended_systemic_drug" not in text
         assert "VALID_STRUCTURED_SENTINEL" in text
@@ -51,10 +52,40 @@ def test_stage_2_marks_accepted_but_empty_structured_output_unavailable():
             "extraction_method": "structured_response", "output_id": "test/source/0", "source_revision": 0, "output": {},
         }],
     })
-    text = sends[0].arg["patient_input"]
+    assert sends[0].arg["patient_input"] == "leakage-controlled synthetic input"
+    text = sends[0].arg["clinical_context"]
     assert "Stage 1 execution unavailable from [imaging-specialist]" in text
     assert "empty_structured_output" in text
     assert "Diagnostic Assessment from [imaging-specialist]" not in text
+
+
+def test_stage_2_uses_compact_recoverable_upstream_model_view():
+    from core.v9_orchestrator_graph import dispatch_stage_2
+    output = {
+        "lesion_count": 2,
+        "imaging_citations": [{
+            "claim": "Keep upstream clinical claim", "evidence_handle": "E-upstream",
+            "source_core_summary": "s" * 5000, "tool_args_json": "{\"large\":true}",
+        }],
+    }
+    sends = dispatch_stage_2({
+        "patient_input": "raw patient facts",
+        "stage_2_agents": ["radiation-oncology-specialist"],
+        "run_contract_context": {"pharmacy_review_v1": True},
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success", "output": output,
+            "extraction_method": "structured_response", "output_id": "test/source/0",
+            "source_revision": 0,
+        }],
+    })
+    assert sends[0].arg["patient_input"] == "raw patient facts"
+    context = sends[0].arg["clinical_context"]
+    assert "Keep upstream clinical claim" in context
+    assert "E-upstream" in context
+    assert "source_core_summary_projection" in context
+    assert "tool_args_json" not in context
+    assert "previews, not complete passages" in context
+    assert len(output["imaging_citations"][0]["source_core_summary"]) == 5000
 
 
 def test_rejected_clinical_payload_never_reaches_downstream_review_or_safety():
@@ -538,6 +569,7 @@ def test_inline_citation_audit_passes_when_claim_citation_matches():
         "radiation_plan": "推荐WBRT 30 Gy/10次。[NCCN CNS 2024]",
         "claim_citations": [
             {
+                "claim_id": "rad_wbrt_dose",
                 "claim": "WBRT standard dose",
                 "citation": "NCCN CNS 2024",
                 "evidence_level": "Level 4",
@@ -574,6 +606,9 @@ def test_inline_citation_audit_ignores_explicit_evidence_gap_placeholder():
 def test_merge_report_citations_appends_dropped_sa_citation():
     source = [
         {
+            "claim_id": "rad_wbrt_dose",
+            "source_output_id": "test/radiation/0",
+            "source_revision": 0,
             "claim": "WBRT dose",
             "citation": "NCCN CNS 2024",
             "evidence_level": "Level 4",
@@ -587,12 +622,18 @@ def test_merge_report_citations_appends_dropped_sa_citation():
 
     merged = _merge_report_citations([], source)
 
-    assert merged == source
+    assert len(merged) == 1
+    assert all(merged[0][key] == value for key, value in source[0].items())
+    assert merged[0]["claim_origin"] == "verbatim"
+    assert merged[0]["source_claim"] == source[0]["claim"]
 
 
 def test_merge_report_citations_drops_incompatible_llm_citation_instead_of_grafting_source():
     source = [
         {
+            "claim_id": "rad_fsrt_dose",
+            "source_output_id": "test/radiation/0",
+            "source_revision": 0,
             "claim": "Most common multi-fraction SRS dose schedules include 27 Gy in 3 fractions.",
             "citation": "NCCN CNS 2026 BMET-A",
             "evidence_level": "Category 2A",
@@ -617,4 +658,7 @@ def test_merge_report_citations_drops_incompatible_llm_citation_instead_of_graft
 
     merged = _merge_report_citations(llm, source)
 
-    assert merged == source
+    assert len(merged) == 1
+    assert all(merged[0][key] == value for key, value in source[0].items())
+    assert merged[0]["claim_origin"] == "verbatim"
+    assert merged[0]["source_claim"] == source[0]["claim"]

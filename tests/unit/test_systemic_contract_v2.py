@@ -90,6 +90,20 @@ def test_two_payload_readers_and_future_version_rejection():
         read_primary_oncology_output({**v2, "payload_version": "3.0.0"})
 
 
+def test_formal_repair_cannot_reconstruct_missing_systemic_assessment():
+    from core.schema_repair import repair_specialist_output
+    from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
+
+    candidate = primary()
+    rejected = {key: value for key, value in candidate.items() if key != "systemic_assessment"}
+    with pytest.raises(ValueError, match="systemic_assessment.systemic_options"):
+        repair_specialist_output(
+            {"systemic_assessment": candidate["systemic_assessment"]}, rejected,
+            PrimaryOncologyOutputV2, projected=True,
+            projection={"systemic_assessment": candidate["systemic_assessment"]},
+            repairable_keys=["systemic_assessment"])
+
+
 @pytest.mark.parametrize("state", ["not_assessed", "insufficient_evidence"])
 def test_unknown_exposure_never_becomes_none(state):
     assert CnsExposureAssessmentV1(**{**EXPOSURE, "evidence_status": state}).penetrance_category is None
@@ -257,7 +271,7 @@ def test_worker_threads_carry_isolated_policy_and_log_blocks():
     assert len(ctx["policy_events"]) == 1 and current_context() == {}
 
 
-@pytest.mark.parametrize("name", ["execute", "task", "read_file", "grep", "web_search"])
+@pytest.mark.parametrize("name", ["execute", "task", "write_todos", "read_file", "grep", "web_search"])
 def test_injected_tool_bypass_is_blocked(name):
     middleware = make_evidence_middleware({"evidence_policy": "doctor_collection_only", "policy_events": []}, {"search_evidence"})
     request = SimpleNamespace(tool_call={"name": name, "id": "1"})
@@ -408,7 +422,19 @@ def test_label_after_cutoff_is_not_positive_evidence(monkeypatch):
     daily_fixture(monkeypatch)
     with evidence_context({"evidence_policy": "standard", "knowledge_cutoff": "2024-01-01"}):
         result = json.loads(api.drug_label_lookup_skill("pemetrexed"))
+    assert result["status"] == "blocked_by_policy"
     assert result["retrieval_status"] == "error" and not result["safety_sections"]
+    assert result["reason"] == "label_date_outside_or_unknown_at_knowledge_cutoff"
+
+
+def test_label_body_network_failure_is_not_cutoff_policy_block(monkeypatch):
+    daily_fixture(monkeypatch, body_error=True)
+    with evidence_context({"evidence_policy": "standard", "knowledge_cutoff": "2024-01-01"}):
+        result = json.loads(api.drug_label_lookup_skill("pemetrexed"))
+    assert result["status"] == "error"
+    assert result["retrieval_status"] == "error"
+    assert result["reason"] == "label_date_unknown_at_knowledge_cutoff"
+    assert not result["safety_sections"]
 
 
 def test_direct_legacy_schema_cannot_silently_consume_v2():

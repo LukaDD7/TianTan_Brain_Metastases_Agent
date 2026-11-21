@@ -5,6 +5,8 @@ from langgraph.graph import END
 
 from core.v9_orchestrator_graph import (
     _apply_triage_safety_overrides,
+    _sa_revision_budget_allows,
+    dispatch_sa_revisions,
     _ensure_high_risk_inline_citations,
     _extract_citations_from_sa_outputs,
     _apply_patient_identity,
@@ -18,9 +20,11 @@ from core.v9_orchestrator_graph import (
     node_gate_1,
     node_gate_3,
     node_inline_citation_audit,
+    node_prepare_sa_revisions,
     route_after_failure_arbitration,
     route_after_gate_1,
     route_after_orchestrator_sa_preflight_review,
+    route_after_submitted_revision_review,
     update_patient_session_index,
 )
 
@@ -448,6 +452,9 @@ def test_inline_citation_audit_blocks_opaque_citation_aliases():
 def test_ref_postprocess_replaces_inline_refs_and_deep_copies_used_citations():
     source_citations = [
         {
+            "claim_id": "rad_c1",
+            "source_output_id": "test/radiation/0",
+            "source_revision": 0,
             "claim": "fSRT dose is 27 Gy in 3 fractions.",
             "citation": "NCCN CNS 2026 BMET-A",
             "evidence_level": "Category 2A",
@@ -458,6 +465,9 @@ def test_ref_postprocess_replaces_inline_refs_and_deep_copies_used_citations():
             "source_core_summary": "27 Gy in 3 fractions",
         },
         {
+            "claim_id": "mol_c1",
+            "source_output_id": "test/molecular/0",
+            "source_revision": 0,
             "claim": "EGFR exon19 deletion has OncoKB Level 1 evidence.",
             "citation": "OncoKB EGFR exon19del Level 1",
             "evidence_level": "Level 1",
@@ -528,6 +538,7 @@ def test_inline_citation_audit_treats_evidence_gap_placeholder_as_no_valid_inlin
         ),
         "claim_citations": [
             {
+                "claim_id": "po_capecitabine_safety",
                 "claim": "capecitabine label warns about DPD deficiency and vitamin K antagonist bleeding risk.",
                 "citation": "openFDA label: CAPECITABINE TABLET, FILM COATED",
                 "evidence_level": "Drug label",
@@ -559,6 +570,7 @@ def test_high_risk_inline_backfill_replaces_placeholder_gap_with_real_structured
         ),
         "claim_citations": [
             {
+                "claim_id": "po_capecitabine_safety",
                 "claim": "capecitabine label warns about DPD deficiency and vitamin K antagonist bleeding risk.",
                 "citation": "openFDA label: CAPECITABINE TABLET, FILM COATED",
                 "evidence_level": "Drug label",
@@ -589,6 +601,7 @@ def test_inline_citation_audit_accepts_postprocessed_drug_label_display_prefix()
         ),
         "claim_citations": [
             {
+                "claim_id": "po_ivsidenib_safety",
                 "claim": (
                     "Ivosidenib label includes differentiation syndrome warning and "
                     "monitoring for CBC/platelets, liver, renal, QTc/electrolytes."
@@ -980,7 +993,249 @@ def test_orchestrator_sa_preflight_review_routes_approved_revision_to_sa():
     assert route == "node_prepare_sa_revisions"
 
 
-def test_orchestrator_sa_preflight_review_proceeds_after_revision_budget_exhausted():
+def test_orchestrator_sa_preflight_review_uses_its_reserved_pass_after_base_budget():
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [{
+            "agent": "oncology-pharmacy-specialist",
+            "finding_id": None,
+            "reason": "structured pharmacy output missing",
+            "severity": "orchestrator_review",
+        }],
+        "sa_revision_count": 2,
+        "sa_preflight_revision_count": 0,
+        "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {},
+        "sa_outputs": [],
+    }
+    assert _sa_revision_budget_allows(state) is True
+    assert route_after_orchestrator_sa_preflight_review(state) == "node_prepare_sa_revisions"
+    prepared = node_prepare_sa_revisions(state)
+    assert prepared["sa_revision_count"] == 3
+    assert prepared["sa_preflight_revision_count"] == 1
+    assert prepared["sa_revision_requests"] == state["sa_revision_requests"]
+    prepared_state = {**state, **prepared}
+    assert _sa_revision_budget_allows(prepared_state) is False
+    sends = dispatch_sa_revisions(prepared_state)
+    assert isinstance(sends, list)
+    assert [send.arg["agent_name"] for send in sends] == ["oncology-pharmacy-specialist"]
+    assert sends[0].arg["source_revision"] == 1
+
+
+def test_preflight_pass_is_independent_of_base_and_cannot_be_repeated():
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "preflight repair",
+            "severity": "orchestrator_review",
+        }],
+        "sa_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_tasks": {}, "sa_outputs": [],
+    }
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_revision_count"] == 1
+    assert state["sa_base_revision_count"] == 0
+    assert state["sa_preflight_revision_count"] == 1
+    assert _sa_revision_budget_allows(state) is False
+    assert route_after_orchestrator_sa_preflight_review(state) == [
+        "node_cross_validate", "node_conflict_calculate"]
+
+    state["sa_revision_dispatch"] = None  # The first generation has joined its aggregate node.
+    state["sa_revision_requests"] = [{
+        "agent": "primary-oncology-specialist", "reason": "ordinary repair",
+        "severity": "hard",
+    }]
+    assert _sa_revision_budget_allows(state) is True
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_revision_count"] == 2
+    assert state["sa_base_revision_count"] == 1
+    assert state["sa_preflight_revision_count"] == 1
+
+
+def test_preflight_budget_does_not_authorize_mixed_ordinary_requests():
+    state = {
+        "patient_input": "synthetic",
+        "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_tasks": {}, "sa_outputs": [],
+        "sa_revision_requests": [{
+            "agent": "oncology-pharmacy-specialist", "reason": "preflight repair",
+            "severity": "orchestrator_review",
+        }, {
+            "agent": "primary-oncology-specialist", "reason": "ordinary repair",
+            "severity": "hard",
+        }],
+    }
+    state.update(node_prepare_sa_revisions(state))
+    assert [request["agent"] for request in state["sa_revision_requests"]] == [
+        "oncology-pharmacy-specialist"]
+    sends = dispatch_sa_revisions(state)
+    assert isinstance(sends, list)
+    assert [send.arg["agent_name"] for send in sends] == ["oncology-pharmacy-specialist"]
+
+
+def test_reviewed_reserve_is_bound_to_owner_and_survives_prepare():
+    owner = "primary-oncology-specialist"
+    task = {
+        "owner": owner, "finding_id": "finding-1", "status": "unresolved",
+        "target_field": "field", "required_action": "Repair exact finding",
+        "description": "Negative exact-output review", "acceptance_checks": [],
+        "clinical_review": {"status": "unresolved", "rationale": "Still incorrect"},
+    }
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 2,
+        "sa_base_revision_count": 2, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0, "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {owner + ":finding-1": task},
+        "sa_outputs": [{
+            "agent": owner, "status": "degraded", "error_type": "SchemaContractValidationError",
+            "error_message": "old schema error", "output": {}, "output_id": "test/primary/0",
+            "source_revision": 0, "extraction_method": "error",
+        }],
+        "failure_arbitration_decision": {"action": "revise_sa"},
+        "sa_revision_requests": [{
+            "agent": "radiation-oncology-specialist", "finding_id": "finding-1",
+            "reason": "Unrelated ordinary request", "severity": "hard",
+        }],
+    }
+    assert _sa_revision_budget_allows(state) is False
+    state["sa_revision_requests"] = [{
+        "agent": owner, "finding_id": "finding-1", "reason": "Reviewed repair",
+        "instruction": "Use the reviewer rationale", "severity": "clinical_audit",
+    }]
+    assert _sa_revision_budget_allows(state) is True
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_revision_count"] == 3
+    assert state["sa_reviewed_revision_count"] == 1
+    assert state["sa_revision_tasks"][owner + ":finding-1"]["status"] == "pending"
+    sends = dispatch_sa_revisions(state)
+    assert isinstance(sends, list)
+    assert [send.arg["agent_name"] for send in sends] == [owner]
+    assert state["sa_schema_recovery_count"] == 0
+
+
+def test_prepare_preserves_awaiting_exact_output_and_dispatch_reviews_first():
+    owner = "primary-oncology-specialist"
+    task = {
+        "owner": owner, "finding_id": "finding-1", "status": "awaiting_clinical_review",
+        "target_field": "field", "required_action": "Review exact Output",
+        "description": "Submitted generation", "acceptance_checks": [],
+        "checked_output_id": "test/primary/1", "checked_revision": 1,
+    }
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 2,
+        "sa_base_revision_count": 2, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0, "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {owner + ":finding-1": task},
+        "sa_outputs": [{
+            "agent": owner, "status": "success", "output": {"field": "submitted"},
+            "output_id": "test/primary/1", "source_revision": 1,
+            "extraction_method": "structured_response",
+        }],
+        "sa_revision_requests": [{
+            "agent": owner, "finding_id": "finding-1", "reason": "Repeated scanner request",
+            "severity": "orchestrator_review",
+        }],
+    }
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_revision_tasks"][owner + ":finding-1"]["status"] == "awaiting_clinical_review"
+    assert state["sa_revision_tasks"][owner + ":finding-1"]["checked_output_id"] == "test/primary/1"
+    assert dispatch_sa_revisions(state) == "node_submitted_revision_review"
+
+
+def test_awaiting_review_resumes_other_owner_without_double_billing():
+    awaiting_owner = "radiation-oncology-specialist"
+    pending_owner = "primary-oncology-specialist"
+    awaiting = {
+        "owner": awaiting_owner, "finding_id": "awaited", "status": "awaiting_clinical_review",
+        "target_field": "field", "required_action": "Review exact Output",
+        "description": "Submitted generation", "acceptance_checks": [],
+        "checked_output_id": "test/radiation/1", "checked_revision": 1,
+    }
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 1,
+        "sa_base_revision_count": 1, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0,
+        "sa_revision_tasks": {awaiting_owner + ":awaited": awaiting},
+        "sa_outputs": [{
+            "agent": awaiting_owner, "status": "success", "output": {"field": "submitted"},
+            "output_id": "test/radiation/1", "source_revision": 1,
+            "extraction_method": "structured_response",
+        }],
+        "sa_revision_requests": [{
+            "agent": awaiting_owner, "finding_id": "awaited", "reason": "Repeated request",
+        }, {
+            "agent": pending_owner, "finding_id": "pending", "reason": "Other owner repair",
+        }],
+    }
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_base_revision_count"] == 2
+    assert dispatch_sa_revisions(state) == "node_submitted_revision_review"
+
+    state["sa_revision_tasks"][awaiting_owner + ":awaited"] = {
+        **awaiting, "status": "resolved",
+        "clinical_review": {"status": "resolved", "rationale": "Exact Output accepted"},
+    }
+    state["audit_result"] = {"submitted_revision_review": {"status": "complete"}}
+    assert route_after_submitted_revision_review(state) == "node_prepare_sa_revisions"
+    state.update(node_prepare_sa_revisions(state))
+    assert state["sa_revision_count"] == 2
+    assert state["sa_base_revision_count"] == 2
+    assert [request["agent"] for request in state["sa_revision_requests"]] == [pending_owner]
+    sends = dispatch_sa_revisions(state)
+    assert isinstance(sends, list)
+    assert [send.arg["agent_name"] for send in sends] == [pending_owner]
+
+
+def test_legacy_dispatch_never_executes_uncounted_schema_recovery():
+    owner = "imaging-specialist"
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 3,
+        "sa_base_revision_count": 2, "sa_reviewed_revision_count": 1,
+        "sa_preflight_revision_count": 0, "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {}, "failure_arbitration_decision": {"action": "revise_sa"},
+        "sa_outputs": [{
+            "agent": owner, "status": "degraded", "error_type": "SchemaContractValidationError",
+            "error_message": "bad Output", "output": {}, "output_id": "test/imaging/0",
+            "source_revision": 0, "extraction_method": "error",
+        }],
+        "sa_revision_requests": [{"agent": owner, "reason": "schema repair"}],
+    }
+    assert dispatch_sa_revisions(state) == END
+    assert state["sa_schema_recovery_count"] == 0
+
+
+def test_legacy_consumed_preflight_state_cannot_replay_generation_without_prepare():
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 3,
+        "sa_base_revision_count": 2, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 1, "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {}, "sa_outputs": [],
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "stale preflight request",
+            "severity": "orchestrator_review",
+        }],
+    }
+    assert _sa_revision_budget_allows(state) is False
+    assert dispatch_sa_revisions(state) == END
+
+
+def test_dispatch_rejects_requests_changed_after_prepare():
+    state = {
+        "patient_input": "synthetic", "sa_revision_count": 0,
+        "sa_preflight_revision_count": 0, "sa_revision_tasks": {}, "sa_outputs": [],
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "original", "severity": "hard",
+        }],
+    }
+    state.update(node_prepare_sa_revisions(state))
+    state["sa_revision_requests"] = [{
+        "agent": "radiation-oncology-specialist", "reason": "injected", "severity": "hard",
+    }]
+    assert dispatch_sa_revisions(state) == END
+
+
+def test_orchestrator_sa_preflight_review_proceeds_after_preflight_budget_exhausted():
     route = route_after_orchestrator_sa_preflight_review({
         "sa_evidence_density_warnings": ["radiation-oncology-specialist: thin citations"],
         "sa_revision_requests": [
@@ -990,7 +1245,8 @@ def test_orchestrator_sa_preflight_review_proceeds_after_revision_budget_exhaust
                 "severity": "orchestrator_review",
             }
         ],
-        "sa_revision_count": 2,
+        "sa_revision_count": 3,
+        "sa_preflight_revision_count": 1,
     })
 
     assert route == ["node_cross_validate", "node_conflict_calculate"]
@@ -1854,6 +2110,34 @@ def test_persistent_duration_gap_with_scr_repairs_uses_sa_budget_not_arbitration
     assert route_after_gate_1(exhausted) == "node_orchestrator_failure_arbitration"
     early = {**state, "revision_count": 2}
     assert route_after_gate_1(early) == "node_orchestrator_review"
+
+
+def test_partial_claim_remediation_requires_atomic_derivation():
+    from core.v9_orchestrator_graph import _audit_claim_remediation
+
+    base = {
+        "physical_traceability": True,
+        "ebm_level_correctness": True,
+        "physical_replay_status": "verified",
+        "support_consistency": True,
+    }
+    rows = _audit_claim_remediation({
+        "audit_execution_status": "complete",
+        "audit_findings": [
+            {**base, "claim_id": "partial", "claim": "supported; unsupported",
+             "semantic_support_status": "partial", "patient_applicability": "applicable",
+             "audit_comments": "Only the first clause is directly supported."},
+            {**base, "claim_id": "supported", "semantic_support_status": "direct",
+             "patient_applicability": "applicable"},
+            {**base, "claim_id": "limited", "semantic_support_status": "direct",
+             "patient_applicability": "uncertain"},
+        ],
+    })
+
+    assert [row["claim_id"] for row in rows] == ["partial", "limited"]
+    assert rows[0]["required_revision"] == "derive_direct_atomic_claim_or_withdraw"
+    assert rows[0]["audit_comments"] == "Only the first clause is directly supported."
+    assert "required_revision" not in rows[1]
 
 
 def test_admission_does_not_bypass_scr_repair_budget():

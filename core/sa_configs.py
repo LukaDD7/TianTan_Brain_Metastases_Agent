@@ -4,15 +4,16 @@ core/sa_configs.py — V9 SubAgent Configuration Registry
 All specialist agent configurations for the V9 LangGraph orchestrator.
 Completely decoupled from interactive_main.py (v7.1/v8.5 legacy entry point).
 
-Each config is a dict compatible with deepagents.create_deep_agent(**config).
+Each config supplies the scoped clinical-agent factory parameters.
 The orchestrator graph imports these configs directly; no legacy side-effects.
 """
 
 import os
 import json
-from typing import Dict, Any, List
+from typing import Annotated, Dict, Any, List
 
 from langchain_core.tools import tool as lc_tool
+from pydantic import Field
 from utils.llm_factory import get_subagent_client_langchain
 from core.tool_dedup_guard import dedup
 
@@ -27,16 +28,15 @@ _SANDBOX_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "../workspace/sandbox")
 )
 
-def _make_filesystem_backend():
-    """Return a FilesystemBackend scoped to workspace/sandbox.
-
-    Grants SA read access to local guideline files (NCCN_CNS.md, etc.)
-    while blocking access outside the sandbox. Raises gracefully if
-    deepagents.backends is unavailable.
-    """
+def _make_filesystem_backend(skills_path=None):
+    """Return sandbox storage with an optional read-only virtual Skills route."""
     try:
-        from deepagents.backends import FilesystemBackend
-        return FilesystemBackend(root_dir=_SANDBOX_ROOT, virtual_mode=True)
+        from deepagents.backends import CompositeBackend, FilesystemBackend
+        sandbox = FilesystemBackend(root_dir=_SANDBOX_ROOT, virtual_mode=True)
+        if skills_path is None:
+            return sandbox
+        skills = FilesystemBackend(root_dir=skills_path, virtual_mode=True)
+        return CompositeBackend(default=sandbox, routes={"/skills/": skills})
     except Exception:
         return None
 from core.schema_utils import make_tool_strategy
@@ -57,6 +57,65 @@ from skills.molecular_evidence_tools import (
 )
 from skills.perioperative_safety_skill import perioperative_safety_skill
 from skills.drug_interaction_skill import drug_interaction_skill
+
+
+def _agent_drug_interaction(
+    drug_a: Annotated[str, Field(description='First generic medication name, for example "osimertinib".')],
+    drug_b: Annotated[str, Field(description='Second generic medication name, for example "dexamethasone".')],
+) -> str:
+    """Check one medication pair through NLM RxNav and return auditable JSON.
+
+    Args:
+        drug_a: First generic medication name, for example "osimertinib".
+        drug_b: Second generic medication name, for example "dexamethasone".
+
+    A completed lookup with interaction_found=false means only that RxNav did not
+    report this pair; it does not prove that co-administration is safe. An error
+    is a lookup limitation, not evidence of either presence or absence.
+    """
+    return drug_interaction_skill(drug_a=drug_a, drug_b=drug_b)
+
+
+def _agent_perioperative_safety(
+    drug_name: Annotated[str, Field(description='One generic medication name, for example "bevacizumab".')],
+    procedure_type: Annotated[str, Field(description='Planned procedure context; normally "craniotomy".')] = "craniotomy",
+) -> str:
+    """Look up holding guidance for one medication in the local periop database.
+
+    Args:
+        drug_name: One generic medication name, for example "bevacizumab".
+        procedure_type: Planned procedure context; normally "craniotomy".
+
+    no_hits means this local database has no entry. Do not invent a holding
+    window; use an applicable drug label or pharmacist review instead.
+    """
+    return perioperative_safety_skill(drug_name=drug_name, procedure_type=procedure_type)
+
+
+def _agent_oncokb_query(
+    gene: Annotated[str, Field(description='HUGO gene symbol, for example "EGFR" (the API hugoSymbol).')],
+    alteration: Annotated[str, Field(description='Biomarker wording from the patient record, for example "L858R" or "amplification".')],
+    tumor_type: Annotated[str, Field(description='Patient clinical tumor type or OncoTree code/name/main type (the API tumorType), not a local corpus id.')],
+) -> str:
+    """Query OncoKB for one patient biomarker with deterministic alias routing.
+
+    Args:
+        gene: HUGO gene symbol, for example "EGFR" (the API's hugoSymbol).
+        alteration: Biomarker wording from the record, for example "L858R",
+            "exon 19 deletion", "CD74-ROS1 fusion", or "amplification".
+        tumor_type: Patient's clinical tumor type or OncoTree code/name/main
+            type (the API's tumorType), not a local retrieval corpus id.
+
+    No therapy options means no options in this response, not proof that no
+    evidence exists. Inspect attempted_queries and make at most one clearer
+    patient-specific query; endpoint and common alias fallbacks stay internal.
+    """
+    return oncokb_query_skill(gene=gene, alteration=alteration, tumor_type=tumor_type)
+
+
+_agent_drug_interaction.__name__ = drug_interaction_skill.__name__
+_agent_perioperative_safety.__name__ = perioperative_safety_skill.__name__
+_agent_oncokb_query.__name__ = oncokb_query_skill.__name__
 
 # Guideline retrieval scope bindings — closed over at registration time.
 #
@@ -99,15 +158,15 @@ _RADIATION_PUBMED_TOOLS = [
 _NEUROSURGERY_TOOLS = _make_evidence_tools(
     _NEUROSURGERY_SCOPE, "neurosurgery-specialist")
 _NEUROSURGERY_SAFETY_TOOLS = [
-    lc_tool(dedup(perioperative_safety_skill)),
-    lc_tool(dedup(drug_interaction_skill)),
+    lc_tool(dedup(_agent_perioperative_safety)),
+    lc_tool(dedup(_agent_drug_interaction)),
 ]
 _AUDITOR_TOOLS = _make_evidence_tools(
     _AUDITOR_SCOPE, "evidence-auditor")
 _MOLECULAR_EVIDENCE_TOOLS = [
     *_MOLECULAR_GUIDELINE_TOOLS,
     lc_tool(dedup(normalize_drug_name_skill)),
-    lc_tool(dedup(oncokb_query_skill)),
+    lc_tool(dedup(_agent_oncokb_query)),
     lc_tool(dedup(drug_label_lookup_skill)),
     lc_tool(dedup(clinical_trials_search_skill)),
     lc_tool(dedup(pubmed_fetch_pmids_skill)),
@@ -116,7 +175,7 @@ _MOLECULAR_EVIDENCE_TOOLS = [
 _SYSTEMIC_ONCOLOGY_TOOLS = [
     *_PRIMARY_ONCOLOGY_TOOLS,
     lc_tool(dedup(normalize_drug_name_skill)),
-    lc_tool(dedup(oncokb_query_skill)),
+    lc_tool(dedup(_agent_oncokb_query)),
     lc_tool(dedup(cns_drug_db_skill)),
     lc_tool(dedup(drug_label_lookup_skill)),
     lc_tool(dedup(clinical_trials_search_skill)),
@@ -126,13 +185,13 @@ _SYSTEMIC_ONCOLOGY_TOOLS = [
 from core.evidence_policy import current_context, bind_evidence_tool, make_evidence_middleware, temporal_context
 from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
 from schemas.v6_expert_schemas import OncologyPharmacyOutput, ClinicalAuditorOutput
-from core.evidence_receipts import fetch_evidence_receipt, list_run_receipts
+from core.evidence_receipts import list_run_receipts, scoped_receipt_reader
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_label_lookup
 
 _PHARMACY_TOOLS = [
     *_make_evidence_tools(_ALL_GUIDELINE_SCOPE, "oncology-pharmacy-specialist"),
     lc_tool(dedup(normalize_drug_name_skill)), lc_tool(dedup(pharmacy_label_lookup)),
-    lc_tool(dedup(drug_interaction_skill)), lc_tool(dedup(perioperative_safety_skill)),
+    lc_tool(dedup(_agent_drug_interaction)), lc_tool(dedup(_agent_perioperative_safety)),
     lc_tool(dedup(pubmed_search_skill)), lc_tool(dedup(pubmed_fetch_pmids_skill)),
     lc_tool(dedup(cns_drug_db_skill)),
 ]
@@ -223,9 +282,10 @@ def _build_sa_config(
     # Do NOT attach to SAs that have Python tool wrappers — the model will call
     # edit_file/glob instead of the registered Python tools.
     if needs_filesystem:
-        backend = _make_filesystem_backend()
+        backend = _make_filesystem_backend(skills_path)
         if backend is not None:
             config["backend"] = backend
+            config["skills"] = ["/skills/"]
     return config
 
 
@@ -384,13 +444,16 @@ def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, 
                 "Use the complete rules above; no read_file or host filesystem access is needed."
             )
     if context.get("pharmacy_review_v1"):
-        config["tools"] = [*config.get("tools", []), lc_tool(fetch_evidence_receipt)]
+        config["tools"] = [*config.get("tools", []), lc_tool(dedup(scoped_receipt_reader))]
         if agent_name == "evidence-auditor":
             config["response_format"] = make_tool_strategy(ClinicalAuditorOutput)
         config["system_prompt"] += (
             "\nExecution receipts are authoritative. Evidence tools return evidence_receipt_id; "
             "use that ID on external CitedClaims. Read existing run receipts with fetch_evidence_receipt "
             "and continuation_offset; do not invent receipt IDs or self-verify execution. "
+            "Exact read windows are cached. After the first window, use only the disclosed next_read; "
+            "overlapping offsets return non_contiguous_receipt_read. The evidence workset preserves "
+            "actual citation handles, so do not reread a window just to assemble a citation. "
             "Submitted coverage is not independent validation. Clinical audit is separate."
         )
     if context.get('evidence_handoff_version'):

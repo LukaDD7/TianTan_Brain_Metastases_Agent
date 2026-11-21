@@ -44,6 +44,99 @@ def test_directory_finds_success_and_metadata_cannot_be_cited():
     assert bind_claim_receipts([claim],ctx['_receipt_store'].rows(),ctx)[0]['reason'].startswith('read_label')
 
 
+def test_duplicate_persisted_receipt_rows_remain_one_logical_handle():
+    ctx=context(); row=label(ctx)
+    with evidence_context(ctx):
+        read=json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:warnings_precautions'))
+    claim={'claim':'synthetic label warning','evidence_handle':read['evidence_handle']}
+    rows=ctx['_receipt_store'].rows()
+    read_row=next(row for row in rows if row['tool_name']=='fetch_evidence_receipt')
+
+    assert bind_claim_receipts([claim],[*rows,dict(read_row)],ctx)==[]
+    assert claim['source_core_summary']=='WARN'
+
+
+def test_duplicate_receipts_do_not_hide_exact_tool_call_compatibility_recovery():
+    ctx=context()
+    row=ctx['_receipt_store'].record('cns_drug_db_skill',{'drug_name':'synthetic'},json.dumps({
+        'status':'success','text':'actual local result'}))
+    claim={'claim':'synthetic local fact','tool_name':'cns_drug_db_skill',
+           'tool_args':{'drug_name':'synthetic'}}
+
+    assert bind_claim_receipts([claim],[row,dict(row)],ctx)==[]
+    assert claim['evidence_handle']==receipt_handle(row)
+
+
+def test_failed_label_receipt_directs_agent_to_disclosure_not_clinical_citation():
+    ctx=context()
+    row=ctx['_receipt_store'].record('pharmacy_label_lookup',{'drug_name':'unavailable'},json.dumps({
+        'status':'error','retrieval_status':'error','reason':'no_hits','safety_sections':{}}))
+
+    findings=bind_claim_receipts([{'claim':'No label was retrieved; no dose rule is asserted.',
+                                   'evidence_handle':receipt_handle(row)}],[row],ctx)
+
+    assert findings[0]['reason']=='retrieval_failure_is_not_clinical_evidence'
+    assert 'evidence_obligations' in findings[0]['recovery']
+    assert 'remove this CitedClaim' in findings[0]['recovery']
+
+
+def test_failed_label_raw_read_cannot_be_verified_by_citation_replay():
+    from nodes.node_citation_verify.scripts.verify_citations import verify_citations
+    ctx = context()
+    row = ctx['_receipt_store'].record(
+        'pharmacy_label_lookup', {'drug_name': 'carboplatin'}, json.dumps({
+            'status': 'blocked_by_policy', 'retrieval_status': 'error',
+            'reason': 'label_date_outside_or_unknown_at_knowledge_cutoff',
+            'identity': {'canonical_name': 'carboplatin', 'route': 'intravenous'},
+            'safety_sections': {}}))
+    view = envelope(row, ctx)
+    assert not view['read_required'] and 'next_read' not in view
+    assert 'evidence_obligation' in view['read_instruction']
+    with evidence_context(ctx):
+        read = json.loads(fetch_evidence_receipt(receipt_handle(row)))
+        read_row = next(item for item in ctx['_receipt_store'].rows()
+                        if item['receipt_id'] == read['evidence_receipt_id'])
+        claim = {
+            'claim_id': 'ph_blocked', 'claim': 'synthetic unsupported positive claim',
+            'citation': 'synthetic label', 'evidence_level': 'Level 1',
+            'evidence_handle': read['evidence_handle'],
+            'evidence_receipt_id': read['evidence_receipt_id'],
+            'tool_name': 'fetch_evidence_receipt',
+            'tool_args': json.loads(read_row['tool_args_json']),
+        }
+        _, verified, failed, _ = verify_citations(
+            [claim], evidence_receipts=ctx['_receipt_store'].rows())
+    assert verified == 0 and failed == 1
+    assert claim['verified'] is False
+    assert claim['physical_replay_status'] == 'failed'
+    assert claim['verification_warning'] == 'parent_receipt_has_no_successful_evidence'
+
+
+def test_patient_observation_cannot_override_an_external_handle_binding_failure():
+    from nodes.node_citation_verify.scripts.verify_citations import verify_citations
+    ctx = context()
+    parent = label(ctx)
+    external = {
+        'claim_id': 'patient_with_external_handle', 'claim': 'synthetic patient observation',
+        'citation': 'patient_record/N/A', 'citation_type': 'patient_record', 'evidence_level': 'N/A',
+        'tool_name': 'patient_record', 'tool_args': {},
+        'evidence_handle': receipt_handle(parent),
+    }
+    direct = {
+        'claim_id': 'direct_patient_observation', 'claim': 'synthetic direct observation',
+        'citation': 'patient_record/N/A', 'citation_type': 'patient_record', 'evidence_level': 'N/A',
+        'tool_name': 'patient_record', 'tool_args': {},
+    }
+    with evidence_context(ctx):
+        updated, verified, failed, skipped = verify_citations(
+            [external, direct], evidence_receipts=ctx['_receipt_store'].rows())
+    assert external['verified'] is False
+    assert external['physical_replay_status'] == 'failed'
+    assert external['verification_warning'] == 'read_label_section_then_cite_returned_evidence_handle'
+    assert direct['verified'] is True
+    assert (verified, failed, skipped) == (1, 1, 0)
+
+
 def test_success_reuse_and_bounded_failure_retry_do_not_cache_events_as_evidence():
     ctx=context();calls=[]
     def transport(query: str='x'):
@@ -118,10 +211,164 @@ def test_available_partial_label_section_can_be_read_without_claiming_complete_l
         assert json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:warnings_precautions'))['status']=='error'
 
 
-def test_query_name_cannot_override_contradictory_active_ingredient():
+def test_query_name_and_active_ingredient_cannot_override_contradictory_product():
     result={'identity':{'canonical_name':'pemetrexed','active_ingredients':['CARBOPLATIN'],'route':'intravenous','product':'PEMETREXED'}}
     assert reconcile_drug('pemetrexed',result,'iv')['status']=='mismatch'
-    assert reconcile_drug('carboplatin',result,'iv')['status']=='matched'
+    assert reconcile_drug('carboplatin',result,'iv')['status']!='matched'
+    consistent={'identity':{'canonical_name':'carboplatin','active_ingredients':['CARBOPLATIN'],'route':'intravenous','product':'CARBOPLATIN'}}
+    assert reconcile_drug('carboplatin',consistent,'iv')['status']=='matched'
+
+
+def test_single_drug_salt_and_manufacturer_title_confirms_identity():
+    identity = {'canonical_name': 'pemetrexed', 'route': 'intravenous',
+                'product': 'PEMETREXED (PEMETREXED DISODIUM) INJECTION, POWDER, '
+                           'LYOPHILIZED, FOR SOLUTION [SAGENT PHARMACEUTICALS]'}
+    assert reconcile_drug('pemetrexed', {'identity': identity}, 'iv')['status'] == 'matched'
+    for product in ('PEMETREXED (PEMETREXED DISODIUM) AND CISPLATIN INJECTION '
+                    '[SAGENT PHARMACEUTICALS]',
+                    'PEMETREXED (PEMETREXED DISODIUM), CISPLATIN INJECTION '
+                    '[SAGENT PHARMACEUTICALS]'):
+        identity['product'] = product
+        assert reconcile_drug('pemetrexed', {'identity': identity}, 'iv')['status'] != 'matched'
+
+
+@pytest.mark.parametrize('identity', [
+    {'canonical_name': 'pemetrexed', 'generic_names': ['PEMETREXED'],
+     'product': 'PEMETREXED AND CISPLATIN'},
+    {'canonical_name': 'pemetrexed', 'generic_names': ['PEMETREXED'],
+     'product': 'NOT PEMETREXED'},
+    {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
+     'product': 'PEMETREXED AND CISPLATIN'},
+    {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
+     'product': 'NOT PEMETREXED'},
+    {'canonical_name': 'pemetrexed', 'product': 'PEMETREXED [CISPLATIN PHARMACEUTICALS]'},
+    {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
+     'product': 'PEMETREXED VINORELBINE INJECTION'},
+    {'canonical_name': 'pemetrexed', 'generic_names': ['PEMETREXED'],
+     'product': 'PEMETREXED VINORELBINE INJECTION'},
+    {'canonical_name': 'osimertinib', 'active_ingredients': ['OSIMERTINIB'],
+     'product': 'TAGRISSO (OSIMERTINIB) GEFITINIB TABLET, FILM COATED '
+                '[ASTRAZENECA PHARMACEUTICALS LP]'},
+    {'canonical_name': 'osimertinib', 'active_ingredients': ['OSIMERTINIB'],
+     'product': 'TAGRISSO-GEFITINIB (OSIMERTINIB) TABLET, FILM COATED '
+                '[ASTRAZENECA PHARMACEUTICALS LP]'},
+])
+def test_contradictory_source_identity_fields_never_match(identity):
+    target = identity.get('canonical_name', 'pemetrexed')
+    assert reconcile_drug(target, {'identity': identity})['status'] != 'matched'
+
+
+def test_route_collection_matches_any_declared_route_regardless_of_order():
+    result = {'identity': {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
+                           'routes': ['ORAL', 'INTRAVENOUS']}}
+    assert reconcile_drug('pemetrexed', result, 'iv')['status'] == 'matched'
+    timed = {'identity': {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
+                          'route': '静脉输注（10分钟）'}}
+    assert reconcile_drug('pemetrexed', timed, 'iv')['status'] == 'matched'
+    assert reconcile_drug('pemetrexed', timed, 'oral')['status'] != 'matched'
+
+
+def test_declared_active_ingredient_allows_brand_and_formulation_title():
+    result = {'identity': {'canonical_name': 'osimertinib', 'active_ingredients': ['OSIMERTINIB'],
+                           'route': 'oral',
+                           'product': 'TAGRISSO (OSIMERTINIB) TABLET, FILM COATED '
+                                      '[ASTRAZENECA PHARMACEUTICALS LP]'}}
+    assert reconcile_drug('osimertinib', result, 'oral')['status'] == 'matched'
+
+
+def test_repeated_same_brand_formulations_confirm_identity_without_opening_conflicts():
+    identity = {'canonical_name': 'pembrolizumab', 'active_ingredients': ['PEMBROLIZUMAB'],
+                'route': 'intravenous',
+                'product': 'KEYTRUDA (PEMBROLIZUMAB) INJECTION, POWDER, LYOPHILIZED, '
+                           'FOR SOLUTION KEYTRUDA (PEMBROLIZUMAB) INJECTION, SOLUTION '
+                           '[MERCK SHARP & DOHME LLC]'}
+    assert reconcile_drug('pembrolizumab', {'identity': identity}, 'iv')['status'] == 'matched'
+    assert reconcile_drug('pembrolizumab', {'identity': identity}, 'oral')['status'] != 'matched'
+    for product in (
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION OPDIVO (PEMBROLIZUMAB) INJECTION',
+            'CISPLATIN (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]',
+            'GEFITINIB (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]',
+            'UNREGISTERED (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]',
+            'KEYTRUDA (CISPLATIN) INJECTION [MERCK SHARP & DOHME LLC]',
+            'CISPLATIN INJECTION [MERCK SHARP & DOHME LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION CISPLATIN [MERCK SHARP & DOHME LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION [CISPLATIN LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION [GEFITINIB LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB BIOTECH LLC]',
+            'KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB HEALTHCARE LLC]',
+            'NIVOLUMAB INJECTION [MERCK SHARP & DOHME LLC]'):
+        conflicting = {**identity, 'product': product}
+        assert reconcile_drug('pembrolizumab', {'identity': conflicting}, 'iv')['status'] != 'matched'
+        generic_only = {**conflicting, 'active_ingredients': [], 'generic_names': ['PEMBROLIZUMAB']}
+        assert reconcile_drug('pembrolizumab', {'identity': generic_only}, 'iv')['status'] != 'matched'
+    conflicting = {**identity, 'active_ingredients': ['PEMBROLIZUMAB', 'CISPLATIN']}
+    assert reconcile_drug('pembrolizumab', {'identity': conflicting}, 'iv')['status'] != 'matched'
+    qualified = '帕博利珠单抗 (pembrolizumab)（条件性组件）'
+    assert reconcile_drug(qualified, {'identity': identity}, 'iv')['status'] == 'matched'
+    for qualifier in ('CISPLATIN', 'CISPLATIN INJECTION', 'CISPLATIN 100 MG',
+                      'CISPLATIN100MG', '顺铂100mg', 'NIVOLUMAB100MG',
+                      'IRESSA TABLETS', '吉非替尼片', 'NIVOLUMAB'):
+        assert reconcile_drug(f'pembrolizumab（{qualifier}）', {'identity': identity}, 'iv')['status'] != 'matched'
+    for qualifier in ('100MG', 'pembrolizumab100mg', '待器官功能确定'):
+        assert reconcile_drug(f'pembrolizumab（{qualifier}）', {'identity': identity}, 'iv')['status'] == 'matched'
+    for conflicting in (
+            {**identity, 'canonical_name': 'cisplatin'},
+            {**identity, 'generic_names': ['CISPLATIN']},
+            {**identity, 'canonical_name': 'cisplatin', 'generic_names': ['CISPLATIN']}):
+        assert reconcile_drug('pembrolizumab', {'identity': conflicting}, 'iv')['status'] != 'matched'
+
+
+def test_source_declared_identity_does_not_require_a_local_alias():
+    sg = {'identity': {'canonical_name': 'sacituzumab govitecan',
+                       'active_ingredients': ['SACITUZUMAB GOVITECAN'],
+                       'route': 'intravenous'}}
+    assert reconcile_drug('sacituzumab govitecan', sg, 'iv')['status'] == 'matched'
+    dato = {'identity': {'canonical_name': 'datopotamab deruxtecan',
+                         'generic_names': ['DATOPOTAMAB DERUXTECAN'],
+                         'routes': ['INTRAVENOUS']}}
+    assert reconcile_drug('datopotamab deruxtecan', dato, 'intravenous')['status'] == 'matched'
+    query_echo = {'identity': {'canonical_name': 'datopotamab deruxtecan',
+                               'route': 'intravenous'}}
+    assert reconcile_drug('datopotamab deruxtecan', query_echo, 'iv')['status'] == 'needs_identity_review'
+    combination = {'identity': {'canonical_name': 'sacituzumab govitecan',
+                                'active_ingredients': ['SACITUZUMAB GOVITECAN', 'OTHER DRUG'],
+                                'route': 'intravenous'}}
+    assert reconcile_drug('sacituzumab govitecan', combination, 'iv')['status'] == 'needs_identity_review'
+
+
+def test_generic_and_product_fallback_reject_combination_and_negated_titles():
+    multi_generic = {'identity': {'canonical_name': 'pemetrexed',
+                                  'generic_names': ['PEMETREXED', 'CISPLATIN'],
+                                  'product': 'PEMETREXED'}}
+    assert reconcile_drug('pemetrexed', multi_generic)['status'] != 'matched'
+    for title in ('PEMETREXED/CISPLATIN', 'PEMETREXED AND CISPLATIN',
+                  'PEMETREXED WITH CISPLATIN', 'PEMETREXED-CISPLATIN', 'NOT PEMETREXED? NO'):
+        result = {'identity': {'canonical_name': 'pemetrexed', 'product': title}}
+        assert reconcile_drug('pemetrexed', result)['status'] != 'matched'
+    single_product = {'identity': {'canonical_name': 'pemetrexed', 'product': 'PEMETREXED INJECTION'}}
+    assert reconcile_drug('pemetrexed', single_product)['status'] == 'matched'
+    hyphenated_single = {'identity': {'canonical_name': 'amoxicillin-clavulanate',
+                                      'product': 'AMOXICILLIN-CLAVULANATE TABLETS'}}
+    assert reconcile_drug('amoxicillin-clavulanate', hyphenated_single)['status'] == 'matched'
+    extra_ingredient = {'identity': {'canonical_name': 'amoxicillin-clavulanate',
+                                     'product': 'AMOXICILLIN-CLAVULANATE-CISPLATIN'}}
+    assert reconcile_drug('amoxicillin-clavulanate', extra_ingredient)['status'] != 'matched'
+    strength_separator = {'identity': {'canonical_name': 'pemetrexed',
+                                       'product': 'PEMETREXED FOR INJECTION - 100 MG VIAL'}}
+    assert reconcile_drug('pemetrexed', strength_separator)['status'] == 'matched'
+    for target, title in (('cisplatin', 'CISPLATIN-5FU'),
+                          ('cisplatin', 'CISPLATIN - 5 FU'),
+                          ('pemetrexed', 'PEMETREXED-5FU'),
+                          ('pemetrexed', 'PEMETREXED CISPLATIN'),
+                          ('cisplatin', 'CISPLATIN PEMETREXED'),
+                          ('pemetrexed', 'PEMETREXED - 100 MG CISPLATIN'),
+                          ('cisplatin', 'CISPLATIN 培美曲塞'),
+                          ('pemetrexed', 'PEMETREXED 顺铂'),
+                          ('cisplatin', 'CISPLATIN ５ＦＵ'),
+                          ('cisplatin', 'CISPLATIN ＰＥＭＥＴＲＥＸＥＤ')):
+        result = {'identity': {'canonical_name': target, 'product': title}}
+        assert reconcile_drug(target, result)['status'] != 'matched'
 
 
 def test_single_hit_root_handle_cannot_bypass_truncated_preview_boundary():
@@ -142,7 +389,7 @@ def test_read_handle_resolves_parent_for_continuation_and_another_section():
         first=json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:dosage_administration'))
         second=json.loads(fetch_evidence_receipt(first['evidence_handle'],offset=first['continuation_offset']))
         warning=json.loads(fetch_evidence_receipt(first['evidence_handle'],section='warnings_precautions'))
-    assert second['text']=='A'*6000 and second['offset']==6000
+    assert second['text']=='A'*12000 and second['offset']==12000
     assert warning['text']=='WARN' and warning['parent_receipt_id']==row['receipt_id']
 
 
@@ -156,9 +403,8 @@ def test_unique_actual_call_args_recover_binding_but_missing_args_do_not_guess()
     assert bind_claim_receipts([{'claim':'not enough','tool_name':'fetch_evidence_passage'}],[row],ctx)
 
 
-def test_label_section_claim_requires_reading_the_whole_cited_section():
-    """Fix 2: a mid-section stop (read_required=True, continuation unread) cannot
-    license a claim citing the section — VEGZELMA warnings §5.5-§5.9 pattern."""
+def test_label_section_window_binds_and_full_reads_still_aggregate():
+    """An exact window is citable; reading the remainder upgrades its snapshot."""
     ctx = context()
     long_row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'bevacizumab'}, json.dumps({
         'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
@@ -171,14 +417,15 @@ def test_label_section_claim_requires_reading_the_whole_cited_section():
         assert first['read_required'] and first['continuation_offset'] == 6000
         claim = {'claim': 'partial section read', 'evidence_handle': first['evidence_handle']}
         findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
-        assert findings[0]['reason'] == 'read_remaining_section_before_citing_label_section'
-        assert 'continuation_offset' in findings[0]['recovery']
-        # Continue reading until the section end; binding now succeeds.
-        second = json.loads(fetch_evidence_receipt(
-            first['evidence_handle'], offset=first['continuation_offset']))
-        third = json.loads(fetch_evidence_receipt(
-            first['evidence_handle'], offset=second['continuation_offset']))
-        assert third['continuation_offset'] is None
+        assert not findings
+        assert claim['source_core_summary'] == 'W' * 6000
+        assert 'source_snapshot_scope' not in claim
+        # Continue reading until the section end; mixed explicit/default page
+        # sizes still contribute to the same contiguous coverage chain.
+        offset = first['continuation_offset']
+        while offset is not None:
+            read = json.loads(fetch_evidence_receipt(first['evidence_handle'], offset=offset))
+            offset = read['continuation_offset']
         claim2 = {'claim': 'full section read', 'evidence_handle': first['evidence_handle']}
         assert not bind_claim_receipts([claim2], ctx['_receipt_store'].rows(), ctx)
         # A fully-covered section citation carries the joined snapshot of every
@@ -188,8 +435,7 @@ def test_label_section_claim_requires_reading_the_whole_cited_section():
 
 
 def test_oversize_label_section_keeps_windowed_citation_without_paging_requirement():
-    """Sections above 24000 chars stay citable from one window — the gate never
-    demands unbounded continuation reads."""
+    """Sections above 24000 chars keep a single-window audit snapshot."""
     ctx = context()
     row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'x'}, json.dumps({
         'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
@@ -215,9 +461,8 @@ def test_short_label_section_single_read_still_binds():
         assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
 
 
-def test_tail_window_only_read_does_not_satisfy_section_coverage():
-    """Audit finding 2: coverage must be contiguous from the section start —
-    a lone read at a high offset must not bind even though it reaches the end."""
+def test_tail_window_binds_without_fabricating_full_section_coverage():
+    """A tail read supports only its own text, not an aggregate section snapshot."""
     ctx = context()
     row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'y'}, json.dumps({
         'status': 'success', 'result_version': '2.0.0', 'retrieval_status': 'content_available',
@@ -231,18 +476,19 @@ def test_tail_window_only_read_does_not_satisfy_section_coverage():
         tail = json.loads(fetch_evidence_receipt(
             receipt_handle(row) + ':section:warnings_precautions', offset=8000, max_chars=6000))
         assert tail['continuation_offset'] is None
-        claim = {'claim': 'tail-only read', 'evidence_handle': first['evidence_handle']}
+        claim = {'claim': 'tail-only read', 'evidence_handle': tail['evidence_handle']}
         findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
-        assert findings[0]['reason'] == 'read_remaining_section_before_citing_label_section'
+        assert not findings
+        assert claim['source_core_summary'] == 'W' * 6000
+        assert 'source_snapshot_scope' not in claim
 
 
 def test_duplicate_repair_reads_do_not_defeat_section_aggregation():
-    """MAJOR-1 audit finding: the binding recovery instruction re-reads the
-    SAME source handle from offset 0, which records duplicate receipt rows at
-    the same offset. Coverage is a set of intervals, not a receipt sequence —
-    the aggregation must deduplicate by offset or the remediation path itself
-    silently falls back to the single-window snapshot (the Case21 pathology
-    resurfacing on its own repair route)."""
+    """Repeated offset-0 reads must not defeat full-section aggregation.
+
+    Coverage is a set of intervals, not a receipt sequence, so duplicate
+    windows are joined only once when the run has read the whole section.
+    """
     section = 'HEAD-DETAIL-1' * 800 + 'MID' + 'TAIL-DETAIL-2' * 800
     ctx = context()
     row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'r'}, json.dumps({
@@ -253,10 +499,10 @@ def test_duplicate_repair_reads_do_not_defeat_section_aggregation():
     with evidence_context(ctx):
         first = json.loads(fetch_evidence_receipt(
             receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
-        claim = {'claim': 'partial read bounces first', 'evidence_handle': first['evidence_handle']}
-        assert bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)[0][
-            'reason'] == 'read_remaining_section_before_citing_label_section'
-        # Recovery path: re-read the same handle from offset 0, then continue
+        claim = {'claim': 'window binds before aggregation', 'evidence_handle': first['evidence_handle']}
+        assert not bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        assert claim['source_core_summary'] == section[:6000]
+        # Re-read the same handle from offset 0, then continue
         # to the section end (duplicating the offset-0 window).
         re_read = json.loads(fetch_evidence_receipt(
             receipt_handle(row) + ':section:warnings_precautions', max_chars=6000))
@@ -334,3 +580,228 @@ def test_aggregation_never_manufactures_partial_or_oversize_snapshots():
         assert aggregated_section_text(rows, read_row, parent_row, 'section:warnings_precautions') == section
         # A non-section selector never aggregates.
         assert aggregated_section_text(rows, read_row, parent_row, '') is None
+
+
+def test_public_default_page_size_and_next_read_contract_are_both_12000():
+    ctx = context()
+    row = ctx['_receipt_store'].record('search_evidence', {}, json.dumps({
+        'hits': [{'text': 'A' * 20000, 'provenance': {'document_id': 'long-passage'}}],
+    }))
+    with evidence_context(ctx):
+        first = json.loads(fetch_evidence_receipt(receipt_handle(row) + ':hit:1'))
+    assert len(first['text']) == 12000
+    assert first['continuation_offset'] == 12000
+    assert first['next_read']['args']['max_chars'] == 12000
+
+
+def test_agent_receipt_reader_caches_exact_windows_and_rejects_overlap_variants():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); row = label(ctx)
+    handle = receipt_handle(row) + ':section:dosage_administration'
+    with evidence_context(ctx):
+        first = json.loads(scoped_receipt_reader(handle, max_chars=1600))
+        cached = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=1600))
+        assert cached == first
+        assert len([r for r in ctx['_receipt_store'].rows()
+                    if r['tool_name'] == 'fetch_evidence_receipt']) == 1
+        for size in (3000, 4500, 5000, 6000, 12000):
+            rejected = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=size))
+            assert rejected['reason'] == 'non_contiguous_receipt_read'
+            assert rejected['next_read']['args']['offset'] == 1600
+        second = json.loads(scoped_receipt_reader(
+            first['continuation_handle'], offset=first['continuation_offset'], max_chars=3000))
+        assert second['offset'] == 1600 and len(second['text']) == 3000
+        cached_second = json.loads(scoped_receipt_reader(
+            first['evidence_handle'], offset=1600, max_chars=3000))
+        assert cached_second == second
+        skipped = json.loads(scoped_receipt_reader(handle, offset=6000, max_chars=12000))
+        assert skipped['reason'] == 'non_contiguous_receipt_read'
+        assert skipped['next_read']['args']['offset'] == 4600
+        third = json.loads(scoped_receipt_reader(
+            second['continuation_handle'], **{
+                'offset': second['continuation_offset'], 'max_chars': 12000}))
+        assert third['offset'] == 4600
+    reads = [r for r in ctx['_receipt_store'].rows() if r['tool_name'] == 'fetch_evidence_receipt']
+    assert len(reads) == 3
+
+
+def test_agent_receipt_reader_recovers_exact_historical_nonzero_window_only():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); row = label(ctx)
+    handle = receipt_handle(row) + ':section:dosage_administration'
+    with evidence_context(ctx):
+        historical = json.loads(fetch_evidence_receipt(handle, offset=12000, max_chars=12000))
+        before = len(ctx['_receipt_store'].rows())
+        recovered = json.loads(scoped_receipt_reader(handle, offset=12000))
+        assert recovered == historical
+        assert len(ctx['_receipt_store'].rows()) == before
+        arbitrary = json.loads(scoped_receipt_reader(handle, offset=23000, max_chars=6000))
+        assert arbitrary['reason'] == 'non_contiguous_receipt_read'
+        assert arbitrary['next_read']['args']['offset'] == 0
+        head = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=12000))
+        assert head['status'] == 'success'
+        continued = json.loads(scoped_receipt_reader(
+            historical['continuation_handle'], offset=24000, max_chars=6000))
+        assert continued['status'] == 'success'
+
+
+def test_agent_receipt_reader_default_and_explicit_page_size_share_cache():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); row = label(ctx)
+    handle = receipt_handle(row) + ':section:warnings_precautions'
+    with evidence_context(ctx):
+        default = scoped_receipt_reader(handle)
+        explicit = scoped_receipt_reader(handle, offset=0, max_chars=12000, section='')
+        assert explicit == default
+        repeat = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=6000))
+        assert repeat['reason'] == 'non_contiguous_receipt_read'
+        assert repeat['source_already_fully_read'] is True
+        assert repeat['next_read'] is None
+    assert len([r for r in ctx['_receipt_store'].rows()
+                if r['tool_name'] == 'fetch_evidence_receipt']) == 1
+
+
+def test_agent_receipt_reader_leaves_invalid_and_foreign_handles_fail_closed():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); row = label(ctx)
+    with evidence_context(ctx):
+        invalid = json.loads(scoped_receipt_reader('E-forged', offset=0))
+        assert invalid['reason'] == 'unknown_or_invalid_run_receipt'
+    other = context('other')
+    with evidence_context(other):
+        foreign = json.loads(scoped_receipt_reader(receipt_handle(row), offset=0))
+        assert foreign['reason'] == 'unknown_or_invalid_run_receipt'
+
+
+def test_agent_receipt_cache_survives_context_copies_and_store_rehydration():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); row = label(ctx)
+    handle = receipt_handle(row) + ':section:dosage_administration'
+    with evidence_context(ctx):
+        first = json.loads(scoped_receipt_reader(handle, max_chars=1600))
+    # Each bound tool invocation receives a shallow context copy. The cache must
+    # remain attached to the execution-owned store rather than that copy.
+    with evidence_context(dict(ctx)):
+        cached = json.loads(scoped_receipt_reader(handle, max_chars=1600))
+        assert cached == first
+        assert getattr(ctx['_receipt_store'], '_agent_read_cache').hydrated
+    resumed = dict(ctx)
+    resumed['_receipt_store'] = ReceiptStore(
+        resumed, 'test/pharmacy', ctx['_receipt_store'].rows())
+    with evidence_context(resumed):
+        recovered = json.loads(scoped_receipt_reader(handle, max_chars=1600))
+        assert recovered == first
+        second = json.loads(scoped_receipt_reader(
+            first['continuation_handle'], offset=1600, max_chars=3000))
+        assert second['status'] == 'success' and second['offset'] == 1600
+    assert len([r for r in ctx['_receipt_store'].rows()
+                if r['tool_name'] == 'fetch_evidence_receipt']) == 1
+    assert len([r for r in resumed['_receipt_store'].rows()
+                if r['tool_name'] == 'fetch_evidence_receipt']) == 2
+
+
+def test_cross_stage_exact_window_creates_current_owner_receipt_then_caches_it():
+    from core.evidence_receipts import scoped_receipt_reader
+    stage1 = context('stage1'); row = label(stage1)
+    handle = receipt_handle(row) + ':section:dosage_administration'
+    with evidence_context(stage1):
+        upstream = json.loads(fetch_evidence_receipt(handle, offset=12000, max_chars=12000))
+    stage2_ctx = validate_context({
+        'pharmacy_review_v1': True, 'evidence_handoff_version': '1.0.0',
+        'receipt_run_id': 'test'})
+    stage2_ctx['_receipt_store'] = ReceiptStore(
+        stage2_ctx, 'test/stage2', stage1['_receipt_store'].rows())
+    with evidence_context(stage2_ctx):
+        downstream = json.loads(scoped_receipt_reader(handle, offset=12000, max_chars=12000))
+        assert downstream['text'] == upstream['text']
+        assert downstream['evidence_handle'] != upstream['evidence_handle']
+        owned = [r for r in stage2_ctx['_receipt_store'].new_rows()
+                 if r['tool_name'] == 'fetch_evidence_receipt']
+        assert len(owned) == 1 and owned[0]['scope_id'] == 'test/stage2'
+        cached = json.loads(scoped_receipt_reader(handle, offset=12000))
+        assert cached == downstream
+        assert len([r for r in stage2_ctx['_receipt_store'].new_rows()
+                    if r['tool_name'] == 'fetch_evidence_receipt']) == 1
+        claim = {'claim': 'downstream exact source', 'evidence_handle': downstream['evidence_handle']}
+        assert bind_claim_receipts(
+            [claim], stage2_ctx['_receipt_store'].rows(), stage2_ctx) == []
+        assert claim['source_core_summary'] == downstream['text']
+
+
+def test_tail_first_agent_read_repairs_head_gap_and_binds_complete_section():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); section = 'H' * 12000 + 'T' * 5000
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'tail-first'}, json.dumps({
+        'status': 'success', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'tail-first'},
+        'safety_sections': {'warnings_precautions': section},
+        'source_provenance': {'document_id': 'tail-first', 'source_sha256': 'f' * 64}}))
+    handle = receipt_handle(row) + ':section:warnings_precautions'
+    with evidence_context(ctx):
+        tail = json.loads(fetch_evidence_receipt(handle, offset=12000, max_chars=12000))
+        assert tail['continuation_offset'] is None
+        head = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=12000))
+        assert head['status'] == 'success'
+        claim = {'claim': 'complete tail-first section', 'evidence_handle': head['evidence_handle']}
+        assert bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx) == []
+        assert claim['source_core_summary'] == section
+
+
+def test_middle_gap_has_bounded_read_and_cannot_be_bypassed_with_larger_window():
+    from core.evidence_receipts import scoped_receipt_reader
+    ctx = context(); section = 'A' * 17000
+    row = ctx['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'middle-gap'}, json.dumps({
+        'status': 'success', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'middle-gap'},
+        'safety_sections': {'warnings_precautions': section}}))
+    handle = receipt_handle(row) + ':section:warnings_precautions'
+    with evidence_context(ctx):
+        raw_tail = json.loads(fetch_evidence_receipt(handle, offset=12000, max_chars=6000))
+        first = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=6000))
+        tail = json.loads(scoped_receipt_reader(handle, offset=12000, max_chars=6000))
+        assert tail == raw_tail
+        oversized = json.loads(scoped_receipt_reader(handle, offset=6000, max_chars=12000))
+        assert oversized['reason'] == 'non_contiguous_receipt_read'
+        assert oversized['next_read']['args'] == {
+            'receipt_id': handle, 'offset': 6000, 'max_chars': 6000}
+        middle = json.loads(scoped_receipt_reader(handle, offset=6000, max_chars=6000))
+        assert middle['status'] == 'success'
+        claim = {'claim': 'complete middle-gap section', 'evidence_handle': first['evidence_handle']}
+        assert bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx) == []
+        assert claim['source_core_summary'] == section
+
+
+def test_cross_stage_complete_projection_can_use_different_owned_page_sizes():
+    from core.evidence_receipts import scoped_receipt_reader
+    stage1 = context('stage1-small-pages')
+    section = 'S' * 17000
+    row = stage1['_receipt_store'].record('pharmacy_label_lookup', {'drug_name': 'paged'}, json.dumps({
+        'status': 'success', 'retrieval_status': 'content_available',
+        'identity': {'canonical_name': 'paged'},
+        'safety_sections': {'warnings_precautions': section},
+        'source_provenance': {'document_id': 'paged', 'source_sha256': 'a' * 64}}))
+    handle = receipt_handle(row) + ':section:warnings_precautions'
+    with evidence_context(stage1):
+        for offset in (0, 6000, 12000):
+            read = json.loads(fetch_evidence_receipt(handle, offset=offset, max_chars=6000))
+            assert read['status'] == 'success'
+    stage2_ctx = validate_context({
+        'pharmacy_review_v1': True, 'evidence_handoff_version': '1.0.0',
+        'receipt_run_id': 'test'})
+    stage2_ctx['_receipt_store'] = ReceiptStore(
+        stage2_ctx, 'test/stage2-large-pages', stage1['_receipt_store'].rows())
+    with evidence_context(stage2_ctx):
+        first = json.loads(scoped_receipt_reader(handle, offset=0, max_chars=12000))
+        assert first['status'] == 'success'
+        second = json.loads(scoped_receipt_reader(
+            first['continuation_handle'], offset=first['continuation_offset'], max_chars=12000))
+        assert second['status'] == 'success' and second['continuation_offset'] is None
+        owned = [r for r in stage2_ctx['_receipt_store'].new_rows()
+                 if r['tool_name'] == 'fetch_evidence_receipt']
+        assert len(owned) == 2
+        assert all(r['scope_id'] == 'test/stage2-large-pages' for r in owned)
+        claim = {'claim': 'complete section with new page sizes',
+                 'evidence_handle': first['evidence_handle']}
+        assert bind_claim_receipts([claim], stage2_ctx['_receipt_store'].rows(), stage2_ctx) == []
+        assert claim['source_core_summary'] == section
+        assert claim['source_agent'] == 'stage2-large-pages'

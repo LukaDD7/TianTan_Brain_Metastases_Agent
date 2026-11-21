@@ -115,14 +115,158 @@ def report_source_is_current(vals):
     return expected == source_output_identities(vals.get('sa_outputs'))
 
 
-def has_unavailable_clinical_output(outputs):
-    """No rejected, empty or provenance-less record can be a current source."""
+def unavailable_clinical_outputs(outputs, invoked_agents=None):
+    """Return invalid current sources, including missing invoked generations."""
     from core.clinical_output_admission import valid_clinical_output
     latest = {}
+    unavailable = []
     for row in outputs or []:
+        if isinstance(row, dict) and isinstance(row.get('agent'), str) and row['agent'].strip():
+            latest[row['agent']] = row
+        else:
+            unavailable.append({
+                'agent': None, 'status': 'failed',
+                'error_type': 'malformed_clinical_output_record',
+                'error_message': 'Specialist Output record lacks a valid agent identity.',
+            })
+    unavailable.extend(row for row in latest.values() if not valid_clinical_output(row))
+    if invoked_agents is not None:
+        unavailable.extend({
+            'agent': agent, 'status': 'failed',
+            'error_type': 'missing_clinical_output_record',
+            'error_message': f'{agent}: no current structured Output record exists.',
+        } for agent in invoked_agents if agent not in latest)
+    return unavailable
+
+
+def has_unavailable_clinical_output(outputs, invoked_agents=None):
+    """No rejected, missing, empty or provenance-less current source is valid."""
+    return bool(unavailable_clinical_outputs(outputs, invoked_agents))
+
+
+def _invoked_agents(vals):
+    return list(dict.fromkeys([
+        *(vals.get('stage_1_agents') or []), *(vals.get('stage_2_agents') or []),
+    ]))
+
+
+def _submitted_source_review_closed(vals):
+    from core.revision_review import submitted_review_is_current
+    ledger = vals.get('sa_revision_tasks')
+    if ledger is not None and not isinstance(ledger, dict):
+        return False
+    review = (vals.get('audit_result') or {}).get('submitted_revision_review') or {}
+    status = review.get('status')
+    if status in {None, '', 'not_required'}:
+        return not ledger
+    if status == 'complete':
+        return (submitted_review_is_current(vals)
+                or submitted_review_is_current(
+                    vals, allow_stable_pharmacy_blocked=True))
+    return False
+
+
+def pharmacy_limitation_disclosure(finding, task, record):
+    review = task.get('clinical_review') or {}
+    return (
+        f"Admitted pharmacy limitation {finding['finding_id']} "
+        f"(output_id={record.get('output_id')}, source_revision={record.get('source_revision')}, "
+        f"review_status={review.get('status')}): {finding.get('description')} "
+        f"Independent review rationale: {review.get('rationale')}")
+
+
+def stable_pharmacy_admission(vals):
+    context = vals.get('run_contract_context') or {}
+    if not (context.get('pharmacy_review_v1')
+            and context.get('pharmacy_execution_mode') == 'stable_v1'):
+        return None
+    from copy import deepcopy
+    from core.evidence_policy import evidence_context
+    from core.evidence_receipts import ReceiptStore, bind_claim_receipts
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+        PHARMACY_AGENT, current_review, validate_review)
+    latest = {}
+    for row in vals.get('sa_outputs') or []:
         if isinstance(row, dict) and row.get('agent'):
             latest[row['agent']] = row
-    return any(not valid_clinical_output(row) for row in latest.values())
+    outputs = list(latest.values())
+    record = latest.get(PHARMACY_AGENT) or {}
+    patient = vals.get('patient_input', '')
+    receipts = vals.get('evidence_receipts') or []
+    details = {'current': False, 'validation': None, 'record': record,
+               'disclosures': []}
+    try:
+        with evidence_context(context):
+            if current_review(outputs, patient) is None:
+                return details
+            validation = validate_review(patient, outputs, receipts, context)
+            details['validation'] = validation
+            binding_context = deepcopy(context)
+            if context.get('evidence_handoff_version'):
+                run_id = context.get('receipt_run_id')
+                if not isinstance(run_id, str) or not run_id.strip():
+                    return details
+                binding_context['_receipt_store'] = ReceiptStore(
+                    binding_context, f'{run_id}/{PHARMACY_AGENT}', receipts)
+            output = deepcopy(record.get('output') or {})
+            for field, claims in output.items():
+                if field.endswith('_citations') and isinstance(claims, list):
+                    if bind_claim_receipts(claims, receipts, binding_context):
+                        return details
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return details
+    if record.get('binding_findings'):
+        return details
+    ledger = vals.get('sa_revision_tasks')
+    if ledger is not None and not isinstance(ledger, dict):
+        return details
+    ledger = ledger or {}
+    current = True
+    for task in ledger.values():
+        if not isinstance(task, dict) or task.get('owner') != PHARMACY_AGENT:
+            continue
+        if task.get('status') not in {'resolved', 'blocked'}:
+            current = False
+    for finding in validation.get('findings') or []:
+        if finding.get('owner') != PHARMACY_AGENT:
+            continue
+        task = ledger.get(PHARMACY_AGENT + ':' + str(finding.get('finding_id'))) or {}
+        review = task.get('clinical_review') or {}
+        exact_output = (task.get('checked_output_id') == record.get('output_id')
+                        and task.get('checked_revision') == record.get('source_revision'))
+        exact_review = (review.get('checked_output_id') == record.get('output_id')
+                        and review.get('checked_revision') == record.get('source_revision'))
+        status = review.get('status')
+        admitted = (exact_output and exact_review and task.get('status') == status
+                    and status in {'resolved', 'blocked'}
+                    and isinstance(review.get('rationale'), str)
+                    and bool(review.get('rationale').strip()))
+        closure = finding.get('closure_policy', task.get('closure_policy'))
+        if not admitted or closure == 'mechanical_absence':
+            current = False
+        else:
+            details['disclosures'].append(
+                pharmacy_limitation_disclosure(finding, task, record))
+    report_raw = vals.get('final_report')
+    if report_raw:
+        try:
+            report = json.loads(report_raw)
+        except (ValueError, TypeError):
+            return details
+        if not isinstance(report, dict) or report.get('workflow_validation') != validation:
+            return details
+        warnings = report.get('systemic_contract_warnings') or []
+        if (not isinstance(warnings, list)
+                or any(disclosure not in warnings
+                       for disclosure in details['disclosures'])):
+            return details
+    details['current'] = current
+    return details
+
+
+def _stable_pharmacy_review_is_current(vals):
+    details = stable_pharmacy_admission(vals)
+    return True if details is None else details['current']
 
 
 def terminal_execution_reasons(vals):
@@ -131,18 +275,26 @@ def terminal_execution_reasons(vals):
     review = audit.get('submitted_revision_review') or {}
     execution = vals.get('report_execution_receipt') or {}
     reasons = []
-    if has_unavailable_clinical_output(vals.get('sa_outputs')):
+    if has_unavailable_clinical_output(vals.get('sa_outputs'), _invoked_agents(vals)):
         reasons.append('missing_clinical_execution_provenance')
     if execution.get('status') == 'incomplete':
         reasons.append('final_report_structured_execution_incomplete')
+    ledger = vals.get('sa_revision_tasks')
+    legacy_empty_complete = (review.get('status') == 'complete'
+                             and isinstance(ledger, dict) and not ledger)
     if review.get('status') == 'incomplete':
         reasons.append('submitted_revision_clinical_review_incomplete')
-    if review.get('status') == 'complete' and vals.get('sa_revision_tasks'):
-        from core.revision_review import submitted_review_is_current
-        if not submitted_review_is_current(vals):
-            reasons.append('submitted_revision_unresolved')
+    elif (ledger is not None and not legacy_empty_complete
+          and not _submitted_source_review_closed(vals)):
+        reasons.append('submitted_revision_unresolved')
     if not report_source_is_current(vals):
         reasons.append('stale_pre_repair_synthesis')
+    if not _stable_pharmacy_review_is_current(vals):
+        reasons.append('stable_pharmacy_review_not_current')
+    if vals.get('final_report') and (
+            vals.get('citation_ref_postprocess_errors')
+            or vals.get('inline_citation_audit_status') == 'fatal_structure_issue'):
+        reasons.append('fatal_claim_lineage_or_citation_structure')
     if ((vals.get('run_contract_context') or {}).get('evidence_handoff_version')
             and vals.get('final_report') and audit.get('audit_execution_status') != 'complete'):
         reasons.append('current_report_audit_incomplete')
@@ -160,22 +312,16 @@ def terminal_execution_reasons(vals):
 
 def artifact_checks_passed(report_checks, vals):
     """Only current source closure and a complete three-gate report can pass."""
-    from core.revision_review import submitted_review_is_current
     audit = vals.get('audit_result') or {}
     execution = vals.get('report_execution_receipt') or {}
-    review = audit.get('submitted_revision_review') or {}
-    source_review_closed = review.get('status') in {None, '', 'not_required'} \
-        and not (vals.get('sa_revision_tasks') or {})
-    if review.get('status') == 'complete':
-        source_review_closed = submitted_review_is_current(vals)
-    elif review.get('status') == 'incomplete':
-        source_review_closed = False
+    source_review_closed = _submitted_source_review_closed(vals)
     reviewed_sha = audit.get('audited_report_sha256')
     return (
         bool(vals.get('final_report'))
-        and not has_unavailable_clinical_output(vals.get('sa_outputs'))
+        and not has_unavailable_clinical_output(vals.get('sa_outputs'), _invoked_agents(vals))
         and source_review_closed
         and report_source_is_current(vals)
+        and _stable_pharmacy_review_is_current(vals)
         and reviewed_sha is not None
         and reviewed_sha == report_checks.get('current_draft_sha256')
         and report_checks.get('report_sha256') is not None
@@ -188,6 +334,8 @@ def artifact_checks_passed(report_checks, vals):
             'gate_1_passed', 'gate_2_passed', 'gate_3_passed'))
         and execution.get('status') == 'complete'
         and audit.get('audit_execution_status') == 'complete'
+        and not vals.get('citation_ref_postprocess_errors')
+        and vals.get('inline_citation_audit_status') != 'fatal_structure_issue'
     )
 
 
@@ -339,6 +487,8 @@ def public_harness_observability(vals):
             isinstance(row.get('local_evidence_patch'), dict) for row in latest.values()),
         'sa_schema_recovery_count': vals.get('sa_schema_recovery_count') or 0,
         'sa_revision_count': vals.get('sa_revision_count') or 0,
+        'sa_base_revision_count': vals.get('sa_base_revision_count') or 0,
+        'sa_reviewed_revision_count': vals.get('sa_reviewed_revision_count') or 0,
         'sa_preflight_revision_count': vals.get('sa_preflight_revision_count') or 0,
         'report_revision_count': vals.get('revision_count') or 0,
         'evidence_receipt_count': len(vals.get('evidence_receipts') or []),
@@ -353,7 +503,9 @@ def write_execution_checks(trace_dir, thread_id, vals):
     report_raw = vals.get('final_report') or ''
     execution = vals.get('report_execution_receipt') or {}
     review = (vals.get('audit_result') or {}).get('submitted_revision_review') or {}
-    tasks = list((vals.get('sa_revision_tasks') or {}).values())
+    from core.revision_tracking import live_task_ledger
+    tasks = [task if isinstance(task, dict) else {'status': 'invalid'}
+             for task in live_task_ledger(vals.get('sa_revision_tasks')).values()]
     task_counts = {}
     for task in tasks:
         status = task.get('status') if isinstance(task.get('status'), str) else 'unknown'

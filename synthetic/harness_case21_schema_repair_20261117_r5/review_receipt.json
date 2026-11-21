@@ -1,0 +1,11 @@
+{
+  "output_id": "harness-case21-schema-repair-20261117-r5/primary-oncology-specialist/3",
+  "source_revision": 3,
+  "output": {
+    "_error": "No validated structured Output was produced by schema recovery."
+  },
+  "binding_findings": [],
+  "independent_review": {
+    "status": "not_executed_mechanical_or_binding_failure"
+  }
+}

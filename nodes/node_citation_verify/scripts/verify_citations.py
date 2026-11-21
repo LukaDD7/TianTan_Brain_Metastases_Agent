@@ -310,8 +310,12 @@ def verify_citations(citations: List[Dict], *, evidence_receipts=None) -> Tuple[
     n_verified = n_failed = n_skipped = 0
     replay_cache: dict[tuple[str, str], str] = {}
     receipt_table = {r.get("receipt_id"): r for r in (evidence_receipts or [])}
+    binding_errors = {}
     if evidence_receipts is not None:
-        bind_claim_receipts(citations, evidence_receipts, current_context())
+        binding_errors = {
+            row.get("claim_id"): row
+            for row in bind_claim_receipts(citations, evidence_receipts, current_context())
+        }
 
     for c in citations:
         citation_str = c.get("citation", "")
@@ -340,8 +344,17 @@ def verify_citations(citations: List[Dict], *, evidence_receipts=None) -> Tuple[
                 except Exception:
                     tool_args = None
 
+        binding_error = binding_errors.get(c.get("claim_id"))
+        if binding_error:
+            c["verified"] = False
+            c["physical_replay_status"] = "failed"
+            if not str(c.get("verification_warning") or "").strip():
+                c["verification_warning"] = binding_error.get("reason") or "Evidence binding failed"
+            n_failed += 1
+            continue
+
         # Patient MRI / direct observations: primary data, no external source.
-        # Verified by definition — they ARE the evidence.
+        # A supplied external handle must pass binding before this branch.
         if _is_patient_observation_claim(c):
             c["verified"] = True
             n_verified += 1
@@ -351,9 +364,8 @@ def verify_citations(citations: List[Dict], *, evidence_receipts=None) -> Tuple[
         if evidence_receipts is not None and not validate_receipt(receipt, current_context()):
             c["verified"] = False
             c["physical_replay_status"] = "failed"
-            # A binding failure (e.g. read_remaining_section_before_citing_label_section)
-            # already recorded the actionable reason; do not mask it with a
-            # generic missing-receipt diagnosis the receipt actually exists for.
+            # A binding failure already recorded the actionable reason; do not
+            # mask it with a generic missing-receipt diagnosis when the receipt exists.
             if not str(c.get("verification_warning") or "").strip():
                 c["verification_warning"] = "External claim lacks a valid execution-owned run receipt"
             n_failed += 1

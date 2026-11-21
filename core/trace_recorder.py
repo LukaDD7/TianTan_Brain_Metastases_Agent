@@ -271,7 +271,7 @@ def get_sa_checkpointer(sa_name: str, run_dir: str) -> Any:
     """
     Return a SqliteSaver for a specific SA's internal deepagents trace.
 
-    The SA's internal graph (create_deep_agent) will checkpoint every
+    The SA's internal scoped clinical graph will checkpoint every
     tool call, reasoning step, and message to this SQLite DB, giving
     full transparency into the SA's internal loop.
 

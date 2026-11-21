@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-19",
+  "version": "2026-11-20",
   "entries": [
     {
       "canonical_name": "ivonescimab",
@@ -67,6 +67,47 @@
         "培美曲塞二钠"
       ],
       "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "pembrolizumab",
+      "display_name": "Pembrolizumab (KEYTRUDA, 帕博利珠单抗)",
+      "aliases": [
+        "pembrolizumab",
+        "帕博利珠单抗",
+        "KEYTRUDA",
+        "可瑞达"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "osimertinib",
+      "display_name": "Osimertinib (TAGRISSO, 奥希替尼)",
+      "aliases": [
+        "osimertinib",
+        "奥希替尼",
+        "TAGRISSO",
+        "泰瑞沙"
+      ],
+      "must_not_confuse_with": [
+        "gefitinib",
+        "Iressa",
+        "吉非替尼"
+      ]
+    },
+    {
+      "canonical_name": "gefitinib",
+      "display_name": "Gefitinib (Iressa, 吉非替尼)",
+      "aliases": [
+        "gefitinib",
+        "吉非替尼",
+        "Iressa",
+        "易瑞沙"
+      ],
+      "must_not_confuse_with": [
+        "osimertinib",
+        "TAGRISSO",
+        "奥希替尼"
+      ]
     },
     {
       "canonical_name": "carboplatin",

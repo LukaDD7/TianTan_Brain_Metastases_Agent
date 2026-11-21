@@ -28,3 +28,28 @@ def test_drug_safety_skill_docs_use_registered_tools_not_execute():
         text = (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
         assert 'allowed_tools: ["execute"]' not in text
         assert f'"{expected_tool}"' in text
+
+
+def _tool_schema(agent_name: str, tool_name: str) -> dict:
+    tool = next(tool for tool in get_sa_config(agent_name)["tools"] if tool.name == tool_name)
+    return tool.args_schema.model_json_schema()
+
+
+def test_agent_drug_safety_schemas_have_one_required_canonical_form():
+    interaction = _tool_schema("oncology-pharmacy-specialist", "drug_interaction_skill")
+    assert set(interaction["properties"]) == {"drug_a", "drug_b"}
+    assert set(interaction["required"]) == {"drug_a", "drug_b"}
+
+    periop = _tool_schema("neurosurgery-specialist", "perioperative_safety_skill")
+    assert set(periop["properties"]) == {"drug_name", "procedure_type"}
+    assert periop["required"] == ["drug_name"]
+    assert periop["properties"]["procedure_type"]["default"] == "craniotomy"
+
+
+def test_agent_oncokb_schema_hides_replay_and_endpoint_repair_parameters():
+    for agent_name in ("primary-oncology-specialist", "molecular-pathology-specialist"):
+        schema = _tool_schema(agent_name, "oncokb_query_skill")
+        assert set(schema["properties"]) == {"gene", "alteration", "tumor_type"}
+        assert set(schema["required"]) == {"gene", "alteration", "tumor_type"}
+        assert "hugoSymbol" in schema["properties"]["gene"]["description"]
+        assert "tumorType" in schema["properties"]["tumor_type"]["description"]

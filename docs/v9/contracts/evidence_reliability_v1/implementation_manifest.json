@@ -1,0 +1,551 @@
+{
+  "feature": "TTBM-EVIDENCE-RELIABILITY",
+  "feature_version": "1.0.0-rc.1",
+  "engineering_revision": "rc1.engineering.7.1",
+  "generated_at": "2026-10-19T07:46:52.338648+00:00",
+  "run_contract_version": "1.1.0-rc.1",
+  "report_payload_version": "3.1.0",
+  "handoff_version": "1.0.0",
+  "plan_sha256": "68881dffd3af1352f4dc0525ffc9331a19bd177172302a35515d398304aef0fe",
+  "source_diff_sha256": "2ea3553c3ab5971ab66626833a5e70fceca9c51e63ad958a345760d7612f4006",
+  "baseline_kind": "exact frozen uncommitted working tree; no HEAD reconstruction",
+  "changed_files": [
+    {
+      "path": "core/v9_state.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "062ca22174594b4abce63d83a9cc88cdd91e4eb6d961b8e7122cab08c0d41f12",
+      "after_sha256": "7801ce4c7ac0ca22e4d6d7196cb67c1dfecb3fc009686e85deab60e95790c821"
+    },
+    {
+      "path": "core/evidence_receipts.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "d5d380a139b1ea1a59525831c5e8178759c176792324bd0e8d6071d5dbf57d89",
+      "after_sha256": "2403ebd96c6cfa39c8fcf542c47e2b6ab508475a89ee0e8394dc41befae9b3d2"
+    },
+    {
+      "path": "core/tool_dedup_guard.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "cdb5db5fd25aec69c89421d4bd480e0402dc00be44dbd2a8990b93def08bbd2a",
+      "after_sha256": "ff479e7df313dd8fbb379a22bdb33974b73cede00a1ba6953128b4d7c2caf59f"
+    },
+    {
+      "path": "core/evidence_policy.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "20d9e5950dfba2d4eacdcff4691647fb0c5cfbb5d6ac4bd9b76cc16ad6b16e4a",
+      "after_sha256": "a39bd16b04f5b3a02b9f894074b3a6b03951dce64fb4b69f2b32f38e733c9974"
+    },
+    {
+      "path": "core/sa_configs.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "b8373df11f55b6d00270804579bc9d941c49ad2945afcf7d3566926eccc6ad5b",
+      "after_sha256": "1a389081d32bd1342405a5cf07e7a8183e07b09a2f9552b789f6e06a43251ec5"
+    },
+    {
+      "path": "core/v9_orchestrator_graph.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "9e95ee7d9400259622ba015f87e8eaaff8092bf2f89afced058fd326340158a0",
+      "after_sha256": "e82cdbde75c814fac2ba37eb93c4cb3f8a8e88d32eef24e33ff3d63b1fc327cb"
+    },
+    {
+      "path": "schemas/v6_expert_schemas.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "dc64cf87111f07fddb7b315f3dd89d2bcbbdbb5e759c7c16fb151cbaec7ed63f",
+      "after_sha256": "2eb50406bb302f177b050c12e6281a0007b78124a17f30c9f8b9a80515065767"
+    },
+    {
+      "path": "schemas/pharmacy.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "5e54d1e2be7fb80b8f525c5fbfcb2de68cf0ae857bcfec70e0a543a70f747484",
+      "after_sha256": "d07d006f332d726e5b2a4581ccef6f59be303c9650b97eef01accb61aa38e2a8"
+    },
+    {
+      "path": "nodes/node_citation_verify/scripts/verify_citations.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "48af0eb52e5f0b49e7e19a50becceaa8cc619637998ba166fd056826ac39a2f1",
+      "after_sha256": "cfa26acd0257ad8576fe38da4bf8c75cac36b0d6879fad67ce105583fe7c553b"
+    },
+    {
+      "path": "skills/drug_interaction_skill/__init__.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "c9e42e5d9d1cc27081e3f017948bd69e24e9b2e7c4c9a22606c47c266bde5de4",
+      "after_sha256": "6ef3db591427f8e12ab608b99387864b897921c61339d33d3c0f929df36b280f"
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "4b86fe8cb8e7f2de704d32f92915564d3fd4e6d88be5daebff25566e22934409",
+      "after_sha256": "705162d20659590f66c4a8cc454fa6598b50400bb2a3e13153b2ed211e6416b3"
+    },
+    {
+      "path": "skills/drug_interaction_skill/scripts/check_interaction.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "eddd81ef4d94c2430489a9a6bd50a5ab3b49253ec36b0e1d514ed44d217f56df",
+      "after_sha256": "f716cbb6307719c9f7b82a015cf01785448a42b8f21a1d84dc873978efaabb07"
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/scripts/format_report.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "ae74862a99a224e865c621b8d826e98e02a88142240313c99a8e28aa6f1c1c98",
+      "after_sha256": "1f52449af42e6bb21cfb58efc5fee2dfd257bce438604a659afdb90e52949bf1"
+    },
+    {
+      "path": "skills/molecular_evidence_tools/scripts/api_tools.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "eefb7b82e42340736b9481ca092d85c4d9a4d19fe9a7386d96907478dc6a311d",
+      "after_sha256": "ff1d97ec4a433962199e239003b3e09d2d3aef2b0a0c31e47147ac48545d1ca0"
+    },
+    {
+      "path": "skills/molecular_evidence_tools/data/drug_name_aliases.json",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+      "after_sha256": "23b63a0c7c504fb744f5bb2b0e619e00b79bd1c8565de1b85cd6b6710cd3acfd"
+    },
+    {
+      "path": "skills_sa/neurosurgery_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "a3584a7db1d0b5f060aca5949908557d2d1f70eb7914754f17572334776c65cc",
+      "after_sha256": "fc6c67f4c11d38f346b464c67d5898c8cb563b812da54bc77e2393ab79cbf568"
+    },
+    {
+      "path": "skills_sa/evidence_auditor_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "708861647f10e4eb81f83473df5f6908252607851aaa342d7666bd35a7293641",
+      "after_sha256": "0a8e53eea0d1fbca11e5e424c2049cc9b371014b933532a1ee33073b6439509a"
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "f54290bc4933d0ece0b0ad9ad7c166c977795b51db6da9096e6fdb9c960cc3a9",
+      "after_sha256": "6609974ef411dfe5e7e9975c7f40062e78235df8c4db133a8d0ae59ce6898f95"
+    },
+    {
+      "path": "skills_sa/radiation_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "52e84bbe6846c8f3f2d3a2711b74ec517a8f39a5ced6bb0d49a118ea4f8e3075",
+      "after_sha256": "498f0248c7c20be3eacbabb73741f9857cef14fc70255a5970a545ab08ffbfbf"
+    },
+    {
+      "path": "skills_sa/molecular_pathology_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "53985ab876445b8cb0486a811f4b1865e76865929204b087cfb0a5519974436f",
+      "after_sha256": "30028a3080446d219ce3d2efcb5fc44f0a79f82ba2fe2966d008bfc536630db0"
+    },
+    {
+      "path": "skills_sa/imaging_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "c6157d3a8f71dfc524ed1f064dabb068ea039b1315b9c7895d9a771696355cce",
+      "after_sha256": "6e05ac3071c4d0d96a9166293d88a21a1ce2e5113153ee3d1bb027a0ced31cde"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "b95e4e3192f38d91e6364876e0b1b1776b11224e5d699cc59ac5d70ee2be3600",
+      "after_sha256": "5f0f021940cefe24c00a5b9049cf5c1f4c87765bc5dc4304ecf5df5204b17135"
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/v2/SKILL.md",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "82c99c98c1627728d554f602b05e692d86f675d6189e7e31868a24c31158c9da",
+      "after_sha256": "93f500279f8a2ecb6cd0d3689010c8eb4e1732355ad01f45215afba94ff872ce"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "a90c2972d5c5318e2e67ee40d91744b9578c540357d4cd5038ee4837b470452a",
+      "after_sha256": "bbed836e1abe21d3c765ba2f9f160be12798f60c2795062c22e5006cbf4bdb32"
+    },
+    {
+      "path": ".gitignore",
+      "before_provenance": "exact frozen dirty source before this implementation",
+      "before_sha256": "ff14c25fac3f4a89a098984033dbcc0c7a625c0bbcbda8f4bfcac452600e6f7c",
+      "after_sha256": "a7f647f6e8d2b7b38dde5ef16f1fdd267634b8bbe16a69b001ed474006188da6"
+    },
+    {
+      "path": "skills/evidence_reliability/API.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "04b5cd69ebf8fedbe44e69e0e14745899988d1164ff6d0bcfdefc887c00bf76b"
+    },
+    {
+      "path": "skills/evidence_reliability/boundary.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "ff57a3279301ba7323402a7e8069ab4f2780adff9c55eae2053025511d703f7f"
+    },
+    {
+      "path": "skills/evidence_reliability/contracts/input.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "080a6ab63963414bea1701d35f1ce097770ed770f2e712a973d8d00a22e3b9db"
+    },
+    {
+      "path": "skills/evidence_reliability/contracts/output.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "0d31c78495005e8e6040a013bbf1f54347000f3ab868946f39a38bf8601b52e0"
+    },
+    {
+      "path": "skills/evidence_reliability/contracts/state.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "479572093d82a4022c23dee6ecc73ebf30c11ac6a5fb2de706dee788c01ee005"
+    },
+    {
+      "path": "skills/evidence_reliability/docs/evidence_reliability.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "8bea70a36569a28a1ea2161776b6a9a84d18cdcce269c5278378e6b6959a761b"
+    },
+    {
+      "path": "skills/evidence_reliability/feature.yaml",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "97697530b5bfaff4a2f07a28b5ead2e794bce3071e02472a8ca21c5df464ea82"
+    },
+    {
+      "path": "skills/evidence_reliability/integration.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "a69c11fdb278a63e481001c4851ef04a1b053852f5645ce37f44b10bc805da13"
+    },
+    {
+      "path": "skills/evidence_reliability/problem.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "a6fbb8611ff3dd7d35901143157a693e51f7cd3cfabab7f7b5ff8f9a4a8fb5d7"
+    },
+    {
+      "path": "skills/evidence_reliability/scripts/binding.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "30bec71d11627631e38e3b0082bde596da17d5d476fd4b88b8744d469167d1b3"
+    },
+    {
+      "path": "skills/evidence_reliability/scripts/handoff.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "0572b86b6db0ae658b77dc654b8b8b8c2a396f8c6e902ea405b0218c70a10827"
+    },
+    {
+      "path": "skills/evidence_reliability/scripts/identity.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "40f58dfcf95eb3a6b304581fa15d47b90e5743413358a67602ae8ca4d42071a4"
+    },
+    {
+      "path": "skills/evidence_reliability/scripts/report.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "f737229d28da6e92ecf6f2e76a30acc7f6f52a628ee589227f44e210737a4731"
+    },
+    {
+      "path": "skills/evidence_reliability/tests/conftest.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "9b5bf39676655ee13431619ffac506ef9352d02809365d75b70ed6145d0c08a6"
+    },
+    {
+      "path": "skills/evidence_reliability/tests/integration/test_real_receipts.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "1cf98d9b8f4ecbfc8f6828a377e5e54c8997f466d174a292228937a09c14d040"
+    },
+    {
+      "path": "skills/evidence_reliability/tests/unit/test_graph_contracts.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "3c590dac74df6ebcbe7ebbc8776b940d2915b795fefda7d1bc2af3234ecf066c"
+    },
+    {
+      "path": "skills/evidence_reliability/tests/unit/test_handoff.py",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "93e69baae153d8bd931ffc24e0d99728bda511c15b6098242578951aad15b4f7"
+    },
+    {
+      "path": "skills/evidence_reliability/tools.md",
+      "before_provenance": "new file",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "2a41995daa6dc9a5adc9e10751d852c2728697966c5731bc88d138b2f042c688"
+    }
+  ],
+  "runtime_source_hashes": {
+    "core/v9_orchestrator_graph.py": "e82cdbde75c814fac2ba37eb93c4cb3f8a8e88d32eef24e33ff3d63b1fc327cb",
+    "core/v9_state.py": "7801ce4c7ac0ca22e4d6d7196cb67c1dfecb3fc009686e85deab60e95790c821",
+    "core/sa_configs.py": "1a389081d32bd1342405a5cf07e7a8183e07b09a2f9552b789f6e06a43251ec5",
+    "core/evidence_policy.py": "a39bd16b04f5b3a02b9f894074b3a6b03951dce64fb4b69f2b32f38e733c9974",
+    "schemas/v6_expert_schemas.py": "2eb50406bb302f177b050c12e6281a0007b78124a17f30c9f8b9a80515065767",
+    "schemas/systemic_therapy.py": "41c4f2fd1eb38e05754a8c12ab7a2615ad8598fc9afb0a28ce37e03fe310992c",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6609974ef411dfe5e7e9975c7f40062e78235df8c4db133a8d0ae59ce6898f95",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "93f500279f8a2ecb6cd0d3689010c8eb4e1732355ad01f45215afba94ff872ce",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "0a8e53eea0d1fbca11e5e424c2049cc9b371014b933532a1ee33073b6439509a",
+    "skills/universal_bm_mdt_skill/SKILL.md": "705162d20659590f66c4a8cc454fa6598b50400bb2a3e13153b2ed211e6416b3",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "825a3e73564223f2047f331577fe5ad3a832469fc78f2d8ac29012ee2a915ef8",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "aa989a7d6bd8a81944fa4d005f5f78bb5027bbfe52bda546b6edae0cf225fdf1",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "ff1d97ec4a433962199e239003b3e09d2d3aef2b0a0c31e47147ac48545d1ca0",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "23b63a0c7c504fb744f5bb2b0e619e00b79bd1c8565de1b85cd6b6710cd3acfd",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "cfa26acd0257ad8576fe38da4bf8c75cac36b0d6879fad67ce105583fe7c553b",
+    "core/evidence_receipts.py": "2403ebd96c6cfa39c8fcf542c47e2b6ab508475a89ee0e8394dc41befae9b3d2",
+    "core/structured_revision.py": "9ecf24e58f7b6b586db15fab50736b7fd50ca251590e27d0459aeb9d75bcb4c7",
+    "schemas/pharmacy.py": "d07d006f332d726e5b2a4581ccef6f59be303c9650b97eef01accb61aa38e2a8",
+    "skills_sa/oncology_pharmacy_sa/SKILL.md": "5f0f021940cefe24c00a5b9049cf5c1f4c87765bc5dc4304ecf5df5204b17135",
+    "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py": "bbed836e1abe21d3c765ba2f9f160be12798f60c2795062c22e5006cbf4bdb32",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "1f52449af42e6bb21cfb58efc5fee2dfd257bce438604a659afdb90e52949bf1",
+    "utils/llm_factory.py": "387c7fb40b67c5b4ed32f50c0e522d447d3959912a86eaff460d97bfce1c5143",
+    "config.py": "a6d28edf71c3bec339a20637ffa9c1b465794bfddfbc28b443e7264628accb9d",
+    "skills/full_pdf_evidence/scripts/build.py": "8228c809c7a80321365472058353a03ece8033f00cd45b1b86a181b5e4d2537b",
+    "skills/full_pdf_evidence/scripts/common.py": "9368b21600d69eceb40f1399d5cc3c7ab9bd168c71f241e01e168d6f43ad3abb",
+    "skills/full_pdf_evidence/scripts/encoder_worker.py": "a7463de65ec3a61f4456248b7dcd00e161ab0e8afcd5bc5833e6dbe17a4fa102",
+    "skills/full_pdf_evidence/scripts/runtime.py": "783482352fb527a71a2e862607f53b51b92a7b85bd85d3c8d9c987c1519785e6",
+    "skills_sa/imaging_sa/SKILL.md": "6e05ac3071c4d0d96a9166293d88a21a1ce2e5113153ee3d1bb027a0ced31cde",
+    "skills_sa/molecular_pathology_sa/SKILL.md": "30028a3080446d219ce3d2efcb5fc44f0a79f82ba2fe2966d008bfc536630db0",
+    "skills_sa/neurosurgery_sa/SKILL.md": "fc6c67f4c11d38f346b464c67d5898c8cb563b812da54bc77e2393ab79cbf568",
+    "skills_sa/radiation_sa/SKILL.md": "498f0248c7c20be3eacbabb73741f9857cef14fc70255a5970a545ab08ffbfbf",
+    "skills/clinical_evidence_retrieval/scripts/full_pdf_tools.py": "900fe2c754a9afb593453c265c71e9385d5daf4d01d1fa7b3a71c0f6094f9781",
+    "skills/clinical_evidence_retrieval/SKILL.md": "82f7419d1a896de6e588d77cfd133e3fb4dddf170cbd08f2e0580b9adc105e70",
+    "skills/evidence_reliability/scripts/binding.py": "30bec71d11627631e38e3b0082bde596da17d5d476fd4b88b8744d469167d1b3",
+    "skills/evidence_reliability/scripts/handoff.py": "0572b86b6db0ae658b77dc654b8b8b8c2a396f8c6e902ea405b0218c70a10827",
+    "skills/evidence_reliability/scripts/identity.py": "40f58dfcf95eb3a6b304581fa15d47b90e5743413358a67602ae8ca4d42071a4",
+    "skills/evidence_reliability/scripts/report.py": "f737229d28da6e92ecf6f2e76a30acc7f6f52a628ee589227f44e210737a4731",
+    "core/tool_dedup_guard.py": "ff479e7df313dd8fbb379a22bdb33974b73cede00a1ba6953128b4d7c2caf59f",
+    "skills/clinical_evidence_retrieval/contracts/output.py": "fccbd4e9f2cfc84cf918a55c336a594b034ddd70a6f72e0fe0412a2509e7ec91",
+    "skills/drug_interaction_skill/__init__.py": "6ef3db591427f8e12ab608b99387864b897921c61339d33d3c0f929df36b280f",
+    "skills/drug_interaction_skill/scripts/check_interaction.py": "f716cbb6307719c9f7b82a015cf01785448a42b8f21a1d84dc873978efaabb07"
+  },
+  "corpus_manifest_sha256": "41615343d15e2d7707314124c22bab45556923501bea5196050f2cfe482d0f2d",
+  "model_change": false,
+  "clinical_approval": false,
+  "committed": false,
+  "pushed": false,
+  "tests": {
+    "full_regression_passed": 690,
+    "full_regression_skipped": 2,
+    "new_library_tests": 23,
+    "ten_gates": 10,
+    "tripwire_b": "PASS",
+    "compat_regression.xml_sha256": "2fd0576fb679bce53cc83a5ae8594455bf884b9bce12f53f99c945be0d7f5988",
+    "ten_gates_final.log_sha256": "3f308af1e034a970dd926c2b363fe3744101d35b56d40fcd5916f5c9a2d6eaca"
+  },
+  "real_runs": {
+    "case16": {
+      "exit_code": 0,
+      "elapsed_seconds": 830.8,
+      "source_hashes_unchanged": true,
+      "report_exists": true,
+      "report_schema_valid": true,
+      "completion_status": "research_report_saved_with_unresolved_gates",
+      "payload_version": "3.1.0",
+      "receipt_count": 77,
+      "invalid_receipt_count": 0,
+      "receipt_tool_counts": {
+        "oncokb_query_skill": 4,
+        "list_evidence_corpora": 6,
+        "clinical_trials_search_skill": 1,
+        "pubmed_search_skill": 1,
+        "search_evidence": 14,
+        "fetch_evidence_passage": 8,
+        "fetch_evidence_receipt": 25,
+        "normalize_drug_name_skill": 5,
+        "drug_label_lookup_skill": 3,
+        "perioperative_safety_skill": 3,
+        "drug_interaction_skill": 6,
+        "pharmacy_label_lookup": 1
+      },
+      "gates": {
+        "gate_1_passed": true,
+        "gate_2_passed": null,
+        "gate_3_passed": null,
+        "inline_citation_audit_passed": true,
+        "sa_revision_count": 2,
+        "revision_count": 1,
+        "failure_arbitration_count": 1
+      },
+      "gate_1_metrics": {
+        "egr": 1.0,
+        "support_consistency_rate": 1.0,
+        "auditor_pass_threshold": true,
+        "audit_findings_support_failures": 0,
+        "audit_findings_count": 9,
+        "has_detected_violations": false,
+        "egr_passed": true,
+        "support_passed": true,
+        "auditor_passed": true,
+        "passed": true,
+        "basis": "active_claims_and_per_claim_judgments_v1",
+        "external_count": 7,
+        "missing_audit_claim_ids": [],
+        "duplicate_audit_claim_ids": []
+      },
+      "source_evidence_pool_count": 20,
+      "citation_count": 9,
+      "final_checks_exists": true,
+      "final_checks_hash_matches": true,
+      "final_artifact_status": "unresolved",
+      "final_physical_citation_counts": {
+        "verified": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "graph_audit_matches_current_draft": false,
+      "legacy_rule_critical_ids": [],
+      "structured_rule_critical_ids": [],
+      "support_matrix_rows": 5,
+      "model_visible_transport_stats": {
+        "bounded_envelopes": 51
+      },
+      "receipt_read_call_count": 28,
+      "shortened_full_id_calls": 0,
+      "error_log_counts": {
+        "APIConnectionError": 0,
+        "APITimeoutError": 0,
+        "RateLimitError": 0,
+        "section_not_in_receipt": 26,
+        "unknown_or_invalid_run_receipt": 0,
+        "duplicate_call_suppressed": 0
+      },
+      "clinical_quality_validated": false,
+      "actual_label_section_read_count": 16,
+      "workflow_finding_count": 1,
+      "engineering_revision": "rc1.engineering.7",
+      "run_source_fingerprint_sha256": "c6dc7b13c1c2de84a4e14807d01debb836d150e09880b9fc87a0b4e10022f794",
+      "input_sha256": "5b026a624f95429c7be4c98766f9f310769839364cec4400077a6d5d1692e1f2",
+      "thread_id": "reliability-v1-case16-20261019-r3",
+      "latest_binding_finding_counts": {
+        "imaging-specialist": 0,
+        "molecular-pathology-specialist": 2,
+        "primary-oncology-specialist": 1,
+        "neurosurgery-specialist": 0,
+        "radiation-oncology-specialist": 2,
+        "oncology-pharmacy-specialist": 0
+      }
+    },
+    "case2": {
+      "exit_code": 0,
+      "elapsed_seconds": 1040.9,
+      "source_hashes_unchanged": true,
+      "report_exists": true,
+      "report_schema_valid": true,
+      "completion_status": "research_report_saved_with_unresolved_gates",
+      "payload_version": "3.1.0",
+      "receipt_count": 66,
+      "invalid_receipt_count": 0,
+      "receipt_tool_counts": {
+        "list_evidence_corpora": 7,
+        "search_evidence": 16,
+        "fetch_evidence_receipt": 23,
+        "perioperative_safety_skill": 1,
+        "fetch_evidence_passage": 7,
+        "normalize_drug_name_skill": 3,
+        "pharmacy_label_lookup": 6,
+        "drug_interaction_skill": 3
+      },
+      "gates": {
+        "gate_1_passed": false,
+        "gate_2_passed": null,
+        "gate_3_passed": null,
+        "inline_citation_audit_passed": true,
+        "sa_revision_count": 2,
+        "revision_count": 4,
+        "failure_arbitration_count": 2
+      },
+      "gate_1_metrics": {
+        "egr": 1.0,
+        "support_consistency_rate": 0.5,
+        "auditor_pass_threshold": false,
+        "audit_findings_support_failures": 5,
+        "audit_findings_count": 10,
+        "has_detected_violations": false,
+        "egr_passed": true,
+        "support_passed": false,
+        "auditor_passed": true,
+        "passed": false,
+        "basis": "active_claims_and_per_claim_judgments_v1",
+        "external_count": 5,
+        "missing_audit_claim_ids": [],
+        "duplicate_audit_claim_ids": []
+      },
+      "source_evidence_pool_count": 20,
+      "citation_count": 10,
+      "final_checks_exists": true,
+      "final_checks_hash_matches": true,
+      "final_artifact_status": "checks_passed",
+      "final_physical_citation_counts": {
+        "verified": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "graph_audit_matches_current_draft": true,
+      "legacy_rule_critical_ids": [],
+      "structured_rule_critical_ids": [],
+      "support_matrix_rows": 0,
+      "model_visible_transport_stats": {
+        "bounded_envelopes": 36
+      },
+      "receipt_read_call_count": 23,
+      "shortened_full_id_calls": 0,
+      "error_log_counts": {
+        "APIConnectionError": 0,
+        "APITimeoutError": 0,
+        "RateLimitError": 0,
+        "section_not_in_receipt": 0,
+        "unknown_or_invalid_run_receipt": 0,
+        "duplicate_call_suppressed": 0
+      },
+      "clinical_quality_validated": false,
+      "actual_label_section_read_count": 16,
+      "workflow_finding_count": 1,
+      "engineering_revision": "rc1.engineering.7",
+      "run_source_fingerprint_sha256": "c6dc7b13c1c2de84a4e14807d01debb836d150e09880b9fc87a0b4e10022f794",
+      "input_sha256": "2f12d6746e0029d96c22462ee4567c5fb09a8a24a9923aaadd24dbc398c21460",
+      "thread_id": "reliability-v1-case2-20261019-r3",
+      "latest_binding_finding_counts": {
+        "imaging-specialist": 0,
+        "molecular-pathology-specialist": 4,
+        "primary-oncology-specialist": 0,
+        "neurosurgery-specialist": 0,
+        "radiation-oncology-specialist": 0,
+        "oncology-pharmacy-specialist": 0
+      }
+    }
+  },
+  "aci_hardening_contract": {
+    "version": "rc1.engineering.7.1",
+    "contract_sha256": "8cc0788c7e51dcf58f1de970c7beb55c06b29184768811679cf02dcb933eb79f"
+  },
+  "compatibility_live_smoke": {
+    "status": "success",
+    "scope": "real DeepAgent receipt transport and exact source transcription; not clinical approval",
+    "actual_models": [
+      "gpt-6-luna-2026-09-22"
+    ],
+    "read_count": 2,
+    "same_parent_confirmed": true,
+    "exact_source_prefixes_confirmed": true,
+    "clinical_approval": false,
+    "elapsed_seconds": 7.08,
+    "source_hashes_unchanged": true
+  },
+  "verification_scope_note": "Two full MDT cases used engineering7; engineering7.1 has23 targeted tests,690-test broad regression and same-model real DeepAgent transport smoke, not a new complete MDT rerun.",
+  "early_verification_attempts": [
+    {
+      "attempt": "attempt1_case16",
+      "status": "aborted_by_engineer_before_acceptance",
+      "details_path": "workspace/traces/evidence_reliability_20261019/attempt1_case16/execution_receipt.json"
+    },
+    {
+      "attempt": "attempt1_case2",
+      "status": "aborted_by_engineer_before_acceptance",
+      "details_path": "workspace/traces/evidence_reliability_20261019/attempt1_case2/execution_receipt.json"
+    },
+    {
+      "attempt": "attempt2_case16",
+      "status": "aborted_by_engineer_before_acceptance",
+      "details_path": "workspace/traces/evidence_reliability_20261019/attempt2_case16/execution_receipt.json"
+    },
+    {
+      "attempt": "attempt2_case2",
+      "status": "aborted_by_engineer_before_acceptance",
+      "details_path": "workspace/traces/evidence_reliability_20261019/attempt2_case2/execution_receipt.json"
+    }
+  ]
+}

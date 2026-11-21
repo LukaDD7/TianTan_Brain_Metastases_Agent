@@ -1,0 +1,1842 @@
+--- a/core/v9_state.py
++++ b/core/v9_state.py
+@@ -52,6 +52,7 @@
+     # 4. Reducer Aggregation: Raw SA Outputs (Phase 1)
+     # Safe parallel aggregation of JSON reports from Sub-Agents
+     sa_outputs: Annotated[List[Dict[str, Any]], operator.add]
++    source_evidence_pool: List[Dict[str, Any]]
+     evidence_receipts: Annotated[List[Dict[str, Any]], operator.add]
+     workflow_validation: Optional[Dict[str, Any]]
+     pharmacy_context_sha256: Optional[str]
+--- a/core/evidence_receipts.py
++++ b/core/evidence_receipts.py
+@@ -25,6 +25,7 @@
+     def __init__(self, context, scope_id, existing=()):
+         self.context_id = policy_identity(context)
+         self.scope_id = scope_id
++        self.versioned_attempts = bool(context.get("evidence_handoff_version"))
+         self._lock = RLock()
+         self._rows = {r["receipt_id"]: deepcopy(r) for r in existing}
+         self._new = {}
+@@ -34,8 +35,11 @@
+         row = {"scope_id": self.scope_id, "policy_sha256": self.context_id,
+                "tool_name": name, "tool_args_json": canonical_json(arguments),
+                "result_json": body, "result_sha256": hashlib.sha256(body.encode()).hexdigest()}
+-        row["receipt_id"] = "er_" + digest(row)
+         with self._lock:
++            if self.versioned_attempts:
++                row['attempt_ordinal'] = 1 + sum(r.get('scope_id') == self.scope_id and r.get('tool_name') == name
++                    and r.get('tool_args_json') == row['tool_args_json'] for r in self._rows.values())
++            row["receipt_id"] = "er_" + digest(row)
+             self._rows[row["receipt_id"]] = row
+             self._new[row["receipt_id"]] = row
+         return deepcopy(row)
+@@ -44,6 +48,10 @@
+         with self._lock:
+             row = self._rows.get(receipt_id)
+             return deepcopy(row) if row is not None else None
++
++    def rows(self):
++        with self._lock:
++            return deepcopy(list(self._rows.values()))
+ 
+     def new_rows(self):
+         with self._lock:
+@@ -64,6 +72,20 @@
+ def call_with_receipt(func, context, args, kwargs):
+     """Capture full actual arguments and result, then expose only its identifier."""
+     store = context.get("_receipt_store")
++    from skills.evidence_reliability.scripts.handoff import enabled, successful, envelope
++    if enabled(context) and func.__name__ in {'fetch_evidence_receipt','list_run_receipts'}:
++        return func(*args, **kwargs)
++    if store is not None and enabled(context) and func.__name__ != 'fetch_evidence_receipt':
++        bound = inspect.signature(func).bind(*args, **kwargs); bound.apply_defaults()
++        key = canonical_json(dict(bound.arguments))
++        prior = [r for r in store.rows() if r['scope_id'] == store.scope_id
++                 and r['tool_name'] == func.__name__ and r['tool_args_json'] == key
++                 and validate_receipt(r, context)]
++        good = next((r for r in reversed(prior) if successful(r)), None)
++        if good is not None or len(prior) >= 2:
++            return canonical_json(envelope(good or prior[-1], context, reused=True))
++        # v1 uses actual receipts as the cache, with at most two attempts for failures.
++        func = getattr(func, '_dedup_original', func)
+     try:
+         result = func(*args, **kwargs)
+     except Exception as exc:
+@@ -77,11 +99,15 @@
+ 
+ def record_result(func, context, args, kwargs, result):
+     store = context.get("_receipt_store")
+-    if store is None or func.__name__ == "fetch_evidence_receipt":
++    if store is None or func.__name__ in {"fetch_evidence_receipt", "list_run_receipts"}:
+         return result
+     bound = inspect.signature(func).bind(*args, **kwargs)
+     bound.apply_defaults()
+     row = store.record(func.__name__, dict(bound.arguments), result)
++    from skills.evidence_reliability.scripts.handoff import enabled, envelope
++    if enabled(context):
++        value = envelope(row, context)
++        return canonical_json(value) if isinstance(result, str) else value
+     try:
+         value = json.loads(result) if isinstance(result, str) else deepcopy(result)
+     except (ValueError, TypeError):
+@@ -97,6 +123,9 @@
+     from core.evidence_policy import current_context
+     context = current_context()
+     store = context.get("_receipt_store")
++    from skills.evidence_reliability.scripts.handoff import enabled
++    if enabled(context):
++        return _fetch_v1(store, context, receipt_id, offset, max_chars, section)
+     row = store.get(receipt_id) if store is not None else None
+     if not validate_receipt(row, context):
+         return json.dumps({"status": "error", "reason": "unknown_or_invalid_run_receipt"})
+@@ -127,6 +156,13 @@
+     table = {r.get("receipt_id"): r for r in rows}
+     errors = []
+     for claim in claims:
++        from skills.evidence_reliability.scripts.handoff import enabled
++        if enabled(context):
++            from skills.evidence_reliability.scripts.binding import bind_one
++            error = bind_one(claim, rows, context)
++            if error:
++                errors.append(error)
++            continue
+         rid = claim.get("evidence_receipt_id")
+         if not rid and claim.get("tool_name"):
+             # Legacy-shaped claims may omit the handle. Recover only a unique,
+@@ -147,10 +183,17 @@
+                     bound.apply_defaults()
+                     store = context.get("_receipt_store")
+                     scope = store.scope_id if store else None
++                    def recorded_arguments(row):
++                        try:
++                            saved = inspect.signature(fn).bind(**json.loads(row['tool_args_json']))
++                            saved.apply_defaults()
++                            return canonical_json(dict(saved.arguments))
++                        except (ValueError, TypeError):
++                            return None
+                     matches = [r for r in rows if r.get("tool_name") == claim["tool_name"]
+                                and (not scope or r.get("scope_id") == scope)
+                                and validate_receipt(r, context)
+-                               and r.get("tool_args_json") == canonical_json(dict(bound.arguments))]
++                               and recorded_arguments(r) == canonical_json(dict(bound.arguments))]
+                     if len(matches) == 1:
+                         rid = claim["evidence_receipt_id"] = matches[0]["receipt_id"]
+                 except (TypeError, ValueError):
+@@ -167,3 +210,91 @@
+         claim["tool_args_json"] = row["tool_args_json"]
+         claim["verified"] = False
+     return errors
++
++
++def list_run_receipts(tool_name: str = '', drug_name: str = '', status: str = '', max_results: int = 20) -> str:
++    """List current-run receipt handles; filter by tool, canonical drug or actual status."""
++    from core.evidence_policy import current_context
++    from skills.evidence_reliability.scripts.handoff import envelope, body_of
++    from skills.evidence_reliability.scripts.identity import drug_key
++    context = current_context(); store = context.get('_receipt_store'); hits = []
++    for row in store.rows() if store else []:
++        if not validate_receipt(row, context) or (tool_name and row['tool_name'] != tool_name):
++            continue
++        body = body_of(row)
++        if status and body.get('status') != status:
++            continue
++        if drug_name:
++            name = (body.get('identity') or {}).get('canonical_name') or body.get('canonical_drug_name')
++            if not name or drug_key(drug_name)[0] != drug_key(name)[0]:
++                continue
++        hits.append(envelope(row, context))
++    limit = min(50, max(1, max_results))
++    # Directory never returns the stored bodies or all search previews.
++    keys = {'receipt_handle','evidence_receipt_id','tool_name','status','retrieval_status',
++            'available_sections','section_handles','identity','body_chars'}
++    visible = [{k:v for k,v in h.items() if k in keys} for h in hits[-limit:]]
++    for h in visible:
++        if 'identity' in h:
++            h['identity'] = {k:v for k,v in h['identity'].items() if k in {'canonical_name','route','jurisdiction','source_version'}}
++    while len(canonical_json(visible)) > 7000 and len(visible) > 1:
++        visible.pop(0)
++    return canonical_json({'status':'success','receipts':visible,
++                           'total_matches':len(hits),'truncated':len(hits)>len(visible),'clinical_approval':False})
++
++
++def _fetch_v1(store, context, value, offset, max_chars, section):
++    from skills.evidence_reliability.scripts.handoff import resolve_handle, selected_source, body_of, receipt_handle
++    try:
++        row, selector = resolve_handle(store.rows() if store else [], value, context)
++    except ValueError:
++        return canonical_json({'status':'error','reason':'unknown_or_invalid_run_receipt',
++                               'recovery':'Use list_run_receipts to select an exact handle. Never shorten a full ID.'})
++    requested_handle = value
++    seen = set()
++    while row['tool_name'] == 'fetch_evidence_receipt':
++        if row['receipt_id'] in seen:
++            return canonical_json({'status':'error','reason':'cyclic_read_parent'})
++        seen.add(row['receipt_id']); read_body = body_of(row)
++        inherited_selector = read_body.get('source_selector','')
++        try:
++            row, parent_selector = resolve_handle(store.rows(), read_body.get('parent_receipt_id',''), context)
++        except ValueError:
++            return canonical_json({'status':'error','reason':'invalid_read_parent'})
++        selector = selector or inherited_selector or parent_selector
++    body = body_of(row)
++    # A read alias selects the same registered source; an explicit new section is transparent.
++    if section and seen:
++        selector = 'section:' + section
++    if section:
++        if selector and selector != 'section:' + section:
++            return canonical_json({'status':'error','reason':'conflicting_source_selector'})
++        selector = 'section:' + section
++    try:
++        source = selected_source(row, selector) if selector else None
++    except ValueError as exc:
++        return canonical_json({'status':'error','reason':str(exc),'receipt_handle':receipt_handle(row),
++                               'available_sections':list(body.get('safety_sections') or {}),
++                               'recovery':'List successful receipts for this drug and choose a section handle.'})
++    text = source['text'] if source else row['result_json']
++    offset = max(0, offset); size = min(6000, max(1, max_chars))
++    if offset >= len(text):
++        return canonical_json({'status':'error','reason':'offset_out_of_range','body_chars':len(text)})
++    part = text[offset:offset+size]
++    result = {'status':'success','requested_handle':requested_handle,'resolved_source_handle':receipt_handle(row),
++              'parent_receipt_id':row['receipt_id'],'source_selector':selector,
++              'origin_tool_name':row['tool_name'],'origin_tool_args_json':row['tool_args_json'],
++              'original_retrieval_status':body.get('retrieval_status'),
++              'available_sections':list(body.get('safety_sections') or {}),
++              'source_provenance':source.get('provenance') if source else body.get('source_provenance'),
++              'source_kind':source.get('kind') if source else 'raw_body',
++              'offset':offset,'text':part,'text_sha256':hashlib.sha256(part.encode()).hexdigest(),
++              'continuation_offset':offset+size if offset+size<len(text) else None,
++              'continuation_handle':receipt_handle(row)+(':'+selector if selector else ''),
++              'read_instruction':'Continue with continuation_handle and continuation_offset; cite evidence_handle for only this returned text.',
++              'clinical_approval':False}
++    read_row = store.record('fetch_evidence_receipt', {'receipt_id':row['receipt_id'],'offset':offset,
++                            'max_chars':size,'section':section,'selector':selector}, canonical_json(result))
++    result.update(evidence_handle=receipt_handle(read_row),receipt_handle=receipt_handle(read_row),
++                  evidence_receipt_id=read_row['receipt_id'])
++    return canonical_json(result)
+--- a/core/tool_dedup_guard.py
++++ b/core/tool_dedup_guard.py
+@@ -148,4 +148,5 @@
+ 
+         return fn(*args, **kwargs)
+ 
++    wrapped._dedup_original = fn
+     return wrapped
+--- a/core/evidence_policy.py
++++ b/core/evidence_policy.py
+@@ -14,7 +14,7 @@
+ from pathlib import Path, PurePosixPath
+ 
+ _CONTEXT: ContextVar[dict] = ContextVar("mdt_evidence_context", default={})
+-LOCAL_TOOLS = {"list_evidence_corpora", "search_evidence", "fetch_evidence_passage", "read_evidence_page", "view_evidence_page", "normalize_drug_name_skill", "fetch_evidence_receipt"}
++LOCAL_TOOLS = {"list_evidence_corpora", "search_evidence", "fetch_evidence_passage", "read_evidence_page", "view_evidence_page", "normalize_drug_name_skill", "fetch_evidence_receipt", "list_run_receipts"}
+ 
+ 
+ def current_context() -> dict:
+@@ -35,6 +35,10 @@
+     if ctx.get("pharmacy_review_v1"):
+         ctx.update(systemic_contract_v2=True, contract_id="TTBM-MDT-PHARMACY",
+                    contract_version="1.0.0-rc.1", payload_version="3.0.0")
++    if ctx.get('evidence_handoff_version'):
++        if ctx['evidence_handoff_version'] != '1.0.0':
++            raise ValueError('unsupported_evidence_handoff_version')
++        ctx.update(contract_version='1.1.0-rc.1', payload_version='3.1.0')
+     policy = ctx.setdefault("evidence_policy", "standard")
+     if policy not in {"standard", "offline_fixed", "doctor_collection_only"}:
+         raise ValueError("Unknown evidence policy")
+@@ -86,6 +90,9 @@
+     files += [str(p.relative_to(root)) for p in sorted((root / "skills/full_pdf_evidence/scripts").glob("*.py"))]
+     files += [str(p.relative_to(root)) for p in sorted((root / "skills_sa").glob("*/SKILL.md")) if str(p.relative_to(root)) not in files]
+     files += ["skills/clinical_evidence_retrieval/scripts/full_pdf_tools.py", "skills/clinical_evidence_retrieval/SKILL.md"]
++    files += [str(p.relative_to(root)) for p in sorted((root / "skills/evidence_reliability/scripts").glob("*.py"))]
++    files += ['core/tool_dedup_guard.py','skills/clinical_evidence_retrieval/contracts/output.py',
++              'skills/drug_interaction_skill/__init__.py','skills/drug_interaction_skill/scripts/check_interaction.py']
+     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
+ 
+ 
+--- a/core/sa_configs.py
++++ b/core/sa_configs.py
+@@ -126,7 +126,7 @@
+ from core.evidence_policy import current_context, bind_evidence_tool, make_evidence_middleware
+ from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
+ from schemas.v6_expert_schemas import OncologyPharmacyOutput, ClinicalAuditorOutput
+-from core.evidence_receipts import fetch_evidence_receipt
++from core.evidence_receipts import fetch_evidence_receipt, list_run_receipts
+ from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_label_lookup
+ 
+ _PHARMACY_TOOLS = [
+@@ -381,6 +381,8 @@
+             "and continuation_offset; do not invent receipt IDs or self-verify execution. "
+             "Submitted coverage is not independent validation. Clinical audit is separate."
+         )
++    if context.get('evidence_handoff_version'):
++        config['tools'] = [*config.get('tools', []), lc_tool(list_run_receipts)]
+     if context.get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
+         config["response_format"] = make_tool_strategy(PrimaryOncologyOutputV2)
+         config["system_prompt"] = _load_skill_md_prompt("primary_oncology_sa/v2")
+--- a/core/v9_orchestrator_graph.py
++++ b/core/v9_orchestrator_graph.py
+@@ -241,6 +241,7 @@
+ class CitationRef(BaseModel):
+     """A single evidence citation carried from SA outputs into the final report."""
+     claim_id: Optional[str] = None
++    evidence_handle: Optional[str] = None
+     evidence_receipt_id: Optional[str] = None
+     source_provenance: Optional[SourceProvenanceV2] = None
+     claim: str = Field(description="The clinical claim being cited.")
+@@ -554,8 +555,25 @@
+     workflow_validation: Optional[WorkflowValidation] = None
+ 
+ 
++class ProposedAction(BaseModel):
++    action: str
++    domain: str
++    intent: Literal['proposed','conditional','withhold','historical']
++    conditions: str
++    evidence_ids: list[str]
++    source_option_ids: list[str]
++
++
++class MDTFinalReportV31(MDTFinalReportV3):
++    payload_version: Literal['3.1.0'] = '3.1.0'
++    contract_version: Literal['1.1.0-rc.1'] = '1.1.0-rc.1'
++    proposed_actions: list[ProposedAction] = Field(default_factory=list)
++
++
+ def read_final_report(payload: Dict[str, Any]):
+     version = payload.get("payload_version", "1.0.0")
++    if version == "3.1.0":
++        return MDTFinalReportV31.model_validate(payload)
+     if version == "3.0.0":
+         return MDTFinalReportV3.model_validate(payload)
+     if version == "2.0.0":
+@@ -1126,6 +1144,7 @@
+             status = "degraded"
+             error_type = "SystemicContractValidationError"
+             error_message = str(exc)
++    binding_findings = []
+     if current_context().get("pharmacy_review_v1"):
+         if agent_name == PHARMACY_AGENT:
+             from schemas.v6_expert_schemas import OncologyPharmacyOutput
+@@ -1146,12 +1165,13 @@
+             rows = [*state.get("evidence_receipts", []), *(receipt_store.new_rows() if receipt_store else [])]
+             for name, claims in final_output.items():
+                 if name.endswith("_citations") and isinstance(claims, list):
+-                    bind_claim_receipts(claims, rows, current_context())
++                    binding_findings.extend(bind_claim_receipts(claims, rows, current_context()))
+     sa_message = AIMessage(
+         content=f"Report from {agent_name}:\n{json.dumps(final_output, indent=2, ensure_ascii=False)}",
+         name=agent_name,
+     )
+     sa_record = {
++        "binding_findings": binding_findings,
+         "output_id": f"{run_id}/{agent_name}/{state.get('source_revision', 0)}",
+         "source_revision": state.get("source_revision", 0),
+         **({"review_context_sha256": state.get("review_context_sha256")} if agent_name == PHARMACY_AGENT else {}),
+@@ -1562,6 +1582,8 @@
+ 
+ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
+     """Extract the deterministic Gate 1 metrics from AuditorOutput."""
++    if audit_output.get('_python_metrics'):
++        return audit_output['_python_metrics']
+     _egr_raw = next(
+         (audit_output[k] for k in ("evidence_grounding_rate", "egr_score")
+          if k in audit_output and audit_output[k] is not None),
+@@ -1953,6 +1975,10 @@
+     }
+ 
+     signals: list[str] = []
++    for record in records.values():
++        for finding in record.get('binding_findings', []):
++            if isinstance(finding, dict):
++                signals.append(f"{record['agent']}: claim {finding['claim_id']} {finding['reason']}; {finding['recovery']}")
+     if (state.get("run_contract_context") or {}).get("pharmacy_review_v1"):
+         for row in (state.get("workflow_validation") or {}).get("findings", []):
+             signals.append(f"{row['owner']}: {row['description']}; {row['repair_instruction']}")
+@@ -2669,6 +2695,7 @@
+             if isinstance(claim.get("tool_args"), dict) else None
+         ),
+         "source_core_summary": claim.get("source_core_summary", ""),
++        "evidence_handle": claim.get("evidence_handle"),
+         "claim_id": claim.get("claim_id"),
+         "evidence_receipt_id": claim.get("evidence_receipt_id"),
+         "source_provenance": deepcopy(claim.get("source_provenance")),
+@@ -2676,7 +2703,7 @@
+         "citation_type": claim.get("citation_type"),
+         "verification_method": claim.get("verification_method"),
+     }
+-    if _is_patient_observation_citation(claim):
++    if (_is_patient_observation_citation(claim) and (not current_context().get("evidence_handoff_version") or (not claim.get("evidence_handle") and claim.get("evidence_level") == "N/A" and claim.get("tool_name") in {None,"","patient_record"}))):
+         normalised.update({
+             "verified": True,
+             "tool_name": "patient_record",
+@@ -2832,7 +2859,7 @@
+                 lc["citation"] = match.get("citation", lc.get("citation"))
+                 lc["evidence_level"] = match.get("evidence_level", lc.get("evidence_level"))
+             for key in (
+-                "source_core_summary", "tool_name", "tool_args_json", "verified",
++                "evidence_handle", "source_core_summary", "tool_name", "tool_args_json", "verified",
+                 "source_agent", "claim_type", "citation_type", "verification_method",
+                 "claim_id", "source_provenance", "evidence_receipt_id",
+             ):
+@@ -3492,6 +3519,9 @@
+ 
+ def _report_actionability_warnings(report_dict: Dict[str, Any]) -> list[str]:
+     """Flag reports whose executable recommendations outrun core case facts."""
++    if current_context().get('evidence_handoff_version'):
++        from skills.evidence_reliability.scripts.report import actionability_warnings
++        return actionability_warnings(report_dict)
+     warnings: list[str] = []
+     patient_summary = report_dict.get("patient_summary") or {}
+     imaging = report_dict.get("imaging_assessment") or {}
+@@ -3559,7 +3589,7 @@
+ 
+ 
+ def _downgrade_actionable_language_for_missing_data(report_dict: Dict[str, Any], warnings: list[str]) -> None:
+-    if not warnings:
++    if not warnings or current_context().get("evidence_handoff_version"):
+         return
+     disclaimer = (
+         "【资料完整性限制】由于关键决策变量缺失，以下治疗路径仅为条件性MDT讨论，"
+@@ -3904,7 +3934,7 @@
+         print(f"  ⚠️ Failed to load universal_bm_mdt_skill: {e}")
+ 
+     llm = get_brain_client_langchain()
+-    report_schema = MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
++    report_schema = MDTFinalReportV31 if current_context().get("evidence_handoff_version") else MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
+     structured_llm = llm.with_structured_output(report_schema)
+ 
+     if current_context().get("systemic_contract_v2"):
+@@ -4071,10 +4101,10 @@
+ 
+     report_dict = report.model_dump()
+     report_dict, ref_errors, ref_map = _restore_ref_citations_and_substitute(report_dict, citations)
+-    report_dict["claim_citations"] = _merge_report_citations(
+-        list(report_dict.get("claim_citations") or []),
+-        citations,
+-    )
++    if not current_context().get('evidence_handoff_version'):
++        report_dict["claim_citations"] = _merge_report_citations(
++            list(report_dict.get("claim_citations") or []), citations)
++    evidence_pool = deepcopy(citations)
+     _apply_patient_identity(report_dict, state)
+     _remove_uncited_radionecrosis_score(report_dict)
+     _ensure_high_risk_inline_citations(report_dict)
+@@ -4098,6 +4128,7 @@
+         "final_report": report_json,
+         "messages": [msg],
+         "revision_count": revision_count + 1,
++        "source_evidence_pool": evidence_pool,
+         "citation_ref_map": ref_map,
+         "citation_ref_postprocess_errors": ref_errors,
+         "actionability_warnings": actionability_warnings,
+@@ -4117,7 +4148,8 @@
+     final_report = state.get("final_report", "")
+     patient_input = state.get("patient_input", "")
+     if current_context().get("pharmacy_review_v1"):
+-        current_context()["_receipt_store"] = ReceiptStore(current_context(), "auditor/read-only", state.get("evidence_receipts", []))
++        audit_scope = f"{current_context().get('receipt_run_id', 'unknown')}/evidence-auditor" if current_context().get('evidence_handoff_version') else "auditor/read-only"
++        current_context()["_receipt_store"] = ReceiptStore(current_context(), audit_scope, state.get("evidence_receipts", []))
+ 
+     # Extract structured citations from the report for the auditor
+     report_citations: list = []
+@@ -4133,7 +4165,7 @@
+         for i, c in enumerate(report_citations):
+             rendered_lines.append(
+                 f"  [{i+1}] "
+-                f"Verified: {c.get('verified')} | "
++                f"Claim ID: {c.get('claim_id')} | Verified: {c.get('verified')} | "
+                 f"Tool: {c.get('tool_name')} | "
+                 f"Tool Args JSON: {c.get('tool_args_json')} | "
+                 f"Verification Method: {c.get('verification_method')} | "
+@@ -4258,6 +4290,13 @@
+         except Exception as e:
+             audit_output = {"_error": str(e)}
+ 
++    if current_context().get('evidence_handoff_version'):
++        from skills.evidence_reliability.scripts.report import audit_metrics as compute_audit_metrics
++        import hashlib
++        audit_output['audited_report_sha256'] = hashlib.sha256(final_report.encode()).hexdigest()
++        audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
++        audit_output['evidence_grounding_rate'] = audit_output['_python_metrics']['egr']
++        audit_output['support_consistency_rate'] = audit_output['_python_metrics']['support_consistency_rate']
+     audit_metrics = _audit_quality_metrics(audit_output)
+     egr = audit_metrics["egr"]
+     passed = audit_metrics["passed"]
+@@ -4269,6 +4308,7 @@
+         f"Audit summary: {audit_output.get('summary', 'N/A')}"
+     ))
+     return {
++        **({'evidence_receipts':current_context()['_receipt_store'].new_rows()} if current_context().get('evidence_handoff_version') and current_context().get('_receipt_store') else {}),
+         "audit_result": audit_output,
+         "egr_score": egr,
+         "audit_passed": passed,
+@@ -4949,6 +4989,7 @@
+     parser.add_argument("--pharmacy-review-v1", action="store_true", help="Opt in to independent pharmacy review and final payload 3.0.0; implies systemic V2")
+     parser.add_argument("--evidence-policy", choices=["standard", "offline_fixed", "doctor_collection_only"], default="standard")
+     parser.add_argument("--evidence-manifest", action="append", default=[], help="Path to a fixed 1.0.0 evidence manifest; repeatable")
++    parser.add_argument('--evidence-reliability', choices=['v1','legacy'], default='v1', help='Receipt handoff and active-claim protocol; use a new thread when changed')
+     parser.add_argument('--evidence-profile',choices=['auto','legacy','doctor-full-v1'],default='auto',help='Shared full PDF profile when installed; explicit manifests take priority; legacy preserves prior default catalog')
+     parser.add_argument("--clinical-as-of", default=None)
+     parser.add_argument("--knowledge-cutoff", default=None)
+@@ -4960,6 +5001,7 @@
+         evidence_manifest_versions = {path: json.loads(Path(path).read_text())['manifest_version'] for path in evidence_manifests}
+         print('📚 Evidence profile: '+evidence_profile['profile'])
+         run_contract_context = validate_context({
++            **({"evidence_handoff_version":"1.0.0"} if args.evidence_reliability == "v1" and args.pharmacy_review_v1 else {}),
+             "brain_transport": brain_transport_settings(),
+             "model_routes": model_route_snapshot(),
+             **({"pharmacy_review_v1": True} if args.pharmacy_review_v1 else {}),
+@@ -5160,6 +5202,26 @@
+             _apply_patient_identity(report_dict, vals)
+             _apply_report_metadata(report_dict, vals)
+             json_path.write_text(json.dumps(report_dict, indent=2, ensure_ascii=False), encoding="utf-8")
++            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
++                import hashlib
++                from skills.evidence_reliability.scripts.report import final_report_checks
++                checks = final_report_checks(report_dict, vals.get('patient_input',''),
++                    _latest_sa_outputs(vals.get('sa_outputs') or []), vals.get('evidence_receipts') or [], vals['run_contract_context'])
++                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
++                checks['graph_gates'] = {key:vals.get(key) for key in ['gate_1_passed','gate_2_passed','gate_3_passed']}
++                checks['graph_audited_draft_sha256'] = (vals.get('audit_result') or {}).get('audited_report_sha256')
++                checks['current_draft_sha256'] = hashlib.sha256(final_report_raw.encode()).hexdigest()
++                checks['graph_audit_matches_current_draft'] = checks['graph_audited_draft_sha256'] == checks['current_draft_sha256']
++                artifact_ok = (checks['schema_valid'] and checks['physical_citation_counts']['failed']==0
++                    and not checks['legacy_full_report_rules'].get('critical_violations')
++                    and checks['graph_audit_matches_current_draft'])
++                checks['final_artifact_status'] = 'checks_passed' if artifact_ok else 'unresolved'
++                report_dict['report_metadata']['final_artifact_status'] = checks['final_artifact_status']
++                if not artifact_ok:
++                    report_dict['report_metadata'].update(completion_status='research_report_saved_with_unresolved_gates',research_use_only=True)
++                json_path.write_text(json.dumps(report_dict,indent=2,ensure_ascii=False),encoding='utf-8')
++                checks['report_sha256'] = hashlib.sha256(json_path.read_bytes()).hexdigest()
++                json_path.with_name('final_checks.json').write_text(json.dumps(checks,ensure_ascii=False,indent=2))
+             print(f"\n📂 Saved structured JSON report to: {json_path}")
+         except Exception as e:
+             json_path.write_text(final_report_raw, encoding="utf-8")
+@@ -5169,9 +5231,12 @@
+         md_path = report_dir / "report.md"
+         html_path = report_dir / "report.html"
+         try:
+-            report_dict = json.loads(final_report_raw)
+-            _apply_patient_identity(report_dict, vals)
+-            _apply_report_metadata(report_dict, vals)
++            if vals.get('run_contract_context', {}).get('evidence_handoff_version'):
++                report_dict = json.loads(json_path.read_text())
++            else:
++                report_dict = json.loads(final_report_raw)
++                _apply_patient_identity(report_dict, vals)
++                _apply_report_metadata(report_dict, vals)
+ 
+             # Retrieve clinical metrics from final state values
+             sa_outputs_list = _latest_sa_outputs(vals.get("sa_outputs") or [])
+--- a/schemas/v6_expert_schemas.py
++++ b/schemas/v6_expert_schemas.py
+@@ -20,6 +20,7 @@
+ class CitedClaim(BaseModel):
+     """一条带物理引用且具备支撑一致性校验的临床声明 (v7.0 升级)"""
+     claim_id: str | None = None
++    evidence_handle: str | None = Field(default=None, description="Exact execution-returned hit/section/read handle; never invent or truncate it.")
+     evidence_receipt_id: str | None = None
+     source_provenance: SourceProvenanceV2 | None = None
+     claim: str = Field(description="具体的临床陈述")
+--- a/schemas/pharmacy.py
++++ b/schemas/pharmacy.py
+@@ -40,14 +40,29 @@
+     drug_or_regimen: str
+     purpose: Literal["implementation", "safety", "interaction", "support", "monitoring"]
+     status: Literal["fulfilled", "not_attempted", "attempted_failed", "partial_content", "blocked_by_policy", "not_applicable"]
++    canonical_drug: str | None = None
++    expected_route: str | None = None
++    jurisdiction: str | None = None
++    regimen_components: list[str] = Field(default_factory=list)
++    required_sections: list[str] = Field(default_factory=list)
+     receipt_ids: list[str] = Field(default_factory=list)
+     explanation: str
++
++
++class EvidenceSupportRow(BaseModel):
++    clinical_question: str
++    option_ids: list[str]
++    evidence_ids: list[str]
++    support: Literal['direct','partial','unsupported','uncertain','not_applicable']
++    patient_applicability: str
++    limitations_and_next_step: str
+ 
+ 
+ class PharmacyAssessment(BaseModel):
+     review_version: Literal["1.0.0"] = "1.0.0"
+     source_context_sha256: str | None = Field(default=None, min_length=64, max_length=64,
+         description="Execution-owned hash of actual review inputs. The runtime attaches this; it is not a clinical judgment.")
++    evidence_support_matrix: list[EvidenceSupportRow] = Field(default_factory=list)
+     medication_reconciliation: list[RegimenComponent]
+     option_reviews: list[PharmacyOptionReview]
+     eligibility_and_safety: list[SafetyCondition]
+--- a/nodes/node_citation_verify/scripts/verify_citations.py
++++ b/nodes/node_citation_verify/scripts/verify_citations.py
+@@ -33,13 +33,14 @@
+ from skills.perioperative_safety_skill import perioperative_safety_skill as _perioperative_safety_skill
+ from skills.drug_interaction_skill import drug_interaction_skill as _drug_interaction_skill
+ from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_label_lookup
+-from core.evidence_receipts import bind_claim_receipts, validate_receipt
++from core.evidence_receipts import bind_claim_receipts, validate_receipt, fetch_evidence_receipt
+ 
+ # Single deterministic retrieval tool. Replay cost is one file-read + substring
+ # scan (~1-5ms), so REPLAY here is equivalent to LOG-INSPECT in correctness —
+ # same args → same result by construction of `clinical_evidence_retrieval`.
+ # Future optimisation: inline `provenance` into CitedClaim and skip the call.
+ CITATION_TOOL_REGISTRY: Dict[str, Any] = {
++    "fetch_evidence_receipt": fetch_evidence_receipt,
+     "search_evidence": _search_evidence,
+     "fetch_evidence_passage": _fetch_evidence_passage,
+     "list_evidence_corpora": _list_evidence_corpora,
+@@ -421,7 +422,7 @@
+                 expected = c["source_provenance"]
+                 replay = _json.loads(result)
+                 candidates = [hit.get("provenance", {}) for hit in replay.get("hits", [])]
+-                if tool_name in {"drug_label_lookup_skill", "pharmacy_label_lookup"} and replay.get("result_version") == "2.0.0":
++                if tool_name in {"fetch_evidence_receipt", "view_evidence_page"} or (tool_name in {"drug_label_lookup_skill", "pharmacy_label_lookup"} and replay.get("result_version") == "2.0.0"):
+                     candidates = [replay.get("source_provenance") or {}]
+                 found = bool(expected.get("source_sha256") and expected.get("document_id")) and any(
+                     all(actual.get(key) == expected.get(key)
+--- a/skills/drug_interaction_skill/__init__.py
++++ b/skills/drug_interaction_skill/__init__.py
+@@ -25,7 +25,8 @@
+                 "source": "NLM RxNav Interaction API",
+                 "drug_a": drug_a,
+                 "drug_b": drug_b,
+-                "interaction_found": False,
++                "interaction_found": None,
++                "interaction_status": "unknown",
+             },
+             ensure_ascii=False,
+         )
+@@ -38,8 +39,12 @@
+     elif source_text.startswith("⚠️"):
+         interaction_found = True
+ 
++    if status == "error":
++        interaction_found = None
+     return json.dumps(
+         {
++            "interaction_status": "unknown" if status == "error" else "found" if interaction_found else "not_reported_by_source",
++            "retryable": status == "error",
+             "status": status,
+             "source": "NLM RxNav Interaction API",
+             "drug_a": drug_a,
+--- a/skills/universal_bm_mdt_skill/SKILL.md
++++ b/skills/universal_bm_mdt_skill/SKILL.md
+@@ -244,3 +244,6 @@
+ 物理回放通过不等于原文支持或患者适用。阅读高影响claim的语义审计与人群/途径/组合/终点边界；PK不替代疗效，病历PR不替代整个组合的指南等级。ordinary evidence gap沿现有仲裁/修订处理，不增加全局硬门。原有不可放行的安全规则仍有效。
+ 
+ 最终记录run contract/manifest/model参数/临床时点/证据截止与生成时间。doctor_collection_only不得从其他SA、旧报告外网引用或未列入manifest的缓存补正证据。资料晚于临床时点须明确回顾性视角，不能伪称当时已知。
++
++
++启用回执交接v1时：候选SA证据池与最终报告实际引用分开。只在正文/方案或claim_citations中使用你确实采用的REF；明确删除或待核验的来源不得作为当前正面依据。修订后同步移除正文、方案evidence_citation_ids和claim_citations。保留必要临床问题与条件性路径，不能通过删光讨论/引用取得高分。proposed_actions区分proposed、conditional、withhold、historical，给出原方案IDs、条件和证据IDs；不得把既往用药或否定句转成拟议治疗。程序不会替你写缺项下的临床解释。
+--- a/skills/drug_interaction_skill/scripts/check_interaction.py
++++ b/skills/drug_interaction_skill/scripts/check_interaction.py
+@@ -61,8 +61,8 @@
+         lines.append("[引用格式]: [NLM RxNav Interaction API: DrugBank/ONC High Priority List]")
+         return "\n".join(lines)
+         
+-    except requests.exceptions.RequestException as e:
+-        return f"❌ NLM API 请求失败 (网络或超时): {str(e)}。由于缺少直接的交互数据，请根据一般 CYP450 规律进行人工风险提示。"
++    except (requests.exceptions.RequestException, ValueError) as e:
++        return f"❌ NLM API 请求失败 (网络或超时): {str(e)}。本次相互作用状态未知；需核对适用说明书或其他经过验证的药学来源，不能推断没有相互作用。"
+ 
+ def main():
+     parser = argparse.ArgumentParser(description="Check drug interactions via NLM RxNav.")
+--- a/skills/universal_bm_mdt_skill/scripts/format_report.py
++++ b/skills/universal_bm_mdt_skill/scripts/format_report.py
+@@ -406,7 +406,7 @@
+     assessment = report.get("systemic_assessment")
+     if not isinstance(assessment, dict):
+         return []
+-    heading = "肿瘤内科方案草稿与条件（药学另审）" if report.get("payload_version") == "3.0.0" else "系统治疗方案与实施条件（结构化）"
++    heading = "肿瘤内科方案草稿与条件（药学另审）" if report.get("payload_version") in {"3.0.0", "3.1.0"} else "系统治疗方案与实施条件（结构化）"
+     lines = [f"### {heading}", ""]
+     citations = {c.get("claim_id"): c.get("citation", "") for c in report.get("claim_citations", []) if c.get("claim_id")}
+     def evidence(ids):
+--- a/skills/molecular_evidence_tools/scripts/api_tools.py
++++ b/skills/molecular_evidence_tools/scripts/api_tools.py
+@@ -830,6 +830,7 @@
+     drug_name: str,
+     expected_route: str | None = None,
+     required_sections: list[str] | None = None,
++    jurisdiction: str | None = None,
+ ) -> str:
+     """Get full SPL safety sections with explicit content/identity coverage.
+ 
+@@ -838,8 +839,14 @@
+     """
+     aliases = _drug_name_alias_context(drug_name)
+     required = required_sections if required_sections is not None else ["dosage_administration", "warnings_precautions"]
++    from skills.evidence_reliability.scripts.identity import SECTION_ALIASES, route_key
++    if current_context().get('evidence_handoff_version'):
++        required = [SECTION_ALIASES.get(x, x) for x in required]
++        expected_route = route_key(expected_route) or None
+     if any(x not in _LABEL_SECTIONS.values() for x in required):
+-        return _json({"result_version": "2.0.0", "status": "error", "reason": "unknown_required_section"})
++        return _json({"result_version": "2.0.0", "status": "error", "reason": "unknown_required_section",
++                      "invalid_sections":[x for x in required if x not in _LABEL_SECTIONS.values()],
++                      "allowed_sections":sorted(set(_LABEL_SECTIONS.values()))})
+     label = {"result_version": "2.0.0", "status": "no_hits", "retrieval_status": "no_hits",
+              "source": "DailyMed/openFDA", "drug_name": aliases["canonical_drug_name"],
+              **aliases, "safety_sections": {}, "monitoring_labs": [], "sections": [], "attempts": [],
+@@ -880,6 +887,33 @@
+                              for k, v in sections.items()]
+         return label
+ 
++    if current_context().get('evidence_handoff_version'):
++        from skills.full_pdf_evidence.scripts.common import contained
++        from skills.evidence_reliability.scripts.identity import drug_key
++        for manifest_path in current_context().get('manifest_paths', []):
++            manifest = json.loads(Path(manifest_path).read_text())
++            expected_hash = current_context().get('manifest_hashes', {}).get(str(Path(manifest_path).resolve()))
++            if expected_hash and hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest() != expected_hash:
++                return _json({'status':'error','reason':'manifest_hash_mismatch'})
++            for snapshot in manifest.get('label_snapshots', []):
++                if drug_key(snapshot['canonical_name'])[0] != drug_key(aliases['canonical_drug_name'])[0]:
++                    continue
++                path = contained(Path(manifest_path).parent, snapshot['path']); raw = path.read_bytes()
++                if hashlib.sha256(raw).hexdigest() != snapshot['sha256']:
++                    return _json({'status':'error','reason':'source_hash_mismatch'})
++                saved = json.loads(raw)
++                if jurisdiction and saved.get('jurisdiction','').casefold() != jurisdiction.casefold():
++                    continue
++                if expected_route and route_key(saved.get('route')) != expected_route:
++                    continue
++                return _json(finish(saved['safety_sections'], {'source_version':saved.get('source_version'),
++                    'canonical_name':snapshot['canonical_name'],'route':saved.get('route'),
++                    'jurisdiction':saved.get('jurisdiction','unknown'),'product':saved.get('product'),
++                    'content_hash':snapshot['sha256'],'source_url':str(path)}, 'local_label_snapshot'))
++        if jurisdiction and jurisdiction.upper() != 'US':
++            label.update(status='no_hits', retrieval_status='no_hits', reason='requested_jurisdiction_not_registered',
++                         requested_jurisdiction=jurisdiction, clinical_approval=False)
++            return _json(label)
+     if not network_permitted():
+         if current_context().get("evidence_policy") == "offline_fixed":
+             for manifest_path in current_context().get("manifest_paths", []):
+--- a/skills/molecular_evidence_tools/data/drug_name_aliases.json
++++ b/skills/molecular_evidence_tools/data/drug_name_aliases.json
+@@ -1,5 +1,5 @@
+ {
+-  "version": "2026-10-17",
++  "version": "2026-10-19",
+   "entries": [
+     {
+       "canonical_name": "ivonescimab",
+@@ -62,7 +62,9 @@
+         "pemetrexed",
+         "培美曲塞",
+         "Alimta",
+-        "PEMFEXY"
++        "PEMFEXY",
++        "pemetrexed disodium",
++        "培美曲塞二钠"
+       ],
+       "must_not_confuse_with": []
+     },
+--- a/skills_sa/neurosurgery_sa/SKILL.md
++++ b/skills_sa/neurosurgery_sa/SKILL.md
+@@ -122,3 +122,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/evidence_auditor_sa/SKILL.md
++++ b/skills_sa/evidence_auditor_sa/SKILL.md
+@@ -96,3 +96,16 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
++
++独立审计v1：audit_findings必须逐条填写输入中真实claim_id，每个active claim一条，不遗漏、不复用ID。分别判断physical_traceability、semantic_support_status、patient_applicability和support_consistency。partial不冒充direct；如为有限外推要说明边界。程序统一计算EGR/SCR，不用自报总分替代逐项判断。独立补查的工具结果会另存审计回执，不能修改上游执行记录。没有外部证据时不能靠删光claim取得高分；还要核查决策问题覆盖和临床限制是否明确。
+--- a/skills_sa/primary_oncology_sa/SKILL.md
++++ b/skills_sa/primary_oncology_sa/SKILL.md
+@@ -299,3 +299,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/radiation_sa/SKILL.md
++++ b/skills_sa/radiation_sa/SKILL.md
+@@ -153,3 +153,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/molecular_pathology_sa/SKILL.md
++++ b/skills_sa/molecular_pathology_sa/SKILL.md
+@@ -148,3 +148,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/imaging_sa/SKILL.md
++++ b/skills_sa/imaging_sa/SKILL.md
+@@ -137,3 +137,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/oncology_pharmacy_sa/SKILL.md
++++ b/skills_sa/oncology_pharmacy_sa/SKILL.md
+@@ -56,3 +56,16 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
++
++药学v1补充：evidence_obligations尽可能分别填写canonical_drug、expected_route、jurisdiction、regimen_components与required_sections。联合方案逐组件核对，不把单药标签覆盖为联合方案。标签地区不适用、身份未定或正文未全读时保持条件性限制。evidence_support_matrix逐项关联clinical_question、option_ids、evidence_ids，声明direct/partial/unsupported/uncertain/not_applicable、patient_applicability和下一步。药物相互作用API失败的状态是unknown，不能解读为没有相互作用。
+--- a/skills_sa/primary_oncology_sa/v2/SKILL.md
++++ b/skills_sa/primary_oncology_sa/v2/SKILL.md
+@@ -85,3 +85,14 @@
+ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
+ 
+ 当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
++
++
++## 回执交接v1：按问题取证与失败修复
++
++当run启用evidence_handoff_version=1.0.0时：
++1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
++2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。
++3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
++4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
++5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
++6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+--- a/skills_sa/oncology_pharmacy_sa/scripts/review_contract.py
++++ b/skills_sa/oncology_pharmacy_sa/scripts/review_contract.py
+@@ -13,11 +13,11 @@
+                    "hepatic_function", "prior_toxicity", "patient_preferences"}
+ 
+ 
+-def pharmacy_label_lookup(drug_name: str, expected_route: str = "", required_sections: str = "dosage_administration,warnings_precautions") -> str:
++def pharmacy_label_lookup(drug_name: str, expected_route: str = "", required_sections: str = "dosage_administration,warnings_precautions", jurisdiction: str = "") -> str:
+     """Read label bodies; sections are comma-separated scalar names, not JSON."""
+     from skills.molecular_evidence_tools.scripts.api_tools import drug_label_lookup_skill
+     sections = [s.strip() for s in required_sections.split(",") if s.strip()]
+-    return drug_label_lookup_skill(drug_name, expected_route or None, sections or None)
++    return drug_label_lookup_skill(drug_name, expected_route or None, sections or None, jurisdiction or None)
+ 
+ 
+ def source_context(outputs, patient_input=""):
+@@ -91,6 +91,22 @@
+         if check.status == "missing" and any(c["parameter"] == check.parameter and c["explicit_absolute_unit"] for c in candidates):
+             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
+                                     "原文存在带绝对单位候选，与完全缺失声明冲突", "核对原句、单位及日期；缺更新值应写needs_recent_value，不直接认定可给药。"))
++    from core.evidence_policy import current_context
++    handoff = current_context().get('evidence_handoff_version') or context.get('evidence_handoff_version')
++    if handoff:
++        from skills.evidence_reliability.scripts.handoff import resolve_handle
++        for task in review.evidence_obligations:
++            converted = []
++            for handle in task.receipt_ids:
++                try:
++                    row, selector = resolve_handle(receipts, handle, context)
++                    converted.append(row['receipt_id'])
++                except ValueError:
++                    converted.append(handle)
++            task.receipt_ids = converted
++        if review.option_reviews and not review.evidence_support_matrix:
++            findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_support_matrix',
++                '未逐问题说明实施条件的来源支持程度','按方案填写支持矩阵；无法取得来源时明确uncertain和后续动作，不用首页或目录替代正文。'))
+     table = {r.get("receipt_id"): r for r in receipts}
+     output = record.get("output") or {}
+     global_claims = {c.get("claim_id") for r in outputs for name, values in (r.get("output") or {}).items()
+@@ -135,18 +151,55 @@
+             # another drug cannot establish fulfilment. This does not decide
+             # whether the right drug's text clinically supports the conclusion.
+             label_tools = {"drug_label_lookup_skill", "pharmacy_label_lookup"}
+-            if all(row["tool_name"] in label_tools for row in rows):
+-                from skills.molecular_evidence_tools.scripts.api_tools import normalize_drug_name_skill
+-                def drug_key(name):
+-                    canonical = json.loads(normalize_drug_name_skill(name))["canonical_drug_name"]
+-                    return re.sub(r"\s+", " ", canonical).strip().casefold()
+-                targets = [json.loads(row["tool_args_json"]).get("drug_name", "") for row in rows]
+-                if drug_key(task.drug_or_regimen) not in {drug_key(name) for name in targets if name}:
+-                    findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+-                                            "标签回执与取证任务的药物不匹配或尚未对齐名称", "关联正确药物的真实回执；联合协议/别名不能直接对应时由药学说明对应关系，不自报已完成。"))
++            identity_rows = []
++            for row in rows:
++                body = json.loads(row['result_json'])
++                if row['tool_name'] == 'fetch_evidence_receipt' and body.get('parent_receipt_id') in table:
++                    identity_rows.append(table[body['parent_receipt_id']])
++                else:
++                    identity_rows.append(row)
++            if all(row['tool_name'] in label_tools for row in identity_rows):
++                if handoff:
++                    from skills.evidence_reliability.scripts.identity import reconcile_drug
++                    targets = task.regimen_components or [task.canonical_drug or task.drug_or_regimen]
++                    bodies = [json.loads(row['result_json']) for row in identity_rows]
++                    if not all(any(reconcile_drug(name,body,task.expected_route or '')['status']=='matched' for body in bodies) for name in targets):
++                        findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
++                            '药品/途径身份不匹配或需要人工确认','使用规范成分、途径与逐组件来源对账；未知身份不能自动认可。'))
++                    if task.jurisdiction and not all((body.get('identity') or {}).get('jurisdiction','').casefold()==task.jurisdiction.casefold() for body in bodies):
++                        findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
++                            '标签地区与取证任务不一致','读取所需地区已登记的适用标签；来源不可得时保持partial/attempted_failed。'))
++                    from skills.evidence_reliability.scripts.identity import SECTION_ALIASES
++                    for target in targets:
++                        matching = {r['receipt_id']:r for r in identity_rows if reconcile_drug(target,json.loads(r['result_json']),task.expected_route or '')['status']=='matched'}
++                        requested = set(task.required_sections)
++                        if not requested:
++                            for parent in matching.values():
++                                requested_arg = json.loads(parent['tool_args_json']).get('required_sections') or ''
++                                requested.update(requested_arg.split(',') if isinstance(requested_arg,str) else requested_arg)
++                        requested = {SECTION_ALIASES.get(x.strip(),x.strip()) for x in requested if x.strip()}
++                        observed = set()
++                        for read_row in rows:
++                            read_body = json.loads(read_row['result_json'])
++                            selector = read_body.get('source_selector','')
++                            if read_row['tool_name']=='fetch_evidence_receipt' and read_body.get('parent_receipt_id') in matching and selector.startswith('section:'):
++                                observed.add(selector.split(':',1)[1])
++                        if not requested or not requested.issubset(observed):
++                            findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
++                                '所声明药物的必需标签章节未逐项回读：'+target,
++                                '按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。'))
++                else:
++                    from skills.molecular_evidence_tools.scripts.api_tools import normalize_drug_name_skill
++                    def drug_key(name):
++                        canonical = json.loads(normalize_drug_name_skill(name))["canonical_drug_name"]
++                        return re.sub(r"\s+", " ", canonical).strip().casefold()
++                    targets = [json.loads(row["tool_args_json"]).get("drug_name", "") for row in rows]
++                    if drug_key(task.drug_or_regimen) not in {drug_key(name) for name in targets if name}:
++                        findings.append(finding("missing_evidence",PHARMACY_AGENT,"evidence_obligations."+task.obligation_id,
++                            "标签回执与取证任务的药物不匹配或尚未对齐名称","关联正确药物的真实回执；联合协议/别名不能直接对应时由药学说明对应关系，不自报已完成。"))
+             evidence_tools = {"search_evidence", "fetch_evidence_passage", "pubmed_search_skill", "pubmed_fetch_pmids_skill",
+                               "drug_label_lookup_skill", "pharmacy_label_lookup", "drug_interaction_skill",
+-                              "perioperative_safety_skill", "cns_drug_db_skill"}
++                              "perioperative_safety_skill", "cns_drug_db_skill", "fetch_evidence_receipt", "read_evidence_page", "view_evidence_page"}
+             if not any(row["tool_name"] in evidence_tools for row in rows):
+                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                         "仅有名称/目录元数据，没有证据正文回执", "读取本题适用的正文或协议；名称标准化不能替代安全取证。"))
+--- a/.gitignore
++++ b/.gitignore
+@@ -214,3 +214,5 @@
+ *.zip
+ *.xlsx
+ *.csv
++
++!skills/evidence_reliability/tests/**/test_*.py
+--- a/skills/evidence_reliability/API.md
++++ b/skills/evidence_reliability/API.md
+@@ -0,0 +1,23 @@
++# Public Python API
++
++```python
++def enabled(context: dict) -> bool: ...
++def receipt_handle(row: dict) -> str: ...
++def resolve_handle(rows: list, value: str, context: dict) -> tuple: ...
++def envelope(row: dict, context: dict, reused: bool = False) -> dict: ...
++def selected_source(row: dict, selector: str) -> dict: ...
++def reconcile_drug(target: str, result: dict, expected_route: str = '') -> dict: ...
++def final_report_checks(report: dict, patient: str, outputs: list, receipts: list, context: dict) -> dict: ...
++```
++
++A handle is an exact alias registered by a genuine execution row; truncated cryptographic IDs are never accepted. selected_source rejects ambiguous multi-hit references. Envelope transport is not clinical approval. See the frozen contract and test evidence for failure cases and integration boundaries.
++
++## Functions
++
++- `enabled(context)` checks the active protocol.
++- `receipt_handle(row)` returns an exact registered alias.
++- `resolve_handle(rows, value, context)` checks identity and permission.
++- `envelope(row, context, reused=False)` returns bounded transport metadata.
++- `selected_source(row, selector)` selects a real passage or available section.
++- `reconcile_drug(target, result, expected_route='')` returns identity status.
++- `final_report_checks(report, patient, outputs, receipts, context)` records independent final checks.
+--- a/skills/evidence_reliability/boundary.md
++++ b/skills/evidence_reliability/boundary.md
+@@ -0,0 +1,12 @@
++# Boundary
++
++Deterministic: bounded envelopes, exact handles, run/scope permissions, reuse of genuine results, pagination, selected passage provenance, citation lifecycle, drug identity reconciliation, source/quote/date traceability, report hashes and metric arithmetic.
++
++Latent: choosing the clinical question, relevant sources, guideline meaning, benefit/risk, patient applicability, disagreements and the final treatment narrative. These remain existing specialist and auditor Skills. This library invokes no LLM.
++
++| Work | Owner | Output |
++|---|---|---|
++| Exact source/handle/version identity | Deterministic Python | Bounded envelope and binding findings |
++| Drug product identity reconciliation | Deterministic Python | Match/unknown, never clinical approval |
++| Guideline meaning and applicability | Latent SA/auditor | Per-claim semantic judgment |
++| Plan selection under missing data | Latent chair | Conditional report and next action |
+--- a/skills/evidence_reliability/contracts/input.py
++++ b/skills/evidence_reliability/contracts/input.py
+@@ -0,0 +1,7 @@
++from pydantic import BaseModel
++
++class ReceiptQuery(BaseModel):
++    tool_name: str = ''
++    drug_name: str = ''
++    status: str = ''
++    max_results: int = 20
+--- a/skills/evidence_reliability/contracts/output.py
++++ b/skills/evidence_reliability/contracts/output.py
+@@ -0,0 +1,15 @@
++from pydantic import BaseModel, Field
++
++class BindingFinding(BaseModel):
++    claim_id: str
++    reason: str
++    owner: str
++    recovery: str
++
++class ReceiptEnvelope(BaseModel):
++    handoff_version: str = '1.0.0'
++    receipt_handle: str
++    evidence_receipt_id: str
++    status: str
++    available_sections: list[str] = Field(default_factory=list)
++    clinical_approval: bool = False
+--- a/skills/evidence_reliability/contracts/state.py
++++ b/skills/evidence_reliability/contracts/state.py
+@@ -0,0 +1,7 @@
++from typing import TypedDict
++
++class ReliabilityContext(TypedDict, total=False):
++    evidence_handoff_version: str
++    receipt_run_id: str
++    contract_version: str
++    payload_version: str
+--- a/skills/evidence_reliability/docs/evidence_reliability.md
++++ b/skills/evidence_reliability/docs/evidence_reliability.md
+@@ -0,0 +1,42 @@
++# Evidence reliability 1.0.0-rc.1
++
++Engineering rc1.engineering.7.1 (core implementation7 plus ACI compatibility patch), 2026-10-19. The library fixes evidence transport and identity, not medical truth. CLI --pharmacy-review-v1 --evidence-reliability v1 activates handoff1.0.0, orchestration contract1.1.0-rc.1 and final payload3.1.0. Existing specialist source payload versions remain compatible. --evidence-reliability legacy preserves prior behavior; different source/context fingerprints require a new thread.
++
++## Receipt handoff
++
++Large labels return a bounded metadata envelope with the actual receipt alias, product identity, available section handles and character counts. Original bodies remain immutable execution rows. The Agent reads a section/hit through fetch_evidence_receipt and cites the resulting evidence_handle. It uses continuation_handle and continuation_offset to continue the source, rather than paging a new nested read result. Maximum text per read is6000 characters.
++
++Aliases are exact hashes of full receipt IDs, validated against the current run/policy. A shortened original er_ ID is rejected. The alias does not authorize a source owned by another specialist when creating a new claim; an independent auditor can read run evidence. Binding copies the actual selected text and provenance, clears self-verified flags, and returns owner-addressed failures. Multi-hit receipts require a specific hit. A long truncated preview must be read before binding. Metadata/catalog/normalization/failure events are not positive clinical evidence.
++
++Successful calls reuse their original receipt; failed calls have at most two identical attempts. The actual stored outcomes, including ordinal attempts, survive revision checkpoints. The generic guard is bypassed only for these controlled v1 executions; legacy still uses its prior guard.
++
++## Citation and audit boundaries
++
++The chair keeps a source evidence pool in state but only its actual used REF set populates the current report. The legacy all-positive-source merge is not applied in v1. An auditor appends new receipts under the current run/evidence-auditor scope. Per-claim IDs, support, applicability and physical observations feed deterministic arithmetic. Missing/duplicate audit IDs fail coverage; an empty evidence list cannot produce a perfect score.
++
++Every saved v1 JSON receives a separate final_checks.json, containing its exact file hash, current draft/audited draft hashes, schema/physical binding checks, original full-report safety rules, structured-action rule projection, fact ledger and graph gates. The projection never erases a legacy safety failure. Gate2/3 not reached remain null; this final artifact does not change the graph outcome or constitute clinical approval.
++
++## Identity and local label sources
++
++The scalar pharmacy tool accepts jurisdiction. Known section aliases normalize deterministically; invalid names return allowed/invalid lists. Identity reconciliation separates recognized ingredient display aliases, explicit route suffixes and region/version metadata. Unknown names remain needs_identity_review; no arbitrary word stripping is allowed. Combo obligations reconcile declared components individually.
++
++Explicit manifest label_snapshots can be read before network in v1. Each has canonical_name, relative path and sha256; body has source_version, route, jurisdiction, product and safety_sections. Paths must stay within the manifest directory and content hashes/cutoff/route/region are checked. This is an ingestion contract, not newly supplied Chinese label content. No absent label is fabricated. Drug-interaction failures return interaction_status=unknown and interaction_found=null.
++
++## Test Evidence
++
++2026-10-19, tiantan_mac, PYTHONPATH=.
++
++- New library unit+real-artifact integration combined: **23 passed in1.88s**. Includes actual old Case16 successful >80000-character label, source hash/readback and the real33-document installed catalog.
++- Final broad regression: **690 passed,2 skipped,5 PyMuPDF deprecation warnings in32.24s**. Skips are pre-existing opt-in live OncoKB/Azure tests. All23 new-library tests, including3 real-artifact integrations, are included.
++- Negative cases: truncated/foreign/ambiguous handles, metadata-only labels, missing IDs, wrong drug/route, duplicate audit IDs, no-evidence score gaming, tampered local labels, unknown interaction status, removed citations and independent auditor scope/persistence.
++- Two real MDT runs, Case16 and Case2, are recorded separately under workspace/traces/evidence_reliability_20261019. Their outcomes must be reported as observed; engineering tests do not imply clinician approval.
++
++The source/Plan baseline is frozen under the same ignored trace directory. Exact delivery differences and version manifest reside in docs/v9/contracts/evidence_reliability_v1.
++
++## Actual MDT and compatibility observations
++
++Core engineering7: complete Case16 and Case2 runs used unchanged frozen41-file runtime fingerprints and the same33/618 corpus/model routes. Case16: EGR1.00/SCR1.00,9/9 physical citations, source pool20, support matrix5 rows, no shortened full IDs. Case2: EGR1.00/SCR0.50,10/10 physical citations, source pool20, support matrix still empty. Both retained unresolved graph gates2/3 and were stored as research reports; final JSON hashes match their final_checks attachments. Case16 also had a changed post-arbitration draft hash, correctly disclosed rather than reusing a prior audit as final approval.
++
++The7.1 compatibility patch was validated with23 tests, broad690-test regression and a real gpt-6-luna-2026-09-22 DeepAgent receipt smoke:2 section reads, same parent source, exact original leading text,7.08 seconds. The two full MDT runs precede this small compatibility patch; no claim is made that a new complete MDT was rerun on7.1. Two earlier transcription diagnostics asked the model to count exactly40 characters and failed on character-count precision despite successful source reads; retained observations led to testing exact source snippets without assigning character arithmetic to the model.
++
++Full run outcomes are not direct clinical-accuracy comparisons: active citation sets and strict per-claim support arithmetic changed. The core run's repeated log mentions of source errors are not unique-error counts. Genuine label availability, patient inputs, table interpretation, evidence-level grading and clinician approval remain distinct.
+--- a/skills/evidence_reliability/feature.yaml
++++ b/skills/evidence_reliability/feature.yaml
+@@ -0,0 +1,4 @@
++name: evidence_reliability
++type: library
++involves_llm: false
++version: 1.0.0-rc.1
+--- a/skills/evidence_reliability/integration.md
++++ b/skills/evidence_reliability/integration.md
+@@ -0,0 +1,3 @@
++# Registration
++
++Existing core receipt/policy/SA wrappers import this library. CLI v1 activates evidence_handoff_version=1.0.0; legacy is opt-out. Existing CitedClaim schemas gain an optional evidence_handle. Skill SOPs describe actual scalar receipt discovery, page/section reading and source bindings. Exact dirty-baseline diff is delivered under docs/v9/contracts/evidence_reliability_v1, with private trace artifacts in workspace/traces/evidence_reliability_20261019.
+--- a/skills/evidence_reliability/problem.md
++++ b/skills/evidence_reliability/problem.md
+@@ -0,0 +1,20 @@
++# Reliable evidence handoff
++
++Case16 retained successful full labels, but large single-line responses hid their receipt IDs. Duplicate-call events displaced successful evidence handles, claims omitted execution bindings, removed sources reappeared, and independent auditor receipts were not persisted.
++
++## Context Resolutions
++
++Read-only replay: workspace/traces/full_corpus_rag_20261019/receipt_handoff_diagnosis_20261019.json. Existing source and real SQLite traces establish the contracts; no new SDK/library APIs are required. Frozen algorithm contract: docs/v9/contracts/evidence_reliability_v1/ALGORITHM_CONTRACT.md.
++
++## Anti-goals
++
++No invented local Chinese labels, patient values, clinical gold or clinician approval. No replacement of clinical reasoning with keyword rules. Original corpus/parser/model snapshot remains immutable. Legacy protocol stays replayable.
++
++## Goal
++Make actual evidence discoverable, readable and bound across revisions without promoting physical identity into clinical support.
++
++## Upstream
++Executed tools, immutable doctor PDFs, existing run contexts, ReceiptStore and source specialist claims.
++
++## Downstream
++SA revision feedback, current report claims, independent auditor, graph gates and final artifact checks.
+--- a/skills/evidence_reliability/scripts/binding.py
++++ b/skills/evidence_reliability/scripts/binding.py
+@@ -0,0 +1,88 @@
++"""Bind clinical claims to actual executed sources; never judge clinical support."""
++import hashlib
++import json
++from .handoff import resolve_handle, selected_source, body_of, LABEL_TOOLS, receipt_handle
++
++
++def bind_one(claim, rows, context):
++    store = context.get('_receipt_store'); owner = store.scope_id.rsplit('/', 1)[-1] if store else claim.get('source_agent', 'unknown')
++    if not claim.get('claim_id'):
++        claim['claim_id'] = 'cl_' + hashlib.sha256(json.dumps([owner,claim.get('claim'),claim.get('citation')],ensure_ascii=False).encode()).hexdigest()[:16]
++    # Patient observations do not require an external receipt. Never classify an external handle as a fact.
++    if claim.get('evidence_level') == 'N/A' and not claim.get('evidence_handle') and claim.get('tool_name') in {None,'','patient_record'}:
++        return None
++    claim['verified'] = False
++    value = claim.get('evidence_handle') or claim.get('evidence_receipt_id')
++    if not value:
++        value = _exact_executed_call(claim, rows, context, store)
++    if not value:
++        return _error(claim, owner, 'missing_execution_handle')
++    try:
++        row, selector = resolve_handle(rows, value, context)
++        if store and row['scope_id'] != store.scope_id and owner != 'evidence-auditor':
++            raise ValueError('claim_handle_owned_by_another_specialist')
++        if row['tool_name'] in LABEL_TOOLS:
++            raise ValueError('read_label_section_then_cite_returned_evidence_handle')
++        source = selected_source(row, selector)
++        # Truncated transport previews cannot license an unread full passage.
++        if source.get('kind') == 'passage' and len(source['text']) > 6000:
++            raise ValueError('read_truncated_passage_then_cite_read_handle')
++        if row['tool_name'] == 'fetch_evidence_receipt':
++            parent = body_of(row).get('parent_receipt_id')
++            parent_row, _ = resolve_handle(rows, parent or '', context)
++            from .handoff import successful
++            parent_body = body_of(parent_row); read = body_of(row)
++            partial_section = (parent_body.get('status') == 'partial'
++                and parent_body.get('retrieval_status') == 'partial_content'
++                and read.get('source_kind') == 'label_section'
++                and read.get('source_selector','').startswith('section:'))
++            if not successful(parent_row) and not partial_section:
++                raise ValueError('parent_receipt_has_no_successful_evidence')
++        claim.update(evidence_receipt_id=row['receipt_id'],evidence_handle=value,
++                     tool_name=row['tool_name'],tool_args=json.loads(row['tool_args_json']),
++                     tool_args_json=row['tool_args_json'],source_agent=row['scope_id'].rsplit('/',1)[-1],
++                     source_core_summary=source['text'],source_provenance=source.get('provenance'),
++                     physical_replay_status='not_checked')
++        return None
++    except (ValueError, TypeError, KeyError) as exc:
++        return _error(claim, owner, str(exc))
++
++
++def _error(claim, owner, reason):
++    claim['physical_replay_status'] = 'failed'
++    claim['verification_warning'] = reason
++    return {'claim_id':claim['claim_id'],'owner':owner,'reason':reason,
++            'recovery':'List current-run receipts; read the exact hit/section and use its evidence_handle. Disclose if no supporting source exists.'}
++
++
++def _exact_executed_call(claim, rows, context, store):
++    """Compatibility only: recover a uniquely executed call, never infer from prose."""
++    import inspect
++    from core.evidence_receipts import canonical_json, validate_receipt
++    from nodes.node_citation_verify.scripts.verify_citations import CITATION_TOOL_REGISTRY, _normalize_replay_tool_args
++    tool = claim.get('tool_name'); fn = CITATION_TOOL_REGISTRY.get(tool)
++    args = claim.get('tool_args')
++    if args is None:
++        try:
++            args = json.loads(claim.get('tool_args_json') or 'null')
++        except ValueError:
++            return None
++    if fn is None or not isinstance(args, dict) or tool == 'fetch_evidence_receipt':
++        return None
++    def normalized(value):
++        bound = inspect.signature(fn).bind(**_normalize_replay_tool_args(tool,value))
++        bound.apply_defaults(); return canonical_json(dict(bound.arguments))
++    try:
++        key = normalized(args); candidates = []
++        for row in rows:
++            if row['tool_name'] != tool or not validate_receipt(row,context):
++                continue
++            if store and row['scope_id'] != store.scope_id:
++                continue
++            if normalized(json.loads(row['tool_args_json'])) == key:
++                candidates.append(row)
++        if len(candidates) == 1:
++            return receipt_handle(candidates[0])
++    except (ValueError,TypeError):
++        return None
++    return None
+--- a/skills/evidence_reliability/scripts/handoff.py
++++ b/skills/evidence_reliability/scripts/handoff.py
+@@ -0,0 +1,115 @@
++"""Bounded, execution-owned evidence transport. Contains no clinical inference."""
++from copy import deepcopy
++import hashlib
++import json
++
++VERSION = '1.0.0'
++LABEL_TOOLS = {'pharmacy_label_lookup', 'drug_label_lookup_skill'}
++FAILED = {'error', 'no_hits', 'blocked_by_policy', 'duplicate_call_suppressed', 'metadata_only', 'partial'}
++
++
++def enabled(context: dict) -> bool:
++    return context.get('evidence_handoff_version') == VERSION
++
++
++def receipt_handle(row: dict) -> str:
++    return 'E' + hashlib.sha256(row['receipt_id'].encode()).hexdigest()[:16]
++
++
++def resolve_handle(rows: list, value: str, context: dict) -> tuple:
++    from core.evidence_receipts import validate_receipt
++    base, _, selector = value.partition(':')
++    matches = [r for r in rows if (r.get('receipt_id') == base or receipt_handle(r) == base)
++               and validate_receipt(r, context)]
++    if len(matches) != 1:
++        raise ValueError('unknown_or_ambiguous_run_handle')
++    return matches[0], selector
++
++
++def body_of(row):
++    try:
++        body = json.loads(row['result_json'])
++    except (ValueError, TypeError):
++        body = {'raw_text': row['result_json']}
++    return body if isinstance(body, dict) else {'raw_text': str(body)}
++
++
++def successful(row):
++    body = body_of(row)
++    if row['tool_name'] in {'list_evidence_corpora','normalize_drug_name_skill','list_run_receipts','evidence_reuse_event'}:
++        return False
++    if body.get('stop') or body.get('status') in FAILED:
++        return False
++    if row['tool_name'] in LABEL_TOOLS:
++        return body.get('retrieval_status') == 'content_available' and bool(body.get('safety_sections'))
++    if row['tool_name'] in {'clinical_trials_search_skill','pubmed_search_skill','pubmed_fetch_pmids_skill'}:
++        return bool(body.get('trials') or body.get('articles'))
++    return bool(body.get('hits')) or body.get('status') == 'success'
++
++
++def selected_source(row: dict, selector: str) -> dict:
++    body = body_of(row)
++    section_readable = (selector.startswith('section:') and body.get('status') in {'success','partial'}
++                        and body.get('retrieval_status') in {'content_available','partial_content'})
++    if not successful(row) and not section_readable:
++        raise ValueError('receipt_has_no_successful_evidence_body')
++    hits = body.get('hits') or []
++    if selector.startswith('hit:'):
++        try:
++            n = int(selector.split(':', 1)[1]); hit = hits[n - 1]
++        except (IndexError, ValueError):
++            raise ValueError('unknown_passage_handle') from None
++        if n < 1:
++            raise ValueError('unknown_passage_handle')
++        return {'text': hit.get('text', ''), 'provenance': hit.get('provenance'), 'kind': 'passage'}
++    if selector.startswith('section:'):
++        section = selector.split(':', 1)[1]
++        text = body.get('safety_sections', {}).get(section)
++        if not isinstance(text, str) or not text:
++            raise ValueError('section_not_in_receipt')
++        return {'text': text, 'provenance': body.get('source_provenance'), 'kind': 'label_section'}
++    if selector:
++        raise ValueError('unknown_source_selector')
++    if len(hits) > 1:
++        raise ValueError('choose_a_specific_passage_handle')
++    if hits:
++        return selected_source(row, 'hit:1')
++    if row['tool_name'] in LABEL_TOOLS:
++        raise ValueError('read_a_label_section_then_use_its_read_handle')
++    return {'text': body.get('text') or body.get('raw_text') or json.dumps(body, ensure_ascii=False),
++            'provenance': body.get('source_provenance'), 'kind': 'tool_result'}
++
++
++def envelope(row: dict, context: dict, reused: bool = False) -> dict:
++    body = body_of(row); handle = receipt_handle(row)
++    sections = body.get('safety_sections') or {}
++    small = {k: deepcopy(body[k]) for k in ['status', 'retrieval_status', 'reason', 'result_version',
++            'identity', 'source', 'source_provenance', 'missing_sections', 'allowed_sections',
++            'invalid_sections', 'render_sha256', 'pdf_page', 'corpus_id', 'line_range', 'interaction_found', 'interaction_status', 'retryable'] if k in body}
++    small.update(handoff_version=VERSION, receipt_handle=handle, evidence_receipt_id=row['receipt_id'],
++                 tool_name=row['tool_name'], reused=reused, clinical_approval=False,
++                 available_sections=list(sections), body_chars=len(row['result_json']),
++                 read_instruction='Use fetch_evidence_receipt with this exact handle; cite the returned evidence_handle. Never truncate receipt IDs.')
++    if row['tool_name'] in LABEL_TOOLS:
++        small['section_handles'] = {k: f'{handle}:section:{k}' for k in sections}
++        small['section_chars'] = {k: len(v) for k, v in sections.items() if isinstance(v, str)}
++    elif len(row['result_json']) <= 10000:
++        small = {**body, **small}
++    if body.get('hits'):
++        small['hits'] = []
++        # Directory entries are metadata, not read evidence handles.
++        for i, hit in enumerate(body['hits'][:50], 1):
++            item = deepcopy(hit)
++            if row['tool_name'] == 'list_evidence_corpora':
++                item = {'text':str(hit.get('text',''))[:150], 'provenance':{k:v for k,v in (hit.get('provenance') or {}).items() if k in {'corpus_id','page_count','published_at','quality_status','eligible_as_of_cutoff'}}}
++            if row['tool_name'] != 'list_evidence_corpora':
++                item['evidence_handle'] = f'{handle}:hit:{i}'
++            if len(str(item.get('text', ''))) > 6000:
++                item['text'] = item['text'][:6000]
++                item['truncated'] = True
++                item['read_instruction'] = 'Fetch this passage handle before relying on omitted text.'
++            small['hits'].append(item)
++        # Large catalog/search output is still bounded; continuation via receipt reader.
++        while len(json.dumps(small, ensure_ascii=False)) > 14000 and len(small['hits']) > 1:
++            small['hits'].pop(); small['hits_truncated'] = True
++    return small
+--- a/skills/evidence_reliability/scripts/identity.py
++++ b/skills/evidence_reliability/scripts/identity.py
+@@ -0,0 +1,50 @@
++"""Conservative identity reconciliation; never selects a treatment or dose."""
++import re
++
++ROUTES = {'iv': 'intravenous', 'intravenous': 'intravenous', '静脉': 'intravenous',
++          '静脉输注': 'intravenous', '静脉注射': 'intravenous', 'po': 'oral', 'oral': 'oral',
++          '口服': 'oral', 'it': 'intrathecal', 'intrathecal': 'intrathecal', '鞘内': 'intrathecal'}
++SECTION_ALIASES = {'dosage_and_administration': 'dosage_administration',
++                   'warnings_and_precautions': 'warnings_precautions',
++                   'use_in_specific_populations': 'special_populations',
++                   'use_in_specific_population': 'special_populations'}
++
++
++def route_key(value):
++    value = str(value or '').strip().casefold()
++    return ROUTES.get(value, value)
++
++
++def drug_key(value):
++    from skills.molecular_evidence_tools.scripts.api_tools import normalize_drug_name_skill
++    import json
++    value = re.sub(r'\s+', ' ', str(value or '')).strip()
++    result = json.loads(normalize_drug_name_skill(value))
++    if result.get('normalization_status') == 'matched_alias':
++        return str(result['canonical_drug_name']).casefold(), True
++    # Remove only an explicitly recognized route suffix, never arbitrary drug words.
++    for suffix in sorted(ROUTES, key=len, reverse=True):
++        if value.casefold().endswith(suffix) and len(value) > len(suffix):
++            base = value[:-len(suffix)].strip(' ()（）-')
++            result = json.loads(normalize_drug_name_skill(base))
++            if result.get('normalization_status') == 'matched_alias':
++                return str(result['canonical_drug_name']).casefold(), True
++    return value.casefold(), False
++
++
++def reconcile_drug(target: str, result: dict, expected_route: str = '') -> dict:
++    identity = result.get('identity') or {}; wanted, known = drug_key(target)
++    active = identity.get('active_ingredients') or []
++    # Real ingredient declarations take precedence over the query-derived name.
++    candidates = [drug_key(x) for x in active] if active else [drug_key(identity.get('canonical_name',''))]
++    candidates = [(name,recognized) for name,recognized in candidates if name]
++    matched = (len(candidates) == 1 and candidates[0][0] == wanted and known and candidates[0][1])
++    basis = 'declared_active_ingredients' if active else 'canonical_name_and_product_title'
++    if not active:
++        matched = matched and wanted in str(identity.get('product') or '').casefold()
++    actual_route = identity.get('route') or next(iter(identity.get('routes') or []), '')
++    route_match = not expected_route or (bool(actual_route) and route_key(expected_route) == route_key(actual_route))
++    return {'status': 'matched' if matched and route_match else 'mismatch' if known and candidates and all(k for _, k in candidates) else 'needs_identity_review',
++            'target_canonical': wanted, 'actual_route': route_key(actual_route),
++            'route_matches': route_match, 'jurisdiction': identity.get('jurisdiction'),
++            'source_version': identity.get('source_version'), 'identity_basis':basis, 'clinical_approval': False}
+--- a/skills/evidence_reliability/scripts/report.py
++++ b/skills/evidence_reliability/scripts/report.py
+@@ -0,0 +1,88 @@
++"""Final artifact identity, fact traceability and audit arithmetic."""
++from copy import deepcopy
++import hashlib
++import json
++
++
++def audit_metrics(report, audit_output):
++    claims = report.get('claim_citations') or []
++    findings = audit_output.get('audit_findings') or []
++    table = {}
++    duplicate_ids = set()
++    for finding in findings:
++        cid = finding.get('claim_id')
++        if cid in table:
++            duplicate_ids.add(cid)
++        if cid:
++            table[cid] = finding
++    external = [c for c in claims if c.get('tool_name') != 'patient_record']
++    def reviewed(c):
++        return c.get('claim_id') in table and c.get('claim_id') not in duplicate_ids
++    def supported(c):
++        f = table.get(c.get('claim_id'), {})
++        return (reviewed(c) and f.get('support_consistency') is True
++                and f.get('semantic_support_status') == 'direct'
++                and f.get('patient_applicability') in {'applicable','extrapolated'})
++    grounded = sum(c.get('verified') is True and reviewed(c)
++                   and table[c['claim_id']].get('physical_traceability') is True for c in external)
++    egr = grounded / len(external) if external else 0.0
++    scr = sum(supported(c) for c in claims) / len(claims) if claims else 0.0
++    missing = [c.get('claim_id') for c in claims if not reviewed(c)]
++    violations = bool(audit_output.get('detected_violations'))
++    return {'egr':egr,'support_consistency_rate':scr,'auditor_pass_threshold':audit_output.get('pass_threshold'),
++            'audit_findings_support_failures':sum(not supported(c) for c in claims),
++            'audit_findings_count':len(claims),'has_detected_violations':violations,
++            'egr_passed':egr>=0.85,'support_passed':scr>=0.85,
++            'auditor_passed':not violations and not missing,
++            'passed':egr>=0.85 and scr>=0.85 and not violations and not missing,
++            'basis':'active_claims_and_per_claim_judgments_v1','external_count':len(external),
++            'missing_audit_claim_ids':missing,'duplicate_audit_claim_ids':sorted(x for x in duplicate_ids if x)}
++
++
++def fact_ledger(patient, review):
++    rows = []
++    for check in (review or {}).get('fact_checks') or []:
++        quote = check.get('source_quote') or ''
++        start = patient.find(quote) if quote else -1
++        rows.append({'parameter':check['parameter'],'declared_status':check['status'],
++                     'source_quote':quote or None,'source_span':[start,start+len(quote)] if start>=0 else None,
++                     'quote_matches_record':bool(quote) and start>=0,'observed_at':check.get('observed_at'),
++                     'current_value_confirmed':False,
++                     'freshness_note':'Date and current suitability require clinical interpretation; no historical value is promoted by this ledger.'})
++    return {'record_sha256':hashlib.sha256(patient.encode()).hexdigest(),'facts':rows,'clinical_approval':False}
++
++
++def actionability_warnings(report):
++    warnings = []; summary = report.get('patient_summary') or {}
++    if summary.get('kps_score') is None:
++        warnings.append('预后评分所需KPS未提供；不能据此计算该评分，也不自动推断ECOG或所有治疗域均不可讨论。')
++    diagnosis = str(summary.get('primary_diagnosis') or '').strip()
++    if not diagnosis or diagnosis in {'unknown','未知','原发未明'}:
++        warnings.append('原发诊断字段未确定；相关病种策略需要专科澄清。')
++    for task in ((report.get('pharmacy_assessment') or {}).get('evidence_obligations') or []):
++        if task.get('status') not in {'fulfilled','not_applicable'}:
++            warnings.append(f"药学任务{task.get('obligation_id')}尚未完成：{task.get('explanation','')}")
++    return warnings
++
++
++def final_report_checks(report: dict, patient: str, outputs: list, receipts: list, context: dict) -> dict:
++    from core.v9_orchestrator_graph import read_final_report
++    from core.evidence_policy import evidence_context
++    from nodes.node_citation_verify.scripts.verify_citations import verify_citations
++    from core.safety_invariants import run_safety_check
++    schema_error = None
++    try:
++        read_final_report(report)
++    except ValueError as exc:
++        schema_error = str(exc)
++    with evidence_context(context):
++        citations, n_good, n_bad, n_skipped = verify_citations(deepcopy(report.get('claim_citations') or []), evidence_receipts=receipts)
++    rules = run_safety_check(json.dumps(report,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
++    proposed = [a for a in report.get('proposed_actions') or [] if a.get('intent') in {'proposed','conditional'}]
++    projected_rules = run_safety_check(json.dumps(proposed,ensure_ascii=False),{o['agent']:o['output'] for o in outputs})
++    return {'check_version':'1.0.0','schema_valid':schema_error is None,'schema_error':schema_error,
++            'physical_citation_counts':{'verified':n_good,'failed':n_bad,'skipped':n_skipped},
++            'legacy_full_report_rules':rules,'structured_action_rules':projected_rules,
++            'structured_action_count':len(proposed),'rules_disagreement_requires_review':rules.get('passed')!=projected_rules.get('passed'),
++            'patient_fact_ledger':fact_ledger(patient,report.get('pharmacy_assessment')),
++            'clinical_approval':False,'graph_gate_result_unchanged':True}
+--- a/skills/evidence_reliability/tests/conftest.py
++++ b/skills/evidence_reliability/tests/conftest.py
+@@ -0,0 +1,3 @@
++from pathlib import Path
++import sys
++sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
+--- a/skills/evidence_reliability/tests/integration/test_real_receipts.py
++++ b/skills/evidence_reliability/tests/integration/test_real_receipts.py
+@@ -0,0 +1,54 @@
++"""Reproduce the genuine large label failure using retained SQLite/receipt artifacts."""
++import json
++from pathlib import Path
++from core.evidence_receipts import ReceiptStore, validate_receipt, fetch_evidence_receipt, bind_claim_receipts
++from core.evidence_policy import evidence_context
++from skills.evidence_reliability.scripts.handoff import envelope,receipt_handle
++
++ROOT=Path(__file__).resolve().parents[4]
++
++
++def test_original_case16_successful_large_label_survives_envelope_and_readback():
++    path=ROOT/'workspace/traces/full_corpus_rag_20261019/case16_full/final_checkpoint_snapshot.json'
++    s=json.loads(path.read_text());ctx={**s['run_contract_context'],'evidence_handoff_version':'1.0.0'}
++    original=next(r for r in s['evidence_receipts'] if r['receipt_id'].startswith('er_4105dd46'))
++    ctx['_receipt_store']=ReceiptStore(ctx,original['scope_id'],s['evidence_receipts'])
++    assert validate_receipt(original,ctx) and len(original['result_json'])>80000
++    with evidence_context(ctx):
++        e=envelope(original,ctx);read=json.loads(fetch_evidence_receipt(e['section_handles']['dosage_administration']))
++        assert read['status']=='success' and read['text']
++        claim={'claim':'physical transport only, not a clinical conclusion','evidence_handle':read['evidence_handle']}
++        assert bind_claim_receipts([claim],ctx['_receipt_store'].rows(),ctx)==[]
++        assert claim['source_provenance']['source_sha256']==json.loads(original['result_json'])['content_hash']
++        assert len(json.dumps(e))<4000
++        # Same old event still cannot become label evidence.
++        failed=next(r for r in s['evidence_receipts'] if r['receipt_id'].startswith('er_2037f08'))
++        result=json.loads(fetch_evidence_receipt(receipt_handle(failed),section='dosage_administration'))
++        assert result['status']=='error'
++
++
++def test_real_full_catalog_keeps_all_33_visible():
++    from core.evidence_policy import validate_context
++    from skills.full_pdf_evidence.scripts.runtime import resolve_profile
++    from skills.clinical_evidence_retrieval import list_evidence_corpora
++    from core.evidence_receipts import record_result
++    paths,profile=resolve_profile('doctor-full-v1');ctx=validate_context({'manifest_paths':paths,'evidence_profile':profile,'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'catalog'})
++    ctx['_receipt_store']=ReceiptStore(ctx,'catalog/test')
++    with evidence_context(ctx):
++        result=json.loads(record_result(list_evidence_corpora,ctx,(),{},list_evidence_corpora()))
++    assert len(result['hits'])==33
++
++
++def test_real_report_gets_current_schema_and_independent_final_checks():
++    from skills.evidence_reliability.scripts.report import final_report_checks
++    from core.v9_orchestrator_graph import _latest_sa_outputs
++    base=ROOT/'workspace/traces/full_corpus_rag_20261019/case16_full'
++    state=json.loads((base/'final_checkpoint_snapshot.json').read_text())
++    report=json.loads((base/'traces/doctor-full-v1-case16-20261019/report.json').read_text())
++    report.update(payload_version='3.1.0',contract_version='1.1.0-rc.1',proposed_actions=[])
++    before=json.dumps(report,ensure_ascii=False,sort_keys=True)
++    checks=final_report_checks(report,state['patient_input'],_latest_sa_outputs(state['sa_outputs']),
++        state['evidence_receipts'],{**state['run_contract_context'],'evidence_handoff_version':'1.0.0'})
++    assert checks['schema_valid'] and checks['clinical_approval'] is False
++    assert checks['patient_fact_ledger']['facts']
++    assert json.dumps(report,ensure_ascii=False,sort_keys=True)==before
+--- a/skills/evidence_reliability/tests/unit/test_graph_contracts.py
++++ b/skills/evidence_reliability/tests/unit/test_graph_contracts.py
+@@ -0,0 +1,102 @@
++import json
++import hashlib
++from unittest.mock import MagicMock
++from core.evidence_policy import evidence_context,validate_context
++from core.evidence_receipts import ReceiptStore,validate_receipt
++from skills.evidence_reliability.scripts.report import actionability_warnings
++
++
++def test_chair_removed_source_stays_out_but_pool_is_preserved(monkeypatch):
++    import core.v9_orchestrator_graph as graph
++    from nodes.node_orchestrator_review.tests.unit.test_node_orchestrator_review import _make_minimal_state,_mock_mdt_final_report
++    ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'t'})
++    state=_make_minimal_state();state['run_contract_context']=ctx
++    response=_mock_mdt_final_report(claim_citations=[{'citation':'REF-1'}]);data=response.model_dump()
++    for key in ['primary_tumor_assessment','molecular_profile','surgical_assessment','radiation_plan','systemic_therapy_recommendation','mdt_consensus']:
++        data[key]='Conditional discussion [REF-1]'
++    response.model_dump.return_value=data
++    llm=MagicMock();llm.with_structured_output.return_value.invoke.return_value=response
++    monkeypatch.setattr(graph,'get_brain_client_langchain',lambda:llm)
++    result=graph.node_orchestrator_review(state);report=json.loads(result['final_report'])
++    assert len(result['source_evidence_pool'])==2
++    assert len(report['claim_citations'])==1 and report['claim_citations'][0]['citation']=='PMID:29145322'
++    assert '[REF-' not in result['final_report']
++
++
++def test_independent_auditor_appends_valid_own_scope_receipts(monkeypatch):
++    import core.v9_orchestrator_graph as graph
++    from core.evidence_policy import current_context
++    ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'audit-test'})
++    class Agent:
++        def stream(self,*args,**kwargs):
++            current_context()['_receipt_store'].record('search_evidence',{},'{"hits":[{"text":"audit evidence"}]}')
++            yield {'structured_response':{'audit_findings':[{'claim_id':'c','physical_traceability':True,'support_consistency':True,'semantic_support_status':'direct','patient_applicability':'applicable'}],'pass_threshold':True,'detected_violations':[]}}
++    monkeypatch.setattr(graph,'create_deep_agent',lambda **kwargs:Agent())
++    monkeypatch.setattr(graph,'get_sa_config',lambda *args,**kwargs:{})
++    state={'run_contract_context':ctx,'patient_input':'source','evidence_receipts':[],
++           'final_report':json.dumps({'claim_citations':[{'claim_id':'c','claim':'assertion','citation':'source','tool_name':'search_evidence','verified':True}]})}
++    result=graph.node_evidence_audit(state)
++    assert len(result['evidence_receipts'])==1
++    assert result['evidence_receipts'][0]['scope_id']=='audit-test/evidence-auditor'
++    assert validate_receipt(result['evidence_receipts'][0],ctx)
++    assert result['audit_result']['_python_metrics']['egr']==1
++
++
++def test_missing_kps_does_not_overwrite_all_clinical_modules():
++    import core.v9_orchestrator_graph as graph
++    ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0'})
++    report={'patient_summary':{'primary_diagnosis':'肺腺癌','kps_score':None},'missing_data_that_changes_decision':['补齐病理分子结果'],
++            'mdt_consensus':'conditional discussion','systemic_therapy_recommendation':'source strategy'}
++    with evidence_context(ctx):
++        warnings=graph._report_actionability_warnings(report)
++        graph._downgrade_actionable_language_for_missing_data(report,warnings)
++    assert not any('原发肿瘤类型未明' in x for x in warnings)
++    assert report['systemic_therapy_recommendation']=='source strategy'
++
++
++def test_local_label_jurisdiction_alias_sections_and_hash(tmp_path):
++    from skills.molecular_evidence_tools.scripts.api_tools import drug_label_lookup_skill
++    body={'source_version':'20261018','route':'静脉','jurisdiction':'CN','safety_sections':{'dosage_administration':'Original test section','warnings_precautions':'Original test warnings'}}
++    raw=json.dumps(body).encode();(tmp_path/'label.json').write_bytes(raw)
++    manifest={'label_snapshots':[{'canonical_name':'pemetrexed','path':'label.json','sha256':hashlib.sha256(raw).hexdigest()}]}
++    (tmp_path/'manifest.json').write_text(json.dumps(manifest))
++    ctx={'evidence_policy':'offline_fixed','evidence_handoff_version':'1.0.0','manifest_paths':[str(tmp_path/'manifest.json')],'knowledge_cutoff':'2026-10-19'}
++    with evidence_context(ctx):
++        result=json.loads(drug_label_lookup_skill('培美曲塞二钠','iv',['dosage_and_administration','warnings_and_precautions'],'CN'))
++        assert result['retrieval_status']=='content_available' and result['identity']['jurisdiction']=='CN'
++        assert result['safety_sections']==body['safety_sections']
++        error=json.loads(drug_label_lookup_skill('pemetrexed','iv',['wrong_section']))
++        assert error['invalid_sections']==['wrong_section'] and error['allowed_sections']
++    (tmp_path/'label.json').write_text('tampered')
++    with evidence_context(ctx):assert json.loads(drug_label_lookup_skill('pemetrexed'))['reason']=='source_hash_mismatch'
++
++
++def test_interaction_failure_is_unknown_not_a_negative(monkeypatch):
++    import skills.drug_interaction_skill as mod
++    monkeypatch.setattr(mod,'check_drug_interaction',lambda *args:'❌ unavailable')
++    result=json.loads(mod.drug_interaction_skill('a','b'))
++    assert result['status']=='error' and result['interaction_found'] is None and result['interaction_status']=='unknown'
++
++
++def test_fulfilled_label_obligation_requires_each_requested_section_read():
++    from core.evidence_receipts import fetch_evidence_receipt
++    from skills.evidence_reliability.scripts.handoff import receipt_handle
++    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
++    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
++    rows=records();ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'test'})
++    store=ReceiptStore(ctx,'test/oncology-pharmacy-specialist');ctx['_receipt_store']=store
++    parent=store.record('pharmacy_label_lookup',{'drug_name':'carboplatin','required_sections':'dosage_administration,warnings_precautions'},json.dumps({
++        'status':'success','retrieval_status':'content_available','identity':{'canonical_name':'carboplatin','active_ingredients':['CARBOPLATIN'],'route':'intravenous'},
++        'safety_sections':{'dosage_administration':'Original dosing text','warnings_precautions':'Original warnings'}}))
++    review=rows[-1]['output']['pharmacy_assessment']
++    with evidence_context(ctx):
++        dosing=json.loads(fetch_evidence_receipt(receipt_handle(parent)+':section:dosage_administration'))
++        task={'obligation_id':'e','option_ids':['o1'],'drug_or_regimen':'卡铂静脉输注','purpose':'safety','status':'fulfilled',
++              'required_sections':['dosage_administration','warnings_precautions'],'receipt_ids':[dosing['evidence_handle']],'explanation':'read source'}
++        review['evidence_obligations']=[task]
++        result=validate_review('',rows,store.rows(),ctx)
++        assert any('必需标签章节' in f['description'] for f in result['findings'])
++        warning=json.loads(fetch_evidence_receipt(receipt_handle(parent)+':section:warnings_precautions'))
++        task['receipt_ids'].append(warning['evidence_handle'])
++        result=validate_review('',rows,store.rows(),ctx)
++        assert not any('必需标签章节' in f['description'] for f in result['findings'])
+--- a/skills/evidence_reliability/tests/unit/test_handoff.py
++++ b/skills/evidence_reliability/tests/unit/test_handoff.py
+@@ -0,0 +1,156 @@
++import json
++import pytest
++from core.evidence_policy import evidence_context, validate_context, bind_evidence_tool
++from core.evidence_receipts import ReceiptStore, fetch_evidence_receipt, bind_claim_receipts, list_run_receipts, validate_receipt
++from skills.evidence_reliability.scripts.handoff import receipt_handle, resolve_handle, envelope
++from skills.evidence_reliability.scripts.identity import reconcile_drug
++from skills.evidence_reliability.scripts.report import audit_metrics, fact_ledger
++
++
++def context(scope='pharmacy'):
++    ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'test'})
++    ctx['_receipt_store']=ReceiptStore(ctx,'test/'+scope)
++    return ctx
++
++
++def label(ctx):
++    return ctx['_receipt_store'].record('pharmacy_label_lookup',{'drug_name':'pemetrexed'},json.dumps({
++        'status':'success','result_version':'2.0.0','retrieval_status':'content_available',
++        'identity':{'canonical_name':'pemetrexed','route':'intravenous','jurisdiction':'US'},
++        'safety_sections':{'dosage_administration':'A'*105000,'warnings_precautions':'WARN'},
++        'source_provenance':{'document_id':'test-label','source_sha256':'a'*64}}))
++
++
++def test_large_label_has_bounded_handle_and_exact_section_pagination():
++    ctx=context(); row=label(ctx);e=envelope(row,ctx)
++    assert len(json.dumps(e))<3000 and 'A'*200 not in json.dumps(e)
++    with evidence_context(ctx):
++        one=json.loads(fetch_evidence_receipt(e['section_handles']['dosage_administration'],max_chars=6000))
++        two=json.loads(fetch_evidence_receipt(e['section_handles']['dosage_administration'],offset=one['continuation_offset']))
++        assert len(one['text'])==6000 and one['offset']==0 and two['offset']==6000
++        assert json.loads(fetch_evidence_receipt(row['receipt_id'][:11]))['status']=='error'
++        assert json.loads(fetch_evidence_receipt(e['section_handles']['dosage_administration'],offset=105001))['status']=='error'
++        claim={'claim':'synthetic transport assertion','evidence_handle':one['evidence_handle']}
++        assert not bind_claim_receipts([claim],ctx['_receipt_store'].rows(),ctx)
++        assert claim['source_core_summary']==one['text'] and claim['verified'] is False
++
++
++def test_directory_finds_success_and_metadata_cannot_be_cited():
++    ctx=context();row=label(ctx)
++    with evidence_context(ctx):
++        found=json.loads(list_run_receipts('pharmacy_label_lookup','培美曲塞','success'))
++        assert found['receipts'][0]['evidence_receipt_id']==row['receipt_id']
++    claim={'claim':'unread label','evidence_handle':receipt_handle(row)}
++    assert bind_claim_receipts([claim],ctx['_receipt_store'].rows(),ctx)[0]['reason'].startswith('read_label')
++
++
++def test_success_reuse_and_bounded_failure_retry_do_not_cache_events_as_evidence():
++    ctx=context();calls=[]
++    def transport(query: str='x'):
++        """Local deterministic transport exercise."""
++        calls.append(query)
++        return json.dumps({'status':'success','text':'actual result'})
++    bound=bind_evidence_tool(transport,ctx)
++    # Use an allowed tool name, preserving the concrete local dependency.
++    transport.__name__='search_evidence';bound=bind_evidence_tool(transport,ctx)
++    with evidence_context(ctx):
++        a=json.loads(bound());b=json.loads(bound())
++    assert len(calls)==1 and a['evidence_receipt_id']==b['evidence_receipt_id'] and b['reused']
++    def failure(query: str='fail'):
++        """Local failing transport exercise."""
++        calls.append(query);return '{"status":"error","reason":"timeout"}'
++    failure.__name__='search_evidence';bound=bind_evidence_tool(failure,ctx)
++    for _ in range(4):bound()
++    assert calls.count('fail')==2
++
++
++def test_handles_reject_tampering_ambiguous_hits_and_foreign_owner():
++    ctx=context();row=label(ctx);other=context('other')
++    claim={'claim':'foreign','evidence_handle':receipt_handle(row)}
++    assert bind_claim_receipts([claim],[row],other)[0]['reason']=='claim_handle_owned_by_another_specialist'
++    with pytest.raises(ValueError):resolve_handle([row],receipt_handle(row),{**ctx,'receipt_run_id':'different'})
++    row['result_json']='{}';assert not validate_receipt(row,ctx)
++    assert bind_claim_receipts([{'claim':'missing','verified':True}],[],ctx)[0]['reason']=='missing_execution_handle'
++
++
++def test_passage_selection_and_missing_bindings_are_not_silently_accepted():
++    ctx=context();row=ctx['_receipt_store'].record('search_evidence',{},json.dumps({'hits':[
++        {'text':'first passage','provenance':{'document_id':'one'}},
++        {'text':'second passage','provenance':{'document_id':'two'}}]}))
++    claim={'claim':'select second','evidence_handle':receipt_handle(row)+':hit:2'}
++    assert bind_claim_receipts([claim],[row],ctx)==[]
++    assert claim['source_core_summary']=='second passage' and claim['source_provenance']['document_id']=='two'
++    assert bind_claim_receipts([{'claim':'ambiguous','evidence_handle':receipt_handle(row)}],[row],ctx)
++
++
++def test_identity_routes_components_and_real_wrong_drug():
++    carb={'identity':{'canonical_name':'carboplatin','active_ingredients':['CARBOPLATIN'],'route':'INTRAVENOUS','jurisdiction':'US'}}
++    assert reconcile_drug('卡铂静脉输注',carb,'静脉')['status']=='matched'
++    assert reconcile_drug('培美曲塞',carb,'静脉')['status']=='mismatch'
++    assert reconcile_drug('unknown product',carb)['status']=='needs_identity_review'
++    assert reconcile_drug('卡铂',carb,'口服')['route_matches'] is False
++
++
++def test_audit_arithmetic_detects_missing_duplicate_and_zero_claim_gaming():
++    report={'claim_citations':[{'claim_id':'x','tool_name':'search_evidence','verified':True}]}
++    item={'claim_id':'x','physical_traceability':True,'support_consistency':True,'semantic_support_status':'direct','patient_applicability':'applicable'}
++    assert audit_metrics(report,{'audit_findings':[item]})['passed']
++    assert not audit_metrics(report,{'evidence_grounding_rate':1,'audit_findings':[]})['passed']
++    assert not audit_metrics(report,{'audit_findings':[item,item]})['passed']
++    assert not audit_metrics({'claim_citations':[]},{'evidence_grounding_rate':1})['passed']
++
++
++def test_patient_fact_ledger_keeps_dates_and_does_not_promote_old_values():
++    quote='2022-08-15 ANC 1.31×10^9/L'
++    result=fact_ledger(quote,{'fact_checks':[{'parameter':'neutrophils','status':'needs_recent_value','source_quote':quote,'observed_at':'2022-08-15'}]})
++    assert result['facts'][0]['quote_matches_record'] and result['facts'][0]['current_value_confirmed'] is False
++
++
++def test_available_partial_label_section_can_be_read_without_claiming_complete_label():
++    ctx=context();row=ctx['_receipt_store'].record('pharmacy_label_lookup',{'drug_name':'pemetrexed'},json.dumps({
++        'status':'partial','retrieval_status':'partial_content','safety_sections':{'dosage_administration':'Available original text'},
++        'missing_sections':['warnings_precautions']}))
++    with evidence_context(ctx):
++        read=json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:dosage_administration'))
++        assert read['status']=='success' and read['original_retrieval_status']=='partial_content'
++        claim={'claim':'partial source','evidence_handle':read['evidence_handle']}
++        assert bind_claim_receipts([claim],ctx['_receipt_store'].rows(),ctx)==[]
++        assert json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:warnings_precautions'))['status']=='error'
++
++
++def test_query_name_cannot_override_contradictory_active_ingredient():
++    result={'identity':{'canonical_name':'pemetrexed','active_ingredients':['CARBOPLATIN'],'route':'intravenous','product':'PEMETREXED'}}
++    assert reconcile_drug('pemetrexed',result,'iv')['status']=='mismatch'
++    assert reconcile_drug('carboplatin',result,'iv')['status']=='matched'
++
++
++def test_single_hit_root_handle_cannot_bypass_truncated_preview_boundary():
++    ctx=context();row=ctx['_receipt_store'].record('search_evidence',{},json.dumps({'hits':[{'text':'A'*8000,'provenance':{}}]}))
++    claim={'claim':'long source','evidence_handle':receipt_handle(row)}
++    assert bind_claim_receipts([claim],[row],ctx)
++
++
++def test_full_visible_2000_character_window_does_not_require_redundant_read():
++    ctx=context();row=ctx['_receipt_store'].record('search_evidence',{},json.dumps({'hits':[{'text':'A'*2000,'provenance':{}}]}))
++    e=envelope(row,ctx);assert e['hits'][0]['text']=='A'*2000
++    assert not bind_claim_receipts([{'claim':'visible','evidence_handle':e['hits'][0]['evidence_handle']}],[row],ctx)
++
++
++def test_read_handle_resolves_parent_for_continuation_and_another_section():
++    ctx=context();row=label(ctx)
++    with evidence_context(ctx):
++        first=json.loads(fetch_evidence_receipt(receipt_handle(row)+':section:dosage_administration'))
++        second=json.loads(fetch_evidence_receipt(first['evidence_handle'],offset=first['continuation_offset']))
++        warning=json.loads(fetch_evidence_receipt(first['evidence_handle'],section='warnings_precautions'))
++    assert second['text']=='A'*6000 and second['offset']==6000
++    assert warning['text']=='WARN' and warning['parent_receipt_id']==row['receipt_id']
++
++
++def test_unique_actual_call_args_recover_binding_but_missing_args_do_not_guess():
++    import inspect
++    from nodes.node_citation_verify.scripts.verify_citations import CITATION_TOOL_REGISTRY
++    ctx=context();fn=CITATION_TOOL_REGISTRY['fetch_evidence_passage'];args=inspect.signature(fn).bind('synthetic',1,10);args.apply_defaults()
++    row=ctx['_receipt_store'].record('fetch_evidence_passage',dict(args.arguments),json.dumps({'hits':[{'text':'actual visible text','provenance':{}}]}))
++    c={'claim':'legacy exact args','tool_name':'fetch_evidence_passage','tool_args':{'corpus_id':'synthetic','start_line':1,'end_line':10}}
++    assert not bind_claim_receipts([c],[row],ctx) and c['evidence_receipt_id']==row['receipt_id']
++    assert bind_claim_receipts([{'claim':'not enough','tool_name':'fetch_evidence_passage'}],[row],ctx)
+--- a/skills/evidence_reliability/tools.md
++++ b/skills/evidence_reliability/tools.md
+@@ -0,0 +1,6 @@
++# Scalar tools
++
++list_run_receipts(tool_name: str='', drug_name: str='', status: str='', max_results: int=20) lists actual permitted run results, not clinical recommendations.
++fetch_evidence_receipt(receipt_id: str, offset: int=0, max_chars: int=12000, section: str='') accepts an exact execution-owned short handle/full ID. Hit/section handles select their actual stored source. No host paths or JSON params.
++
++Bound evidence tools return a bounded envelope for large bodies and labels; small hits retain original fields plus handles. Full content remains in the receipt. Empty, failed or metadata-only results cannot fulfil evidence obligations.

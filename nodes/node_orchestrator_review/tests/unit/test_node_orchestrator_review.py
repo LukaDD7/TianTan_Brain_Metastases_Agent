@@ -391,6 +391,7 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
             ),
             "claim_citations": [
                 {
+                    "claim_id": "ns_patient_recurrence",
                     "claim": "复发病灶位于右侧颞叶，现有资料不足以确认切除可行性。",
                     "citation": "Patient record: 复发病灶位于右侧颞叶；现有资料不足以确认切除可行性。",
                     "evidence_level": "N/A",
@@ -414,6 +415,7 @@ class TestCitationExtractionFromSaOutputs(unittest.TestCase):
             "surgical_assessment": "神经外科建议择期手术活检以明确病理。",
             "claim_citations": [
                 {
+                    "claim_id": "ns_patient_biopsy",
                     "claim": "手术活检可用于明确病理。",
                     "citation": "Patient record: 右侧颞叶复发病灶，需进一步明确病理。",
                     "evidence_level": "N/A",

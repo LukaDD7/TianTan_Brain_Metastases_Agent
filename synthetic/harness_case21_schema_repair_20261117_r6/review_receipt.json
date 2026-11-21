@@ -1,0 +1,1984 @@
+{
+  "output_id": "harness-case21-schema-repair-20261117-r6/primary-oncology-specialist/3",
+  "source_revision": 3,
+  "output": {
+    "reasoning": "【本次要解决的决策问题】截至所提供病历（最新客观资料2025-11-25），患者为50岁男性肺腺癌：2022-07右肺上叶切除（低分化浸润性腺癌，淋巴结阴性，未行基因检测），术后培美曲塞+铂类辅助4周期；2024-08脑转移切除（病理转移性腺癌，TTF-1+；脑转移灶NGS：SMARCA4 c.356-2A>T、GNAS R201C、MYC扩增3.2、CDKN2A缺失0.7、LRP1B E3955G、STK11 G279Cfs*6；PD-L1 TPS<1%、CPS=10、TMB 9.62、MSS）；2024-10-23至2025-01-21一线培美曲塞900 mg+卡铂500 mg Q3W×4（C2后Ⅲ度中性粒细胞减少）；2025-04-11术腔小结节→2025-04-21伽玛刀（剂量不详）；2025-06结节缩小但出现下肢无力/感觉障碍/疼痛；2025-08-29颈髓异常信号、2025-09-03腰椎椎管内多发占位、2025-09-04脑脊液细胞学阳性（CK7−/TTF-1+/NapsinA+）→确诊胸腰段脊髓/脑膜播散、疾病进展；2025-09-09、2025-10-14二线替雷利珠单抗200 mg+贝伐珠单抗400 mg+白蛋白结合型紫杉醇300 mg+顺铂65 mg d1–2 Q3W，同期2025-09-08、2025-10-16鞘内培美曲塞40 mg；症状明显好转；2025-11复查腰2/4椎管内病灶较2025-09-03明显缩小、胸髓T4-5/T10病灶（最大约23×5 mm）较2025-09-06缩小；2025-11-22头颅MRI与2025-08-11相仿、术区仅线样强化、无占位效应/无脑积水；2025-11-25第3周期因右眼结膜出血停用贝伐珠单抗、继续替雷利珠单抗+白蛋白结合型紫杉醇+顺铂，并于2025-11-21再次鞘内培美曲塞40 mg。故本次不是\"换线\"问题，而是：①是否延续当前二线骨架；②贝伐珠单抗是否/何时恢复及标准；③鞘内培美曲塞频率与途径是否需按共识强化（现约每5周1次，共识起始为10–50 mg每周1–2次多次给药）；④Ommaya储液囊是否为后续鞘注优选；⑤是否需局部放疗；⑥\"驱动基因阴性\"是否已由原始报告确证。clinical_as_of未指定（null），故所有判断以\"截至2025-11-25记录的病情状态\"表述，不把生成日期当临床决策日，也不推断患者当前已停药。\n\n【治疗线次】辅助化疗（日期未记录）不计入晚期线数；晚期一线为2024-10-23至2025-01-21的PC方案，2025-09因脑膜/脊髓播散确证进展；当前二线仍在进行（第3周期2025-11-25），故treatment_line=2、certainty=approximate（辅助化疗法日期缺失、鞘内治疗不单列线次、二线未停药）。\n\n【疗效判读分层】\"较前明显缩小\"是正式影像报告的比较结论，可直接作为患者事实：胸髓髓内病灶缩小、腰椎椎管内病灶明显缩小→该区室已观察到治疗获益；颅内术腔线样强化且与2025-08-11相仿→稳定，非进展；颅外自2024-10后再无系统性再分期影像→未知，不因CNS缓解推定颅外缓解。同时必须指出：鞘内治疗后未复查脑脊液细胞学（末次2025-09-04阳性），按RANO LM不能判定CSF细胞学缓解，LM的疗效只能表述为影像+症状改善。\n\n【方案逻辑】①指南层：驱动基因阴性NSCLC伴脑膜转移且全身播散者，全身化疗为治疗选择并为生存独立预测因素（po_e01）；PD-1/PD-L1单药在驱动基因阴性LM疗效有限，联合化疗或贝伐珠单抗可部分改善（回顾性OS 5.4 vs 4.0个月，po_e02）；替雷利珠单抗为驱动基因阴性NSCLC后线2A类（po_e14，RATIONALE-303无脑转移亚组分析）。②鞘内层：中国指南3类推荐鞘内培美曲塞用于全身治疗未控制的脑膜转移（po_e06）；共识14给出10–50 mg、每周1–2次、预处理同静脉培美曲塞（po_e04），并明确无统一剂量/频率标准（po_e05）；其Ⅱ期数据均来自EGFR-TKI耐药人群（po_e07），本例属跨分子亚型外推。③抗血管层：共识22把抗血管生成定位在驱动基因阳性LM，贝伐珠单抗证据几乎全部来自EGFR突变+奥希替尼（po_e08）；2026指南对非鳞NSCLC脑转移一线含贝伐珠单抗方案为3类、后线安罗替尼2A（po_e13），脑转移人群荟萃分析未见出血风险增加。④途径/外科：EANO-ESMO主张鞘内治疗尽可能经脑室途径（po_e11）；共识仅对难治性颅高压/脑积水强烈推荐分流或Ommaya（po_e09）；本例无脑积水，Ommaya属优化给药途径的择期可选操作。⑤放疗：颅内无活动靶区、脊髓病灶缩小无压迫，现无需放疗；结节性进展时考虑累及野精准放疗（po_e09）。\n\n【结论】主推荐延续二线骨架替雷利珠单抗+白蛋白结合型紫杉醇+顺铂，鞘内培美曲塞按共识由约每5周1次强化为诱导期每周1次（4–6次后按影像/CSF/症状再评估），并评估Ommaya途径；贝伐珠单抗作为条件性恢复项（眼科、血压、凝血与出血风险评估通过后）；确证进展后以多西他赛或安罗替尼为后线。同时保留\"暂缓/仅支持治疗\"对照路径。主要不确定性：驱动基因阴性未经原始报告阴性页确证、无进展期分子/CSF ctDNA、无当前血象/肝肾/尿蛋白/血压/KPS实测值、本方案直接证据缺失（PubMed、ClinicalTrials、药品标签、OncoKB本run均因SSL/401/无条目失败），故decision_confidence=0.62。\n\n【本次修订说明（仅契约修复）】上一版在treatment_history第3条（th_03，二线全身治疗仍在进行）与第4条（th_04，鞘内治疗仍在进行）把end_date置为null同时把end_date_basis填为last_recorded_administration，触发\"Missing end date must have unknown provenance\"校验错误。本次仅将这两条的end_date_basis改为unknown、end_date_fact_ref置null，末次给药原文与\"该日期不等于确证永久停药日期\"的说明仍完整保留在各自response_by_compartment中；未新增或改动任何临床事实、证据、claim_id、option_id、gap_id与未知项。",
+    "primary_tumor_type": "NSCLC（肺腺癌，脑转移术后、脑膜/胸腰段脊髓播散；驱动基因阴性状态待原始报告确证）",
+    "histology": "肺浸润性腺癌（非鳞状NSCLC）；原发灶低分化，含实性、筛状及腺泡结构，2022年未行基因检测；脑转移灶TTF-1(+)、NapsinA(+)，脑转移灶NGS示SMARCA4 c.356-2A>T、GNAS p.R201C、MYC扩增（拷贝数3.2）、CDKN2A缺失（拷贝数0.7）、LRP1B p.E3955G、STK11 p.G279Cfs*6；PD-L1 TPS<1%、CPS=10、TMB 9.62 Mut/Mb、MSS",
+    "systemic_control_status": "controlled",
+    "kps_score": null,
+    "has_targetable_mutation": false,
+    "cns_penetrance_level": null,
+    "recommended_systemic_drug": "继续二线骨架替雷利珠单抗 200 mg + 白蛋白结合型紫杉醇 300 mg + 顺铂 65 mg d1–d2 Q3W；鞘内培美曲塞 40 mg 由约每5周1次调整为诱导期每周1次（4–6次后按影像/CSF/症状再评估），并评估Ommaya储液囊脑室内给药；贝伐珠单抗 400 mg 在眼科评估结膜出血、血压与凝血/出血风险可控后条件性恢复；确证进展后转为多西他赛或安罗替尼",
+    "treatment_line": 2,
+    "treatment_line_certainty": "approximate",
+    "treatment_line_summary": "辅助（2022-07术后培美曲塞+铂类×4，日期未记录，不计入晚期线数）→ 晚期一线（2024-10-23至2025-01-21培美曲塞+卡铂×4，2025-09经脑脊液细胞学确证脑膜/脊髓播散）→ 二线进行中（2025-09-09起替雷利珠单抗+贝伐珠单抗+白蛋白紫杉醇+顺铂；2025-11-25第3周期因右结膜出血暂停贝伐珠单抗；同期鞘内培美曲塞40 mg×3次）。故既往完成1个晚期治疗线，当前为第2线治疗中。",
+    "candidate_drug_list": [
+      {
+        "drug_name": "tislelizumab",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2025-09-09起实际在用的二线骨架药物，2025-11-25第3周期继续给药；2026中国肺癌脑转移指南后线2A类（po_e14）",
+        "intended_use": "continue_or_hold_assessment"
+      },
+      {
+        "drug_name": "nab-paclitaxel",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2025-09-09起实际在用的二线骨架药物，300 mg d1 Q3W",
+        "intended_use": "continue_or_hold_assessment"
+      },
+      {
+        "drug_name": "cisplatin",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2025-09-09起实际在用的二线骨架药物，65 mg d1–d2 Q3W",
+        "intended_use": "continue_or_hold_assessment"
+      },
+      {
+        "drug_name": "bevacizumab",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2025-09-09、2025-10-14给药400 mg，2025-11-25因右眼结膜出血暂停；共识22（po_e08）与2026指南推荐意见18（po_e13）",
+        "intended_use": "safety_review"
+      },
+      {
+        "drug_name": "pemetrexed (intrathecal)",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2025-09-08、2025-10-16、2025-11-21鞘内40 mg；共识14（po_e04）、指南推荐意见6（po_e06）",
+        "intended_use": "continue_or_hold_assessment"
+      },
+      {
+        "drug_name": "pemetrexed + carboplatin",
+        "source_type": "patient_current_or_recent_regimen",
+        "source_detail": "2024-10-23至2025-01-21一线4周期，2025-09确证脑膜/脊髓播散后进展，不再作为同方案再挑战选项",
+        "intended_use": "rejected_or_comparator"
+      },
+      {
+        "drug_name": "docetaxel",
+        "source_type": "guideline_patient_specific_option",
+        "source_detail": "确证进展后后线备选；RATIONALE-303对照药，2026指南后线语境（po_e14）",
+        "intended_use": "new_recommendation"
+      },
+      {
+        "drug_name": "anlotinib",
+        "source_type": "guideline_patient_specific_option",
+        "source_detail": "2026中国肺癌脑转移指南推荐意见18：非鳞NSCLC脑转移后线2A类（po_e13）",
+        "intended_use": "new_recommendation"
+      },
+      {
+        "drug_name": "nivolumab",
+        "source_type": "guideline_patient_specific_option",
+        "source_detail": "2026指南后线2A类可选，但与现用替雷利珠单抗同类，换用无增量证据且患者受医保可及性约束",
+        "intended_use": "rejected_or_comparator"
+      }
+    ],
+    "oncology_citations": [
+      {
+        "claim_id": "po_e01",
+        "evidence_handle": "Ef4bd5fd0dff8bbdc",
+        "evidence_receipt_id": "er_df2ce87b3f6dbd47a34af75fcfcf3076602d9c742c01a989d2587cbbcc5b9cef",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            6
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            383,
+            399
+          ]
+        },
+        "claim": "驱动基因阴性且存在全身播散的NSCLC脑膜转移患者，全身化疗是治疗选择，研究显示其为生存的独立预测因素；在全身治疗基础上可联合鞘内治疗。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 19（corpus_id=doctor_full_b65520475975, lines 383-399, PDF p6）",
+        "source_core_summary": "Systemic chemotherapy is the treatment of choice for NSCLC patients with LMs without driver mutations that have spread systemically, as studies have shown that it is an independent predictor of survival [58].",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E68bde92579be4db6"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e02",
+        "evidence_handle": "Ef4bd5fd0dff8bbdc",
+        "evidence_receipt_id": "er_df2ce87b3f6dbd47a34af75fcfcf3076602d9c742c01a989d2587cbbcc5b9cef",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            6
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            372,
+            399
+          ]
+        },
+        "claim": "对驱动基因阴性NSCLC脑膜转移，PD-1/PD-L1抑制剂单药疗效有限（Level II，94%专家同意）；回顾性资料提示PD-1/PD-L1联合治疗中位OS 5.4个月、单药4.0个月，联合化疗/放疗或贝伐珠单抗可部分改善疗效。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 21（corpus_id=doctor_full_b65520475975, lines 372-399, PDF p6）",
+        "source_core_summary": "Consensus 21: For driver gene-negative NSCLC with LMs, monotherapy with PD-1/PD-L1 inhibitors has limited efficacy. Level of recommendation: Level II, with 94% experts agreeing. ... A retrospective study found that the median OS of patients treated with PD-1/PD-L1 monoclonal antibody combination therapy was 5.4 months, while that of patients treated with monoclonal antibody therapy alone was 4.0 months.",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E68bde92579be4db6"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e04",
+        "evidence_handle": "E0f7b6a2601be078d",
+        "evidence_receipt_id": "er_1d2e4fca302ec115778c0f83e98ea63786edec644cb69feaaeaa4d99b19477b2",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            5
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            317,
+            330
+          ]
+        },
+        "claim": "鞘内培美曲塞推荐起始剂量10–50 mg、每周1–2次、多次给药，预处理与静脉培美曲塞相同，具体剂量与疗程按患者情况个体化（Level I，99%专家同意）。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 14（corpus_id=doctor_full_b65520475975, lines 317-330, PDF p5）",
+        "source_core_summary": "Consensus 14: The recommended starting dose of ITC with pemetrexed is 10-50 mg, 1-2 times a week, with multiple administrations. The pretreatment is the same as intravenous pemetrexed treatment. The specific dose and course of treatment are individualized according to the patient's condition. Level of recommendation: Level I, with 99% experts agreeing.",
+        "evidence_level": "Level 1",
+        "confidence": 0.85,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E34136a71a5a4d0df"
+        },
+        "verified": false,
+        "claim_type": "dose_regimen",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e05",
+        "evidence_handle": "E0f7b6a2601be078d",
+        "evidence_receipt_id": "er_1d2e4fca302ec115778c0f83e98ea63786edec644cb69feaaeaa4d99b19477b2",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            5
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            328,
+            342
+          ]
+        },
+        "claim": "鞘内培美曲塞的剂量、疗程与给药频率无统一标准，各临床试验设计差异大：一项研究以10 mg每周两次给药11例，ORR 36%、DCR 64%、中位颅内PFS 2.5个月；另一研究50 mg方案ORR 84.6%、中位OS 9个月。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 14 续（corpus_id=doctor_full_b65520475975, lines 328-342, PDF p5）",
+        "source_core_summary": "There is no uniform standard for the dosage, course of treatment, and frequency of administration of intrathecal pemetrexed, and clinical trial designs vary. In one study, 11 patients were given intrathecal pemetrexed twice weekly at a recommended dose of 10 mg. The ORR was 36%, the disease control rate (DCR) was 64%, the median intracranial PFS was 2.5 months, and the OS ...",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E34136a71a5a4d0df"
+        },
+        "verified": false,
+        "claim_type": "dose_regimen",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e06",
+        "evidence_handle": "E66e58dd756180eed",
+        "evidence_receipt_id": "er_d5ef169be29a5a55946c1ca90fea0e3d3ea7285c8abde364ddbef58f28ae6310",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_6a98da430332",
+          "source_sha256": "6a98da4303320db72d6d996ca14b8d9f4bfcd6fc01b2ade9b5476c2a606332cd",
+          "source_version": "2026-01",
+          "published_at": "2026-01",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            9
+          ],
+          "block_id": "doctor_full_6a98da430332",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_6a98da430332",
+          "line_range": [
+            493,
+            526
+          ]
+        },
+        "claim": "对脑膜转移且经全身治疗无法有效控制的患者，培美曲塞鞘内注射可作为治疗选择（3类推荐）；与经腰椎穿刺鞘注相比，经Ommaya储液囊脑室内给药安全性更优；鞘注期间行脑脊液常规、生化及细胞学检查有助于监测疗效并指导治疗。",
+        "citation": "中国肺癌脑转移诊疗指南2026 推荐意见6（corpus_id=doctor_full_6a98da430332, lines 493-526, PDF p9）",
+        "source_core_summary": "推荐意见6：对于脑膜转移且经全身治疗后无法有效控制的患者，培美曲塞鞘内注射可以作为一种治疗选择（3类推荐）。……与经腰椎穿刺鞘注给药相比，经Ommaya储液囊给药安全性……行脑脊液常规、生化及细胞学检查有助于监测疗效并且指导治疗。",
+        "evidence_level": "Level 3",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E15ada09803bf0a17"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e07",
+        "evidence_handle": "E66e58dd756180eed",
+        "evidence_receipt_id": "er_d5ef169be29a5a55946c1ca90fea0e3d3ea7285c8abde364ddbef58f28ae6310",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_6a98da430332",
+          "source_sha256": "6a98da4303320db72d6d996ca14b8d9f4bfcd6fc01b2ade9b5476c2a606332cd",
+          "source_version": "2026-01",
+          "published_at": "2026-01",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            9
+          ],
+          "block_id": "doctor_full_6a98da430332",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_6a98da430332",
+          "line_range": [
+            515,
+            526
+          ]
+        },
+        "claim": "鞘内培美曲塞在EGFR-TKI耐药脑膜转移NSCLC中Ⅱ期研究iORR为80.3%和84.6%、中位OS 12和9个月；回顾性108例中位OS 14个月、56例神经系统症状改善，KPS>60与接受EGFR-TKI为OS保护因素、合并脑实质转移为危险因素——该人群为EGFR突变/TKI经治，不能直接外推至驱动基因阴性患者。",
+        "citation": "中国肺癌脑转移诊疗指南2026 鞘内化疗段落（corpus_id=doctor_full_6a98da430332, lines 515-526, PDF p9）",
+        "source_core_summary": "Ⅱ期临床研究结果显示，鞘内注射培美曲塞治疗伴有脑膜转移、EGFR-TKI耐药NSCLC患者的iORR为80.3%和84.6%，中位OS为12和9个月。回顾性研究结果显示，鞘内注射培美曲塞治疗108例肺癌脑膜转移患者的中位OS为14个月，56例患者出现神经系统症状好转。KPS评分＞60分、接受EGFR-TKI治疗是OS的独立预后保护因素；合并脑实质转移是OS的独立危险因素。",
+        "evidence_level": "Level 3",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E15ada09803bf0a17"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e08",
+        "evidence_handle": "Ec67be6515feac18a",
+        "evidence_receipt_id": "er_c3b4c3fb09f7c497780c02debf02730324aedbb21a6e007280e862d11fbb1c18",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            7
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            408,
+            426
+          ]
+        },
+        "claim": "抗血管生成治疗可考虑用于驱动基因阳性脑膜转移患者（Level II，98%专家同意）；所引贝伐珠单抗证据主要来自EGFR突变NSCLC联合奥希替尼（中位PFS/OS 9.3/12.6个月）及联合靶向对比单药（OS 18.0 vs 13.7个月）。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 22（corpus_id=doctor_full_b65520475975, lines 408-426, PDF p7）",
+        "source_core_summary": "anti-angiogenic treatment modalities can be considered for patients with driver gene-positive LMs. Level of recommendation: Level II, with 98% experts agreeing. ... One trial showed that osimertinib in combination with bevacizumab was effective in treating patients with LMs of EGFR-mutant NSCLC. The median PFS and OS were 9.3 months and 12.6 months, respectively.",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E307506777eca1aaa"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e09",
+        "evidence_handle": "E9cda880121282363",
+        "evidence_receipt_id": "er_86dc5ba7f0f99f290f7c22530e1788b0b4a486761cfb89cf594c8e46bb2507c0",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_b65520475975",
+          "source_sha256": "b65520475975f074f55426ee1a16dbc4b51cc0d64860d5ea9bd4c8e15460e27a",
+          "source_version": "2025",
+          "published_at": "2025",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            7
+          ],
+          "block_id": "doctor_full_b65520475975",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_b65520475975",
+          "line_range": [
+            422,
+            439
+          ]
+        },
+        "claim": "脑膜转移结节性病灶可考虑累及野精准放疗，全脑全脊髓照射需谨慎（Level II，96%同意）；对难治性颅高压或脑积水强烈推荐CSF分流或Ommaya储液囊置入（Level II，99%同意），KPS<30者不推荐分流。",
+        "citation": "中国肺癌脑膜转移专家共识2025 Consensus 23与Consensus 25（corpus_id=doctor_full_b65520475975, lines 422-439, PDF p7）",
+        "source_core_summary": "Consensus 23: Indications for radiotherapy: For leptomeningeal nodular lesions, precise radiotherapy of the involved field can be considered, and the use of craniospinal irradiation needs to be carefully considered. Level II, 96% agreeing. ... Consensus 25: CSF shunting or Ommaya reservoir implantation is strongly recommended for LMs with refractory intracranial hypertension or hydrocephalus. Level II, 99% agreeing. Shunting is not recommended for patients in generally poor condition and/or with a KPS of less than 30.",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "E0b554577b8d91826"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e11",
+        "evidence_handle": "Ec9b31e5869b40b0a",
+        "evidence_receipt_id": "er_5822c2d57f49f69dd0e9f162cd299076e0f23eeeb8ac37b93df807b90912466f",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_def30b7746d0",
+          "source_sha256": "def30b7746d02564ace20ee242e419df4e012e24e66749d88db79da8d1615535",
+          "source_version": "2023",
+          "published_at": "2023",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            10
+          ],
+          "block_id": "doctor_full_def30b7746d0",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_def30b7746d0",
+          "line_range": [
+            702,
+            717
+          ]
+        },
+        "claim": "对IA/C型脑膜转移应考虑鞘内药物治疗，且应尽可能经脑室而非腰椎途径给药；多数患者应考虑基于原发肿瘤与既往治疗的全身治疗；有症状的局限性病灶可考虑局部放疗；随访应在前6个月每2个月评估一次，之后稳定者每3个月一次。",
+        "citation": "EANO-ESMO脑膜转移指南2023 推荐汇总与随访章节（corpus_id=doctor_full_def30b7746d0, lines 702-717, PDF p10）",
+        "source_core_summary": "Intra-CSF pharmacotherapy should be considered for patients with type IA/C LM [EANO: III, B; ESMO: III, B]. Intra-CSF ChT should be administered via the ventricular rather than lumbar route whenever feasible. Systemic pharmacotherapy based on the primary tumour and previous treatment should be considered for most patients with type B/C LM. Focal RT should be considered for circumscribed, notably symptomatic lesions. ... Evaluations should be planned every 2 months for the first 6 months ... and every 3 months thereafter in stable patients.",
+        "evidence_level": "Level 3",
+        "confidence": 0.75,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "Ed0272bebd56b4cf9"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e13",
+        "evidence_handle": "E612790e4a938bce6:hit:5",
+        "evidence_receipt_id": "er_5a05c461de5904352fbdd91c79afe4fd6028fe286ea1fa9c74485294ac213b9c",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_6a98da430332",
+          "source_sha256": "6a98da4303320db72d6d996ca14b8d9f4bfcd6fc01b2ade9b5476c2a606332cd",
+          "source_version": "2026-01",
+          "published_at": "2026-01",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            23
+          ],
+          "block_id": "doctor_full_6a98da430332",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_6a98da430332",
+          "line_range": [
+            1410,
+            1424
+          ]
+        },
+        "claim": "非鳞状NSCLC脑转移一线推荐含贝伐珠单抗的联合化疗方案（3类推荐），后线推荐安罗替尼（2A类推荐）；贝伐珠单抗在脑转移人群的荟萃分析未显示出血风险增加。",
+        "citation": "中国肺癌脑转移诊疗指南2026 推荐意见18 抗血管生成药物（corpus_id=doctor_full_6a98da430332, lines 1410-1424, PDF p23）",
+        "source_core_summary": "推荐意见18：对于非鳞状NSCLC脑转移患者，一线治疗推荐含贝伐珠单抗的联合化疗方案（3类推荐）；后线治疗推荐安罗替尼（2A类推荐）。贝伐珠单抗是抗血管内皮生长因子……",
+        "evidence_level": "Level 3",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "search_evidence",
+        "tool_args": {
+          "corpus_id": "doctor_full_6a98da430332",
+          "max_results": 5,
+          "query": "安罗替尼 后线治疗 非小细胞肺癌 脑转移 2A类推荐"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_e14",
+        "evidence_handle": "Ef27e4012d9a604c9:hit:2",
+        "evidence_receipt_id": "er_25faa6462c024c161b3a2b3c68f64e0c8eba58aba37368d36371e493c11e194a",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_6a98da430332",
+          "source_sha256": "6a98da4303320db72d6d996ca14b8d9f4bfcd6fc01b2ade9b5476c2a606332cd",
+          "source_version": "2026-01",
+          "published_at": "2026-01",
+          "text_sha256": null,
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:candidate_pending_block_validation"
+          ],
+          "pdf_pages": [
+            21
+          ],
+          "block_id": "doctor_full_6a98da430332",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_6a98da430332",
+          "line_range": [
+            1295,
+            1305
+          ]
+        },
+        "claim": "驱动基因阴性NSCLC脑转移后线治疗推荐纳武利尤单抗（2A类）与替雷利珠单抗（2A类）；RATIONALE-303显示替雷利珠单抗二线较多西他赛显著延长OS，但该研究纳入57例脑转移患者而未做脑转移亚组分析。",
+        "citation": "中国肺癌脑转移诊疗指南2026 免疫治疗章节（corpus_id=doctor_full_6a98da430332, lines 1295-1305, PDF p21）",
+        "source_core_summary": "RATIONALE-303研究结果显示，无论是鳞癌还是非鳞癌，替雷利珠单抗较多西他赛二线治疗均可显著延长患者的OS。该研究纳入了57例脑转移患者，但未进行脑转移亚组分析。",
+        "evidence_level": "Level 2",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "search_evidence",
+        "tool_args": {
+          "corpus_id": "doctor_full_6a98da430332",
+          "max_results": 5,
+          "query": "多西他赛 二线 非小细胞肺癌 化疗 脑转移"
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": [],
+        "physical_replay_status": "failed",
+        "verification_warning": "unknown_or_ambiguous_run_handle"
+      },
+      {
+        "claim_id": "po_p01",
+        "evidence_handle": null,
+        "evidence_receipt_id": null,
+        "source_provenance": null,
+        "claim": "2025-09-04腰穿脑脊液见异型细胞，细胞学/病理查见肿瘤细胞，免疫组化CK7(−)、TTF-1(+)、NapsinA(+)，符合肺腺癌脑膜/椎管内播散（细胞学阳性，EANO-ESMO Type I）。",
+        "citation": "病历：现病史 2025-09-04 腰椎穿刺脑脊液细胞学/病理",
+        "source_core_summary": "2025-9-4行腰椎穿刺，脑积液形态学示异形细胞偶见，病理示（脑脊液）送检涂片镜下可见肿瘤细胞，结合免疫组化结果符合肺腺癌细胞。免疫组化结果：CK7（-），TTF-1（+），NapsinA（+）。",
+        "evidence_level": "N/A",
+        "confidence": 0.95,
+        "uncertainty_type": null,
+        "tool_name": null,
+        "tool_args": null,
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "po_p02",
+        "evidence_handle": null,
+        "evidence_receipt_id": null,
+        "source_provenance": null,
+        "claim": "2025-11复查：腰椎椎管内多发转移灶较2025-09-03明显缩小（腰2/腰4点状强化）；胸髓T4-5、T10髓内斑片状T2高信号最大约23×5 mm、轻度强化，较2025-09-06缩小；颅内术后改变与2025-08-11未见著变，术区仅线样强化，无中线移位、无脑积水。",
+        "citation": "病历：2025-11-22头颅MRI、2025-11-24胸椎MRI、2025-11-21腰椎MRI报告",
+        "source_core_summary": "腰椎MRI诊断：腰椎椎管多发占位，转移瘤 较前片（2025-09-03MR）明显缩小；胸椎MRI诊断：胸髓多发转移，对比2025-09-06MR，转移灶缩小；头部MRI诊断：左额颞岛叶转移性病变切除术后改变，较2025-08-11MR未见著变。",
+        "evidence_level": "N/A",
+        "confidence": 0.95,
+        "uncertainty_type": null,
+        "tool_name": null,
+        "tool_args": null,
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "primary-oncology-specialist",
+        "propagation_path": []
+      }
+    ],
+    "local_rejected_alternatives": [
+      "不推荐以分子学推断停用替雷利珠单抗：STK11截短突变与PD-L1 TPS<1%可削弱但非经验证耐药，且已观察到胸髓/腰椎病灶缩小，无进展证据",
+      "不推荐在颅内无活动可测病灶、无占位效应、无脑积水时行全脑放疗；HA-WBRT以CSF阳性脑膜转移为排除情形",
+      "不推荐全脑全脊髓放疗（CSI）：骨髓抑制重（3–4级可达37%），EANO-ESMO不主张在临床试验外与全身/鞘内治疗同期使用",
+      "不推荐现在行脑室-腹腔分流：无脑积水、无难治性颅高压，且分流可能增加腹腔种植",
+      "不推荐对术区线样强化行单次大剂量SRS：非可勾画靶区、既往伽玛刀剂量不详、位于功能区、再程照射放射性坏死风险更高",
+      "不推荐现在行脊髓/椎管病灶放疗：2025-11影像示胸髓及腰椎椎管内病灶均明显缩小、无脊髓压迫",
+      "不推荐开颅切除或立体定向活检：无占位效应、无可安全取材的强化靶点，功能区穿刺风险高于收益",
+      "不重复PD-L1/TMB/MSI检测：2024年脑转移灶已有TPS<1%、CPS=10、TMB 9.62、MSS结果",
+      "不以GNAS R201C、MYC扩增、CDKN2A缺失、LRP1B VUS作为可操作靶点：肺腺癌无获批对应药物",
+      "不把2025-11影像缩小改判为进展，也不把单次结膜出血判为贝伐珠单抗必须永久停用",
+      "不将辅助化疗计为晚期治疗线，也不把鞘内治疗另计为独立线次"
+    ],
+    "kdp_votes": [
+      {
+        "kdp_id": "systemic_therapy_class",
+        "chosen_option": "chemoimmunotherapy_plus_antiangiogenic_plus_intrathecal_chemotherapy",
+        "confidence": 0.7,
+        "evidence_level": "Level 2",
+        "rationale_summary": "驱动基因阴性LM以全身化疗为基础；已见客观缩小，延续含免疫+化疗骨架并联合鞘内培美曲塞"
+      },
+      {
+        "kdp_id": "treatment_line",
+        "chosen_option": "second_line_ongoing",
+        "confidence": 0.68,
+        "evidence_level": "Level 2",
+        "rationale_summary": "一线PC于2025-09进展后进入二线，当前第3周期；辅助化疗不计入晚期线数"
+      },
+      {
+        "kdp_id": "molecular_testing_need",
+        "chosen_option": "recommend_additional_comprehensive_genomic_testing",
+        "confidence": 0.75,
+        "evidence_level": "Level 2",
+        "rationale_summary": "“驱动基因阴性”未经原始报告阴性页确证，需回溯全文并补CSF ctDNA"
+      },
+      {
+        "kdp_id": "local_therapy_modality",
+        "chosen_option": "none",
+        "confidence": 0.7,
+        "evidence_level": "Level 2",
+        "rationale_summary": "颅内无活动可测病灶、无脑积水；髓内病灶缩小无压迫，暂不放疗，进展时考虑累及野放疗"
+      },
+      {
+        "kdp_id": "treatment_urgency",
+        "chosen_option": "elective",
+        "confidence": 0.6,
+        "evidence_level": "Level 3",
+        "rationale_summary": "无脑疝/颅高压/脊髓压迫，症状改善中；鞘注与系统治疗可按期安排"
+      }
+    ],
+    "decision_confidence": 0.62,
+    "payload_version": "2.0.0",
+    "contract_id": "TTBM-SYSTEMIC-THERAPY",
+    "contract_version": "1.0.0-rc.1",
+    "systemic_assessment": {
+      "assessment_version": "1.0.0",
+      "decision_context": {
+        "clinical_question": "二线替雷利珠单抗+贝伐珠单抗+白蛋白紫杉醇+顺铂联合鞘内培美曲塞已获腰椎与胸髓病灶明显缩小、症状改善；现贝伐珠单抗因右眼结膜出血暂停。下一步应继续当前方案还是调整？鞘内培美曲塞的频率与给药途径是否需要按共识强化？",
+        "treatment_goal": "延长生存并维持可接受生活质量：继续控制脑膜/CSF与胸腰段脊髓播散、维持颅内与颅外疾病控制，同时避免严重出血与骨髓毒性；属疾病控制的姑息性系统治疗，非根治。",
+        "clinical_as_of": null,
+        "performance_status": {
+          "statement": "病历未记录KPS或ECOG数值；仅记录饮食睡眠可、二便如常、体重无明显变化，结合用药依从与症状改善可推断体能状态尚可，但不足以给出数值评分",
+          "value": null,
+          "observed_at": "2025-12-29",
+          "fact_ref": "现病史末段：饮食可，睡眠可，二便如常，体重无明显变化；全文未记录KPS/ECOG评分"
+        },
+        "patient_preferences": {
+          "statement": "患者因经济原因拒绝双免疫治疗，要求使用医保可覆盖的免疫治疗药物；对每周鞘注往返、Ommaya置入手术及贝伐珠单抗自费部分的可接受度尚未记录",
+          "value": "偏好医保覆盖的免疫治疗；拒绝双免疫（经济原因）",
+          "observed_at": "2025-09",
+          "fact_ref": "现病史：告知患者双免为自费，患者因经济原因拒绝双免治疗，要求选择医保内免疫治疗药物"
+        },
+        "access_constraints": "患者因经济原因拒绝双免，要求使用医保目录内免疫药物，现用替雷利珠单抗符合该诉求。贝伐珠单抗、白蛋白结合型紫杉醇、鞘内培美曲塞及Ommaya置入的自费比例与报销状态未在病历记录，属未澄清的可及性缺口。"
+      },
+      "treatment_history": [
+        {
+          "episode_id": "th_01",
+          "start_date": null,
+          "start_date_basis": "unknown",
+          "start_date_fact_ref": null,
+          "end_date": null,
+          "end_date_basis": "unknown",
+          "end_date_fact_ref": null,
+          "line_number": null,
+          "line_certainty": "unknown",
+          "components": [
+            {
+              "drug_name": "pemetrexed + platinum",
+              "raw_drug_name": "培美曲塞联合铂类",
+              "route": "intravenous",
+              "status": "historical",
+              "observed_at": null,
+              "fact_ref": "现病史：术后接受培美曲塞联合铂类辅助化疗4周期（未记录具体剂量与日期）",
+              "dose_value": null,
+              "dose_basis": "patient_record",
+              "dose_unit": null,
+              "administration_days": null,
+              "cycle": "共4周期",
+              "evidence_ids": []
+            }
+          ],
+          "response_by_compartment": "辅助治疗，术后无瘤状态；无影像反应可评估。",
+          "change_reason": "术后辅助治疗，按计划完成4周期",
+          "toxicities": []
+        },
+        {
+          "episode_id": "th_02",
+          "start_date": "2024-10-23",
+          "start_date_basis": "observed",
+          "start_date_fact_ref": "现病史：2024-10-23接受第1周期PC方案化疗",
+          "end_date": "2025-01-21",
+          "end_date_basis": "observed",
+          "end_date_fact_ref": "现病史：2024-10-23、2024-11-26、2024-12-20、2025-01-21接受4周期PC方案化疗（第4周期给药日2025-01-21）",
+          "line_number": 1,
+          "line_certainty": "exact",
+          "components": [
+            {
+              "drug_name": "pemetrexed",
+              "raw_drug_name": "培美曲塞",
+              "route": "intravenous",
+              "status": "stopped",
+              "observed_at": "2024-10-23",
+              "fact_ref": "现病史：培美曲塞900mg ivgtt d1+卡铂500mg ivgtt d1，Q3w，2024-10-23、2024-11-26、2024-12-20、2025-01-21共4周期",
+              "dose_value": 900.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W×4",
+              "evidence_ids": []
+            },
+            {
+              "drug_name": "carboplatin",
+              "raw_drug_name": "卡铂",
+              "route": "intravenous",
+              "status": "stopped",
+              "observed_at": "2024-10-23",
+              "fact_ref": "现病史：卡铂500mg ivgtt d1，Q3w，共4周期",
+              "dose_value": 500.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W×4",
+              "evidence_ids": []
+            }
+          ],
+          "response_by_compartment": "颅外：2024-10再分期未见明确复发转移，获得疾病控制约10个月；脑实质：2025-04-11术腔小结节→2025-04-21伽玛刀→2025-06-06缩小；脑膜/脊髓：2025-06起下肢无力/感觉障碍/疼痛，2025-08-29颈髓异常信号、2025-09-03腰椎椎管内多发占位、2025-09-04脑脊液细胞学阳性→判定进展。注意：2025-01-21为第4周期给药日，属计划疗程末次给药，不等同脑膜/脊髓进展的确证时点（进展于2025-09经CSF确立）。",
+          "change_reason": "2025-09确诊脑膜/胸腰段脊髓播散，疾病进展后进入二线",
+          "toxicities": [
+            {
+              "statement": "一线PC第2周期后Ⅲ度中性粒细胞减少",
+              "value": "Grade 3 neutropenia",
+              "observed_at": "2024-11-26",
+              "fact_ref": "现病史：C2化疗后出现III°中性粒细胞减少"
+            }
+          ]
+        },
+        {
+          "episode_id": "th_03",
+          "start_date": "2025-09-09",
+          "start_date_basis": "observed",
+          "start_date_fact_ref": "现病史：2025-09-09、2025-10-14开始二线第1、2周期治疗",
+          "end_date": null,
+          "end_date_basis": "unknown",
+          "end_date_fact_ref": null,
+          "line_number": 2,
+          "line_certainty": "exact",
+          "components": [
+            {
+              "drug_name": "tislelizumab",
+              "raw_drug_name": "替雷利珠单抗",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-09-09",
+              "fact_ref": "现病史：2025-09-09、2025-10-14、2025-11-25 替雷利珠单抗200mg ivgtt d1",
+              "dose_value": 200.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": []
+            },
+            {
+              "drug_name": "bevacizumab",
+              "raw_drug_name": "贝伐珠单抗",
+              "route": "intravenous",
+              "status": "held",
+              "observed_at": "2025-09-09",
+              "fact_ref": "现病史：2025-09-09、2025-10-14 贝伐珠单抗400mg ivgtt d1；2025-11-25第3周期暂停",
+              "dose_value": 400.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": []
+            },
+            {
+              "drug_name": "nab-paclitaxel",
+              "raw_drug_name": "白蛋白紫杉醇",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-09-09",
+              "fact_ref": "现病史：2025-09-09、2025-10-14、2025-11-25 白蛋白紫杉醇300mg ivgtt d1",
+              "dose_value": 300.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": []
+            },
+            {
+              "drug_name": "cisplatin",
+              "raw_drug_name": "顺铂",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-09-09",
+              "fact_ref": "现病史：2025-09-09、2025-10-14、2025-11-25 顺铂65mg ivgtt d1-d2",
+              "dose_value": 65.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1-d2",
+              "cycle": "Q3W",
+              "evidence_ids": []
+            }
+          ],
+          "response_by_compartment": "胸髓髓内（T4-5、T10）与腰椎椎管内多发转移灶于2025-11复查较2025-09明显缩小；颅内术后改变与2025-08-11未见著变（无活动病灶）；下肢无力与活动不便明显好转。末次记录给药为2025-11-25第3周期（原句：“2025-11-25第3周期…替雷利珠单抗200mg ivgtt d1+白蛋白紫杉醇300mg ivgtt d1+顺铂65mg ivgtt d1-d2，q3w”），仍在治疗中，该末次给药日不是已确证的永久停药日期，故end_date保留null、basis记为unknown。",
+          "change_reason": "2025-09确诊脑膜/胸腰段脊髓播散（疾病进展）后启动二线；2025-11-25因右结膜出血暂停贝伐珠单抗",
+          "toxicities": [
+            {
+              "statement": "右结膜出血，导致贝伐珠单抗暂停",
+              "value": "右结膜出血",
+              "observed_at": "2025-11-25",
+              "fact_ref": "现病史：考虑患者出现右结膜出血，2025-11-25第3周期暂停贝伐珠单抗"
+            }
+          ]
+        },
+        {
+          "episode_id": "th_04",
+          "start_date": "2025-09-08",
+          "start_date_basis": "observed",
+          "start_date_fact_ref": "现病史：2025-09-08行腰椎穿刺鞘内注射培美曲塞40mg",
+          "end_date": null,
+          "end_date_basis": "unknown",
+          "end_date_fact_ref": null,
+          "line_number": 2,
+          "line_certainty": "approximate",
+          "components": [
+            {
+              "drug_name": "pemetrexed (intrathecal)",
+              "raw_drug_name": "培美曲塞（鞘内注射）",
+              "route": "intrathecal",
+              "status": "current",
+              "observed_at": "2025-09-08",
+              "fact_ref": "现病史：2025-09-08、2025-10-16、2025-11-21行腰椎穿刺鞘内注射培美曲塞40mg",
+              "dose_value": 40.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "单次给药/次",
+              "cycle": "约每5周1次（共3次）",
+              "evidence_ids": []
+            }
+          ],
+          "response_by_compartment": "脑膜/CSF：2025-11未复查脑脊液细胞学，细胞学缓解未知；腰椎椎管内强化灶缩小、下肢无力与活动不便明显好转，提示CSF/线性LM方向获益；RANO LM无法判定客观缓解。末次记录给药为2025-11-21（原句：“并于2025-11-21行腰椎穿刺鞘内注射培美曲塞40mg”），仍在治疗中，该末次给药日不是已确证的停药日期，故end_date保留null、basis记为unknown。",
+          "change_reason": "针对脑膜/CSF播散与二线全身治疗同期进行的鞘内治疗",
+          "toxicities": []
+        }
+      ],
+      "current_regimen": {
+        "components": [
+          {
+            "drug_name": "tislelizumab",
+            "raw_drug_name": "替雷利珠单抗",
+            "route": "intravenous",
+            "status": "current",
+            "observed_at": "2025-11-25",
+            "fact_ref": "2025-11-25第3周期：替雷利珠单抗200 mg ivgtt d1",
+            "dose_value": 200.0,
+            "dose_basis": "patient_record",
+            "dose_unit": "mg",
+            "administration_days": "d1",
+            "cycle": "Q3W",
+            "evidence_ids": []
+          },
+          {
+            "drug_name": "nab-paclitaxel",
+            "raw_drug_name": "白蛋白紫杉醇",
+            "route": "intravenous",
+            "status": "current",
+            "observed_at": "2025-11-25",
+            "fact_ref": "2025-11-25第3周期：白蛋白紫杉醇300 mg ivgtt d1",
+            "dose_value": 300.0,
+            "dose_basis": "patient_record",
+            "dose_unit": "mg",
+            "administration_days": "d1",
+            "cycle": "Q3W",
+            "evidence_ids": []
+          },
+          {
+            "drug_name": "cisplatin",
+            "raw_drug_name": "顺铂",
+            "route": "intravenous",
+            "status": "current",
+            "observed_at": "2025-11-25",
+            "fact_ref": "2025-11-25第3周期：顺铂65 mg ivgtt d1-d2",
+            "dose_value": 65.0,
+            "dose_basis": "patient_record",
+            "dose_unit": "mg",
+            "administration_days": "d1-d2",
+            "cycle": "Q3W",
+            "evidence_ids": []
+          },
+          {
+            "drug_name": "bevacizumab",
+            "raw_drug_name": "贝伐珠单抗",
+            "route": "intravenous",
+            "status": "held",
+            "observed_at": "2025-11-25",
+            "fact_ref": "2025-09-09、2025-10-14 贝伐珠单抗400 mg ivgtt d1；2025-11-25第3周期因右结膜出血暂停",
+            "dose_value": 400.0,
+            "dose_basis": "patient_record",
+            "dose_unit": "mg",
+            "administration_days": "d1",
+            "cycle": "Q3W",
+            "evidence_ids": []
+          },
+          {
+            "drug_name": "pemetrexed (intrathecal)",
+            "raw_drug_name": "培美曲塞（鞘内注射）",
+            "route": "intrathecal",
+            "status": "current",
+            "observed_at": "2025-11-21",
+            "fact_ref": "2025-09-08、2025-10-16、2025-11-21腰椎穿刺鞘内注射培美曲塞40 mg",
+            "dose_value": 40.0,
+            "dose_basis": "patient_record",
+            "dose_unit": "mg",
+            "administration_days": "单次给药/次",
+            "cycle": "鞘内给药（2025-09-08、2025-10-16、2025-11-21，约每5周1次）",
+            "evidence_ids": []
+          }
+        ],
+        "identity_uncertainty": "2025-11-25记录仅明确给予替雷利珠单抗+白蛋白紫杉醇+顺铂三药并暂停贝伐珠单抗；贝伐珠单抗是“暂缓后计划恢复”还是“永久停用”病历未明示（详见po_g1）。鞘内培美曲塞与全身用药同期进行，属同一治疗策略的并列组成部分，不另计治疗线。"
+      },
+      "disease_compartments": [
+        {
+          "compartment": "parenchymal_bm",
+          "assessment": "术后+伽玛刀后改变，2025-11-22 MRI与2025-08-11相仿：术区仅线样强化，无活动可测病灶、无中线移位、无脑积水、无出血；左侧脑室局部扩大为ex-vacuo。判为稳定，不作为本期治疗靶区，也不作为进展依据。",
+          "fact_refs": [
+            "头部MRI 2025-11-22：左额颞岛叶转移性病变切除术后改变，较2025-08-11MR未见著变；增强扫描术区边缘线状强化影；中线结构基本居中",
+            "现病史：2025-08-11复查头部MRI较2025-06-06无明显变化"
+          ]
+        },
+        {
+          "compartment": "linear_lm_csf",
+          "assessment": "2025-09-04脑脊液细胞学/病理阳性（CK7−、TTF-1+、NapsinA+），确诊脑膜播散（细胞学阳性，Type I）。鞘内培美曲塞+全身治疗后下肢无力与活动不便明显好转、腰椎椎管内强化灶缩小，但2025-11未复查脑脊液细胞学，CSF缓解状态未知，RANO LM无法判定客观缓解。",
+          "fact_refs": [
+            "现病史：2025-09-04腰椎穿刺，脑脊液病理示肿瘤细胞，CK7（-）、TTF-1（+）、NapsinA（+），符合肺腺癌细胞",
+            "现病史：用药后下肢无力及活动不便较前明显好转",
+            "腰椎MRI 2025-11-21：腰2、腰4椎管内点状强化影，转移瘤较2025-09-03MR明显缩小"
+          ]
+        },
+        {
+          "compartment": "nodular_or_intramedullary",
+          "assessment": "胸髓T4-5、T10髓内斑片状T2高信号，最大约23×5 mm、轻度强化，较2025-09-06缩小；腰椎椎管内多发转移灶较2025-09-03明显缩小；无脊髓压迫、无椎体破坏。该区室已观察到治疗获益。骶2椎管17×13 mm囊性灶判读为囊肿（非转移）。",
+          "fact_refs": [
+            "胸椎MRI 2025-11-24：胸4-5、胸10平面脊髓斑片状T2WI稍高信号，范围较大者矢状位约23*5mm，增强轻度强化；诊断：胸髓多发转移，对比2025-09-06MR转移灶缩小",
+            "腰椎MRI 2025-11-21：腰椎椎管多发占位，转移瘤较前片（2025-09-03MR）明显缩小；骶2椎体水平骶管左侧囊状T2WI高信号约17×13mm"
+          ]
+        },
+        {
+          "compartment": "extracranial",
+          "assessment": "2024-10再分期（头颅增强MRI、胸部平扫CT、腹部超声、肾上腺超声、浅表淋巴结超声）未见明确复发转移；2024-07-31 PET-CT曾见腹膜后小淋巴结代谢增高建议随诊。2024-10之后无系统性再分期影像，颅外现状未知，不能因CNS/脊髓缓解推定颅外缓解；亦无新发颅外进展证据。",
+          "fact_refs": [
+            "现病史：2024年10月复查头部增强MRI、胸部平扫CT、腹部超声、肾上腺超声、浅表淋巴结超声，未见明确肿瘤复发转移证据",
+            "现病史：2024-07-31外院PET-CT示腹膜后小淋巴结放射性摄取增高，建议随诊观察除外转移"
+          ]
+        }
+      ],
+      "systemic_options": [
+        {
+          "option_id": "po_01",
+          "action": "continue",
+          "title": "继续二线骨架：替雷利珠单抗 + 白蛋白紫杉醇 + 顺铂（不含贝伐珠单抗）+ 鞘内培美曲塞",
+          "components": [
+            {
+              "drug_name": "tislelizumab",
+              "raw_drug_name": "替雷利珠单抗",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-11-25",
+              "fact_ref": "2025-11-25 替雷利珠单抗200 mg ivgtt d1",
+              "dose_value": 200.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": [
+                "po_e14",
+                "po_e02"
+              ]
+            },
+            {
+              "drug_name": "nab-paclitaxel",
+              "raw_drug_name": "白蛋白紫杉醇",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-11-25",
+              "fact_ref": "2025-11-25 白蛋白紫杉醇300 mg ivgtt d1",
+              "dose_value": 300.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": [
+                "po_e01"
+              ]
+            },
+            {
+              "drug_name": "cisplatin",
+              "raw_drug_name": "顺铂",
+              "route": "intravenous",
+              "status": "current",
+              "observed_at": "2025-11-25",
+              "fact_ref": "2025-11-25 顺铂65 mg ivgtt d1-d2",
+              "dose_value": 65.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1-d2",
+              "cycle": "Q3W",
+              "evidence_ids": [
+                "po_e01"
+              ]
+            },
+            {
+              "drug_name": "pemetrexed (intrathecal)",
+              "raw_drug_name": "培美曲塞（鞘内注射）",
+              "route": "intrathecal",
+              "status": "current",
+              "observed_at": "2025-11-21",
+              "fact_ref": "2025-11-21 腰椎穿刺鞘内注射培美曲塞40 mg",
+              "dose_value": 40.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "单次给药/次",
+              "cycle": "鞘内，按po_03频率执行",
+              "evidence_ids": [
+                "po_e04",
+                "po_e06"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "linear_lm_csf",
+            "nodular_or_intramedullary",
+            "parenchymal_bm"
+          ],
+          "rationale": "2025-11影像示腰椎椎管内多发转移灶与胸髓髓内病灶均明显缩小、下肢症状改善，属该区室已观察到获益；颅内稳定。驱动基因阴性LM以全身化疗为基础（po_e01），联合免疫在回顾性资料中优于ICI单药（po_e02），替雷利珠单抗为驱动基因阴性NSCLC后线2A类（po_e14），患者亦基于医保可及性选择该药。继续当前骨架符合“不因展示新药而弃用已获益方案”的原则。",
+          "when_to_choose": "作为默认主推荐：已见客观缩小、症状改善，无≥3级非血液学毒性记录，患者体能可耐受且偏好医保内免疫治疗。",
+          "limitations": "最佳证据为共识与指南外推：本例驱动基因阴性LM，鞘内培美曲塞主要数据来自EGFR-TKI耐药人群；无本例二线四药+鞘内组合的直接研究；五药说明书未取得，剂量与暂停阈值未经标签核验；当前血象/肝肾功能/尿蛋白/血压实测值缺失。",
+          "alternatives_and_rejections": "替代：单用免疫维持（拒绝，缺乏LM单药获益证据，po_e02）；改用多西他赛（暂不使用，当前已见客观缩小、无进展证据）。",
+          "evidence_ids": [
+            "po_e01",
+            "po_e02",
+            "po_e14",
+            "po_e04",
+            "po_p02"
+          ]
+        },
+        {
+          "option_id": "po_02",
+          "action": "contingent",
+          "title": "条件性恢复贝伐珠单抗 400 mg Q3W（出血风险可控时）",
+          "components": [
+            {
+              "drug_name": "bevacizumab",
+              "raw_drug_name": "贝伐珠单抗",
+              "route": "intravenous",
+              "status": "held",
+              "observed_at": "2025-11-25",
+              "fact_ref": "2025-09-09、2025-10-14 贝伐珠单抗400 mg ivgtt d1；2025-11-25因右结膜出血暂停",
+              "dose_value": 400.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "d1",
+              "cycle": "Q3W",
+              "evidence_ids": [
+                "po_e08",
+                "po_e13"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "parenchymal_bm",
+            "linear_lm_csf",
+            "nodular_or_intramedullary"
+          ],
+          "rationale": "加回贝伐珠单抗可增强抗血管生成与颅内外病灶控制（2026中国指南支持非鳞NSCLC脑转移含贝伐珠单抗联合化疗，3类推荐，po_e13），脑转移人群荟萃分析未见出血风险增加；但其LM获益证据集中在驱动基因阳性患者（po_e08），本例已出现结膜出血，故只能作为条件性选项。",
+          "when_to_choose": "仅在以下条件全部满足时：眼科确认结膜出血已吸收且无眼底/玻璃体出血；血压达标；血小板与PT/APTT正常；无其他活动性出血或抗凝/抗血小板用药；患者知情同意并接受自费部分。",
+          "limitations": "共识22把抗血管生成定位在驱动基因阳性LM，贝伐珠单抗证据几乎全部来自EGFR突变+奥希替尼，本例属跨分子亚型外推；已发生结膜出血；说明书未取得，恢复阈值无标签依据；自费负担未澄清。",
+          "alternatives_and_rejections": "替代：永久停用贝伐珠单抗（若眼科提示反复出血或眼底病变，选此项，即po_01）；以安罗替尼替代（拒绝：属后线定位，与当前方案无联合证据）。",
+          "evidence_ids": [
+            "po_e08",
+            "po_e13"
+          ]
+        },
+        {
+          "option_id": "po_03",
+          "action": "modify",
+          "title": "鞘内培美曲塞强度调整：诱导期40 mg每周1次，后续按CSF/影像巩固",
+          "components": [
+            {
+              "drug_name": "pemetrexed (intrathecal)",
+              "raw_drug_name": "培美曲塞（鞘内注射）",
+              "route": "intrathecal",
+              "status": "current",
+              "observed_at": "2025-11-21",
+              "fact_ref": "2025-09-08、2025-10-16、2025-11-21 鞘内培美曲塞40 mg（约每5周1次）",
+              "dose_value": 40.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": "诱导期每周1次；4–6次后按影像/CSF/症状改为每3–6周1次",
+              "cycle": "诱导期每周×4–6次",
+              "evidence_ids": [
+                "po_e04",
+                "po_e05",
+                "po_e07"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "linear_lm_csf"
+          ],
+          "rationale": "现方案40 mg约每5周1次：剂量在共识区间内，但频率明显低于共识起始方案（10–50 mg、每周1–2次、多次给药，po_e04）。在影像已见缩小、CSF细胞学仍阳性（末次2025-09-04）的背景下，将诱导期提高至每周1次更贴近指南强度；中国指南3类推荐支持鞘内培美曲塞用于LM（po_e06）。",
+          "when_to_choose": "用于希望最大化CSF控制的患者：脑脊液细胞学未转阴、无CSF流路梗阻、神经毒性≤2级、可耐受每周就诊或已置入Ommaya。",
+          "limitations": "共识明确指出鞘内培美曲塞无统一剂量/频率标准，提高频率属方案强化而非标准路径；存在神经毒性累积的不确定性；主要疗效数据来自EGFR-TKI耐药人群；患者对每周往返的可接受度未澄清。",
+          "alternatives_and_rejections": "替代：维持现约每5周1次腰穿鞘注（若患者拒绝增加频次，接受较低治疗强度并加强CSF监测）；改用甲氨蝶呤/阿糖胞苷鞘注（无优势证据，且本例已在培美曲塞上获益，不作首选）。",
+          "evidence_ids": [
+            "po_e04",
+            "po_e05",
+            "po_e06",
+            "po_e07"
+          ]
+        },
+        {
+          "option_id": "po_04",
+          "action": "switch",
+          "title": "确证进展后：多西他赛单药 或 安罗替尼（后线备选）",
+          "components": [
+            {
+              "drug_name": "docetaxel",
+              "raw_drug_name": "多西他赛",
+              "route": "intravenous",
+              "status": "unknown",
+              "observed_at": null,
+              "fact_ref": null,
+              "dose_value": null,
+              "dose_basis": "proposed_standard",
+              "dose_unit": null,
+              "administration_days": null,
+              "cycle": null,
+              "evidence_ids": [
+                "po_e14"
+              ]
+            },
+            {
+              "drug_name": "anlotinib",
+              "raw_drug_name": "安罗替尼",
+              "route": "oral",
+              "status": "unknown",
+              "observed_at": null,
+              "fact_ref": null,
+              "dose_value": null,
+              "dose_basis": "proposed_standard",
+              "dose_unit": null,
+              "administration_days": null,
+              "cycle": null,
+              "evidence_ids": [
+                "po_e13"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "extracranial",
+            "parenchymal_bm",
+            "nodular_or_intramedullary"
+          ],
+          "rationale": "作为确认进展后的后线路径：多西他赛是驱动基因阴性NSCLC标准后线（亦为RATIONALE-303中替雷利珠单抗的对照药，po_e14）；安罗替尼为2026中国指南推荐的非鳞NSCLC脑转移后线（2A类，po_e13），口服给药对反复鞘注患者负担较小。",
+          "when_to_choose": "仅在出现确证进展时启用：新发CNS病灶、原有病灶增大、CSF细胞学由阴转阳，或神经功能显著恶化且无其他解释并持续>2周。",
+          "limitations": "两药均无LM/CNS直接疗效数据（安罗替尼证据为脑转移后线2A，非脑膜转移）；多西他赛在脑膜转移中的CSF穿透与疗效未证实；具体剂量需按说明书与血象核定，本run未取得标签正文，故不填剂量数值。",
+          "alternatives_and_rejections": "替代：继续当前方案（若无进展则维持po_01）；安罗替尼单药（同为后线，口服便利，可与多西他赛二选一）；参加临床试验（检索工具失败，本轮无法提供可及试验清单）。",
+          "evidence_ids": [
+            "po_e14",
+            "po_e13"
+          ]
+        },
+        {
+          "option_id": "po_05",
+          "action": "contingent",
+          "title": "优化鞘内给药途径：Ommaya储液囊置入（神经外科择期评估）",
+          "components": [
+            {
+              "drug_name": "pemetrexed (intrathecal, intraventricular via Ommaya)",
+              "raw_drug_name": "培美曲塞（鞘内注射）",
+              "route": "intraventricular",
+              "status": "unknown",
+              "observed_at": "2025-11-21",
+              "fact_ref": "现经腰穿给鞘内培美曲塞40 mg（2025-11-21）；拟改为Ommaya脑室内给药",
+              "dose_value": 40.0,
+              "dose_basis": "patient_record",
+              "dose_unit": "mg",
+              "administration_days": null,
+              "cycle": "按鞘内方案",
+              "evidence_ids": [
+                "po_e06",
+                "po_e09",
+                "po_e11"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "linear_lm_csf"
+          ],
+          "rationale": "若鞘内治疗需长期、高频进行，经Ommaya脑室内给药可避免反复腰穿的硬膜外/硬膜下误注与穿刺出血风险，并获得更可靠、更均匀的CSF药物分布（po_e06、po_e11）。本例无脑积水，故不是分流指征（po_e09），而是给药途径优化。",
+          "when_to_choose": "当决定将鞘内治疗强化为每周1次并需长期维持，且患者同意接受择期手术、术前血小板≥50×10⁹/L与凝血功能达标时。",
+          "limitations": "Ommaya置入为择期神经外科操作，需麻醉与出血风险评估（既往开颅史、抗血管生成用药史）；无生存获益证据，主要获益为给药安全性与便利性；患者是否接受手术未澄清；置管相关感染/堵管风险需告知。",
+          "alternatives_and_rejections": "替代：继续反复腰穿鞘注（可行但每次需评估血小板与穿刺风险）；脑室-腹腔分流（无脑积水，不适用）。",
+          "evidence_ids": [
+            "po_e06",
+            "po_e09",
+            "po_e11"
+          ]
+        },
+        {
+          "option_id": "po_06",
+          "action": "hold",
+          "title": "暂缓/停止抗肿瘤治疗，转为以症状控制为主的支持治疗",
+          "components": [
+            {
+              "drug_name": "best supportive care (暂停抗肿瘤治疗)",
+              "raw_drug_name": null,
+              "route": null,
+              "status": "unknown",
+              "observed_at": null,
+              "fact_ref": null,
+              "dose_value": null,
+              "dose_basis": null,
+              "dose_unit": null,
+              "administration_days": null,
+              "cycle": null,
+              "evidence_ids": [
+                "po_e11"
+              ]
+            }
+          ],
+          "target_compartments": [
+            "unknown"
+          ],
+          "rationale": "保留对照路径：若出现不可控的≥3级毒性、反复出血、严重感染或体能状态明显下降，应以症状控制与生活质量为目标暂停抗肿瘤治疗；EANO-ESMO强调LM管理目标是延长生存并维持可接受的生活质量（po_e11）。",
+          "when_to_choose": "出现不可逆的严重毒性、活动性大出血、难治性感染，或患者/家属明确选择以舒适照护为唯一目标时。",
+          "limitations": "仅在毒性不可逆或患者明确选择舒适照护时启用；一旦停用抗肿瘤治疗，LM进展风险高，需同步加强症状控制与家属沟通。",
+          "alternatives_and_rejections": "替代：减量/延迟化疗后继续（若毒性可逆且体能允许，应优先选择减量而非终止抗肿瘤治疗）。",
+          "evidence_ids": [
+            "po_e11"
+          ]
+        }
+      ],
+      "eligibility_and_safety": [
+        {
+          "condition_id": "es_01",
+          "option_ids": [
+            "po_01",
+            "po_02",
+            "po_03",
+            "po_04"
+          ],
+          "parameter": "下一周期骨髓储备（ANC、血小板、血红蛋白）",
+          "rule_statement": null,
+          "rule_evidence_ids": [],
+          "patient_fact": {
+            "statement": "一线PC第2周期后出现Ⅲ度中性粒细胞减少；当前方案第3周期前后血常规数值未提供",
+            "value": null,
+            "observed_at": "2024-11-26",
+            "fact_ref": "现病史：C2化疗后出现III°中性粒细胞减少；无2025-11-25之后血常规"
+          },
+          "prerequisite_action": "下一周期给药前48小时内复查血常规（含ANC、血小板、血红蛋白）；若ANC<1.5×10⁹/L或血小板<100×10⁹/L，需延迟给药并复核原因后再决定是否减量",
+          "toxicity_adjustment_or_support": "本run未取得替雷利珠单抗/白蛋白紫杉醇/顺铂/培美曲塞说明书正文，无法引用标签级暂停或减量阈值；既往Ⅲ度中性粒细胞减少提示需监测周期后第7–10天nadir，必要时G-CSF支持并考虑紫杉类/铂类减量，具体阈值由肿瘤药师按说明书核定。"
+        },
+        {
+          "condition_id": "es_02",
+          "option_ids": [
+            "po_01",
+            "po_02"
+          ],
+          "parameter": "贝伐珠单抗相关出血风险与恢复条件",
+          "rule_statement": "脑转移人群荟萃分析提示贝伐珠单抗未增加出血风险（2026中国脑转移指南推荐意见18，po_e13）；但抗血管生成用于脑膜转移的证据主要限于驱动基因阳性人群（共识22，po_e08）。具体恢复/停用阈值属说明书范畴，本run未取得标签正文。",
+          "rule_evidence_ids": [
+            "po_e13",
+            "po_e08"
+          ],
+          "patient_fact": {
+            "statement": "2025-11-25出现右结膜出血并暂停贝伐珠单抗；血压、凝血功能、血小板及眼科检查结果未提供",
+            "value": "右结膜出血",
+            "observed_at": "2025-11-25",
+            "fact_ref": "现病史：考虑患者出现右结膜出血，2025-11-25第3周期暂停贝伐珠单抗"
+          },
+          "prerequisite_action": "恢复前完成：①眼科检查明确结膜出血原因、是否合并眼底/玻璃体出血；②血压测量并达标控制；③血小板与PT/APTT复核；④排查其他出血灶（鼻衄、血尿、便血）及抗血小板/抗凝用药",
+          "toxicity_adjustment_or_support": "结膜出血属黏膜出血表现，不能简单等同颅内出血风险，但也不应无视。若眼科确认局限、血压可控，可在充分告知下恢复；若反复出血、合并凝血异常或血压未控，则维持停用（po_01）而不强行恢复。"
+        },
+        {
+          "condition_id": "es_03",
+          "option_ids": [
+            "po_03",
+            "po_05"
+          ],
+          "parameter": "鞘内培美曲塞的预处理与给药条件",
+          "rule_statement": "共识14：鞘内培美曲塞起始剂量10–50 mg、每周1–2次、多次给药，预处理与静脉培美曲塞相同，剂量与疗程个体化（Level I，99%同意，po_e04）；2026中国指南以3类推荐支持用于全身治疗未控制的脑膜转移，且经Ommaya脑室内给药安全性优于反复腰穿（po_e06）；EANO-ESMO主张鞘内治疗尽可能经脑室途径（po_e11）。",
+          "rule_evidence_ids": [
+            "po_e04",
+            "po_e06",
+            "po_e11"
+          ],
+          "patient_fact": {
+            "statement": "已行3次鞘内培美曲塞40 mg、间隔约5周；病历未记录叶酸/维生素B12预处理与地塞米松预防情况",
+            "value": "40 mg/次 × 3次，约每5周1次",
+            "observed_at": "2025-11-21",
+            "fact_ref": "现病史：2025-09-08、2025-10-16、2025-11-21行腰椎穿刺鞘内注射培美曲塞40mg"
+          },
+          "prerequisite_action": "核对并补齐与静脉培美曲塞相同的预处理（叶酸、维生素B12）；每次鞘注前后评估神经毒性（肢体无力、括约肌功能、意识）；确认脑脊液循环通畅（无CSF流路梗阻）方可鞘内给药",
+          "toxicity_adjustment_or_support": "主要毒性为神经毒性（无菌性脑膜炎、下肢无力、感觉异常）与骨髓抑制。剂量40 mg已在共识区间内，但频率低于共识起始强度；建议在确认脑脊液通畅、神经毒性≤2级前提下提高至每周1次，4–6次后按影像/CSF/症状再评估。"
+        },
+        {
+          "condition_id": "es_04",
+          "option_ids": [
+            "po_05"
+          ],
+          "parameter": "Ommaya储液囊置入或反复腰穿的术前条件（神经外科主导）",
+          "rule_statement": "2026中国指南：与反复腰穿相比，经Ommaya储液囊脑室内给药安全性更优（po_e06）；共识25仅在难治性颅高压或脑积水时强烈推荐分流或Ommaya置入（po_e09）——本例无此指征，置入目的是优化给药途径、减少反复腰穿，属择期决策。",
+          "rule_evidence_ids": [
+            "po_e06",
+            "po_e09"
+          ],
+          "patient_fact": {
+            "statement": "无脑积水、无难治性颅高压，Ommaya属择期可选操作；术前血小板、凝血功能需复核",
+            "value": "择期、非必须",
+            "observed_at": "2025-12-29",
+            "fact_ref": "神经外科会诊意见：Ommaya为择期备选；无脑积水、无颅高压，无需分流；2025-11血小板与凝血结果未提供"
+          },
+          "prerequisite_action": "术前血小板≥50×10⁹/L、ANC≥1.5×10⁹/L、PT/APTT正常；贝伐珠单抗末次给药至手术需充分间隔（神经外科意见：开颅建议42天、绝对最低28天），本例末次2025-10-14且2025-11-25已停用，时间窗已满足但仍需评估出血倾向",
+          "toxicity_adjustment_or_support": "置入Ommaya后经脑室内给药可获得更可靠、更均匀的CSF药物分布；需警惕置管相关感染、堵管与颅内出血。若患者不接受手术，则继续腰穿途径并在每次鞘注前复核血小板。"
+        },
+        {
+          "condition_id": "es_05",
+          "option_ids": [
+            "po_01",
+            "po_04"
+          ],
+          "parameter": "顺铂肾毒性与其他器官功能条件",
+          "rule_statement": null,
+          "rule_evidence_ids": [],
+          "patient_fact": {
+            "statement": "无近期肌酐/肌酐清除率、尿蛋白、血镁血钾及听力评估记录；不能以历史值替代",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "病历未提供2025-11-25之后肌酐、肌酐清除率、尿常规/尿蛋白、电解质与听力评估"
+          },
+          "prerequisite_action": "下一周期前复查肌酐并计算肌酐清除率（不以eGFR替代CrCl）、尿常规/尿蛋白、血镁血钾；询问耳鸣/听力下降；保证充分水化与止吐方案",
+          "toxicity_adjustment_or_support": "顺铂累积剂量相关的肾毒性、耳毒性与周围神经毒性需每周期评估；与白蛋白紫杉醇联合的骨髓抑制需同步监测。因未取得说明书正文，具体停药/减量阈值由肿瘤药师核定。"
+        },
+        {
+          "condition_id": "es_06",
+          "option_ids": [
+            "po_01",
+            "po_04"
+          ],
+          "parameter": "免疫相关不良反应监测（替雷利珠单抗）",
+          "rule_statement": "驱动基因阴性NSCLC后线替雷利珠单抗为2A类推荐（po_e14），但该研究未做脑转移亚组分析；脑膜转移人群中PD-1/PD-L1单药疗效有限，联合治疗可部分改善（po_e02）。",
+          "rule_evidence_ids": [
+            "po_e14",
+            "po_e02"
+          ],
+          "patient_fact": {
+            "statement": "无已知自身免疫疾病、间质性肺病或器官移植史记录；已接受替雷利珠单抗3周期，未记录免疫相关不良反应",
+            "value": "无记录",
+            "observed_at": "2025-12-29",
+            "fact_ref": "既往史否认自身免疫病、肝炎、结核；现病史未记录免疫相关不良反应"
+          },
+          "prerequisite_action": "每周期前评估甲状腺功能、肝酶、血糖、皮肤与肺部症状；新发气促/咳嗽需排除免疫性肺炎；腹泻需排除免疫性结肠炎",
+          "toxicity_adjustment_or_support": "本例已观察到影像缓解，不应以STK11突变或PD-L1 TPS<1%作为停药理由；出现≥2级免疫相关不良反应时按院内irAE流程暂停并给予糖皮质激素，恢复需多学科评估。"
+        },
+        {
+          "condition_id": "es_07",
+          "option_ids": [
+            "po_01",
+            "po_03"
+          ],
+          "parameter": "糖皮质激素与抗癫痫药物的合理使用（支持治疗）",
+          "rule_statement": "EANO-ESMO：糖皮质激素在LM中缺乏专门研究，临床需要时以最低剂量、最短疗程使用；不推荐一级预防性抗癫痫用药，癫痫用药应避免与全身治疗相互作用（po_e11所据指南支持治疗与随访章节）。",
+          "rule_evidence_ids": [
+            "po_e11"
+          ],
+          "patient_fact": {
+            "statement": "颅内无占位效应与明显脑水肿，无激素使用指征记录；有无癫痫发作史及预防性抗癫痫用药未明确",
+            "value": null,
+            "observed_at": "2025-11-22",
+            "fact_ref": "2025-11-22头部MRI：术区线样强化、无占位效应与明显水肿；病历未记录激素与抗癫痫用药"
+          },
+          "prerequisite_action": "复核当前激素剂量（如在使用应尽快减至最低有效剂量并停用）；不推荐一级预防性抗癫痫用药；如已用药，选择与替雷利珠单抗/紫杉类/铂类相互作用小的药物",
+          "toxicity_adjustment_or_support": "长期激素会加重免疫抑制、高血糖与肌无力，并干扰对LM症状进展的判断；每次随访记录激素剂量与神经症状，便于区分激素减量反应与疾病进展。"
+        }
+      ],
+      "monitoring_and_reassessment": [
+        {
+          "option_ids": [
+            "po_01",
+            "po_02"
+          ],
+          "monitoring": "每周期前：血常规（ANC、血小板）、肝肾功能、尿蛋白、血压、体重与神经症状评估；每周期记录结膜/鼻腔/皮肤出血事件与激素剂量",
+          "timing": "每3周（Q3W）给药前",
+          "evidence_ids": [
+            "po_e11",
+            "po_e04"
+          ],
+          "continue_condition": "无≥3级非血液学毒性、无活动性出血、无≥2级免疫相关不良反应，且影像与神经症状不进展",
+          "hold_or_switch_trigger": "出现颅内/脊髓新发病灶或原有病灶增大、CSF细胞学由阴转阳、或神经症状显著恶化且无其他解释并持续>2周→判定进展并启动po_04；出现≥3级骨髓抑制或活动性出血→暂停化疗/抗血管生成并复评"
+        },
+        {
+          "option_ids": [
+            "po_03",
+            "po_05"
+          ],
+          "monitoring": "每次鞘注前：神经查体、CSF常规/生化；每6–12周：CSF细胞学（经腰穿或Ommaya取样）；同时监测骨髓抑制",
+          "timing": "诱导期每周1次（拟）；巩固期每3–6周1次，按CSF/影像调整",
+          "evidence_ids": [
+            "po_e04",
+            "po_e06"
+          ],
+          "continue_condition": "CSF细胞学、影像、症状任一维度不恶化；神经毒性≤2级；无CSF流路梗阻",
+          "hold_or_switch_trigger": "出现无菌性脑膜炎、持续≥2级神经毒性、CSF流路梗阻或反复穿刺失败→暂停鞘注，评估改为Ommaya或停止鞘内治疗"
+        },
+        {
+          "option_ids": [
+            "po_02"
+          ],
+          "monitoring": "恢复前眼科检查+血压+血小板+PT/APTT；恢复后每周期测血压、尿蛋白，并询问眼/鼻出血",
+          "timing": "恢复决策点：下一周期给药前；恢复后每周期复评",
+          "evidence_ids": [
+            "po_e13",
+            "po_e08"
+          ],
+          "continue_condition": "眼科确认结膜出血吸收或局限、血压达标、血小板与凝血功能正常、无其他活动性出血",
+          "hold_or_switch_trigger": "再次出现结膜出血或其他黏膜出血、血压难以控制、出现眼底出血或视力下降→永久停用贝伐珠单抗"
+        },
+        {
+          "option_ids": [
+            "po_01",
+            "po_03",
+            "po_05"
+          ],
+          "monitoring": "头颅+全脊髓增强MRI（同一时间窗、最好同日或7天内完成）；神经系统查体（肌力、感觉、括约肌功能、颅神经）",
+          "timing": "MRI每6–12周；临床评估前6个月每2个月、之后每3个月",
+          "evidence_ids": [
+            "po_e11",
+            "po_e09"
+          ],
+          "continue_condition": "无新发神经症状、无影像进展、无颅高压或脊髓压迫征象",
+          "hold_or_switch_trigger": "出现新发或加重的颅高压症状、脑积水、脊髓压迫或结节性病灶增大→启动放疗/神经外科评估（累及野放疗、Ommaya或分流）"
+        },
+        {
+          "option_ids": [
+            "po_06"
+          ],
+          "monitoring": "每周期记录KPS/ECOG、疼痛、营养状态与患者意愿",
+          "timing": "每周期及每次门诊复诊",
+          "evidence_ids": [
+            "po_e11"
+          ],
+          "continue_condition": "体能状态可耐受且无不可控症状",
+          "hold_or_switch_trigger": "KPS显著下降（如<50）或患者/家属明确选择以舒适照护为唯一目标→转入以症状控制为中心的支持治疗"
+        }
+      ],
+      "evidence_alignment": [
+        {
+          "claim_id": "po_e01",
+          "evidence_ids": [
+            "po_e01"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "驱动基因阴性、存在全身播散的NSCLC脑膜转移（中国共识2025）",
+          "route_and_combination": "全身化疗（未限定组合）；本例为替雷利珠单抗+白蛋白紫杉醇+顺铂",
+          "cns_state_and_endpoint": "LM（细胞学阳性）伴全身播散；终点为治疗选择与生存预测因素，非具体数值",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "为原则性共识声明，未给具体方案与疗效数值；本例驱动基因阴性状态尚待原始报告确证，但已在含化疗联合方案中，方向一致。"
+        },
+        {
+          "claim_id": "po_e02",
+          "evidence_ids": [
+            "po_e02"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "驱动基因阴性NSCLC脑膜转移，PD-1/PD-L1单药或联合",
+          "route_and_combination": "全身ICI单药 vs 联合（含放化疗或贝伐珠单抗）",
+          "cns_state_and_endpoint": "LM；终点为OS（回顾性）与共识推荐强度",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "数据为回顾性、样本量小、治疗混杂；联合治疗OS 5.4 vs 单药4.0个月不足以证明本例联合方案优于其他联合，也不构成停药或换药依据。"
+        },
+        {
+          "claim_id": "po_e04",
+          "evidence_ids": [
+            "po_e04"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "NSCLC脑膜转移接受鞘内培美曲塞者（中国共识2025，Level I）",
+          "route_and_combination": "鞘内注射（腰穿或脑室内），可与全身治疗联合",
+          "cns_state_and_endpoint": "LM鞘内治疗；终点为给药方案（剂量/频率）",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "给的是起始剂量区间与频率范围并强调个体化，无统一标准；本例40 mg在区间内，提高频率属方案强化，需结合神经毒性与患者可接受度。"
+        },
+        {
+          "claim_id": "po_e05",
+          "evidence_ids": [
+            "po_e05"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "partial",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "NSCLC脑膜转移鞘内培美曲塞剂量探索与回顾性研究（多数EGFR突变/TKI经治）",
+          "route_and_combination": "鞘内培美曲塞单药或联合全身治疗",
+          "cns_state_and_endpoint": "LM；终点为颅内ORR/DCR、颅内PFS、OS（单项小样本研究）",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "剂量跨度极大（10 mg vs 50 mg）且无头对头比较，ORR 36% vs 84.6%可能反映剂量-效应，但不能用于预测本例结果。"
+        },
+        {
+          "claim_id": "po_e06",
+          "evidence_ids": [
+            "po_e06"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "NSCLC脑膜转移经全身治疗未控制者（中国指南2026，3类推荐）",
+          "route_and_combination": "鞘内培美曲塞；腰穿或Ommaya脑室内给药",
+          "cns_state_and_endpoint": "LM；终点为治疗选择推荐与给药途径安全性",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "3类推荐，证据级别低；“经全身治疗无法有效控制”这一前提在本例并不完全成立（当前全身治疗已见影像缓解），故鞘内治疗属联合强化而非挽救治疗。"
+        },
+        {
+          "claim_id": "po_e07",
+          "evidence_ids": [
+            "po_e07"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "partial",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "EGFR-TKI耐药的NSCLC脑膜转移（Ⅱ期与回顾性研究）",
+          "route_and_combination": "鞘内培美曲塞（部分继续原全身治疗）",
+          "cns_state_and_endpoint": "LM；终点为iORR、中位OS与预后因素",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "全部数据来自EGFR突变/TKI耐药人群，本例驱动基因阴性属跨分子亚型外推；“合并脑实质转移为危险因素”与本例（脑实质已无活动病灶）不完全对应。"
+        },
+        {
+          "claim_id": "po_e08",
+          "evidence_ids": [
+            "po_e08"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "partial",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "驱动基因阳性（主要为EGFR突变）NSCLC脑膜转移",
+          "route_and_combination": "贝伐珠单抗联合靶向治疗（奥希替尼等）",
+          "cns_state_and_endpoint": "LM；终点为PFS/OS（联合方案）与共识推荐强度",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "共识将抗血管生成定位在驱动基因阳性LM，贝伐珠单抗证据来自EGFR突变+奥希替尼；本例驱动基因阴性，恢复贝伐珠单抗的获益属外推，且已发生结膜出血，需个体化权衡。"
+        },
+        {
+          "claim_id": "po_e09",
+          "evidence_ids": [
+            "po_e09"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "not_applicable",
+          "population_and_setting": "NSCLC脑膜转移伴结节性病灶或难治性颅高压/脑积水",
+          "route_and_combination": "累及野精准放疗；CSF分流或Ommaya置入",
+          "cns_state_and_endpoint": "LM结节性病灶与颅高压；终点为局控与症状缓解",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "本例为线性LM+髓内病灶且均在缩小、无颅高压/脑积水，两条推荐当前均不触发，仅作进展后的备选路径。"
+        },
+        {
+          "claim_id": "po_e11",
+          "evidence_ids": [
+            "po_e11"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "实体瘤脑膜转移（EANO-ESMO 2023）",
+          "route_and_combination": "鞘内化疗（脑室 vs 腰穿）+全身治疗+局部放疗",
+          "cns_state_and_endpoint": "LM；终点为治疗途径选择与随访间隔（共识性，无生存终点）",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "证据级别III–IV/专家意见；“经脑室优于腰穿”未证实生存获益，主要为给药可靠性、安全性与舒适度；随访间隔为共识而非数据驱动。"
+        },
+        {
+          "claim_id": "po_e13",
+          "evidence_ids": [
+            "po_e13"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "partial",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "非鳞状NSCLC脑转移（中国指南2026；一线3类、后线安罗替尼2A）",
+          "route_and_combination": "贝伐珠单抗联合化疗；后线安罗替尼单药",
+          "cns_state_and_endpoint": "脑实质转移（非脑膜转移）；终点为iORR/iDCR与出血安全性",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "推荐针对脑实质转移，不能直接外推到脑膜/脊髓播散；“未增加出血风险”来自脑转移人群荟萃分析，不能抵消本例已发生的结膜出血。"
+        },
+        {
+          "claim_id": "po_e14",
+          "evidence_ids": [
+            "po_e14"
+          ],
+          "physical_replay_status": "replayable",
+          "semantic_support_status": "partial",
+          "patient_applicability": "extrapolated",
+          "population_and_setting": "驱动基因阴性晚期NSCLC二线（含脑转移无亚组分析）",
+          "route_and_combination": "替雷利珠单抗单药 vs 多西他赛",
+          "cns_state_and_endpoint": "总体人群（含脑转移但无亚组分析）；终点为OS",
+          "evidence_type": "guideline",
+          "limitations_or_extrapolation": "RATIONALE-303纳入57例脑转移但未做亚组分析，不能证明颅内/脑膜获益；本例为二线使用且已见缓解，与该后线定位一致。"
+        },
+        {
+          "claim_id": "po_p01",
+          "evidence_ids": [
+            "po_p01"
+          ],
+          "physical_replay_status": "not_checked",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "本例患者2025-09-04脑脊液细胞学/病理",
+          "route_and_combination": "腰椎穿刺脑脊液",
+          "cns_state_and_endpoint": "LM诊断（细胞学阳性，Type I）；终点为诊断分类",
+          "evidence_type": "patient_prior_response",
+          "limitations_or_extrapolation": "单次腰穿结果，未记录CSF送检量、送检时限与重复穿刺次数；不能排除取样敏感度问题，但阳性结果本身足以确立诊断。"
+        },
+        {
+          "claim_id": "po_p02",
+          "evidence_ids": [
+            "po_p02"
+          ],
+          "physical_replay_status": "not_checked",
+          "semantic_support_status": "direct",
+          "patient_applicability": "applicable",
+          "population_and_setting": "本例患者2025-11-21/22/24影像",
+          "route_and_combination": "全身+鞘内治疗后复查",
+          "cns_state_and_endpoint": "CNS各区室疗效；终点为影像缩小/稳定（非RECIST/RANO正式判定）",
+          "evidence_type": "patient_prior_response",
+          "limitations_or_extrapolation": "为正式影像报告的比较结论，缺少逐灶双径线测量，不能换算为RECIST/RANO客观缓解率；腰椎/胸髓缩小为直接观察，颅内“未见著变”为稳定；颅外无同期影像。"
+        }
+      ],
+      "decision_gaps": [
+        {
+          "gap_id": "po_g1",
+          "gap_type": "current_regimen_unclear",
+          "option_ids": [
+            "po_01",
+            "po_02"
+          ],
+          "known_information": "2025-09-09、2025-10-14给予贝伐珠单抗400 mg；2025-11-25第3周期因右眼结膜出血暂停，当日给予替雷利珠单抗+白蛋白紫杉醇+顺铂。病历未记载是暂缓后计划恢复还是永久停用。",
+          "decision_impact": "决定主推荐是“四药骨架延续”还是“三药骨架+鞘内治疗”，以及是否需要为恢复贝伐珠单抗设置额外评估流程。",
+          "next_action": "请提供/调取2025-11-25及之后肿瘤内科病程记录与用药医嘱，明确贝伐珠单抗的停用性质与是否计划恢复。",
+          "responsible_party": "肿瘤内科（主诊医师/病历质控）",
+          "limitation_until_resolved": "不能把贝伐珠单抗写成已永久停用（停用决定未记录），也不能写成已计划恢复；current_regimen中其状态保持held。",
+          "branches_after_resolution": "若记录明确为暂缓并计划恢复、且眼科/血压/凝血评估通过→按po_02恢复400 mg Q3W；若明确为永久停用或患者拒绝→按po_01继续三药联合鞘内治疗，不再讨论恢复。"
+        },
+        {
+          "gap_id": "po_g2",
+          "gap_type": "patient_value_missing",
+          "option_ids": [
+            "po_01",
+            "po_02",
+            "po_03",
+            "po_06"
+          ],
+          "known_information": "2024年一线PC第2周期后Ⅲ度中性粒细胞减少；2025-11-25为当前方案第3周期；无2025-11-25之后的血常规、肝肾功能、尿常规/尿蛋白、血压、体重及KPS/ECOG实测值。",
+          "decision_impact": "决定下一周期能否按原剂量给药、是否需要减量/延迟，以及贝伐珠单抗恢复的风险基数。",
+          "next_action": "请提供/调取2025-11-25之后最近一次血常规（含ANC、血小板）、肝肾功能（含肌酐）、尿常规/24 h尿蛋白、血压与体重记录；并在下一周期给药前48小时内复查。",
+          "responsible_party": "肿瘤内科/护理（给药前评估）",
+          "limitation_until_resolved": "所有给药与恢复贝伐珠单抗的判断只能作为条件性建议；历史正常值不作为当前可给药依据。",
+          "branches_after_resolution": "若ANC≥1.5×10⁹/L、血小板≥100×10⁹/L、肌酐清除率与尿蛋白达标且血压可控→按po_01原剂量进入下一周期；若任一项不达标→延迟或减量给药，或按po_06暂缓，恢复后重新评估是否维持三药骨架。"
+        },
+        {
+          "gap_id": "po_g3",
+          "gap_type": "source_content_missing",
+          "option_ids": [
+            "po_01",
+            "po_02",
+            "po_03",
+            "po_04",
+            "po_06"
+          ],
+          "known_information": "本run对替雷利珠单抗、贝伐珠单抗、白蛋白紫杉醇、顺铂、培美曲塞的标签检索全部返回error/no_hits（26条receipt均失败），无dosage_administration、warnings_precautions、boxed_warning、drug_interactions、special_populations正文；OncoKB因401失败；PubMed与ClinicalTrials因SSL失败。",
+          "decision_impact": "本轮无法以标签为依据给出暂停/减量/预处理的具体阈值，eligibility_and_safety中相应rule_statement只能留空。",
+          "next_action": "由肿瘤临床药师在可联网环境按产品分别取证（优先dosage_administration、warnings_precautions、special_populations、drug_interactions），或提供本院药学部说明书/院内处方集快照。",
+          "responsible_party": "肿瘤临床药师",
+          "limitation_until_resolved": "不能声称已完成药品安全核验；不能给出标签级剂量或暂停阈值。",
+          "branches_after_resolution": "若取得说明书正文→以标签核实剂量上限、暂停/减量阈值、禁忌与相互作用，并据此修正po_01/po_02/po_03的实施条件；若仍无法取得→维持当前院内实践阈值并明确标注为非标签依据。"
+        },
+        {
+          "gap_id": "po_g4",
+          "gap_type": "applicability_uncertain",
+          "option_ids": [
+            "po_01",
+            "po_04"
+          ],
+          "known_information": "2024-08脑转移灶NGS报告仅列阳性发现（SMARCA4、GNAS、MYC扩增、CDKN2A缺失、LRP1B、STK11），未载明EGFR/ALK/ROS1/KRAS/BRAF/HER2/MET/RET/NTRK的阴性结论；2022年原发灶未检测；无进展期组织或CSF分子检测。",
+          "decision_impact": "若存在未检测（而非阴性）的可靶向驱动基因，则“无靶向选项”的结论不成立，后续排序需改变。",
+          "next_action": "请提供/调取2024-08脑转移灶NGS原始报告全文（含检测基因列表、覆盖深度与阴性结果页）；若此前未完成，请由分子病理在下次进展或鞘内取样时安排CSF ctDNA大panel检测。",
+          "responsible_party": "分子病理科/肿瘤内科",
+          "limitation_until_resolved": "has_targetable_mutation=false 属“现有报告未显示可靶靶点”，不等于已确证全阴性。",
+          "branches_after_resolution": "若证实EGFR/ALK/ROS1/RET/MET exon14/NTRK/HER2/KRAS/BRAF任一阳性→进展时按对应靶向治疗改写方案；若均确证阴性→维持驱动基因阴性路径，并以CSF ctDNA指导后续。"
+        },
+        {
+          "gap_id": "po_g5",
+          "gap_type": "patient_preference_unclear",
+          "option_ids": [
+            "po_01",
+            "po_02",
+            "po_03",
+            "po_05"
+          ],
+          "known_information": "患者已明确因经济原因拒绝双免疫、要求医保内免疫药物；对鞘注频率增加、Ommaya置入手术、贝伐珠单抗自费部分的可接受度未记录。",
+          "decision_impact": "决定鞘内治疗是按共识强化并经Ommaya给药，还是维持约每5周1次腰穿给药。",
+          "next_action": "由主管医师与患者及家属沟通：①鞘注由每5周1次改为每周1次的往返与费用；②Ommaya置入为择期手术、可减少反复腰穿；③贝伐珠单抗自费与出血风险权衡，并记录明确意愿。",
+          "responsible_party": "肿瘤内科（医患沟通）/神经外科（Ommaya咨询）",
+          "limitation_until_resolved": "鞘内治疗强度与给药途径只能作为条件性建议，不能写成已获患者同意的执行计划。",
+          "branches_after_resolution": "若接受每周鞘注与Ommaya→按po_03强化；若仅接受住院期间每周期1次→以每周期1次鞘注+密切CSF监测为降级方案；若完全拒绝有创操作→仅全身治疗并说明LM控制强度下降。"
+        },
+        {
+          "gap_id": "po_g6",
+          "gap_type": "applicability_uncertain",
+          "option_ids": [
+            "po_01",
+            "po_02",
+            "po_03"
+          ],
+          "known_information": "PubMed（驱动基因阴性NSCLC LM免疫/化疗/贝伐珠单抗、鞘内培美曲塞）多次因SSL错误失败；ClinicalTrials.gov检索SSL失败；OncoKB 401；已读证据中无本例二线四药+鞘内培美曲塞组合的直接研究。",
+          "decision_impact": "无法给出该方案在驱动基因阴性LM中的量化预期获益，也无法与群体中位生存做可比性说明。",
+          "next_action": "由肿瘤内科/临床药师在可联网环境补做一次定向检索（关键词：driver-negative NSCLC leptocecal metastasis chemotherapy bevacizumab immunotherapy；intrathecal pemetrexed driver-negative），登记检索日期与结果。",
+          "responsible_party": "肿瘤内科/临床药师",
+          "limitation_until_resolved": "只能给出方向性推荐与外推说明；不得以他人中位数推断个人剩余可用时间，也不以短于中位数判定耐药。",
+          "branches_after_resolution": "若取得匹配研究→以具体中位OS/PFS与置信区间量化预期并与本人已获缓解时长比较；若仍无匹配证据→明确“未取得可匹配的疗效时长证据”，仅按方向性推荐继续。"
+        },
+        {
+          "gap_id": "po_g7",
+          "gap_type": "temporal_conflict",
+          "option_ids": [
+            "po_01",
+            "po_03",
+            "po_05"
+          ],
+          "known_information": "末次脑脊液细胞学为2025-09-04阳性；2025-11仅复查MRI（头颅、胸椎、腰椎），无复查脑脊液细胞学/常规生化；颅外自2024-10后再无系统性再分期影像。",
+          "decision_impact": "LM疗效目前只能表述为影像+症状改善，不能判定CSF细胞学缓解，也不能据此宣称RANO客观缓解。",
+          "next_action": "请提供/调取2025-11-21（或最近一次）脑脊液常规、生化、细胞学结果；若此前未完成，请由肿瘤内科在下一周期前安排腰穿或经Ommaya取CSF复查，并在同一时间窗（7天内）完成头颅+全脊髓增强MRI。",
+          "responsible_party": "肿瘤内科/检验科（细胞学）",
+          "limitation_until_resolved": "不能把2025-11影像缩小转化为“CSF细胞学缓解”或“LM完全缓解”。",
+          "branches_after_resolution": "若CSF细胞学转阴且影像/症状稳定→按RANO LM记录客观缓解并继续；若CSF仍阳性但影像与症状改善→按“临床获益但细胞学未缓解”继续并缩短CSF复查间隔。"
+        }
+      ],
+      "coverage_review": [
+        {
+          "slot": "current_regimen",
+          "status": "conditional",
+          "rationale": "已明确当前二线四药组成、剂量与日期（2025-09-09、2025-10-14、2025-11-25三周期），并记录2025-11-25因右眼结膜出血暂停贝伐珠单抗、鞘内培美曲塞40 mg×3次；未明确的是贝伐珠单抗属暂缓后计划恢复还是永久停用，以及下一次给药前的血象/肝肾功能/尿蛋白实测值，故为条件性回答。",
+          "gap_ids": [
+            "po_g1",
+            "po_g2"
+          ]
+        },
+        {
+          "slot": "prior_failure",
+          "status": "answered",
+          "rationale": "一线培美曲塞+卡铂4周期后约10个月出现脑膜/脊髓播散（CSF细胞学阳性），属明确进展；既往Ⅲ度中性粒细胞减少与结膜出血均记录在案。既往暴露对后续选择的影响已讨论（培美曲塞仍可鞘内使用，指南指出既往全身培美曲塞不影响鞘内疗效）。",
+          "gap_ids": [
+            "po_g4"
+          ]
+        },
+        {
+          "slot": "option_comparison",
+          "status": "answered",
+          "rationale": "已比较：延续当前骨架+鞘内强化（po_01）、条件性恢复贝伐珠单抗（po_02）、鞘内给药强度/途径调整（po_03）、确证进展后多西他赛/安罗替尼（po_04）、Ommaya途径优化（po_05）、暂缓/支持治疗（po_06）；比较维度含目标区室、既往毒性、证据强度与外推程度。缺口是本例组合无直接匹配研究。",
+          "gap_ids": [
+            "po_g6"
+          ]
+        },
+        {
+          "slot": "safety_and_support",
+          "status": "conditional",
+          "rationale": "已列出血象、肝肾功能、尿蛋白、血压、眼科、叶酸/维生素B12预处理、糖皮质激素最小化与抗癫痫药物相互作用等条件；但五药说明书章节本run全部检索失败（26条receipt均为error/no_hits），无法给出标签级暂停/减量阈值，故为条件性回答。",
+          "gap_ids": [
+            "po_g2",
+            "po_g3"
+          ]
+        },
+        {
+          "slot": "monitoring_and_exit",
+          "status": "conditional",
+          "rationale": "已给出监测内容与频率（MRI每6–12周；鞘注期间CSF每6–12周；临床前6个月每2个月、之后每3个月）、继续条件与暂停/换线触发（≥3级毒性、出血、CSF转阳、影像进展）；缺口是本次血象与CSF复查时点未提供，具体日历日期无法固定。",
+          "gap_ids": [
+            "po_g7"
+          ]
+        },
+        {
+          "slot": "patient_preferences",
+          "status": "conditional",
+          "rationale": "已记录患者因经济原因拒绝双免疫、要求医保覆盖的免疫治疗，并据此选择替雷利珠单抗；未澄清对每周鞘注往返、Ommaya置入手术及贝伐珠单抗自费部分的可接受度。",
+          "gap_ids": [
+            "po_g5"
+          ]
+        },
+        {
+          "slot": "evidence_applicability",
+          "status": "conditional",
+          "rationale": "已逐条标注证据的人群、线次、分子亚型与CNS状态适用性：贝伐珠单抗（驱动基因阳性LM）、鞘内培美曲塞（EGFR-TKI耐药LM）、替雷利珠单抗后线（脑实质转移、无脑转移亚组分析）均为外推；全部指南来源为full_document_unverified、未临床认证。",
+          "gap_ids": [
+            "po_g4",
+            "po_g6"
+          ]
+        }
+      ],
+      "source_sa_output_id": "harness-case21-worktree-20261116-r1/primary-oncology-specialist/1",
+      "source_revision": 1
+    },
+    "cns_exposure_assessment": {
+      "assessment_version": "1.0.0",
+      "evidence_status": "insufficient_evidence",
+      "penetrance_category": null,
+      "category_basis": null,
+      "evidence_ids": [
+        "po_e04",
+        "po_e11"
+      ],
+      "limitations": "本run未取得任何药物特异性CNS暴露/PK定量数据：cns_drug_db_skill对培美曲塞、贝伐珠单抗、替雷利珠单抗、顺铂均无curated条目；PubMed与ClinicalTrials检索因SSL错误失败，未能补充原始PK文献。已读证据仅支持定性陈述：共识指出血脑屏障限制化疗药在中枢的浓度，而鞘内培美曲塞直接提高脑脊液药物浓度（po_e04上下文）；EANO-ESMO指出鞘内给药后药物向结节或脑实质渗透有限，且主张尽可能经脑室途径给药（po_e11）。因此结构化penetrance_category保留null（无源可核的定量分级），上层legacy字段填low仅表示对全身给药组分中枢穿透的保守解释，非源文件显式分级。不应由任一表述推断鞘内培美曲塞对脑实质或椎管内结节病灶有效，也不得由no_hits推断药物完全不能穿透。"
+    }
+  },
+  "binding_findings": [
+    {
+      "claim_id": "po_e01",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "Ef4bd5fd0dff8bbdc",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e02",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "Ef4bd5fd0dff8bbdc",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e04",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E0f7b6a2601be078d",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e05",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E0f7b6a2601be078d",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e06",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E66e58dd756180eed",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e07",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E66e58dd756180eed",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e08",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "Ec67be6515feac18a",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e09",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E9cda880121282363",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e11",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "Ec9b31e5869b40b0a",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e13",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "E612790e4a938bce6:hit:5",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "po_e14",
+      "owner": "primary-oncology-specialist",
+      "reason": "unknown_or_ambiguous_run_handle",
+      "source_handle": "Ef27e4012d9a604c9:hit:2",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    }
+  ],
+  "independent_review": {
+    "status": "not_executed_mechanical_or_binding_failure"
+  }
+}

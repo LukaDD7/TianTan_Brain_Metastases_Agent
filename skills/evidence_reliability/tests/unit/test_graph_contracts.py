@@ -925,7 +925,7 @@ def test_fulfilled_label_obligation_requires_each_requested_section_read():
     from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
     from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
     rows=records();ctx=validate_context({'pharmacy_review_v1':True,'evidence_handoff_version':'1.0.0','receipt_run_id':'test'})
-    store=ReceiptStore(ctx,'test/oncology-pharmacy-specialist');ctx['_receipt_store']=store
+    store=ReceiptStore(ctx,'test/pharmacy');ctx['_receipt_store']=store
     parent=store.record('pharmacy_label_lookup',{'drug_name':'carboplatin','required_sections':'dosage_administration,warnings_precautions'},json.dumps({
         'status':'success','retrieval_status':'content_available','identity':{'canonical_name':'carboplatin','active_ingredients':['CARBOPLATIN'],'route':'intravenous'},
         'safety_sections':{'dosage_administration':'Original dosing text','warnings_precautions':'Original warnings'}}))

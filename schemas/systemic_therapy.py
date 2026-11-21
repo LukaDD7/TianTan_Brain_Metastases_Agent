@@ -6,6 +6,11 @@ import re
 from pydantic import BaseModel, Field, model_validator
 
 
+_EVIDENCE_IDS_DESCRIPTION = (
+    "Only claim_id values declared in this Output's citation list; never use finding_id, "
+    "obligation_id, condition_id, receipt_id or evidence_handle.")
+
+
 class SourceProvenanceV2(BaseModel):
     provenance_version: Literal["2.0.0"] = "2.0.0"
     document_id: str
@@ -41,7 +46,7 @@ class RegimenComponent(BaseModel):
     dose_unit: str | None = None
     administration_days: str | None = None
     cycle: str | None = None
-    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list, description=_EVIDENCE_IDS_DESCRIPTION)
 
     @model_validator(mode="after")
     def supported_dose(self):
@@ -203,7 +208,7 @@ class SafetyCondition(BaseModel):
     option_ids: list[str]
     parameter: str
     rule_statement: str | None = None
-    rule_evidence_ids: list[str] = Field(default_factory=list)
+    rule_evidence_ids: list[str] = Field(default_factory=list, description=_EVIDENCE_IDS_DESCRIPTION)
     patient_fact: PatientFact
     prerequisite_action: str
     toxicity_adjustment_or_support: str
@@ -213,7 +218,7 @@ class Reassessment(BaseModel):
     option_ids: list[str]
     monitoring: str
     timing: str | None = None
-    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list, description=_EVIDENCE_IDS_DESCRIPTION)
     continue_condition: str
     hold_or_switch_trigger: str
 

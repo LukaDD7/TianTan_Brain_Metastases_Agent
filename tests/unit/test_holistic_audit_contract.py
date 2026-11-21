@@ -51,6 +51,17 @@ def test_unsubmitted_task_cannot_be_declared_blocked():
                                        [{**task(), "checked_revision": None}])
 
 
+def test_persistent_mechanical_finding_cannot_be_semantically_resolved():
+    mechanical = {**task(), "closure_policy": "mechanical_absence",
+                  "current_workflow_finding_present": True}
+    with pytest.raises(ValueError, match="mechanical-absence"):
+        validate_revision_review_batch({'revision_resolutions': [resolution("resolved")]}, [mechanical])
+    clinical = {**task(), "closure_policy": "clinical_review",
+                "current_workflow_finding_present": True}
+    rows = validate_revision_review_batch({'revision_resolutions': [resolution("resolved")]}, [clinical])
+    assert rows[0]["status"] == "resolved"
+
+
 def audit_state():
     from core.evidence_policy import validate_context
     return {
@@ -228,6 +239,48 @@ def test_retryable_missing_report_retries_once_without_an_arbitration_llm(monkey
         'failure_arbitration_decision': {**first['failure_arbitration_decision'],
                                          'request_id': 'orchestrator_final_report:other'},
     }) == END
+    llm.assert_not_called()
+
+
+def test_report_contract_recovery_precedes_exhausted_sa_budget(monkeypatch):
+    from core.v9_orchestrator_graph import (
+        node_orchestrator_failure_arbitration, route_after_failure_arbitration,
+    )
+    llm = Mock(side_effect=AssertionError('Report execution recovery needs no arbitration LLM'))
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', llm)
+    state = {
+        'final_report': None,
+        'report_execution_receipt': {
+            'status': 'incomplete', 'error_kind': 'structured_report_contract_failure',
+            'error_type': 'ValidationError', 'retryable': True,
+            'request_id': 'orchestrator_final_report:2', 'transport_retry_attempt': 0,
+            'entry_retry_authorized': False,
+        },
+        'sa_revision_count': 3, 'sa_base_revision_count': 2,
+        'sa_reviewed_revision_count': 1, 'sa_preflight_revision_count': 0,
+        'sa_revision_requests': [], 'sa_revision_tasks': {}, 'sa_outputs': [],
+        'gate_1_passed': False,
+    }
+    first = node_orchestrator_failure_arbitration(state)
+    decision = first['failure_arbitration_decision']
+    assert decision['failure_stage'] == 'report_execution'
+    assert decision['action'] == 'revise_report'
+    assert decision['request_id'] == 'orchestrator_final_report:2'
+    assert decision['transport_retry_attempt'] == 1
+    assert first['sa_revision_requests'] == []
+    assert route_after_failure_arbitration({**state, **first}) == 'node_orchestrator_review'
+
+    failed_retry = {
+        **state, **first,
+        'report_execution_receipt': {
+            **state['report_execution_receipt'], 'transport_retry_attempt': 1,
+            'entry_retry_authorized': True,
+        },
+    }
+    second = node_orchestrator_failure_arbitration(failed_retry)
+    assert second['failure_arbitration_decision']['action'] == 'stop'
+    assert second['failure_arbitration_decision']['failure_stage'] == 'report_execution'
+    assert route_after_failure_arbitration({**failed_retry, **second}) == END
     llm.assert_not_called()
 
 

@@ -1,0 +1,176 @@
+{
+  "engineering_revision": "rc1.engineering.5",
+  "runtime_fingerprint": {
+    "core/v9_orchestrator_graph.py": "c30c5e6a1f722f5c30d6b0b5ff60ab56bd403c110636c558143daacb933ec36e",
+    "core/v9_state.py": "062ca22174594b4abce63d83a9cc88cdd91e4eb6d961b8e7122cab08c0d41f12",
+    "core/sa_configs.py": "90ceb54d50dfefe1adf88e5f8b7e64d700219a98df62bc8f8dbd89732f692523",
+    "core/evidence_policy.py": "7b3e4d47792c54a3ba65e76212d8b2bef75d4085d5adcac786bc5229ae9f53a7",
+    "schemas/v6_expert_schemas.py": "dc64cf87111f07fddb7b315f3dd89d2bcbbdbb5e759c7c16fb151cbaec7ed63f",
+    "schemas/systemic_therapy.py": "41c4f2fd1eb38e05754a8c12ab7a2615ad8598fc9afb0a28ce37e03fe310992c",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "b484be128d1ff59983ff4a453c10cf9f1a8f6393b46d43665deee3addf7259d5",
+    "skills/universal_bm_mdt_skill/SKILL.md": "4b86fe8cb8e7f2de704d32f92915564d3fd4e6d88be5daebff25566e22934409",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "bc100e68fb18d3e358dee3e9ed01fabff01ee7d5510f16ef0fcd74546f85e98f",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "eefb7b82e42340736b9481ca092d85c4d9a4d19fe9a7386d96907478dc6a311d",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "2b96abf34a78b515357560dffa634383c089c51bba7b6821d6fce549b8fffebc",
+    "core/evidence_receipts.py": "d5d380a139b1ea1a59525831c5e8178759c176792324bd0e8d6071d5dbf57d89",
+    "core/structured_revision.py": "9ecf24e58f7b6b586db15fab50736b7fd50ca251590e27d0459aeb9d75bcb4c7",
+    "schemas/pharmacy.py": "5e54d1e2be7fb80b8f525c5fbfcb2de68cf0ae857bcfec70e0a543a70f747484",
+    "skills_sa/oncology_pharmacy_sa/SKILL.md": "45585e416a8177a807db616a7ebada2f520cd30e100a61397779acc014014c8a",
+    "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py": "a90c2972d5c5318e2e67ee40d91744b9578c540357d4cd5038ee4837b470452a",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "ae74862a99a224e865c621b8d826e98e02a88142240313c99a8e28aa6f1c1c98",
+    "utils/llm_factory.py": "387c7fb40b67c5b4ed32f50c0e522d447d3959912a86eaff460d97bfce1c5143",
+    "config.py": "a6d28edf71c3bec339a20637ffa9c1b465794bfddfbc28b443e7264628accb9d"
+  },
+  "model_routes": {
+    "brain": {
+      "model": "gpt-6-sol",
+      "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+      "api_version": "2024-12-01-preview",
+      "compatibility": {
+        "reasoning_effort": "none"
+      }
+    },
+    "subagent": {
+      "model": "gpt-6-luna",
+      "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+      "api_version": "2024-12-01-preview",
+      "compatibility": {
+        "reasoning_effort": "none"
+      }
+    },
+    "vlm": {
+      "model": "gpt-4o-mini",
+      "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+      "api_version": "2024-12-01-preview",
+      "compatibility": {}
+    }
+  },
+  "brain_transport": {
+    "request_timeout_seconds": 600.0,
+    "sdk_max_retries": 0
+  },
+  "compatibility_smoke": {
+    "model_routes": {
+      "brain": {
+        "model": "gpt-6-sol",
+        "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+        "api_version": "2024-12-01-preview",
+        "compatibility": {
+          "reasoning_effort": "none"
+        }
+      },
+      "subagent": {
+        "model": "gpt-6-luna",
+        "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+        "api_version": "2024-12-01-preview",
+        "compatibility": {
+          "reasoning_effort": "none"
+        }
+      },
+      "vlm": {
+        "model": "gpt-4o-mini",
+        "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+        "api_version": "2024-12-01-preview",
+        "compatibility": {}
+      }
+    },
+    "tests": [
+      {
+        "role": "subagent",
+        "kind": "function_tool",
+        "status": "pass",
+        "actual_model": "gpt-6-luna-2026-09-22",
+        "elapsed_seconds": 2.96
+      },
+      {
+        "role": "subagent",
+        "kind": "structured_output",
+        "status": "pass",
+        "actual_model": "gpt-6-luna-2026-09-22"
+      },
+      {
+        "role": "brain",
+        "kind": "function_tool",
+        "status": "pass",
+        "actual_model": "gpt-6-sol-2026-09-22",
+        "elapsed_seconds": 1.58
+      },
+      {
+        "role": "brain",
+        "kind": "structured_output",
+        "status": "pass",
+        "actual_model": "gpt-6-sol-2026-09-22"
+      }
+    ]
+  },
+  "regression": {
+    "passed": 651,
+    "skipped": 2,
+    "junit": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/gpt6_model_comparison_20261018/regression.xml"
+  },
+  "clinical_rules_changed_in_model_comparison": false,
+  "knowledge_corpus_changed_in_model_comparison": false,
+  "credentials": {
+    "storage": "existing ignored local .env",
+    "tracked": false,
+    "mode": "0o600",
+    "key_copied_to_artifacts": false
+  },
+  "contracts": {
+    "docs/v9/contracts/gpt6_model_comparison_20261018/ALGORITHM_CONTRACT.md": "a5402310de7222b38116cb9f0e7df6320817d572bab828f5c403e7a909e8d96e",
+    "docs/v9/contracts/gpt6_model_comparison_20261018/COMPARISON_RUBRIC.md": "90c28ede1bfbe9b86d2c070807fb2742daa14f968e85da700f2addbd3e3e5aa2"
+  },
+  "completed_at": "2026-10-18T15:24:57.003245+00:00",
+  "contract_pre_edit_hash_verified": true,
+  "all_paired_source_hashes_unchanged": true,
+  "secret_value_scan": {
+    "matches": 0,
+    "scope": "new public docs and new private trace artifacts; values not emitted"
+  },
+  "runs": {
+    "baseline_54": {
+      "thread_id": "gpt6-paired-case16-baseline_54-20261018",
+      "input_sha256": "5b026a624f95429c7be4c98766f9f310769839364cec4400077a6d5d1692e1f2",
+      "manifest_sha256": "effa0297e7d719d615f7b8fcd117dee92a029f9ab97e32d329067c8a37a1f639",
+      "status": "process_finished",
+      "exit_code": 1,
+      "elapsed_seconds": 986.0,
+      "source_hashes_unchanged": true
+    },
+    "baseline_54_resume1": {
+      "thread_id": "gpt6-paired-case16-baseline_54-20261018",
+      "input_sha256": "5b026a624f95429c7be4c98766f9f310769839364cec4400077a6d5d1692e1f2",
+      "manifest_sha256": "effa0297e7d719d615f7b8fcd117dee92a029f9ab97e32d329067c8a37a1f639",
+      "status": "process_finished",
+      "source_hashes_unchanged": true,
+      "exit_code": 1,
+      "elapsed_seconds": 377.0
+    },
+    "candidate_6": {
+      "thread_id": "gpt6-paired-case16-candidate_6-20261018",
+      "input_sha256": "5b026a624f95429c7be4c98766f9f310769839364cec4400077a6d5d1692e1f2",
+      "manifest_sha256": "effa0297e7d719d615f7b8fcd117dee92a029f9ab97e32d329067c8a37a1f639",
+      "status": "process_finished",
+      "exit_code": 0,
+      "elapsed_seconds": 681.9,
+      "source_hashes_unchanged": true,
+      "completion_status": "research_report_saved_with_unresolved_gates"
+    }
+  },
+  "comparison": {
+    "end_to_end_final_report_pair": "incomplete: legacy chair transport failed twice",
+    "same_first_pharmacy_checkpoint": "paired blinded auxiliary review succeeded",
+    "clinical_validation": false
+  },
+  "deliverables": {
+    "docs/v9/contracts/gpt6_model_comparison_20261018/RESULTS.md": "ca7aa021c76908deca31669fc4edad04c47bedc4a03bd93708b9c628ec352238",
+    "docs/v9/contracts/gpt6_model_comparison_20261018/ROOT_CAUSES_AND_NEXT_ACTIONS.md": "b6588a75f6183958fcf649f49f9826e3d5b11b97f2bba623a7f9a58ba28b26df",
+    "docs/v9/contracts/full_corpus_rag_v1/ALGORITHM_CONTRACT.md": "1cc7b4775a6abc4cf7873ea076ddf27021e07e4e687c5eb22393829814c94b86",
+    "docs/v9/contracts/full_corpus_rag_v1/KPS_DECISION_BOUNDARIES.md": "5de9c3ba121caff2010c7b25cdad29882555f9f9ac9ceb251ceda36db2e9149a",
+    "docs/v9/contracts/full_corpus_rag_v1/PROTOTYPE_RESULT.md": "c8d27981578922022c05fb46efbb55729444e9db031cfa6732ffd1a7380caddc"
+  }
+}

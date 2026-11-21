@@ -4,10 +4,9 @@ import json
 from .handoff import resolve_handle, selected_source, body_of, LABEL_TOOLS, receipt_handle
 from .section_snapshot import aggregated_section_text
 
-# A label-section claim's support text may carry the complete section only when
-# this run's reads covered that section end-to-end. Larger sections keep the
-# windowed citation: demanding dozens of continuation reads of a very large
-# section is a specialist-skill workload decision, not a binding gate.
+# A joined section snapshot is only an audit projection of text already read.
+# Claims may always cite their exact executed window; full-section aggregation
+# stays bounded so citation assembly never requires unbounded continuation reads.
 _SECTION_READ_COMPLETE_LIMIT = 24000
 
 
@@ -29,6 +28,9 @@ def bind_one(claim, rows, context):
         if store and row['scope_id'] != store.scope_id and owner != 'evidence-auditor':
             raise ValueError('claim_handle_owned_by_another_specialist')
         if row['tool_name'] in LABEL_TOOLS:
+            from .handoff import successful
+            if not successful(row) and not body_of(row).get('safety_sections'):
+                raise ValueError('retrieval_failure_is_not_clinical_evidence')
             raise ValueError('read_label_section_then_cite_returned_evidence_handle')
         source = selected_source(row, selector)
         if source.get('kind') == 'tool_result' and row['tool_name'] != 'fetch_evidence_receipt':
@@ -54,46 +56,40 @@ def bind_one(claim, rows, context):
                 and read.get('source_selector','').startswith('section:'))
             if not successful(parent_row) and not partial_section:
                 raise ValueError('parent_receipt_has_no_successful_evidence')
-            # A label-section read that stopped mid-section leaves the cited
-            # window blind to the unread remainder: the claim's support text
-            # would overstate what was actually read. Require the run to have
-            # read the whole section (via continuation_offset reads of the
-            # same source selector) before the claim can cite this read.
-            if (partial_section or read.get('source_kind') == 'label_section') \
-                    and _section_read_incomplete(rows, row, context):
-                raise ValueError('read_remaining_section_before_citing_label_section')
+        snapshot_text, snapshot_scope = _claim_snapshot(rows, row, source, context)
         claim.update(evidence_receipt_id=row['receipt_id'],evidence_handle=value,
                      tool_name=row['tool_name'],tool_args=json.loads(row['tool_args_json']),
                      tool_args_json=row['tool_args_json'],source_agent=row['scope_id'].rsplit('/',1)[-1],
-                     source_core_summary=_claim_snapshot_text(rows, row, source, context),
+                     source_core_summary=snapshot_text,
                      source_provenance=source.get('provenance'),
                      physical_replay_status='not_checked')
+        claim.pop('source_snapshot_scope', None)
+        if snapshot_scope is not None:
+            claim['source_snapshot_scope'] = snapshot_scope
         return None
     except (ValueError, TypeError, KeyError) as exc:
         return _error(claim, owner, str(exc))
 
 
-def _claim_snapshot_text(rows, read_row, source, context):
-    """Snapshot text for a bound claim.
-
-    A fully-covered label-section citation carries the joined text of every
-    read window of that section: the claim may rely on details (e.g. dose
-    reduction triggers) that live outside the single cited window, and the
-    per-claim auditor judges support against exactly this snapshot. Any other
-    source keeps the cited window's text.
-    """
+def _claim_snapshot(rows, read_row, source, context):
+    """Return claim text and an explicit replay scope for aggregated sections."""
     if read_row['tool_name'] == 'fetch_evidence_receipt':
         parent = body_of(read_row).get('parent_receipt_id')
         if parent:
             try:
                 parent_row, _ = resolve_handle(rows, parent, context)
             except ValueError:
-                return source['text']
+                return source['text'], None
             selector = body_of(read_row).get('source_selector', '')
             aggregate = aggregated_section_text(rows, read_row, parent_row, selector)
             if aggregate is not None:
-                return aggregate
-    return source['text']
+                return aggregate, {
+                    'kind': 'complete_label_section',
+                    'source_handle': receipt_handle(parent_row),
+                    'selector': selector,
+                    'original_chars': len(aggregate),
+                }
+    return source['text'], None
 
 
 def _error(claim, owner, reason):
@@ -104,70 +100,15 @@ def _error(claim, owner, reason):
                 'source text; then set the claim\'s evidence_handle to the read receipt\'s returned '
                 'evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting '
                 'source exists, remove or qualify the claim and disclose that.')
-    if reason == 'read_remaining_section_before_citing_label_section':
-        recovery = ('Fix: the cited label section was only partially read. Re-read the SAME source '
-                    'handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, '
-                    'max_chars=6000) starting from offset 0 and continuing until continuation_offset '
-                    'is null, then cite the FIRST read receipt\'s evidence_handle (Python recomputes '
-                    'coverage across all reads of that section). Alternatively narrow the claim to '
-                    'only the actually read window.')
+    if reason == 'retrieval_failure_is_not_clinical_evidence':
+        recovery = ('This failed retrieval has no readable evidence body: remove this CitedClaim and '
+                    'every evidence_ids link to it. Record the actual failure in '
+                    'pharmacy_assessment.evidence_obligations (attempted_failed/blocked_by_policy/'
+                    'partial_content), findings and limitations. Do not retry a section read that '
+                    'cannot succeed or assert a clinical dose/safety rule from this receipt.')
     return {'claim_id':claim['claim_id'],'owner':owner,'reason':reason,
             'source_handle':claim.get('evidence_handle') or claim.get('evidence_receipt_id'),
             'recovery':recovery}
-
-
-def _section_read_incomplete(rows, read_row, context):
-    """True when the cited label-section read stopped before the section end.
-
-    Only reads of the SAME source (parent receipt) and selector count toward
-    coverage; off-set windows that together cover [0, section length) close the
-    gap. Sections above _SECTION_READ_COMPLETE_LIMIT stay citable from a single
-    window (windowed citation), so this gate never demands unbounded paging.
-    """
-    read = body_of(read_row)
-    selector = read.get('source_selector', '')
-    parent_id = read.get('parent_receipt_id', '')
-    if not selector.startswith('section:'):
-        return False
-    try:
-        parent_row, _ = resolve_handle(rows, parent_id, context)
-    except ValueError:
-        return False
-    try:
-        source = selected_source(parent_row, selector)
-    except ValueError:
-        return False
-    total = len(source['text'])
-    if total <= _SECTION_READ_COMPLETE_LIMIT:
-        # Small enough that full coverage is a reasonable binding requirement.
-        pass
-    else:
-        # Very large sections keep windowed citations; nothing to require here.
-        return False
-    covered = []
-    for row in rows:
-        if row['tool_name'] != 'fetch_evidence_receipt':
-            continue
-        body = body_of(row)
-        if body.get('parent_receipt_id') != parent_id or body.get('source_selector') != selector:
-            continue
-        offset = body.get('offset')
-        text = body.get('text')
-        if isinstance(offset, int) and isinstance(text, str):
-            covered.append((offset, offset + len(text)))
-    covered.sort()
-    merged = []
-    for start, end in covered:
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    # Coverage must be contiguous from the section start (offset 0) through the
-    # section end: a read chain that skips the beginning leaves the cited window
-    # overstating what the run actually read, exactly like a mid-section stop.
-    covered_from_start = bool(merged) and merged[0][0] <= 0
-    reach = merged[0][1] if merged else 0
-    return (not covered_from_start) or reach < total
 
 
 def _exact_executed_call(claim, rows, context, store):
@@ -188,16 +129,16 @@ def _exact_executed_call(claim, rows, context, store):
         bound = inspect.signature(fn).bind(**_normalize_replay_tool_args(tool,value))
         bound.apply_defaults(); return canonical_json(dict(bound.arguments))
     try:
-        key = normalized(args); candidates = []
+        key = normalized(args); candidates = {}
         for row in rows:
             if row['tool_name'] != tool or not validate_receipt(row,context):
                 continue
             if store and row['scope_id'] != store.scope_id:
                 continue
             if normalized(json.loads(row['tool_args_json'])) == key:
-                candidates.append(row)
+                candidates[row['receipt_id']] = row
         if len(candidates) == 1:
-            return receipt_handle(candidates[0])
+            return receipt_handle(next(iter(candidates.values())))
     except (ValueError,TypeError):
         return None
     return None

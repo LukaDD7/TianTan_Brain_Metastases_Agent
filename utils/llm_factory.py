@@ -125,28 +125,38 @@ class _RequestStallWatchdog:
         self._close_transport = close_transport
         self._activity = threading.Condition()
         self._finished = False
-        self._last_activity = time.monotonic()
+        # CLOCK_MONOTONIC pauses while macOS is asleep; the wall clock can be
+        # adjusted. The larger elapsed value covers both sleep and clock rollback.
+        self._last_activity = time.time()
+        self._last_monotonic_activity = time.monotonic()
         self._agent = "unknown"
         self._thread = threading.Thread(
             target=self._watch, name="mdt-llm-request-watchdog", daemon=True)
         self._thread.start()
 
+    def _note_activity(self):
+        self._last_activity = time.time()
+        self._last_monotonic_activity = time.monotonic()
+
     def start(self, agent: str):
         with self._activity:
             self._agent = agent
-            self._last_activity = time.monotonic()
+            self._note_activity()
             self._activity.notify_all()
         print(f"  ⏱ [{agent}] provider request started.", flush=True)
 
     def active(self):
         with self._activity:
-            self._last_activity = time.monotonic()
+            self._note_activity()
             self._activity.notify_all()
 
-    def finish(self):
+    def cancel(self):
         with self._activity:
             self._finished = True
             self._activity.notify_all()
+
+    def finish(self):
+        self.cancel()
         self._thread.join(timeout=5)
 
     def _watch(self):
@@ -154,7 +164,12 @@ class _RequestStallWatchdog:
             while True:
                 if self._finished:
                     return
-                remaining = self._idle_seconds - (time.monotonic() - self._last_activity)
+                elapsed = max(
+                    0.0,
+                    time.time() - self._last_activity,
+                    time.monotonic() - self._last_monotonic_activity,
+                )
+                remaining = self._idle_seconds - elapsed
                 if remaining > 0:
                     self._activity.wait(timeout=remaining)
                     continue
@@ -166,7 +181,7 @@ class _RequestStallWatchdog:
                     print(
                         f"  ⚠️ [{self._agent}] watchdog could not close the transport: "
                         f"{type(exc).__name__}", flush=True)
-                    self._last_activity = time.monotonic()
+                    self._note_activity()
 
 
 class LLMRequestWatchdogCallback(BaseCallbackHandler):
@@ -184,6 +199,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         self._closed_run_ids = set()
         self._agents = {}
         self._closing_run_ids = set()
+        self._terminal_run_ids = set()
         self._closed_model_ids = set()
         self._observations = {}
         self._lock = threading.RLock()
@@ -203,7 +219,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
     def _close_transport(self, run_id):
         with self._lock:
             self._closed_model_ids.discard(id(self._model))
-            if run_id in self._closing_run_ids or self._watchdogs.pop(run_id, None) is None:
+            if run_id in self._closing_run_ids or run_id not in self._watchdogs:
                 return
             self._closed_run_ids.add(run_id)
             self._closing_run_ids.add(run_id)
@@ -227,30 +243,51 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                     # httpcore HTTP/1.1 close is unilateral. Pool/client close
                     # would instead wait for the active request's lock.
                     connection.close()
-                return
-            # Non-streaming LangChain parses the full response before returning.
-            # Its HTTPX response has been released even if provider generation is
-            # still ongoing. Swap the entire SDK transport; a new request can never
-            # reuse the old in-flight connection. One-connection clients prevent
-            # disruption of a concurrent specialist sharing this model instance.
-            client._state = httpx._client.ClientState.CLOSED
-            self._model._replace_stalled_http_client()
+            else:
+                # Non-streaming LangChain parses the full response before returning.
+                # Its HTTPX response has been released even if provider generation is
+                # still ongoing. Swap the entire SDK transport; a new request can never
+                # reuse the old in-flight connection. One-connection clients prevent
+                # disruption of a concurrent specialist sharing this model instance.
+                client._state = httpx._client.ClientState.CLOSED
+                self._model._replace_stalled_http_client()
+        except Exception:
+            with self._lock:
+                # Keep the registration so the watchdog's next attempt is real.
+                self._closed_run_ids.discard(run_id)
+                self._closed_model_ids.discard(id(self._model))
+            raise
+        else:
+            with self._lock:
+                self._watchdogs.pop(run_id, None)
         finally:
-            self._clear_closing(run_id)
+            with self._lock:
+                self._closing_run_ids.discard(run_id)
+                if run_id in self._terminal_run_ids:
+                    # A terminal callback cannot arrive twice. If it overlapped
+                    # a failed close, cancel now instead of retrying against a
+                    # later request that reuses this model's transport.
+                    self._terminal_run_ids.discard(run_id)
+                    watchdog = self._watchdogs.pop(run_id, None)
+                    self._agents.pop(run_id, None)
+                    self._closed_run_ids.discard(run_id)
+                    self._closed_model_ids.discard(id(self._model))
+                else:
+                    watchdog = None
+            if watchdog is not None:
+                watchdog.cancel()
 
     def _take(self, run_id):
         with self._lock:
             if run_id in self._closing_run_ids:
                 # Keep the timeout marker while transport replacement is in
                 # progress. on_llm_error must still raise the typed exception.
+                self._terminal_run_ids.add(run_id)
                 return None
+            self._terminal_run_ids.discard(run_id)
             self._agents.pop(run_id, None)
             self._closed_run_ids.discard(run_id)
             return self._watchdogs.pop(run_id, None)
-
-    def _clear_closing(self, run_id):
-        with self._lock:
-            self._closing_run_ids.discard(run_id)
 
     def consume_model_replacement(self, model):
         """Coordinate replacement before the first retry enters the SDK."""
@@ -264,8 +301,8 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
     @staticmethod
     def _agent_name(kwargs):
         metadata = kwargs.get("metadata") or {}
-        return str(metadata.get("langgraph_node") or metadata.get("run_name")
-                   or kwargs.get("run_name") or "unknown")
+        return str(metadata.get("agent_name") or metadata.get("langgraph_node")
+                   or metadata.get("run_name") or kwargs.get("run_name") or "unknown")
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         agent = self._agent_name(kwargs)
@@ -275,15 +312,14 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         try:
             from core.harness_observability import (
                 request_observation_enabled, llm_observation_writer,
-                request_text_chars, response_token_usage,
+                request_text_chars, note_provider_activity_observation,
             )
             if request_observation_enabled():
-                with self._lock:
-                    self._observations[run_id] = {
-                        "request_id": str(run_id), "node_label": agent,
-                        "request_text_chars": request_text_chars(messages),
-                        "started_at": time.monotonic(),
-                    }
+                observation = {
+                    "request_id": str(run_id), "node_label": agent,
+                    "request_text_chars": request_text_chars(messages),
+                    "started_at": time.monotonic(),
+                }
                 llm_observation_writer()({"harness_observability": {
                     "llm_request_count": 1,
                     "llm_requests": [{
@@ -292,7 +328,10 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                         "status": "started", "duration_ms": 0, "token_usage": {},
                     }],
                 }})
-        except (ImportError, RuntimeError):
+                note_provider_activity_observation(run_id)
+                with self._lock:
+                    self._observations[run_id] = observation
+        except Exception:
             # Observation is optional outside an executing graph node; it never
             # changes the provider call or clinical error semantics.
             pass
@@ -311,16 +350,18 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         """Complete the same request record; never persist message contents."""
         with self._lock:
             observation = self._observations.pop(run_id, None) or {}
+            had_start_observation = bool(observation)
             started = observation.pop("started_at", None)
             duration = ((time.monotonic() - started) * 1000
                         if started is not None else 0)
         try:
             from core.harness_observability import (
                 request_observation_enabled, llm_observation_writer, response_token_usage,
+                note_provider_terminal_observation,
             )
             if request_observation_enabled():
                 llm_observation_writer()({"harness_observability": {
-                    "llm_request_count": 0,
+                    "llm_request_count": 0 if had_start_observation else 1,
                     "llm_requests": [{
                         **observation,
                         "request_id": observation.get("request_id", str(run_id)),
@@ -330,7 +371,8 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                         "token_usage": response_token_usage(response) if response is not None else {},
                     }],
                 }})
-        except (ImportError, RuntimeError):
+                note_provider_terminal_observation()
+        except Exception:
             pass
 
     def on_llm_error(self, error, *, run_id, **kwargs):

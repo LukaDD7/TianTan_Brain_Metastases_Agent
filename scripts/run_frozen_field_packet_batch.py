@@ -91,8 +91,13 @@ def run_case(python: str, case: Path, run_dir: Path, number: int,
             # sleep. A deadline computed from UTC makes sleep time count too:
             # resume waiting only for the remainder, never a fresh two hours.
             deadline = started.timestamp() + timeout_seconds
+            monotonic_deadline = time.monotonic() + timeout_seconds
             while True:
-                remaining = deadline - dt.datetime.now(dt.timezone.utc).timestamp()
+                # Sleep pauses monotonic time; wall-clock rollback must not extend it.
+                remaining = min(
+                    deadline - dt.datetime.now(dt.timezone.utc).timestamp(),
+                    monotonic_deadline - time.monotonic(),
+                )
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout_seconds)
                 returncode = process.wait(timeout=remaining)

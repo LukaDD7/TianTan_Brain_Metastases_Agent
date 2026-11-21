@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import inspect
 import json
+from functools import wraps
 from threading import RLock
 
 
@@ -28,6 +29,7 @@ class ReceiptStore:
         self.versioned_attempts = bool(context.get("evidence_handoff_version"))
         self._lock = RLock()
         self._rows = {r["receipt_id"]: deepcopy(r) for r in existing}
+        self._persisted_ids = frozenset(self._rows)
         self._new = {}
 
     def record(self, name, arguments, result):
@@ -48,6 +50,30 @@ class ReceiptStore:
         with self._lock:
             row = self._rows.get(receipt_id)
             return deepcopy(row) if row is not None else None
+
+    def is_persisted(self, receipt_id):
+        return receipt_id in self._persisted_ids
+
+    def _admit_replayed_read(self, row, context):
+        if (not validate_receipt(row, context)
+                or row.get("scope_id") != self.scope_id
+                or row.get("tool_name") != "fetch_evidence_receipt"):
+            raise ValueError("invalid_replayed_read_receipt")
+        try:
+            parent_id = json.loads(row["result_json"]).get("parent_receipt_id")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("invalid_replayed_read_parent") from exc
+        if not validate_receipt(self.get(parent_id), context):
+            raise ValueError("missing_replayed_read_parent")
+        with self._lock:
+            existing = self._rows.get(row["receipt_id"])
+            if existing is not None:
+                if existing != row:
+                    raise ValueError("conflicting_replayed_read_receipt")
+                return deepcopy(existing)
+            self._rows[row["receipt_id"]] = deepcopy(row)
+            self._new[row["receipt_id"]] = deepcopy(row)
+        return deepcopy(row)
 
     def rows(self):
         with self._lock:
@@ -277,7 +303,7 @@ def _fetch_v1(store, context, value, offset, max_chars, section):
                                'available_sections':list(body.get('safety_sections') or {}),
                                'recovery':'List successful receipts for this drug and choose a section handle.'})
     text = source['text'] if source else row['result_json']
-    offset = max(0, offset); size = min(6000, max(1, max_chars))
+    offset = max(0, offset); size = min(12000, max(1, max_chars))
     if offset >= len(text):
         return canonical_json({'status':'error','reason':'offset_out_of_range','body_chars':len(text)})
     part = text[offset:offset+size]
@@ -304,3 +330,188 @@ def _fetch_v1(store, context, value, offset, max_chars, section):
     result.update(evidence_handle=receipt_handle(read_row),receipt_handle=receipt_handle(read_row),
                   evidence_receipt_id=read_row['receipt_id'])
     return canonical_json(result)
+
+
+def _resolve_agent_read_source(store, context, value, section):
+    from skills.evidence_reliability.scripts.handoff import resolve_handle, body_of
+    row, selector = resolve_handle(store.rows() if store else [], value, context)
+    seen = set()
+    while row['tool_name'] == 'fetch_evidence_receipt':
+        if row['receipt_id'] in seen:
+            raise ValueError('cyclic_read_parent')
+        seen.add(row['receipt_id'])
+        read_body = body_of(row)
+        inherited_selector = read_body.get('source_selector', '')
+        row, parent_selector = resolve_handle(
+            store.rows(), read_body.get('parent_receipt_id', ''), context)
+        selector = selector or inherited_selector or parent_selector
+    if section and seen:
+        selector = 'section:' + section
+    if section:
+        if selector and selector != 'section:' + section:
+            raise ValueError('conflicting_source_selector')
+        selector = 'section:' + section
+    return row, selector
+
+
+def evidence_continuation_plan(intervals, source_handle):
+    """Return the first uncovered source gap, or the disclosed tail continuation."""
+    ranges = sorted((item['offset'], item['end']) for item in intervals)
+    covered = []
+    for start, end in ranges:
+        if covered and start <= covered[-1][1]:
+            covered[-1][1] = max(covered[-1][1], end)
+        else:
+            covered.append([start, end])
+    latest = max(intervals, key=lambda item: (item['end'], item['offset']))
+    gap = None
+    if covered and covered[0][0] > 0:
+        gap = (0, covered[0][0])
+    elif covered:
+        for index in range(1, len(covered)):
+            if covered[index][0] > covered[index - 1][1]:
+                gap = (covered[index - 1][1], covered[index][0])
+                break
+    if gap is not None:
+        start, end = gap
+        return {
+            'next_read': {'tool_name': 'fetch_evidence_receipt', 'args': {
+                'receipt_id': source_handle, 'offset': start,
+                'max_chars': min(12000, end - start)}},
+            'fully_read': False, 'gap_repair': True,
+        }
+    if latest['continuation_offset'] is not None:
+        next_read = deepcopy(latest.get('next_read')) or {
+            'tool_name': 'fetch_evidence_receipt', 'args': {
+                'receipt_id': source_handle, 'offset': latest['continuation_offset'],
+                'max_chars': 12000}}
+        return {'next_read': next_read, 'fully_read': False, 'gap_repair': False}
+    return {'next_read': None, 'fully_read': True, 'gap_repair': False}
+
+
+class AgentReceiptReadCache:
+    """Normalize agent reads against immutable receipts without changing replay APIs."""
+
+    def __init__(self, store, context):
+        self.store = store
+        self.context = context
+        self.exact = {}
+        self.sources = {}
+        self.hydrated = False
+
+    @staticmethod
+    def source_key(body):
+        return body.get('parent_receipt_id'), body.get('source_selector') or ''
+
+    def register(self, body, serialized):
+        if body.get('status') != 'success' or not isinstance(body.get('text'), str):
+            return
+        try:
+            row = self.store.get(body.get('evidence_receipt_id', ''))
+            args = json.loads(row['tool_args_json']) if row and row['tool_name'] == 'fetch_evidence_receipt' else {}
+            offset = int(body['offset'])
+            size = int(args.get('max_chars', 12000))
+        except (KeyError, TypeError, ValueError):
+            return
+        key = self.source_key(body)
+        if not key[0]:
+            return
+        scope_id = row.get('scope_id') if row else self.store.scope_id
+        exact_key = (scope_id, *key, offset, size)
+        self.exact[exact_key] = serialized
+        intervals = self.sources.setdefault(key, [])
+        identity = (offset, size, body.get('evidence_handle'))
+        if not any(item['identity'] == identity for item in intervals):
+            intervals.append({
+                'identity': identity, 'scope_id': scope_id,
+                'offset': offset, 'end': offset + len(body['text']),
+                'continuation_offset': body.get('continuation_offset'),
+                'next_read': deepcopy(body.get('next_read')),
+                'continuation_handle': body.get('continuation_handle'),
+                'evidence_handle': body.get('evidence_handle'),
+            })
+
+    def hydrate(self):
+        if self.hydrated:
+            return
+        self.hydrated = True
+        from skills.evidence_reliability.scripts.handoff import body_of, receipt_handle
+        for row in self.store.rows() if self.store else []:
+            if row.get('tool_name') != 'fetch_evidence_receipt' or not validate_receipt(row, self.context):
+                continue
+            body = body_of(row)
+            if body.get('status') == 'success':
+                body.update(evidence_handle=receipt_handle(row), receipt_handle=receipt_handle(row),
+                            evidence_receipt_id=row['receipt_id'])
+            self.register(body, canonical_json(body))
+
+    def rejection(self, receipt_id, next_read, fully_read=False):
+        return canonical_json({
+            'status': 'error', 'reason': 'non_contiguous_receipt_read',
+            'requested_handle': receipt_id, 'next_read': next_read,
+            'source_already_fully_read': fully_read,
+            'recovery': (
+                'Use an exact previously executed window or the disclosed next_read. '
+                'Changing max_chars does not authorize an overlapping or skipped window.'
+            ),
+        })
+
+    def read(self, receipt_id, offset, max_chars, section):
+        self.hydrate()
+        offset = max(0, int(offset or 0))
+        size = min(12000, max(1, int(max_chars)))
+        try:
+            parent, selector = _resolve_agent_read_source(
+                self.store, self.context, receipt_id, section)
+        except (ValueError, TypeError):
+            return fetch_evidence_receipt(receipt_id, offset, size, section)
+        key = (parent['receipt_id'], selector)
+        exact_key = (self.store.scope_id, *key, offset, size)
+        if exact_key in self.exact:
+            return self.exact[exact_key]
+        intervals = self.sources.get(key, [])
+        owned_intervals = [item for item in intervals if item['scope_id'] == self.store.scope_id]
+        latest = max(owned_intervals, key=lambda item: (item['end'], item['offset']), default=None)
+        source_handle = ((latest or {}).get('continuation_handle') or receipt_id)
+        plan = evidence_continuation_plan(owned_intervals, source_handle) if owned_intervals else {
+            'next_read': {'tool_name': 'fetch_evidence_receipt', 'args': {
+                'receipt_id': receipt_id, 'offset': 0, 'max_chars': 12000}},
+            'fully_read': False, 'gap_repair': False}
+        expected = plan['next_read']['args'] if plan['next_read'] else None
+        known_exact = any(item['identity'][0] == offset
+                          and item['identity'][1] == size for item in intervals)
+        if not known_exact:
+            valid_offset = expected is not None and offset == expected['offset']
+            valid_gap_size = not plan['gap_repair'] or size <= expected['max_chars']
+            if not valid_offset or not valid_gap_size:
+                return self.rejection(receipt_id, deepcopy(plan['next_read']), plan['fully_read'])
+        result = fetch_evidence_receipt(receipt_id, offset, size, section)
+        try:
+            body = json.loads(result)
+        except (TypeError, ValueError):
+            return result
+        self.register(body, result)
+        return result
+
+
+@wraps(fetch_evidence_receipt)
+def scoped_receipt_reader(receipt_id: str, offset: int = 0, max_chars: int = 12000, section: str = '') -> str:
+    """Read exact evidence windows with cache hits and disclosed continuation only."""
+    from core.evidence_policy import current_context
+    from skills.evidence_reliability.scripts.handoff import enabled
+    context = current_context()
+    if not enabled(context) or context.get('_receipt_store') is None:
+        return fetch_evidence_receipt(receipt_id, offset, max_chars, section)
+    store = context['_receipt_store']
+    cache = getattr(store, '_agent_read_cache', None)
+    if cache is None:
+        cache = AgentReceiptReadCache(store, context)
+        store._agent_read_cache = cache
+    return cache.read(receipt_id, offset, max_chars, section)
+
+
+scoped_receipt_reader.__doc__ = (
+    "Read an exact run evidence handle. Identical normalized windows reuse the executed result. "
+    "Start at offset 0, then use only the returned next_read; overlapping or skipped offsets "
+    "return non_contiguous_receipt_read. Cite evidence_handle directly from the evidence workset."
+)

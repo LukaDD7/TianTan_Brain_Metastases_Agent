@@ -48,7 +48,7 @@ Example:
 perioperative_safety_skill(drug_name="bevacizumab", procedure_type="craniotomy")
 ```
 
-Drug names should be generic names where possible: `bevacizumab`, `aspirin`, `levetiracetam`, `dexamethasone`.
+`drug_name` is required and should be a generic name where possible: `bevacizumab`, `aspirin`, `levetiracetam`, `dexamethasone`. The legacy `drug` alias is reserved for old citation replay and is not exposed to agents.
 
 ---
 

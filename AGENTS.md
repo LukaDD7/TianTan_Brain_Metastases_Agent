@@ -56,6 +56,9 @@
 - **文件**: `core/sa_configs.py`, `skills_sa/*_sa/SKILL.md`
 - **机制**: 每个专科 SA 的 system prompt 来自 `skills_sa/*_sa/SKILL.md`，不再来自 `agents/*_prompt.py`。
 - **原则**: SA Skill 必须足够厚，包含任务流程、工具参数、查询失败修复、证据密度要求、CitedClaim 输出规范。
+- **请求视图**: `core/clinical_sa_middleware.py::create_clinical_agent` 使用专科专用 `create_agent` 组装，不注册 TODO、通用 subagent、shell 或写文件工具，也不注入对应通用系统提示；imaging 仅保留只读影像文件能力，非 imaging 的 `read_file` 只允许框架 run-local 临时产物。模型可见性与 ToolNode 执行层共用专科边界，evidence policy 继续兜底。
+- **历史投影**: 最近 12 条消息保持原样；更早且带 evidence/receipt handle 的工具结果使用确定性紧凑投影，保留来源、句柄和 `next_read`。该投影只改变当次模型请求，不修改 checkpoint、原始消息、图像、结构化 Output 或物理 receipts；它在唯一 summarizer 的阈值计算之前执行，不新增第二个 LLM summarizer。同步和异步模型/工具路径都必须实现。
+- **Stage 1→2 交接**: 原始病历与上游临床评估分别通过 `patient_input`、`clinical_context` 传递。v1 下上游输出保留完整临床字段和 claim，但长 `source_core_summary` 仅以带 evidence handle 的预览进入下游模型，replay 参数和冗余 provenance 不进入该视图；下游引用省略文本前必须执行预览携带的 `read_request`，恢复原 offset、窗口和 section。原始 SA output 和最终 citation 数据不修改。
 
 ### 3.4 Orchestrator Review
 
@@ -69,6 +72,8 @@
 - **输入端**: Python 将上游 SA 正引用映射为 `[REF-X]`，并在 Orchestrator context 中提供 REF 到完整 citation 的对照。
 - **推理端**: Orchestrator 可以在正文和 `treatment_options.evidence_citation_ids` 中使用 `[REF-X]`，不需要手工复制长 provenance。
 - **输出端**: Python 后处理必须把 `[REF-X]` 替换为可读 citation label，并把上游 SA 的 `tool_name`、`tool_args_json`、`source_core_summary`、`source_agent`、`evidence_level` 深拷贝回最终 `claim_citations`。
+- **Claim 交接**: REF map 是完整 claim 的唯一模型输入副本，SA Output 内嵌 citation 只保留 `claim_id/citation_ref`。模型默认逐字复制 source claim，仅在审计或临床综合确有需要时写单来源 derived claim；模型只需提供 REF、claim、evidence level。
+- **血缘**: Python 自动记录 `source_output_id/source_revision`、`claim_origin` 和 `derived_from_claim_ids`，审核指标分别统计 verbatim/derived 的支持失败。缺失代次、重复 active claim ID、claim/evidence level 内嵌额外 REF 属于结构失败，不能进入语义审核、warning admission 或终稿发布。
 - **不变量**: 最终 JSON 不应保留只有 `[REF-X]` 的临时 citation；最终 Markdown 正文不应残留 `[REF-X]`。
 - **审计**: Inline citation audit 检查正文可见引用是否能在最终 `claim_citations` 中找到可回放 provenance。
 
@@ -93,6 +98,7 @@
 | `core/v9_orchestrator_graph.py` | V9 LangGraph 主编排、Orchestrator review、failure arbitration、citation post-processing | 极高 |
 | `core/v9_state.py` | 全局状态、reducers、trace 字段 | 高 |
 | `core/sa_configs.py` | SA 注册表与工具/skill 暴露 | 高 |
+| `core/clinical_sa_middleware.py` | 专科工具可见性、确定性历史投影、结构化完成边界 | 高 |
 | `schemas/v6_expert_schemas.py` | SA 输出与最终报告核心 schema | 高 |
 | `skills_sa/` | V9 专科 prompt、契约、测试 | 中高 |
 | `skills/universal_bm_mdt_skill/` | Orchestrator 总报告 Skill 与 Markdown renderer | 高 |
@@ -128,7 +134,8 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 - V9 runtime 走 `skills/molecular_evidence_tools/scripts/api_tools.py::oncokb_query_skill`，base URL 为 `https://www.oncokb.org/api/v1`。
 - Mutation 查询核心参数是 `hugoSymbol`、`alteration`、`tumorType`；`tumorType` 应使用临床肿瘤类型或 OncoTree code/name/main type。
 - `nsclc_oncogene`、`cns_general`、`colorectal` 等是本地 `search_evidence` 的 `tumor_context`，不是 OncoKB `tumorType`。
-- 如果返回 success 但无 level/therapy options，Agent 必须查看 `attempted_queries`，必要时用 `endpoint_hint`、`alteration_candidates`、`tumor_type_candidates`、`reference_genome` 修复查询。
+- Agent-facing schema 固定为 `oncokb_query_skill(gene, alteration, tumor_type)`；`gene` 对应官方 `hugoSymbol`，`tumor_type` 对应 `tumorType`。endpoint、变异类型推断、常见 alias 和候选写法回退由实现内部完成；旧修复参数只供历史 citation replay。
+- 如果返回 success 但无 level/therapy options，Agent 必须查看 `attempted_queries`，至多使用更准确的病历变异原文或本病例肿瘤类型补查一次；空结果不能解释为没有治疗证据。
 
 ### 5.4 Clinical Evidence Retrieval 使用约定
 
@@ -136,6 +143,8 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 - `list_evidence_corpora()` 是受控 `ls`；Agent 先看可用指南和 review corpus，再按临床问题选择 `corpus_id`。
 - `search_evidence` 是受控 `grep`，不再按 `intent=pk_data/trial_efficacy/gene_variant` 拦截到 PubMed/OncoKB；指南里可以查基因、用药、PK、trial 或安全相关文字。
 - `fetch_evidence_passage` 是受控 `sed -n`，每次最多返回 100 行物理文本，用于扩展上下文和生成可审计引用。
+- `fetch_evidence_receipt(receipt_id, offset=0, max_chars=12000, section="")` 的公开默认值、实际窗口和 `next_read` 必须一致；显式传更小窗口仍然允许。分页增大不放宽引用约束：应读完的章节仍须连续覆盖，超长章节只可引用实际读取窗口。
+- `drug_interaction_skill` 对 Agent 只暴露必填 `drug_a/drug_b`；`perioperative_safety_skill` 只暴露必填 `drug_name` 和可选 `procedure_type`；旧参数别名仅保留在原始 replay 函数。
 - 按 SWE-agent ACI 思路，`search_evidence` 如果命中超过 50 个唯一窗口，会返回 `stop.reason="too_many_hits"`；这不是失败，Agent 应缩窄 query 或换更具体的 corpus。
 - 不要恢复按 `tumor_context` 自动推断 corpus 的新逻辑；旧调用形态只为 citation replay 和兼容测试保留。
 

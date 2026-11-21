@@ -47,7 +47,7 @@ Example:
 drug_interaction_skill(drug_a="osimertinib", drug_b="dexamethasone")
 ```
 
-Drug names should be lowercase generic names. Order of drug1/drug2 does not affect the result.
+Drug names should be lowercase generic names. Both `drug_a` and `drug_b` are required; their order does not affect the result. Legacy `drug1`/`drug2` names exist only for old citation replay and are not accepted by the agent-facing schema.
 
 ---
 
@@ -68,7 +68,7 @@ The tool returns a JSON string. Important fields:
 - `interaction_severity: "contraindicated"`: Combination is prohibited — must appear as a hard block in the report.
 - `interaction_severity: "major"`: Escalate to prescribing physician; include explicit monitoring or dose adjustment requirement.
 - `interaction_severity: "moderate"`: Note in report with monitoring recommendation.
-- `interaction_found: false`: State "No interaction found per NLM RxNav" — do not infer absence of interaction from training data.
+- `interaction_found: false`: State only "No interaction reported by NLM RxNav for this pair"; this does not prove safe co-administration or rule out every interaction source.
 
 **Citation format:**
 When using this in an SA `CitedClaim`, include:

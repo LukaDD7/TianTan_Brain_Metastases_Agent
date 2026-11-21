@@ -6,6 +6,7 @@ independent exact-generation review is still required before clinical closure.
 """
 from copy import deepcopy
 import json
+import re
 from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -35,26 +36,190 @@ class PharmacyEvidencePatch(BaseModel):
 
 PATCH_KINDS = {"evidence_handle", "source_quote"}
 MAX_LOCAL_CONTINUATION_READS = 12
+MAX_LOCAL_PHARMACY_PATCH_ATTEMPTS = 2
+
+
+WITHDRAWAL_ACTION_MARKERS = ("withdraw", "撤回", "删除", "移除")
+WITHDRAWAL_REASON_MARKERS = (
+    "lack", "unsupported", "not support", "no support", "insufficient evidence",
+    "no evidence", "without direct evidence", "unverified", "no readable", "no usable",
+    "缺乏", "不支持", "无支持", "证据不足", "无证据", "没有证据", "无直接证据",
+    "没有直接证据", "无正文", "未能支持", "无法支持")
+LIMITATION_MARKERS = (
+    "limitation", "remaining", "next", "reassess", "re-evaluate",
+    "限制", "后续", "重新评估", "待", "未能", "不能")
+RETENTION_MARKERS = (
+    "not withdraw", "retain", "keep", "continue", "不撤回", "未撤回", "并非撤回",
+    "保留", "维持", "继续", "仍")
+WITHDRAWAL_REJECTION_MARKERS = (
+    "rejected", "rejection", "denied", "deny", "refused", "unsuccessful",
+    "驳回", "否决", "拒绝", "未生效", "无效")
+ORIGIN_MARKERS = ("previous", "prior", "上一版")
+COLLECTIVE_MARKERS = ("all", "both", "these", "全部", "均", "这两条", "这些")
+COLLECTIVE_EXCLUSION_MARKERS = ("other", "except", "其他", "其它", "除外", "排除")
+
+
+def _claim_id_mentioned(disclosure, claim_id):
+    if re.search(r"(?<![A-Za-z0-9_/])" + re.escape(claim_id) + r"(?![A-Za-z0-9_/])", disclosure):
+        return True
+    prefix, separator, number = claim_id.rpartition("_")
+    if not separator or not number.isalnum():
+        return False
+    pattern = (r"(?<![A-Za-z0-9_/])([A-Za-z]+_)([A-Za-z0-9]+"
+               r"(?:/(?:[A-Za-z]+_)?[A-Za-z0-9]+)+)(?![A-Za-z0-9_/])")
+    for match in re.finditer(pattern, disclosure):
+        members = match.group(2).split("/")
+        if (match.group(1) == prefix + separator
+                and any(number == member or claim_id == member for member in members)):
+            return True
+    return False
+
+
+def _withdrawal_negated(clause):
+    return bool(
+        re.search(r"(?:没有|并非|不|未|没|非|无)(?:(?!撤回|删除|移除).){0,8}(?:撤回|删除|移除)", clause)
+        or re.search(r"(?:not|no|never|n't)(?:(?!withdraw).){0,40}withdraw",
+                     clause, flags=re.IGNORECASE))
+
+
+def _withdrawal_pending(clause):
+    return bool(
+        re.search(r"(?:待|拟|建议|计划|将|准备|考虑)(?:(?!撤回|删除|移除).){0,8}(?:撤回|删除|移除)", clause)
+        or re.search(r"(?:撤回|删除|移除)(?:待|尚未|未|进行中|计划|安排|将在|后将|后再)", clause)
+        or re.search(r"\b(?:pending|proposed|planned)\b", clause, flags=re.IGNORECASE)
+        or re.search(r"\b(?:will|would|shall|plan|propose)\b(?:(?!withdraw).){0,40}withdraw",
+                     clause, flags=re.IGNORECASE))
+
+
+def _claim_id_withdrawn(disclosure, claim_id):
+    clauses = [clause for clause in re.split(r"[,，。；;！？!?\n]+|但", disclosure) if clause]
+    target_clauses = [clause for clause in clauses if _claim_id_mentioned(clause, claim_id)]
+    if any(any(marker in clause.casefold()
+               for marker in RETENTION_MARKERS + WITHDRAWAL_REJECTION_MARKERS)
+           or _withdrawal_negated(clause) or _withdrawal_pending(clause)
+           for clause in target_clauses):
+        return False
+    if any(any(marker in clause.casefold() for marker in WITHDRAWAL_ACTION_MARKERS)
+           for clause in target_clauses):
+        return True
+    if not any(
+            any(marker in clause.casefold() for marker in ORIGIN_MARKERS)
+            or re.search(r"原(?=\s*[A-Za-z]+_\d)", clause)
+            for clause in target_clauses):
+        return False
+    any_claim_id = (r"(?<![A-Za-z0-9_/])[A-Za-z]+_[A-Za-z0-9]+"
+                    r"(?:/(?:[A-Za-z]+_)?[A-Za-z0-9]+)*(?![A-Za-z0-9_/])")
+    return any(
+        any(marker in clause.casefold() for marker in WITHDRAWAL_ACTION_MARKERS)
+        and any(marker in clause.casefold() for marker in COLLECTIVE_MARKERS)
+        and not any(marker in clause.casefold()
+                    for marker in COLLECTIVE_EXCLUSION_MARKERS + WITHDRAWAL_REJECTION_MARKERS)
+        and not _withdrawal_negated(clause)
+        and not _withdrawal_pending(clause)
+        and not re.search(any_claim_id, clause)
+        for clause in clauses if clause not in target_clauses)
+
+
+def _without_reference_lists(value):
+    if isinstance(value, dict):
+        return {key: _without_reference_lists(item) for key, item in value.items()
+                if key not in {"evidence_ids", "option_ids"}}
+    if isinstance(value, list):
+        return [_without_reference_lists(item) for item in value]
+    return value
+
+
+def _disclosure_clauses(disclosure):
+    return [clause for clause in re.split(r"[,，。；;！？!?\n]+|但", disclosure) if clause]
+
+
+def _contains_any_claim_id(clause):
+    return bool(re.search(
+        r"(?<![A-Za-z0-9_/])[A-Za-z]+(?:_[A-Za-z0-9]+|-[0-9]+)"
+        r"(?:/(?:[A-Za-z]+_)?[A-Za-z0-9]+)*(?![A-Za-z0-9_/])", clause))
+
+
+def _reason_negated(clause):
+    return bool(
+        re.search(r"(?:并非|并不是|不是)(?:(?!缺乏|不支持|证据不足|无直接证据|没有直接证据|无证据|没有证据).){0,12}"
+                  r"(?:缺乏|不支持|证据不足|无直接证据|没有直接证据|无证据|没有证据)", clause)
+        or "证据充分" in clause
+        or re.search(r"\b(?:not|no|never)\b(?:(?!unsupported|lacking|lack|insufficient).){0,30}"
+                     r"(?:unsupported|lacking|lack|insufficient)", clause, flags=re.IGNORECASE)
+        or re.search(r"\b(?:not|never)\s+(?:without\s+(?:direct\s+)?evidence|"
+                     r"no\s+(?:evidence|support)|unverified|no\s+(?:readable|usable))\b",
+                     clause, flags=re.IGNORECASE))
+
+
+def _limitation_negated(clause):
+    return bool(
+        re.search(r"\b(?:no|not|without)\b(?:(?!remaining|limitation|next|reassess|re-evaluat).){0,40}"
+                  r"(?:remaining|limitation|next|reassess|re-evaluat)", clause, flags=re.IGNORECASE)
+        or re.search(r"\b(?:reassess\w*|re-evaluat\w*)\s+is\s+not\s+(?:needed|required)",
+                     clause, flags=re.IGNORECASE)
+        or re.search(r"(?:无|没有|无需|无须|不需要|不必)(?:剩余)?(?:限制|后续|下一步|重新评估|再评估)",
+                     clause))
+
+
+def _claim_scoped_marker(disclosure, claim_id, markers, negated=None):
+    for clause in _disclosure_clauses(disclosure):
+        lowered = clause.casefold()
+        if not any(marker in lowered for marker in markers):
+            continue
+        if negated and negated(clause):
+            continue
+        if _claim_id_mentioned(clause, claim_id) or not _contains_any_claim_id(clause):
+            return True
+    return False
+
+
+def _contains_list(value):
+    if isinstance(value, list):
+        return True
+    return isinstance(value, dict) and any(_contains_list(item) for item in value.values())
+
+
+def _disclosure_elements(value):
+    value = _without_reference_lists(value)
+    if isinstance(value, list):
+        return [element for item in value for element in _disclosure_elements(item)]
+    if isinstance(value, dict) and _contains_list(value):
+        elements = []
+        scalar_context = {key: item for key, item in value.items() if not _contains_list(item)}
+        if scalar_context:
+            elements.append(scalar_context)
+        for item in value.values():
+            if _contains_list(item):
+                elements.extend(_disclosure_elements(item))
+        return elements
+    return [value]
 
 
 def require_complete_withdrawal_disclosure(output, claim_id):
     """Mechanical visibility of withdrawal rationale, never automatic approval."""
-    assessment = (output or {}).get("pharmacy_assessment") or {}
-    disclosure = json.dumps({
-        "findings": assessment.get("findings") or [],
-        "limitations": assessment.get("limitations") or "",
-    }, ensure_ascii=False)
-    if claim_id not in disclosure:
-        return {"complete": False, "reason": "withdrawal_disclosure_required"}
-    lowered = disclosure.casefold()
-    if not any(marker in lowered for marker in (
-            "withdraw", "撤回", "lack", "unsupported", "not support", "不支持", "缺乏")):
-        return {"complete": False, "reason": "withdrawal_disclosure_required"}
-    if not any(marker in lowered for marker in (
-            "limitation", "remaining", "next", "reassess", "re-evaluate",
-            "限制", "后续", "重新评估", "待", "未能", "不能")):
-        return {"complete": False, "reason": "withdrawal_disclosure_required"}
-    return {"complete": True, "reason": None}
+    from core.revision_context import submitted_clinical_observation
+    projection = submitted_clinical_observation(output)
+    assessment = projection.get("pharmacy_assessment") or {}
+    disclosures = []
+    for finding in assessment.get("findings") or []:
+        disclosures.extend(_disclosure_elements(finding))
+    disclosures.append(str(assessment.get("limitations") or ""))
+    for name, value in projection.items():
+        if name == "pharmacy_assessment" or name.endswith("_citations"):
+            continue
+        disclosures.extend(_disclosure_elements(value))
+    for element in disclosures:
+        disclosure = element if isinstance(element, str) else json.dumps(element, ensure_ascii=False)
+        if not _claim_id_withdrawn(disclosure, claim_id):
+            continue
+        if not _claim_scoped_marker(
+                disclosure, claim_id, WITHDRAWAL_REASON_MARKERS, _reason_negated):
+            continue
+        if not _claim_scoped_marker(
+                disclosure, claim_id, LIMITATION_MARKERS, _limitation_negated):
+            continue
+        return {"complete": True, "reason": None}
+    return {"complete": False, "reason": "withdrawal_disclosure_required"}
 
 
 def complete_label_section_reads(store, context, claims):
@@ -87,6 +252,10 @@ def complete_label_section_reads(store, context, claims):
 def eligible_pharmacy_patch_task(task, record):
     """Return a narrow repair kind only for an identity/quote execution defect."""
     if not isinstance(task, dict) or not valid_clinical_output(record):
+        return None
+    attempts = task.get("attempts", 0)
+    if (not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0
+            or attempts >= MAX_LOCAL_PHARMACY_PATCH_ATTEMPTS):
         return None
     finding = str(task.get("finding_id") or "")
     target = str(task.get("target_field") or "")

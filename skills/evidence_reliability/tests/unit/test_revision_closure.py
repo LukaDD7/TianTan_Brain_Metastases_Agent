@@ -16,7 +16,8 @@ def source():
             'evidence_level':'incorrect source grade', 'source_agent':PO,
             'tool_name':'search_evidence', 'tool_args_json':'{"query":"original"}',
             'source_core_summary':'Original passage', 'evidence_handle':'real-handle',
-            'source_provenance':{'source_sha256':'original'}, 'verified':True}
+            'source_provenance':{'source_sha256':'original'}, 'verified':True,
+            'source_output_id':'run/po/0', 'source_revision':0}
 
 
 def test_ref_restore_preserves_clinical_repair_and_rejects_fabricated_provenance():
@@ -53,20 +54,23 @@ def test_report_revision_id_is_separate_and_schema_roundtrip_keeps_lineage():
     assert loaded['report_claim_revision_id']==first['report_claim_revision_id']
 
 
-def test_ref_inside_revised_claim_is_resolved_and_retains_additional_source():
+def test_ref_inside_revised_claim_is_rejected_as_multi_source_claim():
     import core.v9_orchestrator_graph as graph
     result,errors,_=graph._restore_ref_citations_and_substitute({'claim_citations':[
         {'citation':'REF-1','claim':'Conditional [REF-2]','evidence_level':'revised'}]},
         [source(),{**source(),'claim_id':'other','citation':'Other source'}])
-    assert not errors and '[REF-' not in json.dumps(result)
-    assert len(result['claim_citations'])==2
-    assert result['claim_citations'][0]['claim']=='Conditional [Other source]'
+    assert any('must not contain another REF' in error for error in errors)
+    assert len(result['claim_citations'])==1
+    assert result['claim_citations'][0]['claim']=='Conditional [REF-2]'
 
 
 def test_ref_without_explicit_repair_keeps_source_and_conflicting_repair_is_visible():
     import core.v9_orchestrator_graph as graph
-    result, _, _ = graph._restore_ref_citations_and_substitute({'text':'[REF-1]'}, [source()])
-    assert result['claim_citations']==[source()]
+    result, errors, _ = graph._restore_ref_citations_and_substitute({'text':'[REF-1]'}, [source()])
+    assert not errors
+    claim = result['claim_citations'][0]
+    assert claim['claim']==source()['claim'] and claim['claim_origin']=='verbatim'
+    assert claim['source_output_id']=='run/po/0' and claim['source_revision']==0
     _, errors, _ = graph._restore_ref_citations_and_substitute({'claim_citations':[
         {'citation':'REF-1','claim':'a'}, {'citation':'REF-1','claim':'b'}]}, [source()])
     assert errors and 'conflicting revisions' in errors[0]
@@ -146,11 +150,11 @@ def test_report_expression_and_ambiguous_evidence_never_get_guessed_source_owner
     assert not source_repair_requests([unknown],[source()],latest)
 
 
-def test_preflight_leaves_one_pass_for_formal_source_audit():
+def test_preflight_does_not_consume_formal_source_audit_base_budget():
     import core.v9_orchestrator_graph as graph
     state={'run_contract_context':{'pharmacy_review_v1':True},'sa_revision_count':1,
            'sa_preflight_revision_count':1, 'sa_revision_requests':[{'agent':PO}]}
-    assert graph.route_after_orchestrator_sa_preflight_review(state)==['node_cross_validate','node_conflict_calculate']
+    assert graph.route_after_orchestrator_sa_preflight_review(state)=='node_prepare_sa_revisions'
     state.update(final_report=json.dumps({'claim_citations':[source()]}),
                  sa_outputs=latest_source_outputs(),
                  audit_result={'clinical_findings':[finding()]},gate_1_passed=False)
@@ -240,7 +244,8 @@ def test_reviewed_tasks_get_one_reserved_budget_pass_generic_requests_do_not():
 
 
 def test_binding_repair_requires_actual_valid_claim_binding():
-    old={'agent':PO,'source_revision':0,'output_id':'old','status':'success','output':{},
+    old={'agent':PO,'source_revision':0,'output_id':'old','status':'success',
+         'extraction_method':'structured_response','output':{'oncology_citations':[]},
          'binding_findings':[{'claim_id':'c','reason':'missing_execution_handle','recovery':'Read actual receipt'}]}
     ledger=prepare_tasks({'sa_revision_requests':[{'agent':PO,'reason':'repair'}]},[old])
     new={**old,'source_revision':1,'output_id':'new','extraction_method':'structured_response',
@@ -250,8 +255,41 @@ def test_binding_repair_requires_actual_valid_claim_binding():
     assert task['status']=='unresolved' and 'binding' in task['mechanical_failures'][0]
 
 
+def test_legacy_whole_section_task_accepts_current_executed_window():
+    context=ctx()
+    store=ReceiptStore(context,'t/'+PH)
+    context['_receipt_store']=store
+    row=store.record('search_evidence',{},json.dumps({
+        'status':'success','hits':[{'text':'A'*14000,'provenance':{}}]}))
+    old={'agent':PH,'source_revision':0,'output_id':'old','status':'success',
+         'extraction_method':'structured_response','output':{},
+         'binding_findings':[{'claim_id':'c','source_handle':receipt_handle(row)+':hit:1',
+             'reason':'read_remaining_section_before_citing_label_section',
+             'recovery':'Read every window until continuation_offset is null'}]}
+    legacy={'owner':PH,'finding_id':'binding_c','status':'unresolved',
+            'reason':'read_remaining_section_before_citing_label_section',
+            'required_action':'Read every window until continuation_offset is null',
+            'description':'Legacy whole-section requirement',
+            'target_field':'c','acceptance_checks':[{'kind':'bound_claims','claim_ids':['c']}],
+            'baseline_output_id':'old','baseline_revision':0}
+    ledger=prepare_tasks({'sa_revision_requests':[],
+                          'sa_revision_tasks':{PH+':binding_c':legacy}},[old])
+    with evidence_context(context):
+        read=json.loads(fetch_evidence_receipt(receipt_handle(row)+':hit:1'))
+        output={'pharmacy_citations':[{'claim_id':'c','claim':'visible window',
+                                      'evidence_handle':read['evidence_handle']}]}
+        findings=bind_claim_receipts(output['pharmacy_citations'],store.rows(),context)
+    new={**old,'source_revision':1,'output_id':'new','output':output,'binding_findings':findings}
+    task=evaluate_tasks(ledger,[new])[PH+':binding_c']
+    assert not findings and read['truncated']
+    assert task['status']=='awaiting_clinical_review'
+    assert 'until continuation_offset' not in task['required_action']
+    assert task['baseline_output_id'] is None
+
+
 def test_withdrawing_unsupported_claim_is_a_submission_but_dangling_links_fail():
-    old={'agent':PO,'source_revision':0,'output_id':'old','status':'success','output':{},
+    old={'agent':PO,'source_revision':0,'output_id':'old','status':'success',
+         'extraction_method':'structured_response','output':{'oncology_citations':[]},
          'binding_findings':[{'claim_id':'c','reason':'missing_execution_handle','recovery':'Read or withdraw unsupported assertion'}]}
     ledger=prepare_tasks({'sa_revision_requests':[{'agent':PO,'reason':'repair'}]},[old])
     new={**old,'source_revision':1,'output_id':'new','extraction_method':'structured_response','binding_findings':[],
@@ -307,18 +345,95 @@ def test_nonpassage_tool_body_omitted_by_transport_also_requires_readback():
         read=json.loads(fetch_evidence_receipt(**view['next_read']['args']))
         claim={'claim':'visible window','evidence_handle':read['evidence_handle']}
         assert not bind_claim_receipts([claim],store.rows(),context)
-        assert len(claim['source_core_summary'])==6000
+        assert len(claim['source_core_summary'])==12000
 
 
 def test_read_window_continuation_is_executable():
     context=ctx();store=context['_receipt_store']
-    row=store.record('search_evidence',{},json.dumps({'hits':[{'text':'A'*8000}]}))
+    row=store.record('search_evidence',{},json.dumps({'hits':[{'text':'A'*14000}]}))
     with evidence_context(context):
         one=json.loads(fetch_evidence_receipt(receipt_handle(row)+':hit:1'))
         assert one['read_required'] and one['truncated']
         two=json.loads(fetch_evidence_receipt(**one['next_read']['args']))
-        assert two['offset']==6000 and len(two['text'])==2000
+        assert two['offset']==12000 and len(two['text'])==2000
         assert not two['read_required'] and not two['truncated']
+
+
+def test_downstream_preview_read_request_recovers_same_nonzero_window():
+    from core.clinical_sa_middleware import project_stage1_output_for_downstream
+    context=ctx();store=context['_receipt_store']
+    row=store.record('pubmed_fetch_pmids_skill',{},json.dumps({'status':'success','text':'A'*12000+'B'*5000}))
+    with evidence_context(context):
+        original=json.loads(fetch_evidence_receipt(receipt_handle(row),offset=12000,max_chars=12000))
+        read_row=store.rows()[-1]
+        claim={'claim':'window claim','evidence_handle':original['evidence_handle'],
+               'tool_name':'fetch_evidence_receipt','tool_args':json.loads(read_row['tool_args_json']),
+               'source_core_summary':original['text']}
+        projected=project_stage1_output_for_downstream({'citations':[claim]})
+        citation=projected['citations'][0]
+        request=citation['source_core_summary_projection']['read_request']
+        assert request['args']['offset']==12000 and request['args']['max_chars']==12000
+        assert 'tool_args' not in citation and 'tool_args_json' not in citation
+        recovered=json.loads(fetch_evidence_receipt(**request['args']))
+        assert recovered['offset']==original['offset']
+        assert recovered['text']==original['text']
+        assert recovered['text_sha256']==original['text_sha256']
+
+
+def test_downstream_preview_recovers_same_label_section_window():
+    from core.clinical_sa_middleware import project_stage1_output_for_downstream
+    context=ctx();store=context['_receipt_store']
+    row=store.record('pharmacy_label_lookup',{'drug_name':'pemetrexed'},json.dumps({
+        'status':'success','result_version':'2.0.0','retrieval_status':'content_available',
+        'safety_sections':{'warnings_precautions':'A'*12000+'B'*5000}}))
+    with evidence_context(context):
+        original=json.loads(fetch_evidence_receipt(
+            receipt_handle(row)+':section:warnings_precautions',offset=12000,max_chars=12000))
+        read_row=store.rows()[-1]
+        claim={'claim':'section window claim','evidence_handle':original['evidence_handle'],
+               'tool_name':'fetch_evidence_receipt','tool_args':json.loads(read_row['tool_args_json']),
+               'source_core_summary':original['text']}
+        citation=project_stage1_output_for_downstream({'citations':[claim]})['citations'][0]
+        request=citation['source_core_summary_projection']['read_request']
+        assert request['args']['section']=='warnings_precautions'
+        assert request['args']['offset']==12000
+        recovered=json.loads(fetch_evidence_receipt(**request['args']))
+        assert recovered['source_selector']==original['source_selector']=='section:warnings_precautions'
+        assert recovered['offset']==original['offset']
+        assert recovered['text']==original['text']
+        assert recovered['text_sha256']==original['text_sha256']
+
+
+def test_downstream_preview_recovers_tail_first_aggregated_label_section():
+    from core.clinical_sa_middleware import project_stage1_output_for_downstream
+    context=ctx();store=context['_receipt_store']
+    text='A'*12000+'B'*5000
+    row=store.record('pharmacy_label_lookup',{'drug_name':'pemetrexed'},json.dumps({
+        'status':'success','result_version':'2.0.0','retrieval_status':'content_available',
+        'safety_sections':{'warnings_precautions':text}}))
+    with evidence_context(context):
+        source_handle=receipt_handle(row)+':section:warnings_precautions'
+        tail=json.loads(fetch_evidence_receipt(source_handle,offset=12000,max_chars=12000))
+        claim={'claim':'complete section','evidence_handle':tail['evidence_handle']}
+        findings=bind_claim_receipts([claim],store.rows(),context)
+        assert not findings
+        assert claim['source_core_summary']=='B'*5000
+        fetch_evidence_receipt(source_handle,offset=0,max_chars=12000)
+        assert not bind_claim_receipts([claim],store.rows(),context)
+        assert claim['source_core_summary']==text
+        assert claim['source_snapshot_scope']=={
+            'kind':'complete_label_section','source_handle':receipt_handle(row),
+            'selector':'section:warnings_precautions','original_chars':len(text)}
+        citation=project_stage1_output_for_downstream({'citations':[claim]})['citations'][0]
+        request=citation['source_core_summary_projection']['read_request']
+        assert request['args']=={'receipt_id':receipt_handle(row),'offset':0,
+                                 'max_chars':12000,'section':'warnings_precautions'}
+        recovered=json.loads(fetch_evidence_receipt(**request['args']))
+        windows=[recovered['text']]
+        while recovered.get('next_read'):
+            recovered=json.loads(fetch_evidence_receipt(**recovered['next_read']['args']))
+            windows.append(recovered['text'])
+        assert ''.join(windows)==text
 
 
 def test_time_context_never_infers_clinical_date_from_record():

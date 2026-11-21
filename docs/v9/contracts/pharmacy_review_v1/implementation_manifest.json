@@ -1,0 +1,564 @@
+{
+  "contract_id": "TTBM-MDT-PHARMACY",
+  "contract_version": "1.0.0-rc.1",
+  "engineering_iteration": "rc1.engineering.3",
+  "payload_version": "3.0.0",
+  "created_at": "2026-10-18T10:18:37.467290+00:00",
+  "head": "1f2edc572f272ecdd51826dc3b59577f08080b4b",
+  "branch": "v9-langgraph-refactor",
+  "baseline_kind": "pre-pharmacy dirty working tree",
+  "baseline_manifest": "workspace/traces/pharmacy_contract_v1/development_baseline_20261018/manifest.json",
+  "original_design_hashes_verified": true,
+  "commit_push_deploy_performed": false,
+  "clinical_acceptance": "not_completed",
+  "python": "3.11.15",
+  "dependencies": {
+    "langgraph": "1.2.0",
+    "langgraph-checkpoint": "4.1.0",
+    "deepagents": "0.5.3",
+    "langchain": "1.3.0",
+    "langchain-openai": "1.1.11",
+    "pydantic": "2.12.5",
+    "pytest": "9.0.3"
+  },
+  "files": [
+    {
+      "path": "core/v9_orchestrator_graph.py",
+      "before_sha256": "dad0fe6a676916a6787d8056e20ee88666fe49b7b7c6c82a38a54a0146e78d57",
+      "after_sha256": "a8bc1454232c666eb08c2b8ad6aff8deb317ecbb71cacbb196a36419374de8c6",
+      "status": "changed"
+    },
+    {
+      "path": "core/v9_state.py",
+      "before_sha256": "a2b055102265faff7c002b30393c05677df2bef769cb7e761c7e9dae5211525c",
+      "after_sha256": "062ca22174594b4abce63d83a9cc88cdd91e4eb6d961b8e7122cab08c0d41f12",
+      "status": "changed"
+    },
+    {
+      "path": "core/sa_configs.py",
+      "before_sha256": "e0e6ebf972d75df28518b4afc4412dcb1a715488ebe33f99e0f434f26f616c44",
+      "after_sha256": "90ceb54d50dfefe1adf88e5f8b7e64d700219a98df62bc8f8dbd89732f692523",
+      "status": "changed"
+    },
+    {
+      "path": "core/evidence_policy.py",
+      "before_sha256": "74520841eeb87af17bdaad534ed614e276c36533cb2d3b6265657bc1936dcd75",
+      "after_sha256": "51e4dc8f67b26437ca2a0d747434da4692217b6e8f8639bd9e35323f8a38fa96",
+      "status": "changed"
+    },
+    {
+      "path": "schemas/v6_expert_schemas.py",
+      "before_sha256": "6e03ab14df5dae9d92d17222de17f10b00a9f8bc0df17f42561b13a677a2968f",
+      "after_sha256": "dc64cf87111f07fddb7b315f3dd89d2bcbbdbb5e759c7c16fb151cbaec7ed63f",
+      "status": "changed"
+    },
+    {
+      "path": "schemas/systemic_therapy.py",
+      "before_sha256": "4505d0cc0833e73406a348e31243c2ec636d592e4d7f3694b43d642b292eafd2",
+      "after_sha256": "41c4f2fd1eb38e05754a8c12ab7a2615ad8598fc9afb0a28ce37e03fe310992c",
+      "status": "changed"
+    },
+    {
+      "path": "nodes/node_citation_verify/scripts/verify_citations.py",
+      "before_sha256": "a76ffa2b3e719283defd6d0ecb4c9a94c6fad2ce9410f6598fcad687d1516f16",
+      "after_sha256": "2b96abf34a78b515357560dffa634383c089c51bba7b6821d6fce549b8fffebc",
+      "status": "changed"
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/v2/SKILL.md",
+      "before_sha256": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+      "after_sha256": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+      "status": "unchanged"
+    },
+    {
+      "path": "skills_sa/evidence_auditor_sa/SKILL.md",
+      "before_sha256": "4669b12392c36bca3a721c79308a9b899dae96cf5a61207efddc1960c6c298d3",
+      "after_sha256": "b484be128d1ff59983ff4a453c10cf9f1a8f6393b46d43665deee3addf7259d5",
+      "status": "changed"
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/SKILL.md",
+      "before_sha256": "5fcfa8e3e8566b7620ed54ebcb6c37ff540328994d32f42658eb3e1acf1938f8",
+      "after_sha256": "4b86fe8cb8e7f2de704d32f92915564d3fd4e6d88be5daebff25566e22934409",
+      "status": "changed"
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/scripts/format_report.py",
+      "before_sha256": "095004cd71293e81f6c40fbd1e4f9f8e6d8a4ec2df8b02bec1537eec21571e83",
+      "after_sha256": "ae74862a99a224e865c621b8d826e98e02a88142240313c99a8e28aa6f1c1c98",
+      "status": "changed"
+    },
+    {
+      "path": ".gitignore",
+      "before_sha256": "e36240240e4790bdc3ead9e4c4a77d3bb0bcd8133bd5047e51ca8a68fd289442",
+      "after_sha256": "81dfb3c1ad5619159b4373cb5038aef2bed2d5c1dfe75743c908410222c56023",
+      "status": "changed"
+    },
+    {
+      "path": "skills_orchestrator/sa_preflight_review_skill/SKILL.md",
+      "before_sha256": "f3c5b3bac667eda90f6438d45cf94c2516f20dc189960033d2740f6bec651c30",
+      "after_sha256": "b7a868c2fb39bc1a2e475e511dccace2f396e4c5292d87026c7b25cd73f291a5",
+      "status": "changed"
+    },
+    {
+      "path": "nodes/phase3_gates/tests/unit/test_phase3_gates.py",
+      "before_sha256": "591215e885e2f6883327f92fcbd457d3ea7acf498999b2d53853bcde2c0a7ccc",
+      "after_sha256": "b5bf81d61dac93ae6d13510237a443323c952ca3ae99dac74a05607e2d5fd22b",
+      "status": "changed"
+    },
+    {
+      "path": "core/evidence_receipts.py",
+      "before_sha256": null,
+      "after_sha256": "d5d380a139b1ea1a59525831c5e8178759c176792324bd0e8d6071d5dbf57d89",
+      "status": "new"
+    },
+    {
+      "path": "core/structured_revision.py",
+      "before_sha256": null,
+      "after_sha256": "9ecf24e58f7b6b586db15fab50736b7fd50ca251590e27d0459aeb9d75bcb4c7",
+      "status": "new"
+    },
+    {
+      "path": "schemas/pharmacy.py",
+      "before_sha256": null,
+      "after_sha256": "5e54d1e2be7fb80b8f525c5fbfcb2de68cf0ae857bcfec70e0a543a70f747484",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/SKILL.md",
+      "before_sha256": null,
+      "after_sha256": "45585e416a8177a807db616a7ebada2f520cd30e100a61397779acc014014c8a",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/boundary.md",
+      "before_sha256": null,
+      "after_sha256": "b9083ce9e9697f8861830cf0f3d4902c87e8ffba17177ef527685b3004d3a2cd",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/contracts/input.py",
+      "before_sha256": null,
+      "after_sha256": "e51a8631240b8433e0e417e3b42139f14677fe5a6a4aac3e9cc9e39ab67041eb",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/contracts/output.py",
+      "before_sha256": null,
+      "after_sha256": "7ab63a9cb4fb311121e7eec86e95090c0bd396067c8fe53ba6e39f8c5e08d07e",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/contracts/state.py",
+      "before_sha256": null,
+      "after_sha256": "82ee4ed663d50de24f1ea5b903090c577b8050ba906fcb015bbcbe41a5f05439",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/docs/oncology_pharmacy_sa.md",
+      "before_sha256": null,
+      "after_sha256": "77d1299fd67af78857f8b42a92d347ff9704e30fe55675e5b4c8504611632d02",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/feature.yaml",
+      "before_sha256": null,
+      "after_sha256": "b12750274218a2c0f1e397f75070dd54f13a4a2f917517db99e2a9ca3904b4ba",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/integration.md",
+      "before_sha256": null,
+      "after_sha256": "e71e1aa433ee342033c03de8def76922614fa1e669214df020d87a2af1ec035e",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/problem.md",
+      "before_sha256": null,
+      "after_sha256": "5c3208d576c7da1d4c67daac82085752f1b27a79809dab6e7b11e33c465386b8",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",
+      "before_sha256": null,
+      "after_sha256": "a90c2972d5c5318e2e67ee40d91744b9578c540357d4cd5038ee4837b470452a",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/tests/fixtures.py",
+      "before_sha256": null,
+      "after_sha256": "fb2846118162f03586aca7c595bb871cab46d3d412e6821c326e8bcaabb06349",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/tests/integration/test_pharmacy_integration.py",
+      "before_sha256": null,
+      "after_sha256": "1e55e6e637d8de023295bdce1c5ec7299423f43f35dd74e42e92a571a7579fa6",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/tests/unit/test_pharmacy_contract.py",
+      "before_sha256": null,
+      "after_sha256": "c76ca6cce759dc3f8b09c1cde706533fa18667b310bcc8d65f2abdf80e019483",
+      "status": "new"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/tools.md",
+      "before_sha256": null,
+      "after_sha256": "fe9f53e0e103a0e41e00652f2fcbc0227547fbcc29bfd53171ad9d64ace8540c",
+      "status": "new"
+    },
+    {
+      "path": "docs/v9/contracts/systemic_therapy_v1/README.md",
+      "before_sha256": "85314ef4e93dc7d218e96f3d3cb3dcb322305a9ff8711571a53b19824a8c17ce",
+      "after_sha256": "c30b648974c68591b81eed08ea419749c52a0606dd053df44f6cf8affc655619",
+      "status": "changed",
+      "baseline_method": "single inserted paragraph reversed; not in initial runtime source snapshot"
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/ALGORITHM_CLARIFICATIONS.md",
+      "before_sha256": null,
+      "after_sha256": "9f5f69a3b05bb8ef13bdbc328441f4e36cce7eeb0dfd38d21aab2eb42d19bf93",
+      "status": "contract_or_delivery_document",
+      "baseline_note": ""
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/ALGORITHM_CONTRACT.md",
+      "before_sha256": null,
+      "after_sha256": "11653a9978d3c7e2f29aee23984aacd8a9c5b98c871a9774f3ba0622749254f1",
+      "status": "contract_or_delivery_document",
+      "baseline_note": "original design hashes verified separately"
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/IMPLEMENTATION.md",
+      "before_sha256": null,
+      "after_sha256": "89741f0913b361b286c635c5762ce257fc4250d7fe7e029001c6037d088d12c9",
+      "status": "contract_or_delivery_document",
+      "baseline_note": ""
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/IMPLEMENTATION_PLAN.md",
+      "before_sha256": null,
+      "after_sha256": "b33a961bb25d978a2ee2f3706fceb55faf9dffde007d7bfdfb55121879ead6e5",
+      "status": "contract_or_delivery_document",
+      "baseline_note": "original design hashes verified separately"
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/README.md",
+      "before_sha256": null,
+      "after_sha256": "08fa6670a3b5cb47ae235752c9b784ab6edd0cebe4e09532de3a0995d126a2a5",
+      "status": "contract_or_delivery_document",
+      "baseline_note": ""
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/VERSION_SEMANTICS_DIFF.md",
+      "before_sha256": null,
+      "after_sha256": "e321259db6cbbc15f572523deab9cb5e74653f99813598942370ab8080029060",
+      "status": "contract_or_delivery_document",
+      "baseline_note": "original design hashes verified separately"
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/contract_manifest.json",
+      "before_sha256": null,
+      "after_sha256": "8389403a93821ad037163aeb2892971ba3240752df3700185a0d7557b7fc0391",
+      "status": "contract_or_delivery_document",
+      "baseline_note": ""
+    },
+    {
+      "path": "docs/v9/contracts/pharmacy_review_v1/runtime_graph.mmd",
+      "before_sha256": null,
+      "after_sha256": "68263f562ce69d35bdc22b6c227038dbb6e97def2310118a3ef6a067cd824bf3",
+      "status": "contract_or_delivery_document",
+      "baseline_note": ""
+    }
+  ],
+  "runtime_fingerprint": {
+    "core/v9_orchestrator_graph.py": "a8bc1454232c666eb08c2b8ad6aff8deb317ecbb71cacbb196a36419374de8c6",
+    "core/v9_state.py": "062ca22174594b4abce63d83a9cc88cdd91e4eb6d961b8e7122cab08c0d41f12",
+    "core/sa_configs.py": "90ceb54d50dfefe1adf88e5f8b7e64d700219a98df62bc8f8dbd89732f692523",
+    "core/evidence_policy.py": "51e4dc8f67b26437ca2a0d747434da4692217b6e8f8639bd9e35323f8a38fa96",
+    "schemas/v6_expert_schemas.py": "dc64cf87111f07fddb7b315f3dd89d2bcbbdbb5e759c7c16fb151cbaec7ed63f",
+    "schemas/systemic_therapy.py": "41c4f2fd1eb38e05754a8c12ab7a2615ad8598fc9afb0a28ce37e03fe310992c",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "b484be128d1ff59983ff4a453c10cf9f1a8f6393b46d43665deee3addf7259d5",
+    "skills/universal_bm_mdt_skill/SKILL.md": "4b86fe8cb8e7f2de704d32f92915564d3fd4e6d88be5daebff25566e22934409",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "bc100e68fb18d3e358dee3e9ed01fabff01ee7d5510f16ef0fcd74546f85e98f",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "eefb7b82e42340736b9481ca092d85c4d9a4d19fe9a7386d96907478dc6a311d",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "2b96abf34a78b515357560dffa634383c089c51bba7b6821d6fce549b8fffebc",
+    "core/evidence_receipts.py": "d5d380a139b1ea1a59525831c5e8178759c176792324bd0e8d6071d5dbf57d89",
+    "core/structured_revision.py": "9ecf24e58f7b6b586db15fab50736b7fd50ca251590e27d0459aeb9d75bcb4c7",
+    "schemas/pharmacy.py": "5e54d1e2be7fb80b8f525c5fbfcb2de68cf0ae857bcfec70e0a543a70f747484",
+    "skills_sa/oncology_pharmacy_sa/SKILL.md": "45585e416a8177a807db616a7ebada2f520cd30e100a61397779acc014014c8a",
+    "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py": "a90c2972d5c5318e2e67ee40d91744b9578c540357d4cd5038ee4837b470452a",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "ae74862a99a224e865c621b8d826e98e02a88142240313c99a8e28aa6f1c1c98"
+  },
+  "pharmacy_only_patch": {
+    "path": "workspace/traces/pharmacy_contract_v1/pharmacy_only_delivery.patch",
+    "sha256": "1a9f15746d313a596c41a4e4ebb310cc9a6c17f62afb6544ae32a30b28e6ece8",
+    "scope": "14 baseline source files plus new pharmacy files and one historical README link; excludes prior RC1 changes and new contract docs"
+  },
+  "test_artifacts": [
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_after_diagnostic.xml",
+      "sha256": "b7266db1b9749e306bb3703f04c85f5f4b10d4275aa60c86889947e081678fec",
+      "junit": {
+        "tests": "623",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "8.816"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_delivery.xml",
+      "sha256": "8a2a4b796add39659e41c9bce401443ec22e72161c9e4cb10ce399703e85bc3d",
+      "junit": {
+        "tests": "632",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "2",
+        "time": "6.369"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_delivery_final.xml",
+      "sha256": "fc065467e312aaf1ce3d713087eff4ec5ae22fb286762802a966009c7574d209",
+      "junit": {
+        "tests": "634",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "2",
+        "time": "3.581"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_final.xml",
+      "sha256": "978375fd2df4c00b0145dced4e14971e0acf5a303f940e76fba5296bb47726af",
+      "junit": {
+        "tests": "629",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "8.104"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_first.xml",
+      "sha256": "7310300eb53e7aca92e7531fbc3db0de96e47655ee478160a6274841fac967f5",
+      "junit": {
+        "tests": "617",
+        "errors": "0",
+        "failures": "1",
+        "skipped": "1",
+        "time": "10.426"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/engineering_second.xml",
+      "sha256": "5c06d161ad487e1a691036c18034930c7cddfd8e13eb03d993e0f36fdfe82e19",
+      "junit": {
+        "tests": "617",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "3.931"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/integration_after_diagnostic.xml",
+      "sha256": "a902ebc9fed2e92fc5cbfa2490e97e97c497114e99710de7ea06a158a8295ec6",
+      "junit": {
+        "tests": "2",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "2.019"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/live_synthetic.xml",
+      "sha256": "3e0150fefcf9242ba8660ee0458448e9458481d462208ed9be17e787127a34fe",
+      "junit": {
+        "tests": "1",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "time": "12.527"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/live_synthetic_final.xml",
+      "sha256": "d01c0ebe0cbbfd22f1529226a3af3ff21fa924a4058757cd6613f10a6649a0eb",
+      "junit": {
+        "tests": "1",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "time": "28.731"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/live_synthetic_r2.xml",
+      "sha256": "ef54e4421968db96f7178695604d2d40c033106e63de7fc6819c4c9e9ba6b7bb",
+      "junit": {
+        "tests": "1",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "time": "24.727"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/pharmacy_after_diagnostic.xml",
+      "sha256": "729a83f83a5b9580d3aa0fb70ea3a49b639754e67001f5faa040edcbc82c7595",
+      "junit": {
+        "tests": "32",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "1.647"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/pharmacy_final_unit_integration.xml",
+      "sha256": "194fcb9d5bdef67ab7428ee682965ec07852ffcbc9d39ed21b8ab89391147c3d",
+      "junit": {
+        "tests": "38",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "1",
+        "time": "4.551"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/receipt_edges_before_fix.xml",
+      "sha256": "98d1dc45c93496ce83a584c8dddd33476be0cdc4829a42b02f689df60b08ab74",
+      "junit": {
+        "tests": "2",
+        "errors": "0",
+        "failures": "2",
+        "skipped": "0",
+        "time": "4.726"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/receipt_target_before_fix.xml",
+      "sha256": "f7d07f59992c7383b813babd4a989925a256100e3917b7afe5765f1719205753",
+      "junit": {
+        "tests": "2",
+        "errors": "0",
+        "failures": "2",
+        "skipped": "0",
+        "time": "1.391"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/revision_and_obligation_before_fix.xml",
+      "sha256": "00d4e3543d149b87413392f9704996c3b713ad5f7aa9c105ea4c6c7b7e8eb336",
+      "junit": {
+        "tests": "5",
+        "errors": "0",
+        "failures": "5",
+        "skipped": "0",
+        "time": "3.912"
+      }
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/develop_skill_validation_delivery.log",
+      "sha256": "5e110ea07bbfb3064a275a37474ee651ce9c167ba90c163437975160bedee0cf"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/case16_e2e_20261018/execution_receipt.json",
+      "sha256": "db5f16522076cea53f40ff2853b4655fb795dea9a3da3ae8af5d16f247ca3e70"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/case16_e2e_r2_20261018/execution_receipt.json",
+      "sha256": "e931e95c9db49e364a65ac7007622824f47537b6fce3c4dfbb02fdc70e1ea662"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/case16_e2e_r2_20261018/termination_note.json",
+      "sha256": "3b8fedc8461cdc3233628fe6563e10d24e75db6b4a75fae737254f714fab080d"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/case16_e2e_r2_20261018/current_validator_posthoc.json",
+      "sha256": "4828a021c063fd08a51ed31468605538cb0c506cfca795e6a0a5085d5413e376"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/case16_e2e_r2_20261018/fresh_output_posthoc.json",
+      "sha256": "445defb499eaacca560ef195737be17b96b7dd4edce474fec16d7ffda9e46852"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/live_synthetic_final_20261018/agent_record.json",
+      "sha256": "fa0070e1e786ce8a3a5cb1a63c73acd5d98abd42549c09772d394803ece7ca59"
+    },
+    {
+      "path": "workspace/traces/pharmacy_contract_v1/live_synthetic_final_20261018/agent_record_revision1.json",
+      "sha256": "e1b3e146f7ab94a3819e94d27b81aa3a71b4fba64c73afd28e4e899f5c98493c"
+    }
+  ],
+  "case16_r2_status": {
+    "status": "process_finished",
+    "exit_code": -2,
+    "elapsed_seconds": 1567.4,
+    "finished_at": "2026-10-18T10:14:44.821654+00:00"
+  },
+  "case16_r2_vs_final_runtime_differences": [
+    {
+      "path": "core/v9_orchestrator_graph.py",
+      "run_start_sha256": "6e4f09b8e97e957531bdf50eec58139343576bd650eb1bd4872d59398ee3e4f5",
+      "delivery_sha256": "a8bc1454232c666eb08c2b8ad6aff8deb317ecbb71cacbb196a36419374de8c6"
+    },
+    {
+      "path": "core/evidence_policy.py",
+      "run_start_sha256": "60c23ee1cac420f7e667b6ad7e758a21e544f2c77c66d943325dee2d7dfde813",
+      "delivery_sha256": "51e4dc8f67b26437ca2a0d747434da4692217b6e8f8639bd9e35323f8a38fa96"
+    },
+    {
+      "path": "core/evidence_receipts.py",
+      "run_start_sha256": "3e0f13e8e980e48acd443847a255e4d73b9a9b349c3ae79c2be74c00d56b3ff8",
+      "delivery_sha256": "d5d380a139b1ea1a59525831c5e8178759c176792324bd0e8d6071d5dbf57d89"
+    },
+    {
+      "path": "core/structured_revision.py",
+      "run_start_sha256": null,
+      "delivery_sha256": "9ecf24e58f7b6b586db15fab50736b7fd50ca251590e27d0459aeb9d75bcb4c7"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/SKILL.md",
+      "run_start_sha256": "692d00f0edd0f707a3f382e7e1a00942bc0922ba9b0bd5c5fab2b9dbf00f998f",
+      "delivery_sha256": "45585e416a8177a807db616a7ebada2f520cd30e100a61397779acc014014c8a"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",
+      "run_start_sha256": "039dfdb014cdaa8fd69bd38a24bbed5ad22eb4d9617f447eca4cf783da041ac6",
+      "delivery_sha256": "a90c2972d5c5318e2e67ee40d91744b9578c540357d4cd5038ee4837b470452a"
+    }
+  ],
+  "validation_scopes": {
+    "regression": "final runtime; 632 passed, 2 skipped",
+    "sqlite_integration": "final runtime; actual graph/checkpoint",
+    "azure_two_turn": "real model and checkpoint; final fresh-output guard, before final deterministic receipt drug/policy additions",
+    "case16_r2": "frozen pre-final runtime; interrupted after observed chairman APITimeoutError; no final report",
+    "posthoc": "final validator on original R2 state; 5 findings; does not repair or complete original run"
+  },
+  "secret_boundary": {
+    "env_exists": true,
+    "env_mode": "0o600",
+    "env_tracked": false,
+    "env_ignored": true,
+    "configured_key_values_scanned": true,
+    "configured_key_content_found_outside_env": false,
+    "scanned_files": 183,
+    "source_or_artifact_upload_performed": false,
+    "azure_inference_used": true
+  },
+  "limitations": [
+    "No completed final-source Case16 MDT report",
+    "No doctor blinded clinical acceptance",
+    "No full free-text fact recall guarantee",
+    "No measured clinical improvement rate"
+  ]
+}

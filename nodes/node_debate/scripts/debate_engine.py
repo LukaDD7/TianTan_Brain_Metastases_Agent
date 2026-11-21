@@ -81,17 +81,13 @@ def _run_debate_turn(
     if run_id != "unknown" and run_dir:
         try:
             from core.trace_recorder import get_sa_checkpointer
-            from deepagents import create_deep_agent
-            from core.sa_configs import get_sa_config
+            from core.clinical_sa_middleware import create_clinical_agent
 
             sa_checkpointer = get_sa_checkpointer(agent, run_dir)
             if sa_checkpointer:
-                sa_config = get_sa_config(agent)
-                _DEEPAGENTS_PARAMS = {"system_prompt", "tools", "model", "temperature", "subagents", "checkpointer", "memory"}
-                agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
-                agent_kwargs["checkpointer"] = sa_checkpointer
-
-                agent_instance = create_deep_agent(**agent_kwargs)
+                agent_instance = create_clinical_agent(
+                    model=llm, name=agent, checkpointer=sa_checkpointer,
+                )
                 sa_thread_config = {"configurable": {"thread_id": f"{run_id}/{agent}"}}
                 prior_state = agent_instance.get_state(sa_thread_config)
                 prior_msgs = (prior_state.values or {}).get("messages") or []

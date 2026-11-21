@@ -103,7 +103,25 @@ def audit_metrics(report, audit_output):
     scr = sum(supported(c) for c in claims) / len(claims) if claims else 0.0
     missing = [c.get('claim_id') for c in claims if not reviewed(c)]
     violations = bool(audit_output.get('detected_violations'))
+    origin_metrics = {
+        origin: {'total': 0, 'supported': 0, 'failed': 0}
+        for origin in ('verbatim', 'derived', 'unclassified')
+    }
+    for claim in claims:
+        origin = claim.get('claim_origin')
+        if origin not in {'verbatim', 'derived'}:
+            source_claim = claim.get('source_claim')
+            if isinstance(source_claim, str) and claim.get('source_claim_id'):
+                origin = 'verbatim' if claim.get('claim') == source_claim else 'derived'
+            else:
+                origin = 'unclassified'
+        origin_metrics[origin]['total'] += 1
+        origin_metrics[origin]['supported' if supported(claim) else 'failed'] += 1
+    claim_origin_metrics = {'total_claims': len(claims), **origin_metrics}
     return {'egr':egr,'support_consistency_rate':scr,'auditor_pass_threshold':audit_output.get('pass_threshold'),
+            'claim_origin_metrics':claim_origin_metrics,
+            'derived_claim_count':origin_metrics['derived']['total'],
+            'derived_claim_support_failures':origin_metrics['derived']['failed'],
             'audit_findings_support_failures':sum(not supported(c) for c in claims),
             'audit_findings_count':len(claims),'has_detected_violations':violations,
             'egr_passed':egr>=0.85,'support_passed':scr>=0.85,

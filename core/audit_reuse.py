@@ -9,7 +9,8 @@ import json
 AUDIT_CLAIM_PROJECTION_FIELDS = (
     'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
     'evidence_handle', 'evidence_receipt_id', 'verified', 'source_agent',
-    'source_claim_id',
+    'source_claim_id', 'source_output_id', 'source_revision', 'claim_origin',
+    'derived_from_claim_ids',
 )
 
 

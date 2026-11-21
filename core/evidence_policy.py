@@ -48,6 +48,9 @@ def validate_context(context: dict | None) -> dict:
     if ctx.get("pharmacy_review_v1"):
         ctx.update(systemic_contract_v2=True, contract_id="TTBM-MDT-PHARMACY",
                    contract_version="1.0.0-rc.1", payload_version="3.0.0")
+        mode = ctx.setdefault("pharmacy_execution_mode", "stable_v1")
+        if mode not in {"stable_v1", "legacy"}:
+            raise ValueError("Unknown pharmacy execution mode")
     if ctx.get('evidence_handoff_version'):
         if ctx['evidence_handoff_version'] != '1.0.0':
             raise ValueError('unsupported_evidence_handoff_version')
@@ -102,7 +105,8 @@ def build_fingerprint(root: Path) -> dict:
              "skills/safety_invariants_audit_skill/SKILL.md",
              "skills_sa/oncology_pharmacy_sa/SKILL.md", "skills_sa/oncology_pharmacy_sa/scripts/review_contract.py",
              "core/schema_repair.py", "core/schema_recovery.py", "core/audit_reuse.py",
-             "core/harness_observability.py",
+             "core/local_pharmacy_patch.py",
+             "core/harness_observability.py", "core/clinical_sa_middleware.py",
              "skills/universal_bm_mdt_skill/scripts/format_report.py", "utils/llm_factory.py", "config.py"]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills/full_pdf_evidence/scripts").glob("*.py"))]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills_sa").glob("*/SKILL.md")) if str(p.relative_to(root)) not in files]
@@ -210,7 +214,7 @@ def make_evidence_middleware(context: dict, allowed_tools: set[str]):
 
         def deny(self, request):
             name = request.tool_call["name"]
-            if name in allowed_tools or name == "write_todos":
+            if name in allowed_tools:
                 return None
             if name == "read_file":
                 path = (request.tool_call.get("args") or {}).get("file_path", "")

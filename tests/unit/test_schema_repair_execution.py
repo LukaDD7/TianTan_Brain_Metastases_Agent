@@ -5,8 +5,12 @@ from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel, Field
+import pytest
 
-from core.schema_repair import schema_repair_checkpoint_context
+from core.schema_repair import (
+    SchemaContractValidationError, SchemaRepairEnvelope,
+    schema_repair_checkpoint_context, validate_specialist_output,
+)
 
 
 class SmallOutput(BaseModel):
@@ -122,7 +126,7 @@ def test_schema_recovery_arbitration_is_deterministic_and_bounded(monkeypatch):
                         "error_type": "SchemaContractValidationError",
                         "error_message": "status invalid", "output": {"_error": "bad"},
                         "output_id": "run/imaging/0", "source_revision": 0,
-                        "extraction_method": "error"}],
+                        "extraction_method": "error", "schema_recovery_available": True}],
         "sa_revision_count": 2, "sa_revision_requests": [],
         "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
         "sa_completion_passed": False, "sa_completion_errors": ["status invalid"],
@@ -226,7 +230,7 @@ def test_schema_recovery_graph_reaches_fresh_output_without_deepagent(monkeypatc
                             "error_type": "SchemaContractValidationError",
                             "error_message": "status invalid", "output": {"_error": "bad"},
                             "output_id": "run/imaging/0", "source_revision": 0,
-                            "extraction_method": "error"}],
+                            "extraction_method": "error", "schema_recovery_available": True}],
             "sa_revision_count": 2, "sa_revision_requests": [],
             "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
             "sa_completion_passed": False, "sa_completion_errors": ["status invalid"],
@@ -239,3 +243,1195 @@ def test_schema_recovery_graph_reaches_fresh_output_without_deepagent(monkeypatc
     statuses = [row["status"] for row in result["sa_revision_tasks"].values()
                 if row["finding_id"] == "schema_repair_imaging-specialist"]
     assert statuses == ["awaiting_clinical_review"]
+
+
+def test_new_rejected_output_after_admitted_revision_still_gets_direct_repair():
+    from core.schema_repair import rejected_output_validation_error
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "old-rejected", "name": "SmallOutput", "args": {},
+        }]),
+        ToolMessage(content="Error: old missing status", tool_call_id="old-rejected"),
+        AIMessage(content="", tool_calls=[{
+            "id": "old-admitted", "name": "SmallOutput", "args": {"status": "valid"},
+        }]),
+        ToolMessage(content="Output accepted", tool_call_id="old-admitted"),
+        AIMessage(content="", tool_calls=[{
+            "id": "new-rejected", "name": "SmallOutput", "args": {},
+        }]),
+        ToolMessage(content="Error: new missing status", tool_call_id="new-rejected"),
+    ]
+    error = rejected_output_validation_error(messages, "SmallOutput", SmallOutput)
+    assert error is not None
+    context = schema_repair_checkpoint_context(messages, "SmallOutput")
+    assert context["tool_contract_error"] == "Error: new missing status"
+
+
+def test_projected_direct_repair_restores_omitted_fields_and_original_citations(monkeypatch):
+    from typing import Literal
+    import core.v9_orchestrator_graph as graph
+
+    class ProjectedOutput(BaseModel):
+        status: Literal["valid"]
+        required: str
+        note: str = "DEFAULT"
+        keep: str = "DEFAULT"
+        citations: list[dict] = Field(default_factory=list)
+
+    rejected = {
+        "status": "bad", "required": "ORIGINAL REQUIRED FIELD",
+        "note": "ORIGINAL NOTE", "keep": "ORIGINAL CLINICAL FIELD",
+        "citations": [{"claim_id": "original-claim", "claim": "original evidence"}],
+    }
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "projected-rejected", "name": "ProjectedOutput", "args": rejected,
+        }]),
+        ToolMessage(content="Error: status must be valid", tool_call_id="projected-rejected"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("checkpoint rejection must go directly to repair")
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            class Repair:
+                def invoke(self, payload):
+                    return SchemaRepairEnvelope(output={
+                        "status": "valid", "required": "REWRITTEN REQUIRED FIELD",
+                        "note": "REWRITTEN NOTE", "keep": "REWRITTEN CLINICAL FIELD",
+                        "citations": [{"claim_id": "rewritten-claim"}],
+                    })
+            return Repair()
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=ProjectedOutput)})
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert record["output"]["required"] == "ORIGINAL REQUIRED FIELD"
+    assert record["output"]["note"] == "ORIGINAL NOTE"
+    assert record["output"]["keep"] == "ORIGINAL CLINICAL FIELD"
+    assert record["output"]["citations"] == rejected["citations"]
+
+
+def test_schema_only_full_context_repair_also_preserves_omitted_fields(monkeypatch):
+    from typing import Literal
+    import core.v9_orchestrator_graph as graph
+
+    class FullOutput(BaseModel):
+        status: Literal["valid"]
+        note: str = "DEFAULT"
+        keep: str = "DEFAULT"
+        citations: list[dict] = Field(default_factory=list)
+
+    rejected = {"status": "bad", "note": "ORIGINAL NOTE",
+                "keep": "ORIGINAL CLINICAL FIELD",
+                "citations": [{"claim_id": "original-claim"}]}
+    messages = [AIMessage(content="", tool_calls=[{
+        "id": "full-rejected", "name": "FullOutput", "args": rejected,
+    }]), ToolMessage(content="Error: invalid status", tool_call_id="full-rejected")]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("schema-only repair must not resume the clinical agent")
+
+    class Model:
+        def with_structured_output(self, schema):
+            class Repair:
+                def invoke(self, payload):
+                    return FullOutput(status="valid")
+            return Repair()
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=FullOutput)})
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+        "is_revision": True, "source_revision": 1,
+        "revision_tasks": [{"target_field": "structured_output"}],
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert record["output"]["note"] == "ORIGINAL NOTE"
+    assert record["output"]["keep"] == "ORIGINAL CLINICAL FIELD"
+    assert record["output"]["citations"] == rejected["citations"]
+
+
+def test_direct_repair_exposes_later_validator_without_rewriting_unrelated_required_fields(monkeypatch):
+    from typing import Literal
+    from pydantic import model_validator
+    import core.v9_orchestrator_graph as graph
+
+    class LayeredAssessment(BaseModel):
+        status: Literal["valid"]
+        claim_id: str
+        optional_note: str | None = None
+
+    class LayeredOutput(BaseModel):
+        assessment: LayeredAssessment
+        required: str
+        citations: list[dict] = Field(default_factory=list)
+
+        @model_validator(mode="after")
+        def linked_claim(self):
+            allowed = {row.get("claim_id") for row in self.citations}
+            if self.assessment.claim_id not in allowed:
+                raise ValueError("Unknown evidence claim_id")
+            return self
+
+    rejected = {
+        "assessment": {"status": "bad", "claim_id": "missing",
+                       "optional_note": "ORIGINAL NESTED NOTE"},
+        "required": "ORIGINAL REQUIRED FIELD",
+        "citations": [{"claim_id": "c1", "claim": "original evidence"}],
+    }
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "layered-rejected", "name": "LayeredOutput", "args": rejected,
+        }]),
+        ToolMessage(content="Error: status must be valid", tool_call_id="layered-rejected"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("checkpoint rejection must go directly to repair")
+
+    repairs = [
+        {"assessment": {"status": "valid"},
+         "required": "FIRST REWRITE", "citations": [{"claim_id": "rewritten"}]},
+        {"assessment": {"claim_id": "c1"},
+         "required": "SECOND REWRITE", "citations": [{"claim_id": "rewritten"}]},
+    ]
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            class Repair:
+                def invoke(self, payload):
+                    calls.append(payload)
+                    return SchemaRepairEnvelope(output=repairs[len(calls) - 1])
+            return Repair()
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=LayeredOutput)})
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert len(calls) == 2
+    assert record["output"]["assessment"] == {
+        "status": "valid", "claim_id": "c1", "optional_note": "ORIGINAL NESTED NOTE"}
+    assert record["output"]["required"] == "ORIGINAL REQUIRED FIELD"
+    assert record["output"]["citations"] == rejected["citations"]
+
+
+def test_failed_quality_revision_cannot_turn_stale_report_into_new_synthesis(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    def forbidden_llm():
+        raise AssertionError("current SA execution failure needs no clinical arbitration")
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", forbidden_llm)
+    state = {
+        "patient_input": "synthetic",
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
+        "gate_1_passed": False,
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "failed",
+            "error_type": "SystemicContractValidationError",
+            "error_message": "treatment_history.4 is invalid", "output": {"_error": "bad"},
+            "output_id": "run/primary/2", "source_revision": 2,
+            "extraction_method": "error", "schema_recovery_available": True,
+        }],
+        "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_requests": [], "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
+        "sa_completion_passed": False,
+        "run_contract_context": {},
+        "stage_1_agents": ["primary-oncology-specialist"], "stage_2_agents": [],
+    }
+    assert graph._infer_failure_stage(state) == "sa_completion"
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "revise_sa"
+    assert result["failure_arbitration_decision"]["failure_stage"] == "sa_completion"
+    assert result["sa_revision_requests"][0]["agent"] == "primary-oncology-specialist"
+    assert graph.route_after_failure_arbitration({**state, **result}) == "node_prepare_sa_revisions"
+    prepared = graph.node_prepare_sa_revisions({**state, **result})
+    assert prepared["sa_revision_requests"][0]["finding_id"] == (
+        "schema_repair_primary-oncology-specialist")
+
+
+def test_report_node_refuses_failed_current_source_before_buying_a_model_call(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    def forbidden_llm():
+        raise AssertionError("an unavailable clinical source must block report execution")
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", forbidden_llm)
+    result = graph.node_orchestrator_review({
+        "patient_input": "synthetic",
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "failed",
+            "error_type": "SystemicContractValidationError", "error_message": "invalid Output",
+            "output": {"_error": "bad"}, "output_id": "run/primary/2",
+            "source_revision": 2, "extraction_method": "error",
+        }],
+        "messages": [], "revision_count": 1,
+    })
+    assert result["final_report"] is None
+    assert result["sa_completion_passed"] is False
+    assert result["report_execution_receipt"]["status"] == "incomplete"
+    assert result["report_execution_receipt"]["error_kind"] == "unavailable_clinical_source"
+    assert result["report_execution_receipt"]["retryable"] is False
+    assert "revision_count" not in result
+
+
+def test_structured_completion_pydantic_failure_is_a_formal_contract_error(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            yield {"messages": [AIMessage(content="unfinished")]}
+
+    class Model:
+        def with_structured_output(self, schema):
+            class Structured:
+                def invoke(self, messages):
+                    PrimaryOncologyOutputV2.model_validate({})
+            return Structured()
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=PrimaryOncologyOutputV2)})
+    with evidence_context({"systemic_contract_v2": True}):
+        record = graph.call_specialist({
+            "agent_name": "primary-oncology-specialist", "patient_input": "synthetic",
+            "run_contract_context": {"systemic_contract_v2": True},
+        })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert record["error_type"] == "SystemicContractValidationError"
+    assert record["schema_recovery_available"] is False
+    assert "validation error" in record["error_message"]
+    assert graph.schema_repair_recovery_requests({
+        "sa_outputs": [record], "sa_schema_recovery_count": 0,
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": record["error_message"],
+        }],
+    }) == []
+
+
+def test_post_validation_failure_has_no_rejected_output_to_recover(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from schemas.v6_expert_schemas import PrimaryOncologyOutputV2
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            yield {"structured_response": {"payload_version": "2.0.0"}}
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": object(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=PrimaryOncologyOutputV2),
+    })
+    monkeypatch.setattr(
+        "schemas.v6_expert_schemas.read_primary_oncology_output",
+        lambda output: (_ for _ in ()).throw(ValueError("post-validation failed")),
+    )
+    with evidence_context({"systemic_contract_v2": True}):
+        record = graph.call_specialist({
+            "agent_name": "primary-oncology-specialist", "patient_input": "synthetic",
+            "run_contract_context": {"systemic_contract_v2": True},
+        })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert record["error_type"] == "SystemicContractValidationError"
+    assert record["schema_recovery_available"] is False
+    assert graph.schema_repair_recovery_requests({
+        "sa_outputs": [record], "sa_schema_recovery_count": 0,
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": record["error_message"],
+        }],
+    }) == []
+
+
+def test_malformed_output_history_does_not_crash_schema_recovery():
+    import core.v9_orchestrator_graph as graph
+
+    record = {
+        "agent": "primary-oncology-specialist", "status": "failed",
+        "error_type": "SystemicContractValidationError", "error_message": "invalid Output",
+        "output": {"_error": "bad"}, "output_id": "run/primary/2",
+        "source_revision": 2, "extraction_method": "error",
+        "schema_recovery_available": True,
+    }
+    requests = graph.schema_repair_recovery_requests({
+        "sa_outputs": [None, record], "sa_schema_recovery_count": 0,
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "invalid Output",
+        }],
+    })
+    assert [row["agent"] for row in requests] == ["primary-oncology-specialist"]
+    plan = graph.schema_repair_recovery_plan({
+        "sa_outputs": [None, {"status": "failed"}, record],
+        "sa_schema_recovery_count": 0, "sa_revision_requests": requests,
+        "sa_revision_tasks": {}, "failure_arbitration_decision": {"action": "revise_sa"},
+    })
+    assert plan["authorized"] is True
+    assert list(plan["owner_tasks"]) == ["primary-oncology-specialist"]
+
+
+def test_legacy_schema_failure_without_recovery_proof_fails_closed():
+    import core.v9_orchestrator_graph as graph
+
+    record = {
+        "agent": "primary-oncology-specialist", "status": "failed",
+        "error_type": "SystemicContractValidationError", "error_message": "invalid Output",
+        "output": {"_error": "bad"}, "output_id": "run/primary/2",
+        "source_revision": 2, "extraction_method": "error",
+    }
+    assert graph.schema_repair_recovery_requests({
+        "sa_outputs": [record], "sa_schema_recovery_count": 0,
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "invalid Output",
+        }],
+    }) == []
+
+
+def test_missing_invoked_output_is_also_a_hard_source_execution_failure(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.run_artifacts import terminal_execution_reasons, unavailable_clinical_outputs
+
+    def forbidden_llm():
+        raise AssertionError("a missing invoked Output must block report execution")
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", forbidden_llm)
+    valid_imaging = {
+        "agent": "imaging-specialist", "status": "success", "output": {"reasoning": "ok"},
+        "output_id": "run/imaging/0", "source_revision": 0,
+        "extraction_method": "structured_response",
+    }
+    state = {
+        "stage_1_agents": ["imaging-specialist", "primary-oncology-specialist"],
+        "stage_2_agents": [], "sa_outputs": [valid_imaging],
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"}, "messages": [],
+    }
+    result = graph.node_orchestrator_review(state)
+    assert result["final_report"] is None
+    assert result["sa_revision_requests"][0]["agent"] == "primary-oncology-specialist"
+    assert "missing_clinical_execution_provenance" in terminal_execution_reasons(state)
+    assert unavailable_clinical_outputs([None], [])[0]["error_type"] == (
+        "malformed_clinical_output_record")
+
+
+def test_required_clinical_list_completion_bypasses_formal_patch(monkeypatch):
+    from typing import Literal
+    import core.v9_orchestrator_graph as graph
+
+    class OncologyPharmacyOutput(BaseModel):
+        status: Literal["valid"]
+        pharmacy_assessment: dict
+
+    rejected = {"status": "bad", "pharmacy_assessment": {
+        "fact_checks": [], "clinical_marker": "preserve-rejected-clinical-context",
+    }}
+    messages = [AIMessage(content="", tool_calls=[{
+        "id": "out-clinical", "name": "OncologyPharmacyOutput", "args": rejected,
+    }]), ToolMessage(content="Error: fact_checks must cover seven parameters",
+                     tool_call_id="out-clinical")]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+        def stream(self, *args, **kwargs):
+            raise AssertionError("clinical completion must not resume DeepAgent")
+
+    completed = {"status": "valid", "pharmacy_assessment": {"fact_checks": [
+        {"parameter": name} for name in ("current_medications", "neutrophils", "platelets",
+                                        "renal_function", "hepatic_function", "prior_toxicity",
+                                        "patient_preferences")]}}
+
+    prompts = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is OncologyPharmacyOutput, "formal SchemaRepairEnvelope must not be purchased"
+            def invoke(messages):
+                prompts.append(messages[-1].content)
+                return OncologyPharmacyOutput.model_validate(completed)
+            return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=OncologyPharmacyOutput)})
+    record = graph.call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert record["output"] == completed
+    assert record["formal_repair_attempted"] is False
+    assert record["path"] == "deepagent+direct_structured_completion"
+    assert "preserve-rejected-clinical-context" in prompts[0]
+
+
+@pytest.mark.parametrize("error_kind", ["evidence", "option", "malformed_option", "missing_option"])
+def test_direct_clinical_completion_formal_repair_boundaries(monkeypatch, error_kind):
+    from typing import Literal
+    from pydantic import model_validator
+    import core.v9_orchestrator_graph as graph
+
+    class Assessment(BaseModel):
+        code: Literal["good"]
+        fact_checks: list[dict]
+        option_reviews: list[dict]
+        evidence_obligations: list[dict] = Field(default_factory=list)
+        monitoring_and_reassessment: list[dict] = Field(default_factory=list)
+
+    class OncologyPharmacyOutput(BaseModel):
+        status: Literal["valid"]
+        pharmacy_assessment: Assessment
+        pharmacy_citations: list[dict]
+
+        @model_validator(mode="after")
+        def known_references(self):
+            assessment = (self.pharmacy_assessment if isinstance(self.pharmacy_assessment, dict)
+                          else self.pharmacy_assessment.model_dump())
+            known = {row["claim_id"] for row in self.pharmacy_citations}
+            declared = {row["source_option_id"] for row in assessment["option_reviews"]}
+            for row in assessment["option_reviews"]:
+                unknown = set(row.get("evidence_ids", [])) - known
+                if unknown:
+                    raise ValueError(f"Unknown evidence claim_id: {sorted(unknown)}")
+            for row in assessment.get("evidence_obligations", []):
+                if not set(row.get("option_ids", [])).issubset(declared):
+                    raise ValueError("Unknown pharmacy option reference")
+            return self
+
+    names = ("current_medications", "neutrophils", "platelets", "renal_function",
+             "hepatic_function", "prior_toxicity", "patient_preferences")
+    rejected = {
+        "status": "bad",
+        "pharmacy_assessment": {
+            "code": "good",
+            "fact_checks": [],
+            "option_reviews": [{"source_option_id": "o1", "evidence_ids": ["ph_keep"]}],
+        },
+        "pharmacy_citations": [{"claim_id": "ph_keep"}],
+    }
+    completed = {
+        "status": "valid",
+        "pharmacy_assessment": {
+            "code": ("bad" if error_kind == "missing_option" else "good"),
+            "fact_checks": [{"parameter": name} for name in names],
+            "option_reviews": [{
+                "source_option_id": "o1",
+                "evidence_ids": (["ph_unknown", "ph_keep"]
+                                 if error_kind in {"evidence", "missing_option"} else ["ph_keep"]),
+            }],
+            "evidence_obligations": ([] if error_kind in {"evidence", "missing_option"} else [{
+                "option_ids": ("OPT_UNKNOWN_WRONG" if error_kind == "malformed_option"
+                               else ["OPT_UNKNOWN_WRONG"]),
+            }]),
+            "monitoring_and_reassessment": ([{}] if error_kind == "missing_option" else []),
+        },
+        "pharmacy_citations": [{"claim_id": "ph_keep"}],
+    }
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "out-clinical", "name": "OncologyPharmacyOutput", "args": rejected,
+        }]),
+        ToolMessage(content="Error: clinical completion required", tool_call_id="out-clinical"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+        def stream(self, *args, **kwargs):
+            raise AssertionError("recovery must not resume DeepAgent")
+
+    model_schemas = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            model_schemas.append(schema)
+            if schema is SchemaRepairEnvelope:
+                attacked = json.loads(json.dumps(completed))
+                attacked["pharmacy_assessment"]["code"] = "good"
+                if error_kind == "missing_option":
+                    attacked["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] = ["ph_keep"]
+                    attacked["pharmacy_assessment"]["monitoring_and_reassessment"][0]["option_ids"] = ["o1"]
+                else:
+                    attacked["pharmacy_assessment"]["evidence_obligations"][0]["option_ids"] = ["o1"]
+                return SimpleNamespace(invoke=lambda messages: SchemaRepairEnvelope(output=attacked))
+            assert schema is OncologyPharmacyOutput
+            def invoke(messages):
+                return OncologyPharmacyOutput.model_construct(
+                    **{**completed, "pharmacy_assessment": Assessment.model_construct(
+                        **completed["pharmacy_assessment"])})
+            return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=OncologyPharmacyOutput)})
+    record = graph.call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    if error_kind == "evidence":
+        assert record["status"] == "success"
+        assert record["output"]["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] == ["ph_keep"]
+        assert record["formal_repair_attempted"] is True
+        assert record["path"] == "deepagent+direct_schema_repair"
+    elif error_kind == "missing_option":
+        assert record["status"] == "failed"
+        assert record["formal_repair_attempted"] is True
+        assert "monitoring_and_reassessment.0.option_ids" in record["error_message"]
+        assert model_schemas == [OncologyPharmacyOutput, SchemaRepairEnvelope]
+    else:
+        assert record["status"] == "failed"
+        assert record["formal_repair_attempted"] is False
+        assert "Unknown pharmacy option reference" in record["error_message"]
+        assert model_schemas == [OncologyPharmacyOutput]
+
+
+def test_formal_merge_failure_persists_bounded_candidate_and_field_path(monkeypatch):
+    from typing import Literal
+    import core.v9_orchestrator_graph as graph
+
+    class Item(BaseModel):
+        item_id: str
+        value: Literal["good"]
+
+    class ListOutput(BaseModel):
+        status: Literal["valid"]
+        items: list[Item]
+
+    rejected = {"status": "valid", "items": [{"item_id": "one", "value": "bad"}]}
+    messages = [AIMessage(content="", tool_calls=[{
+        "id": "out-list", "name": "ListOutput", "args": rejected,
+    }]), ToolMessage(content="Error: later validator rejected this Output", tool_call_id="out-list")]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            return SimpleNamespace(invoke=lambda messages: SchemaRepairEnvelope(output={
+                "status": "valid", "items": []}))
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=ListOutput)})
+    record = graph.call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert "at items" in record["error_message"]
+    assert record["schema_repair_diagnostic"]["candidate"]["items"] == []
+    assert "candidate_sha256" in record["schema_repair_diagnostic"]
+
+
+def test_malformed_fact_check_parameter_types_require_clinical_completion():
+    from core.schema_repair import clinical_completion_required
+
+    class OncologyPharmacyOutput:
+        pass
+
+    names = ("current_medications", "neutrophils", "platelets", "renal_function",
+             "hepatic_function", "prior_toxicity", "patient_preferences")
+    for malformed in ([], {}):
+        checks = [{"parameter": name} for name in names]
+        checks[0]["parameter"] = malformed
+        reason = clinical_completion_required(
+            {"pharmacy_assessment": {"fact_checks": checks}}, OncologyPharmacyOutput)
+        assert reason is not None
+        assert "malformed parameter" in reason
+
+
+@pytest.mark.parametrize("mutation", [
+    {"option_reviews": [{"source_option_id": ["o1"]}]},
+    {"evidence_obligations": "not-a-list"},
+    {"evidence_obligations": [{"option_ids": "OPT_UNKNOWN_WRONG"}]},
+    {"evidence_obligations": [{"option_ids": [{"id": "o1"}]}]},
+    {"eligibility_and_safety": "not-a-list"},
+])
+def test_malformed_option_containers_require_clinical_completion(mutation):
+    from core.schema_repair import clinical_completion_required
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    names = ("current_medications", "neutrophils", "platelets", "renal_function",
+             "hepatic_function", "prior_toxicity", "patient_preferences")
+    assessment = {
+        "fact_checks": [{"parameter": name} for name in names],
+        "option_reviews": [{"source_option_id": "o1"}],
+        **mutation,
+    }
+    reason = clinical_completion_required({"pharmacy_assessment": assessment}, OncologyPharmacyOutput)
+    assert reason is not None
+    assert "formal schema repair" in reason
+
+
+def test_schema_diagnostic_bounds_wide_and_deep_candidates():
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import SchemaContractValidationError
+
+    wide = {f"key-{index:04d}-" + "x" * 200: {
+        f"nested-{nested}-" + "y" * 200: "clinical prose" for nested in range(100)
+    } for index in range(1000)}
+    deep = {"value": "clinical prose"}
+    for _ in range(1000):
+        deep = {"nested": deep}
+
+    for candidate in (wide, deep):
+        exc = SchemaContractValidationError("invalid")
+        exc.repair_candidate = candidate
+        diagnostic = graph._schema_repair_failure_diagnostic(exc)
+        assert len(json.dumps(diagnostic, ensure_ascii=False)) <= 24000
+        assert "clinical prose" not in json.dumps(diagnostic)
+        if candidate is wide:
+            omitted = diagnostic["candidate_omitted"]
+            assert len(omitted["top_level_keys"]) == 32
+            assert all(len(key) <= 160 for key in omitted["top_level_keys"])
+            assert omitted["top_level_keys_omitted"] == 968
+        else:
+            assert "max_depth" in json.dumps(diagnostic)
+
+
+def test_schema_diagnostic_bounds_errors_and_omits_clinical_prose():
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import SchemaContractValidationError
+    exc = SchemaContractValidationError("invalid")
+    exc.validation_error = SimpleNamespace(errors=lambda: [
+        {"loc": ("items", index), "msg": "x" * 1000, "type": "value_error"}
+        for index in range(100)])
+    exc.repair_candidate = {"reasoning": "sensitive clinical prose",
+                            "items": [], "finding_id": "f1"}
+    diagnostic = graph._schema_repair_failure_diagnostic(exc)
+    assert len(diagnostic["validation_errors"]) == 32
+    assert diagnostic["validation_errors_omitted"] == 68
+    assert all(len(row["message"]) <= 300 for row in diagnostic["validation_errors"])
+    assert diagnostic["candidate"] == {
+        "reasoning": {"string_chars": len("sensitive clinical prose")},
+        "items": [], "finding_id": "f1"}
+    assert "sensitive clinical prose" not in json.dumps(diagnostic)
+
+
+def test_already_attempted_formal_repair_cannot_repeat_same_checkpoint(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    def forbidden_llm():
+        raise AssertionError("an identical formal repair must stop deterministically")
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", forbidden_llm)
+    state = {
+        "patient_input": "synthetic", "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "failed",
+            "error_type": "SystemicContractValidationError", "error_message": "still invalid",
+            "output": {"_error": "bad"}, "output_id": "run/primary/2",
+            "source_revision": 2, "extraction_method": "error",
+            "formal_repair_attempted": True,
+        }],
+        "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_requests": [], "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
+        "run_contract_context": {},
+        "stage_1_agents": ["primary-oncology-specialist"], "stage_2_agents": [],
+    }
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "stop"
+    assert result["sa_revision_requests"] == []
+
+
+def test_source_guard_downstream_does_not_become_report_execution_failure(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    class Decision:
+        def model_dump(self):
+            return {
+                "failure_stage": "sa_completion", "action": "revise_sa",
+                "rationale": "Repair the missing current source.", "warning_disclosure": "",
+                "report_revision_instruction": "",
+                "revision_requests": [{
+                    "agent": "primary-oncology-specialist", "reason": "invalid Output",
+                }],
+            }
+
+    class Model:
+        def with_structured_output(self, schema):
+            return SimpleNamespace(invoke=lambda messages: Decision())
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: Model())
+    state = {
+        "patient_input": "synthetic", "final_report": None,
+        "report_execution_receipt": {
+            "status": "incomplete", "error_kind": "unavailable_clinical_source",
+            "retryable": False,
+        },
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "failed",
+            "error_type": "SystemicContractValidationError", "error_message": "invalid Output",
+            "output": {"_error": "bad"}, "output_id": "run/primary/2",
+            "source_revision": 2, "extraction_method": "error",
+        }],
+        "sa_revision_count": 0, "sa_base_revision_count": 0,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "reason": "invalid Output",
+        }],
+        "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
+        "run_contract_context": {}, "stage_1_agents": ["primary-oncology-specialist"],
+        "stage_2_agents": [], "revision_count": 0,
+    }
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["failure_stage"] == "sa_completion"
+    assert result["failure_arbitration_decision"]["action"] == "revise_sa"
+    assert graph.route_after_failure_arbitration({**state, **result}) == "node_prepare_sa_revisions"
+
+
+
+@pytest.mark.parametrize("initial_content", ["json", "raw_text"])
+def test_invalid_completion_uses_scoped_formal_repair_without_rerunning_agent(
+        monkeypatch, initial_content):
+    import core.v9_orchestrator_graph as graph
+    from pydantic import model_validator
+
+    class ReferenceOutput(BaseModel):
+        pharmacy_citations: list[dict]
+        systemic_assessment: dict
+
+        @model_validator(mode="after")
+        def known_references(self):
+            known = {row["claim_id"] for row in self.pharmacy_citations}
+            unknown = [item for item in self.systemic_assessment["evidence_ids"]
+                       if item not in known]
+            if unknown:
+                raise ValueError(f"Unknown evidence claim_id: {unknown}")
+            return self
+
+    candidate = {
+        "pharmacy_citations": [{"claim_id": "ph_004", "source_core_summary": "S" * 130000}],
+        "systemic_assessment": {"evidence_ids": ["['ph_004], ']"]},
+    }
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            yield {"messages": [
+                AIMessage(content=(json.dumps(candidate) if initial_content == "json"
+                                  else "unfinished analysis")),
+                ToolMessage(content=json.dumps({
+                    "status": "duplicate_call_suppressed",
+                    "tool": "fetch_evidence_receipt",
+                }), tool_call_id="duplicate-call"),
+            ]}
+
+    class Model:
+        def __init__(self):
+            self.schemas = []
+
+        def with_structured_output(self, schema):
+            self.schemas.append(schema)
+            if schema is ReferenceOutput:
+                return SimpleNamespace(invoke=lambda messages: ReferenceOutput.model_construct(**candidate))
+            assert schema is SchemaRepairEnvelope
+            return SimpleNamespace(invoke=lambda messages: SchemaRepairEnvelope(
+                output={"systemic_assessment": {"evidence_ids": []}}))
+
+    model = Model()
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": model, "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=ReferenceOutput),
+    })
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert record["output"]["systemic_assessment"]["evidence_ids"] == []
+    assert record["output"]["pharmacy_citations"] == candidate["pharmacy_citations"]
+    assert record["extraction_method"] == "direct_structured_completion"
+    assert model.schemas == [ReferenceOutput]
+
+
+@pytest.mark.parametrize("source", ["completion", "checkpoint"])
+def test_r11_pharmacy_unknown_reference_pruning_preserves_every_valid_id_without_llm(source):
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import pharmacy_output
+
+    rejected = pharmacy_output()
+    rejected["pharmacy_citations"] = [{
+        "claim_id": claim_id, "claim": "synthetic label fact", "citation": "synthetic label",
+        "source_core_summary": "synthetic label excerpt", "evidence_level": "Drug label",
+    } for claim_id in ("ph_pem_dose", "ph_pem_myelosupp", "ph_pem_ibuprofen")]
+    rejected["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] = [
+        "ph_pem_dose", "ph_pem_mayelosupp_placeholder",
+        "ph_pem_myelosupp", "ph_pem_ibuprofen",
+    ]
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(rejected, OncologyPharmacyOutput)
+
+    class Model:
+        def with_structured_output(self, schema):
+            raise AssertionError("mechanical reference pruning must not rewrite clinical output with an LLM")
+
+    messages = []
+    rejected_output = rejected
+    if source == "checkpoint":
+        messages = [
+            AIMessage(content="", tool_calls=[{
+                "id": "r11-output", "name": "OncologyPharmacyOutput", "args": rejected,
+            }]),
+            ToolMessage(content="Error: unknown evidence claim_id", tool_call_id="r11-output"),
+        ]
+        rejected_output = None
+    repaired = graph._run_bounded_schema_repair(
+        Model(), "repair", graph.PHARMACY_AGENT, messages, OncologyPharmacyOutput,
+        captured.value, rejected_output=rejected_output)
+    assert repaired["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] == [
+        "ph_pem_dose", "ph_pem_myelosupp", "ph_pem_ibuprofen"]
+    assert repaired["reasoning"] == rejected["reasoning"]
+    assert [row["claim_id"] for row in repaired["pharmacy_citations"]] == [
+        "ph_pem_dose", "ph_pem_myelosupp", "ph_pem_ibuprofen"]
+
+
+def test_current_schema_failure_builds_revision_task_without_clinical_arbitrator(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: (_ for _ in ()).throw(
+        AssertionError("a recorded formal error must not purchase clinical arbitration")))
+    record = {
+        "agent": graph.PHARMACY_AGENT, "status": "failed",
+        "error_type": "PharmacyContractValidationError", "error_message": "unknown evidence claim_id",
+        "output": {"systemic_assessment": {"evidence_ids": ["['ph_004], ']"]}},
+        "output_id": "run/pharmacy/0", "source_revision": 0,
+        "extraction_method": "json_regex", "schema_recovery_available": False,
+    }
+    state = {
+        "patient_input": "synthetic", "final_report": None,
+        "report_execution_receipt": {"status": "incomplete", "error_kind": "unavailable_clinical_source"},
+        "sa_outputs": [record], "sa_revision_count": 0,
+        "sa_base_revision_count": 0, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0, "sa_revision_requests": [],
+        "sa_revision_tasks": {}, "sa_schema_recovery_count": 0,
+        "run_contract_context": {"pharmacy_review_v1": True},
+        "stage_1_agents": [], "stage_2_agents": [graph.PHARMACY_AGENT],
+    }
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "revise_sa"
+    assert result["failure_arbitration_decision"]["revision_requests"] == result["sa_revision_requests"]
+    assert [row["agent"] for row in result["sa_revision_requests"]] == [graph.PHARMACY_AGENT]
+    assert graph.route_after_workflow_validation(state) == "node_orchestrator_failure_arbitration"
+    assert graph.route_after_failure_arbitration({**state, **result}) == "node_prepare_sa_revisions"
+    prepared = graph.node_prepare_sa_revisions({**state, **result})
+    assert prepared["sa_base_revision_count"] == 1
+    assert prepared["sa_schema_recovery_count"] == 0
+    assert len(prepared["sa_revision_requests"]) == 1
+
+
+
+def test_second_formal_repair_uses_its_own_projection_and_field_scope():
+    import core.v9_orchestrator_graph as graph
+    from pydantic import field_validator
+
+    class TwoStageOutput(BaseModel):
+        a: str
+        b: str
+
+        @field_validator("a")
+        @classmethod
+        def initial_a_must_be_repaired(cls, value):
+            if value not in {"good", "other"}:
+                raise ValueError("a must be repaired")
+            return value
+
+        @field_validator("b")
+        @classmethod
+        def later_b_must_be_repaired(cls, value, info):
+            if info.data.get("a") == "good" and value != "good":
+                raise ValueError("b must be repaired")
+            return value
+
+    rejected = {"a": "bad", "b": "bad"}
+    try:
+        validate_specialist_output(rejected, TwoStageOutput)
+    except SchemaContractValidationError as exc:
+        error = exc
+    responses = iter([
+        SchemaRepairEnvelope(output={"a": "good", "b": "bad"}),
+        SchemaRepairEnvelope(output={"a": "other", "b": "good"}),
+    ])
+    prompts = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            def invoke(messages):
+                prompts.append(messages[-1].content)
+                return next(responses)
+            return SimpleNamespace(invoke=invoke)
+
+    result = graph._run_bounded_schema_repair(
+        Model(), "repair", "imaging-specialist", [], TwoStageOutput, error,
+        rejected_output=rejected)
+    assert result == {"a": "good", "b": "good"}
+    assert '"rejected_output_repairable_keys": ["a"]' in prompts[0]
+    assert '"rejected_output_repairable_keys": ["b"]' in prompts[1]
+    assert prompts[1].count("bounded_completion_candidate_schema_repair") == 1
+
+
+def test_failed_formal_candidate_replaces_completion_candidate_in_record(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from pydantic import field_validator
+
+    class ListOutput(BaseModel):
+        status: str
+        origin: str
+        items: list[dict]
+
+        @field_validator("items")
+        @classmethod
+        def valid_items(cls, value):
+            if any(row.get("value") != "good" for row in value):
+                raise ValueError("items must be valid")
+            return value
+
+    completion = {
+        "status": "bounded", "origin": "bounded",
+        "items": [{"item_id": "one", "value": "bad"}],
+    }
+    formal = {"status": "valid", "origin": "formal", "items": []}
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            yield {"messages": [AIMessage(content=json.dumps(completion))]}
+
+    class Model:
+        def with_structured_output(self, schema):
+            if schema is ListOutput:
+                return SimpleNamespace(invoke=lambda messages: ListOutput.model_construct(**completion))
+            assert schema is SchemaRepairEnvelope
+            return SimpleNamespace(invoke=lambda messages: SchemaRepairEnvelope(output=formal))
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=ListOutput),
+    })
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert record["output"]["origin"] == "formal"
+    assert record["schema_repair_diagnostic"]["candidate"]["origin"] == {"string_chars": 6}
+    assert "clinical list at items" in record["error_message"]
+
+
+def test_unrelated_reviewed_task_does_not_hide_available_schema_recovery(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: (_ for _ in ()).throw(
+        AssertionError("available formal recovery must not enter clinical arbitration")))
+    records = [{
+        "agent": "imaging-specialist", "status": "failed",
+        "error_type": "SchemaContractValidationError", "error_message": "invalid Output",
+        "output": {"_error": "bad"}, "output_id": "run/imaging/0", "source_revision": 0,
+        "extraction_method": "error", "schema_recovery_available": True,
+    }, {
+        "agent": "radiation-oncology-specialist", "status": "failed",
+        "error_type": "SchemaContractValidationError", "error_message": "already attempted",
+        "output": {"_error": "bad"}, "output_id": "run/radiation/0", "source_revision": 0,
+        "extraction_method": "error", "schema_recovery_available": True,
+        "formal_repair_attempted": True,
+    }, {
+        "agent": "primary-oncology-specialist", "status": "success",
+        "output": {"assessment": "valid"}, "output_id": "run/primary/1",
+        "source_revision": 1, "extraction_method": "structured_response",
+    }]
+    state = {
+        "patient_input": "synthetic", "final_report": None, "sa_outputs": records,
+        "report_execution_receipt": {"status": "incomplete", "error_kind": "unavailable_clinical_source"},
+        "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 0,
+        "sa_revision_requests": [], "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {"primary-oncology-specialist:clinical": {
+            "owner": "primary-oncology-specialist", "finding_id": "clinical",
+            "status": "unresolved", "clinical_review": {"status": "unresolved"},
+        }},
+        "stage_1_agents": [
+            "imaging-specialist", "radiation-oncology-specialist", "primary-oncology-specialist"],
+        "stage_2_agents": [], "run_contract_context": {},
+    }
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "revise_sa"
+    assert [row["agent"] for row in result["sa_revision_requests"]] == ["imaging-specialist"]
+    prepared = graph.node_prepare_sa_revisions({**state, **result})
+    assert prepared["sa_schema_recovery_count"] == 1
+    assert prepared["sa_base_revision_count"] == 2
+    assert prepared["sa_reviewed_revision_count"] == 0
+
+
+
+def test_second_model_level_error_outside_known_scope_fails_closed():
+    import core.v9_orchestrator_graph as graph
+    from pydantic import field_validator, model_validator
+
+    class ModelLevelTwoStage(BaseModel):
+        a: str
+        b: str
+
+        @field_validator("a")
+        @classmethod
+        def valid_a(cls, value):
+            if value != "good":
+                raise ValueError("a must be repaired")
+            return value
+
+        @model_validator(mode="after")
+        def valid_b(self):
+            if self.b != "good":
+                raise ValueError("model-level b constraint failed")
+            return self
+
+    rejected = {"a": "bad", "b": "bad"}
+    try:
+        validate_specialist_output(rejected, ModelLevelTwoStage)
+    except SchemaContractValidationError as exc:
+        error = exc
+    prompts = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            def invoke(messages):
+                prompts.append(messages[-1].content)
+                return SchemaRepairEnvelope(output=(
+                    {"a": "good", "b": "bad"} if len(prompts) == 1 else {"b": "good"}))
+            return SimpleNamespace(invoke=invoke)
+
+    try:
+        graph._run_bounded_schema_repair(
+            Model(), "repair", "imaging-specialist", [], ModelLevelTwoStage, error,
+            rejected_output=rejected)
+    except SchemaContractValidationError as exc:
+        assert exc.repair_candidate == {"a": "good", "b": "bad"}
+    else:
+        raise AssertionError("an unlocatable model-level field must not silently widen repair scope")
+    assert len(prompts) == 2
+    assert '"rejected_output_repairable_keys": ["a"]' in prompts[1]
+
+
+def test_schema_recovery_preserves_same_owner_clinical_task(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    record = {
+        "agent": "imaging-specialist", "status": "failed",
+        "error_type": "SchemaContractValidationError", "error_message": "invalid Output",
+        "output": {"_error": "bad"}, "output_id": "run/imaging/0", "source_revision": 0,
+        "extraction_method": "error", "schema_recovery_available": True,
+    }
+    clinical = {
+        "owner": "imaging-specialist", "finding_id": "clinical-important",
+        "status": "unresolved",
+        "clinical_review": {"status": "unresolved", "rationale": "clinical repair remains required"},
+    }
+    state = {
+        "patient_input": "synthetic", "final_report": None, "sa_outputs": [record],
+        "report_execution_receipt": {"status": "incomplete", "error_kind": "unavailable_clinical_source"},
+        "sa_revision_count": 3, "sa_base_revision_count": 2,
+        "sa_reviewed_revision_count": 1, "sa_preflight_revision_count": 0,
+        "sa_revision_requests": [], "sa_schema_recovery_count": 0,
+        "sa_revision_tasks": {"imaging-specialist:clinical-important": clinical},
+        "stage_1_agents": ["imaging-specialist"], "stage_2_agents": [],
+        "run_contract_context": {},
+    }
+    result = graph.node_orchestrator_failure_arbitration(state)
+    prepared = graph.node_prepare_sa_revisions({**state, **result})
+    assert prepared["sa_schema_recovery_count"] == 1
+    assert prepared["sa_revision_tasks"]["imaging-specialist:clinical-important"] == clinical
+    assert [row["finding_id"] for row in prepared["sa_revision_requests"]] == [
+        "schema_repair_imaging-specialist"]
+
+
+def test_pharmacy_direct_schema_repair_has_only_one_correction():
+    import core.v9_orchestrator_graph as graph
+    import pytest
+    from pydantic import field_validator
+
+    class PharmacyOutput(BaseModel):
+        a: str
+        b: str
+
+        @field_validator("a")
+        @classmethod
+        def valid_a(cls, value):
+            if value not in {"good", "other"}:
+                raise ValueError("a must be repaired")
+            return value
+
+        @field_validator("b")
+        @classmethod
+        def valid_b(cls, value, info):
+            if info.data.get("a") == "good" and value != "good":
+                raise ValueError("b must be repaired")
+            return value
+
+    rejected = {"a": "bad", "b": "bad"}
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(rejected, PharmacyOutput)
+    responses = iter([
+        SchemaRepairEnvelope(output={"a": "good", "b": "bad"}),
+        SchemaRepairEnvelope(output={"a": "other", "b": "good"}),
+    ])
+    prompts = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            def invoke(messages):
+                prompts.append(messages[-1].content)
+                return next(responses)
+            return SimpleNamespace(invoke=invoke)
+
+    with pytest.raises(SchemaContractValidationError):
+        graph._run_bounded_schema_repair(
+            Model(), "repair", graph.PHARMACY_AGENT, [], PharmacyOutput, captured.value,
+            rejected_output=rejected)
+    assert len(prompts) == 1

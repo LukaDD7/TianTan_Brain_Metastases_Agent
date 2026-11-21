@@ -36,8 +36,12 @@ def execution_compatible_resume_context(existing: dict, requested: dict,
     """
     existing = dict(existing or {})
     requested = dict(requested or {})
+    requested_result = dict(requested)
+    for context in (existing, requested):
+        if context.get("pharmacy_review_v1"):
+            context.setdefault("pharmacy_execution_mode", "legacy")
     if existing == requested:
-        return requested
+        return requested_result
     if not repair_commit:
         return None
     existing_hashes = existing.pop("source_hashes", None)
@@ -75,4 +79,4 @@ def execution_compatible_resume_context(existing: dict, requested: dict,
         return None
     # Do not persist the override into clinical synthesis/provenance; this is
     # only a runtime admission decision for the existing saved state.
-    return {**requested, "source_hashes": existing_hashes}
+    return {**requested_result, "source_hashes": existing_hashes}

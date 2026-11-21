@@ -93,10 +93,10 @@ Step 2 [Deterministic — MANDATORY for EVERY mutation identified in Step 1]:
     - `tumor_type` must be a clinical diagnosis/OncoTree-style tumor type, not a local guideline `tumor_context`.
       Use `"Lung Adenocarcinoma"` or `"Non-Small Cell Lung Cancer"` for EGFR-mutant NSCLC contexts; never pass `"nsclc_oncogene"` to OncoKB.
     - Do not query IHC-only or receptor-status findings as OncoKB molecular alterations: ER(+), PR(+), MMR protein staining, MSS, and HER2 IHC 1+/2+/3+ are not mutation/CNA endpoint inputs. Use disease guidelines/pathology criteria for IHC-only HER2; query OncoKB only if FISH/ISH/NGS confirms ERBB2 amplification/mutation.
-    - If the result is syntactically successful but has no auditable level/options, inspect `attempted_queries`
-      and make one clearer repair call with simple overrides such as
-      `endpoint_hint="protein_change"`, `alteration_candidates="E746_A750del;L747_A750delinsP"`,
-      or `tumor_type_candidates="Non-Small Cell Lung Cancer"`.
+    - If the result is syntactically successful but has no auditable level/options, inspect `attempted_queries`.
+      Endpoint routing and common alias fallbacks are internal. Make at most one clearer call using
+      the exact patient-record alteration or a more precise patient-specific `tumor_type`; do not
+      expose replay-only repair parameters or interpret an empty response as proof of no evidence.
   - Record for each: `evidence_level`, `therapeutic_implications`, `oncokb_variant_id`
   - DO NOT skip this step for any valid mutation, including well-known ones such as EGFR L858R, ALK fusion, or BRAF V600E
   - If the tool returns "not found" or "invalid_alteration" for a mutation, record that result and continue; annotate the corresponding citation with `verified: false` and `[需专家复核]`
@@ -319,7 +319,7 @@ read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/�
 
 当run启用evidence_handoff_version=1.0.0时：
 1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
-2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=6000)，有continuation_offset则使用continuation_handle与该offset继续读必需正文；不要用新生成的evidence_handle代替翻页源。**被引用章节必须读完**：若该section的读取返回read_required=true（continuation_offset非空），必须用同一continuation_handle+continuation_offset续读，直到continuation_offset为null，才可对该section整体内容作CitedClaim；未读完就引用整节会被binding判为read_remaining_section_before_citing_label_section退回。超长章节（>24000字符）允许窗口化引用，但claim措辞必须只覆盖实际读到的窗口。
+2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=12000)，有continuation_offset则使用continuation_handle与该offset继续读本题必需正文；不要用新生成的evidence_handle代替翻页源。**具体窗口结论可直接引用**：CitedClaim只覆盖实际读到的窗口时，不为装配引用读完整节；只有整节性结论必须读完，即用同一continuation_handle+continuation_offset续读至continuation_offset为null。需要整节覆盖而未读完时保持窗口化表述或披露限制，不反复重读旧窗口。
 3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
 4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
 5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。

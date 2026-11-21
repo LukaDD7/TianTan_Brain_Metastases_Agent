@@ -457,10 +457,15 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
         lines += [f"- 复评：{follow.get('monitoring', '')}；{follow.get('timing') or '时间未提供'}；继续条件：{follow.get('continue_condition', '')}；停换触发：{follow.get('hold_or_switch_trigger', '')}"]
     for gap in assessment.get("decision_gaps", []):
         lines += [f"- 待补问题 {gap.get('gap_id', '')}：{gap.get('decision_impact', '')}；{gap.get('responsible_party', '')}：{gap.get('next_action', '')}；补齐前：{gap.get('limitation_until_resolved', '')}；补齐后：{gap.get('branches_after_resolution', '')}"]
-    for warning in report.get("systemic_contract_warnings", []):
-        lines.append(f"- 系统治疗契约提示：{warning}")
     lines += [""]
     return lines
+
+
+def _render_systemic_contract_warnings(report: Dict[str, Any]) -> List[str]:
+    warnings = report.get("systemic_contract_warnings") or []
+    if not warnings:
+        return []
+    return [*(f"- 系统治疗契约提示：{warning}" for warning in warnings), ""]
 
 
 def _render_pharmacy_contract(report: Dict[str, Any]) -> List[str]:
@@ -910,14 +915,15 @@ def generate_markdown_report(
         egr_score,
     )
     audit_status_text = "✅ **审计通过 (AUDIT PASSED)**" if audit_status_passed else "⚠️ **审计未完全通过 (AUDIT WARNING/FAILED)**"
-    audit_intro = (
-        "本次多学科决议已通过 EBM 证据质量审计验证："
-        if audit_status_passed
-        else "本次多学科决议存在证据质量审计警报，已由 Orchestrator 仲裁后带警示放行："
-    )
     generated_date = date.today().isoformat()
     metadata = report_dict.get("report_metadata") or {}
     completion_status = str(metadata.get("completion_status") or "")
+    if audit_status_passed:
+        audit_intro = "本次多学科决议已通过 EBM 证据质量审计验证："
+    elif completion_status == "completed_with_warnings":
+        audit_intro = "本次多学科决议存在证据质量审计警报，后续质量门已完成，相关警示仍需人工复核："
+    else:
+        audit_intro = "本次多学科决议存在证据质量审计警报，质量门未全部通过；报告仅供研究复核，未获临床批准："
     if completion_status == "gates_passed":
         consultation_status = "✅ 通过 (PASSED)"
     elif completion_status == "completed_with_warnings":
@@ -1136,6 +1142,7 @@ def generate_markdown_report(
         f"   - {processed_dict.get('surgical_assessment', 'N/A')}",
         f"",
         *_render_systemic_contract(processed_dict),
+        *_render_systemic_contract_warnings(processed_dict),
         *_render_pharmacy_contract(processed_dict),
         f"### 8.2 随访监控协议 (Follow-up Protocol)",
         f"{processed_dict.get('follow_up_protocol', 'N/A')}",
@@ -1459,11 +1466,26 @@ def generate_html_report(
         elif not line.startswith("|"):
             safety_rows.append(line.replace("**", "").strip())
 
-    gate_3_text = (
-        "未执行 (NOT RUN)" if gate_3_passed is None
-        else "通过 (PASSED)" if gate_3_passed
-        else "阻断 (Safety Violation)"
-    )
+    completion_status = str((report.get("report_metadata") or {}).get("completion_status") or "")
+    if completion_status == "gates_passed":
+        gate_3_text = "通过 (PASSED)"
+        consultation_class = "passed"
+    elif completion_status == "completed_with_warnings":
+        gate_3_text = "带警告完成 (REVIEW REQUIRED)"
+        consultation_class = "unknown"
+    elif completion_status == "research_report_saved_with_unresolved_gates":
+        gate_3_text = "研究报告，质量门未全通过"
+        consultation_class = "failed"
+    elif completion_status:
+        gate_3_text = "阻断或状态未明"
+        consultation_class = "failed"
+    else:
+        gate_3_text = (
+            "未执行 (NOT RUN)" if gate_3_passed is None
+            else "通过 (PASSED)" if gate_3_passed
+            else "阻断 (Safety Violation)"
+        )
+        consultation_class = "failed" if gate_3_passed is False else "passed" if gate_3_passed else "unknown"
     html_doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1540,7 +1562,7 @@ def generate_html_report(
     <div class="meta">
       <span class="pill">报告编号: MDT-{_h(thread_id)}</span>
       <span class="pill">生成时间: {_h(generated_date)}</span>
-      <span class="pill">会诊状态: <span class="{'failed' if gate_3_passed is False else 'passed' if gate_3_passed else 'unknown'}">{gate_3_text}</span></span>
+      <span class="pill">会诊状态: <span class="{consultation_class}">{gate_3_text}</span></span>
     </div>
     <h3>总体决策置信度</h3>
     {_html_text(report.get('overall_confidence', 'High'))}
@@ -1627,6 +1649,7 @@ def generate_html_report(
     <h3>系统性药物方案</h3>
     {_html_text(report.get('systemic_therapy_recommendation', 'N/A'))}
     {_html_text(chr(10).join(_render_systemic_contract(report))) if report.get('systemic_assessment') else ''}
+    {_html_text(chr(10).join(_render_systemic_contract_warnings(report)))}
     {_html_text(chr(10).join(_render_pharmacy_contract(report)))}
     <h3>外科手术备选参数</h3>
     {_html_text(report.get('surgical_assessment', 'N/A'))}

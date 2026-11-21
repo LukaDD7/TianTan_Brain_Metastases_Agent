@@ -3,6 +3,7 @@ import json
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -151,6 +152,120 @@ def test_specialist_watchdog_closes_an_inactive_request_and_types_timeout(azure)
         watchdog.on_llm_error(RuntimeError("socket closed"), run_id=run_id)
 
 
+def test_watchdog_wall_clock_expires_after_macos_sleep(monkeypatch):
+    wall_clock = [100.0]
+    closed = threading.Event()
+    monkeypatch.setattr(llm_factory.time, "time", lambda: wall_clock[0])
+    monkeypatch.setattr(llm_factory.time, "monotonic", lambda: 10.0)
+    watchdog = llm_factory._RequestStallWatchdog(0.02, closed.set)
+    try:
+        watchdog.start("sleep-probe")
+        wall_clock[0] += 3600
+        assert closed.wait(timeout=1), "a paused monotonic clock must not bypass expiry after wake"
+    finally:
+        watchdog.finish()
+
+
+def test_watchdog_wall_clock_rollback_cannot_extend_timeout(monkeypatch):
+    wall_clock = [100.0]
+    monotonic_clock = [10.0]
+    closed = threading.Event()
+    monkeypatch.setattr(llm_factory.time, "time", lambda: wall_clock[0])
+    monkeypatch.setattr(llm_factory.time, "monotonic", lambda: monotonic_clock[0])
+    watchdog = llm_factory._RequestStallWatchdog(0.02, closed.set)
+    try:
+        watchdog.start("rollback-probe")
+        wall_clock[0] -= 3600
+        monotonic_clock[0] += 3600
+        assert closed.wait(timeout=1), "wall-clock rollback must not disable the monotonic bound"
+    finally:
+        watchdog.finish()
+
+
+def test_failed_transport_close_remains_registered_for_a_real_retry():
+    closed_connections = []
+    pool = SimpleNamespace(_connections=[])
+    transport = SimpleNamespace(_pool=pool)
+    client = SimpleNamespace(_transport=transport)
+    model = SimpleNamespace(
+        streaming=True,
+        root_client=SimpleNamespace(_client=client),
+    )
+    callback = llm_factory.LLMRequestWatchdogCallback(model, 30)
+    run_id = uuid.uuid4()
+    watchdog = callback._watchdog(run_id)
+    try:
+        with pytest.raises(RuntimeError, match="no closable HTTP connection"):
+            callback._close_transport(run_id)
+        assert run_id in callback._watchdogs
+        assert run_id not in callback._closed_run_ids
+        assert run_id not in callback._closing_run_ids
+
+        pool._connections.append(SimpleNamespace(close=lambda: closed_connections.append(True)))
+        callback._close_transport(run_id)
+        assert closed_connections == [True]
+        assert run_id not in callback._watchdogs
+        assert run_id in callback._closed_run_ids
+    finally:
+        watchdog.finish()
+
+
+@pytest.mark.parametrize("terminal", ["error", "end"])
+@pytest.mark.parametrize("streaming", [True, False])
+def test_terminal_during_failed_close_cancels_watchdog(terminal, streaming):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fail_close():
+        entered.set()
+        release.wait(timeout=2)
+        raise RuntimeError("injected close failure")
+
+    pool = SimpleNamespace(_connections=[SimpleNamespace(close=fail_close)])
+    client = SimpleNamespace(_transport=SimpleNamespace(_pool=pool), _state=None)
+    model = SimpleNamespace(
+        streaming=streaming,
+        root_client=SimpleNamespace(_client=client),
+        _replace_stalled_http_client=fail_close,
+    )
+    callback = llm_factory.LLMRequestWatchdogCallback(model, 30)
+    run_id = uuid.uuid4()
+    callback.on_chat_model_start({}, [], run_id=run_id, metadata={})
+    watchdog = callback._watchdogs[run_id]
+    close_errors = []
+
+    def close():
+        try:
+            callback._close_transport(run_id)
+        except Exception as exc:
+            close_errors.append(exc)
+
+    closer = threading.Thread(target=close)
+    closer.start()
+    try:
+        assert entered.wait(timeout=1)
+        if terminal == "error":
+            with pytest.raises(llm_factory.LLMStallTimeout):
+                callback.on_llm_error(RuntimeError("provider ended"), run_id=run_id)
+        else:
+            callback.on_llm_end(ChatResult(generations=[]), run_id=run_id)
+        release.set()
+        closer.join(timeout=2)
+        assert not closer.is_alive()
+        assert len(close_errors) == 1
+        watchdog._thread.join(timeout=1)
+        assert not watchdog._thread.is_alive()
+        assert run_id not in callback._watchdogs
+        assert run_id not in callback._closing_run_ids
+        assert run_id not in callback._terminal_run_ids
+        assert run_id not in callback._closed_run_ids
+        assert not callback._closed_model_ids
+    finally:
+        release.set()
+        closer.join(timeout=2)
+        watchdog.finish()
+
+
 def test_boyue_transport_retries_only_bounded_transport_failures(monkeypatch):
     client = llm_factory.BoyueChatOpenAI(
         model="synthetic", api_key="synthetic-key",
@@ -290,8 +405,10 @@ def test_execution_only_repair_modules_are_fingerprinted_and_allowlisted():
     from pathlib import Path
     expected = {"core/schema_repair.py", "core/schema_recovery.py",
                 "core/audit_reuse.py", "core/harness_observability.py"}
-    assert expected <= set(build_fingerprint(Path(__file__).resolve().parents[2]))
+    assert {*expected, "core/local_pharmacy_patch.py"} <= set(
+        build_fingerprint(Path(__file__).resolve().parents[2]))
     assert expected <= EXECUTION_ONLY_RESUME_SOURCES
+    assert "core/local_pharmacy_patch.py" not in EXECUTION_ONLY_RESUME_SOURCES
 
 
 def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
@@ -390,3 +507,14 @@ def test_execution_commit_rejects_unrelated_unchanged_transport_bytes(monkeypatc
 def test_transport_factory_is_pinned_in_source_context():
     from pathlib import Path
     assert "utils/llm_factory.py" in build_fingerprint(Path(__file__).resolve().parents[2])
+
+
+def test_legacy_checkpoint_without_mode_resumes_only_as_legacy():
+    from core.execution_resume import execution_compatible_resume_context
+    saved = {"pharmacy_review_v1": True, "source_hashes": {"source": "same"}}
+    legacy = {**saved, "pharmacy_execution_mode": "legacy"}
+    stable = {**saved, "pharmacy_execution_mode": "stable_v1"}
+    assert execution_compatible_resume_context(saved, legacy, None) == legacy
+    assert execution_compatible_resume_context(saved, stable, None) is None
+    assert execution_compatible_resume_context(
+        {**saved, "pharmacy_execution_mode": "legacy"}, legacy, None) == legacy

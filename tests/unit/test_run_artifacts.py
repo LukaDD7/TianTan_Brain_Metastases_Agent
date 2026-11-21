@@ -333,7 +333,7 @@ def test_final_artifact_requires_current_execution_and_all_graph_gates():
         assert not artifact_checks_passed(report_checks, {**vals, **change})
 
 
-def test_final_artifact_requires_current_submitted_source_review():
+def test_final_artifact_requires_current_submitted_source_review(tmp_path):
     report_checks = {
         'schema_valid': True, 'physical_citation_counts': {'failed': 0},
         'legacy_full_report_rules': {'critical_violations': []},
@@ -358,6 +358,12 @@ def test_final_artifact_requires_current_submitted_source_review():
     assert not artifact_checks_passed(report_checks, vals)
     vals['audit_result']['submitted_revision_review'] = {'status': 'incomplete'}
     assert not artifact_checks_passed(report_checks, vals)
+    vals['audit_result']['submitted_revision_review'] = {'status': 'not_required'}
+    assert not artifact_checks_passed(report_checks, vals)
+    assert 'submitted_revision_unresolved' in terminal_execution_reasons(vals)
+    unpublished = write_terminal_artifacts(tmp_path, 'open-not-required-ledger', vals)
+    assert unpublished['published'] is False
+    assert not (tmp_path / 'open-not-required-ledger' / 'report.json').exists()
     vals['sa_revision_tasks']['primary-oncology-specialist:f']['status'] = 'resolved'
     vals['audit_result']['submitted_revision_review'] = {
         'status': 'complete', 'reviewed_submission_identities': [identity],
@@ -367,6 +373,31 @@ def test_final_artifact_requires_current_submitted_source_review():
     vals['sa_revision_tasks']['primary-oncology-specialist:f']['clinical_review'] = {
         **identity, 'status': 'resolved'}
     assert artifact_checks_passed(report_checks, vals)
+
+
+def test_falsy_malformed_revision_ledgers_never_publish(tmp_path):
+    report_checks = {
+        'schema_valid': True, 'physical_citation_counts': {'failed': 0},
+        'legacy_full_report_rules': {'critical_violations': []},
+        'graph_audit_matches_current_draft': True, 'structured_action_coverage': 'available',
+        'current_draft_sha256': 'current', 'report_sha256': 'artifact',
+    }
+    for index, malformed in enumerate(([], '', False, 0)):
+        vals = {
+            'final_report': '{"synthetic": "current report"}',
+            'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
+            'report_execution_receipt': {'status': 'complete'},
+            'sa_revision_tasks': malformed,
+            'audit_result': {
+                'audit_execution_status': 'complete', 'audited_report_sha256': 'current',
+                'submitted_revision_review': {'status': 'not_required'},
+            },
+        }
+        assert 'submitted_revision_unresolved' in terminal_execution_reasons(vals)
+        assert not artifact_checks_passed(report_checks, vals)
+        result = write_terminal_artifacts(tmp_path, f'malformed-ledger-{index}', vals)
+        assert result['published'] is False
+        assert not (tmp_path / f'malformed-ledger-{index}' / 'report.json').exists()
 
 
 def test_final_artifact_requires_real_current_audit_and_artifact_identity():
@@ -442,3 +473,157 @@ def test_no_report_evidence_audit_never_invokes_holistic_model(monkeypatch):
     assert result['audit_result']['audit_execution_status'] == 'incomplete'
     assert result['audit_result']['audit_findings'] == []
     assert result['audit_result']['evidence_grounding_rate'] is None
+
+
+def _stable_terminal_values():
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
+    rows = records()
+    pharmacy = next(row for row in rows
+                    if row['agent'] == 'oncology-pharmacy-specialist')
+    pharmacy['source_revision'] = 1
+    pharmacy['output_id'] = 'test/pharmacy/1'
+    return {
+        'run_contract_context': {'pharmacy_review_v1': True,
+                                 'pharmacy_execution_mode': 'stable_v1'},
+        'patient_input': '', 'sa_outputs': rows, 'evidence_receipts': [],
+        'sa_revision_tasks': {}, 'final_report': None,
+        'report_execution_receipt': {'status': 'complete',
+                                     'source_output_identities': source_output_identities(rows)},
+        'audit_result': {'audit_execution_status': 'complete',
+                         'submitted_revision_review': {'status': 'not_required'}},
+        'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
+    }
+
+
+def test_stable_terminal_rejects_stale_pharmacy_despite_saved_clear_validation():
+    vals = _stable_terminal_values()
+    assert 'stable_pharmacy_review_not_current' not in terminal_execution_reasons(vals)
+    primary = next(row for row in vals['sa_outputs']
+                   if row['agent'] == 'primary-oncology-specialist')
+    primary['source_revision'] = 1
+    primary['output_id'] = 'test/primary/1'
+    primary['output']['systemic_assessment']['systemic_options'][0]['title'] = 'changed upstream'
+    vals['report_execution_receipt']['source_output_identities'] = source_output_identities(
+        vals['sa_outputs'])
+    vals['workflow_validation'] = {'status': 'clear', 'findings': []}
+    reasons = terminal_execution_reasons(vals)
+    assert 'stable_pharmacy_review_not_current' in reasons
+    assert 'stale_pre_repair_synthesis' not in reasons
+
+
+def test_stable_terminal_recomputes_unknown_handle_binding():
+    from tests.unit.test_local_pharmacy_patch import fixture
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+        source_context, validate_review)
+    context, store, read, source_fixture = fixture()
+    context['pharmacy_execution_mode'] = 'stable_v1'
+    vals = _stable_terminal_values()
+    vals['run_contract_context'] = context
+    vals['patient_input'] = 'synthetic'
+    vals['evidence_receipts'] = store.rows()
+    pharmacy = next(row for row in vals['sa_outputs']
+                    if row['agent'] == 'oncology-pharmacy-specialist')
+    pharmacy['output']['pharmacy_citations'] = source_fixture['output']['pharmacy_citations']
+    claim = pharmacy['output']['pharmacy_citations'][0]
+    claim['evidence_receipt_id'] = read['receipt_id']
+    claim['evidence_handle'] = 'Eunknown'
+    pharmacy['output']['pharmacy_assessment']['evidence_support_matrix'] = [{
+        'clinical_question': 'Synthetic coverage', 'option_ids': ['o1'],
+        'component_names': [], 'evidence_ids': ['ph_1'], 'support': 'uncertain',
+        'patient_applicability': 'Not assessed',
+        'limitations_and_next_step': 'No clinical conclusion',
+    }]
+    source_hash = source_context(vals['sa_outputs'], vals['patient_input'])[
+        'source_context_sha256']
+    pharmacy['review_context_sha256'] = source_hash
+    pharmacy['output']['pharmacy_assessment']['source_context_sha256'] = source_hash
+    pharmacy['binding_findings'] = []
+    validation = validate_review(vals['patient_input'], vals['sa_outputs'],
+                                 vals['evidence_receipts'], context)
+    assert validation['status'] == 'clear'
+    vals['final_report'] = json.dumps({'workflow_validation': validation})
+    vals['audit_result']['audited_report_sha256'] = 'current'
+    report_checks = {
+        'schema_valid': True, 'physical_citation_counts': {'failed': 0},
+        'legacy_full_report_rules': {'critical_violations': []},
+        'graph_audit_matches_current_draft': True,
+        'structured_action_coverage': 'available',
+        'current_draft_sha256': 'current', 'report_sha256': 'artifact',
+    }
+    assert 'stable_pharmacy_review_not_current' in terminal_execution_reasons(vals)
+    assert not artifact_checks_passed(report_checks, vals)
+    from core.v9_orchestrator_graph import _stable_pharmacy_stop_required
+    assert _stable_pharmacy_stop_required(vals) is True
+
+
+def _stable_limitation_values(verdict):
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+    from core.run_artifacts import pharmacy_limitation_disclosure
+    vals = _stable_terminal_values()
+    pharmacy = next(row for row in vals['sa_outputs']
+                    if row['agent'] == 'oncology-pharmacy-specialist')
+    pharmacy['output']['pharmacy_assessment']['evidence_obligations'] = [{
+        'obligation_id': 'ob_limit', 'option_ids': ['o1'],
+        'drug_or_regimen': 'synthetic', 'purpose': 'safety',
+        'status': 'not_attempted', 'explanation': 'Persistent synthetic limitation',
+    }]
+    validation = validate_review(vals['patient_input'], vals['sa_outputs'], [],
+                                 vals['run_contract_context'])
+    finding = next(row for row in validation['findings']
+                   if row['closure_policy'] == 'clinical_review')
+    identity = {'owner': 'oncology-pharmacy-specialist',
+                'finding_id': finding['finding_id'],
+                'checked_output_id': pharmacy['output_id'], 'checked_revision': 1}
+    task = {**identity, 'status': verdict, 'closure_policy': 'clinical_review',
+            'description': finding['description'], 'required_action': 'Disclose the limitation',
+            'acceptance_checks': [],
+            'clinical_review': {**identity, 'status': verdict,
+                                'rationale': 'Exact current Output was independently reviewed'}}
+    vals['sa_revision_tasks'] = {
+        'oncology-pharmacy-specialist:' + finding['finding_id']: task}
+    vals['audit_result']['submitted_revision_review'] = {
+        'status': 'complete', 'errors': [],
+        'reviewed_submission_identities': [identity],
+        'revision_resolutions': [{**identity, 'status': verdict,
+                                  'rationale': task['clinical_review']['rationale']}],
+    }
+    vals['audit_result']['audited_report_sha256'] = 'current'
+    disclosure = pharmacy_limitation_disclosure(finding, task, pharmacy)
+    vals['workflow_validation'] = {'status': 'clear', 'findings': []}
+    vals['final_report'] = json.dumps({
+        'workflow_validation': validation,
+        'systemic_contract_warnings': [disclosure],
+    })
+    return vals, disclosure
+
+
+def test_stable_resolved_and_blocked_limitations_require_visible_disclosure():
+    from skills.universal_bm_mdt_skill.scripts.format_report import (
+        generate_html_report, generate_markdown_report)
+
+    for verdict in ('resolved', 'blocked'):
+        vals, disclosure = _stable_limitation_values(verdict)
+        assert terminal_execution_reasons(vals) == []
+        report_checks = {
+            'schema_valid': True, 'physical_citation_counts': {'failed': 0},
+            'legacy_full_report_rules': {'critical_violations': []},
+            'graph_audit_matches_current_draft': True,
+            'structured_action_coverage': 'available',
+            'current_draft_sha256': 'current', 'report_sha256': 'artifact',
+        }
+        assert artifact_checks_passed(report_checks, vals)
+        report = json.loads(vals['final_report'])
+        report['systemic_assessment'] = None
+        assert report['systemic_contract_warnings'] == [disclosure]
+        markdown = generate_markdown_report(
+            report, 'stable-disclosure', True, {}, vals['sa_outputs'], [])
+        html = generate_html_report(
+            report, 'stable-disclosure', True, {}, vals['sa_outputs'], [])
+        assert disclosure in markdown
+        assert disclosure in html
+
+        report['systemic_contract_warnings'] = []
+        vals['final_report'] = json.dumps(report)
+        assert disclosure not in report['systemic_contract_warnings']
+        assert 'stable_pharmacy_review_not_current' in terminal_execution_reasons(vals)
+        assert not artifact_checks_passed(report_checks, vals)

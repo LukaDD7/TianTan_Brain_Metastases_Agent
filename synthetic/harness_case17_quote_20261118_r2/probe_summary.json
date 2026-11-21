@@ -1,0 +1,155 @@
+{
+  "probe": "case17_saved_pharmacy_local_patch_and_exact_review",
+  "source_thread_id": "harness-live-case17-20261118-r1",
+  "thread_id": "harness-case17-quote-20261118-r2",
+  "source_session_read_only": true,
+  "new_full_case": false,
+  "new_triage_or_other_sa": false,
+  "new_pharmacy_deepagent_or_evidence_retrieval": false,
+  "clinical_approval": false,
+  "started_at_utc": "2026-11-18T04:31:51.326476+00:00",
+  "source_fingerprint": "6e8bd9df01bdf79f0abe754362f8a8a863562fddc8445691e31b289dc4d5507d",
+  "tracked_working_tree_clean": false,
+  "selected_tasks": [
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "target_field": "fact_checks.neutrophils",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    }
+  ],
+  "attempts": [
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "kind": "source_quote",
+      "prompt_chars": 1028,
+      "started_at_utc": "2026-11-18T04:31:51.326530+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "第3周期化疗后IV度中性粒细胞、血小板减少"
+      },
+      "continuation_receipt_count": 0,
+      "binding_findings": [
+        {
+          "claim_id": "ph_05b",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E56538f72b56b0b23",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_11",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "Ea04634ff710d0b76",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_11c",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E3b34730f4041fed3",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2",
+      "ended_at_utc": "2026-11-18T04:31:56.449689+00:00"
+    }
+  ],
+  "workflow_validation": {
+    "validation_version": "1.0.0",
+    "status": "issues",
+    "scope": "structure_receipts_and_identified_fact_candidates",
+    "findings": [
+      {
+        "finding_id": "wv_01d89967725d6166",
+        "kind": "patient_fact",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "fact_checks.current_medications",
+        "description": "所引患者原句不是原始病历子串（来源：原始病历）",
+        "repair_instruction": "回读原始病历，不能引用其他SA的改写作为原始事实。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_88c71b698d22dddd",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-01",
+        "description": "自报取证完成但没有可验证回执",
+        "repair_instruction": "按真实记录区分未查、失败、部分正文或策略限制。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_3806ce35dd063b1b",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-02",
+        "description": "药品/途径身份不匹配或需要人工确认",
+        "repair_instruction": "使用规范成分、途径与逐组件来源对账；未知身份不能自动认可。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_131b2bb9e5983a2e",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-02",
+        "description": "所声明药物的必需标签章节未逐项回读：sacituzumab govitecan",
+        "repair_instruction": "按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_f2fbc245731d1bd7",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-04",
+        "description": "药品/途径身份不匹配或需要人工确认",
+        "repair_instruction": "使用规范成分、途径与逐组件来源对账；未知身份不能自动认可。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_20277f88fea52563",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-04",
+        "description": "所声明药物的必需标签章节未逐项回读：eribulin",
+        "repair_instruction": "按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。",
+        "option_ids": [],
+        "evidence_ids": []
+      }
+    ],
+    "clinical_approval": false
+  },
+  "awaiting_review_count": 1,
+  "review_status": "complete",
+  "review_errors": [],
+  "resolutions": [
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "owner": "oncology-pharmacy-specialist",
+      "status": "unresolved",
+      "rationale": "Submitted fact_checks.neutrophils still gives source_quote as “第3周期化疗后IV度中性粒细胞、血小板减少,” a toxicity-grade summary rather than a demonstrated verbatim substring from the original medical record. The field continues to mark the value missing and shows no original-chart readback/reference, so the required reread of the original record and removal of the other-specialty-derived wording is not evidenced.",
+      "checked_output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2",
+      "checked_revision": 2
+    }
+  ],
+  "task_statuses": {
+    "oncology-pharmacy-specialist:wv_ef72b8a406e4a101": "unresolved"
+  },
+  "source_unchanged": "d2d566de186cd643b97fd9b2799db0fc6931805c1c525d483bf33393dd309dd8",
+  "completed_at_utc": "2026-11-18T04:32:08.455798+00:00",
+  "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2"
+}

@@ -19,11 +19,12 @@ def receipt_handle(row: dict) -> str:
 def resolve_handle(rows: list, value: str, context: dict) -> tuple:
     from core.evidence_receipts import validate_receipt
     base, _, selector = value.partition(':')
-    matches = [r for r in rows if (r.get('receipt_id') == base or receipt_handle(r) == base)
-               and validate_receipt(r, context)]
+    matches = {r['receipt_id']: r for r in rows
+               if (r.get('receipt_id') == base or receipt_handle(r) == base)
+               and validate_receipt(r, context)}
     if len(matches) != 1:
         raise ValueError('unknown_or_ambiguous_run_handle')
-    return matches[0], selector
+    return next(iter(matches.values())), selector
 
 
 def body_of(row):
@@ -112,14 +113,20 @@ def envelope(row: dict, context: dict, reused: bool = False) -> dict:
             if row['tool_name'] != 'list_evidence_corpora':
                 item['read_required'] = bool(item.get('truncated'))
                 if item['read_required']:
-                    item['next_read'] = {'tool_name':'fetch_evidence_receipt', 'args':{'receipt_id':item['evidence_handle'],'offset':0,'max_chars':6000}}
+                    item['next_read'] = {'tool_name':'fetch_evidence_receipt', 'args':{'receipt_id':item['evidence_handle'],'offset':0,'max_chars':12000}}
             small['hits'].append(item)
         # Large catalog/search output is still bounded; continuation via receipt reader.
         while len(json.dumps(small, ensure_ascii=False)) > 14000 and len(small['hits']) > 1:
             small['hits'].pop(); small['hits_truncated'] = True
         small['truncated'] = bool(body.get('truncated') or small.get('hits_truncated') or any(h.get('truncated') for h in small['hits']))
-    small['read_required'] = bool(row['tool_name'] in LABEL_TOOLS or small.get('truncated')
+    failed_label = row['tool_name'] in LABEL_TOOLS and not sections and not successful(row)
+    if failed_label:
+        small['read_instruction'] = ('No clinical evidence body was retrieved. Link this exact receipt_handle '
+                                     'only to the matching evidence_obligation execution status; do not cite it '
+                                     'as a clinical CitedClaim or request a nonexistent label section.')
+    small['read_required'] = bool((row['tool_name'] in LABEL_TOOLS and not failed_label)
+                                  or small.get('truncated')
                                   or (not small.get('hits') and len(row['result_json']) > 10000))
     if small['read_required']:
-        small['next_read'] = {'tool_name':'fetch_evidence_receipt', 'args':{'receipt_id':handle,'offset':0,'max_chars':6000}}
+        small['next_read'] = {'tool_name':'fetch_evidence_receipt', 'args':{'receipt_id':handle,'offset':0,'max_chars':12000}}
     return small

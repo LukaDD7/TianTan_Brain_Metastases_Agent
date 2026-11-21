@@ -1,18 +1,13 @@
 """Aggregated read-window snapshot for fully-read label sections.
 
-The binding gate requires a label section to be read end-to-end before a
-claim can cite it, but the claim's `source_core_summary` carried only the
-one 6000-char window the SA named as its evidence handle. The section's
-remaining windows were read (coverage passed), yet the claim's audited
-snapshot was blind to them: per-claim auditors saw "claim mentions details
-that are not in the summary" and judged semantic_support_status=partial
-even though the run physically read the supporting text. This module joins
-all covered windows of the SAME (parent_receipt_id, source_selector) into
-one contiguous snapshot so the summary reflects what the run actually read.
+A claim may cite any exact executed window. When the run has also read the
+whole section, this module joins all covered windows of the SAME
+(parent_receipt_id, source_selector) into one contiguous snapshot so semantic
+audit can use details outside the single window named by the evidence handle.
 """
 from .handoff import body_of, selected_source
 
-# A joined snapshot stays bounded at the binding gate's own completeness limit
+# A joined snapshot stays bounded at the shared completeness limit
 # (binding._SECTION_READ_COMPLETE_LIMIT): this is an audit projection of a
 # section the run already read completely. Sections above the limit keep
 # windowed citations by design, so they never reach this aggregation path with
@@ -29,9 +24,8 @@ def aggregated_section_text(rows, read_row, parent_row, selector):
     """Return the joined read text for a fully-covered label-section citation.
 
     Only reads of the same parent receipt and source selector count, and only
-    a contiguous [0, section length) coverage (already enforced by
-    ``binding._section_read_incomplete``) is joined. Returns ``None`` when the
-    reads do not form such a coverage — callers then keep the single-window
+    contiguous [0, section length) coverage is joined. Returns ``None`` when
+    the reads do not form such coverage — callers then keep the single-window
     snapshot rather than manufacturing a partial aggregate.
     """
     parent_body = body_of(parent_row)

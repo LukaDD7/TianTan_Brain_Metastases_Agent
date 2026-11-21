@@ -18,6 +18,9 @@ _BINDING_REASONS = {
     'read_label_section_then_cite_returned_evidence_handle':
         'Label tools return section aliases; read the actual section via fetch_evidence_receipt '
         'and cite the read receipt\'s returned evidence_handle.',
+    'retrieval_failure_is_not_clinical_evidence':
+        'This receipt documents a failed retrieval with no readable label section. It cannot support '
+        'a CitedClaim; disclose the failure in evidence_obligations, findings and limitations instead.',
     'read_truncated_passage_then_cite_read_handle':
         'The cited search hit is a truncated preview, not the full passage; read the full passage '
         'with fetch_evidence_receipt before citing it.',
@@ -48,30 +51,122 @@ _BINDING_REASONS = {
         'A label section must be read via fetch_evidence_receipt and cited by the read receipt\'s '
         'returned evidence_handle, not by the section alias.',
     'read_remaining_section_before_citing_label_section':
-        'The cited label section was read only up to the current window; the remaining section '
-        'text (continuation_offset onward) is unread. Continue reading the same source selector '
-        'until continuation_offset is null before citing the section, or narrow the claim to the '
-        'actually read window.',
+        'Legacy whole-section requirement: the current contract binds the exact executed window. '
+        'Continue only for a claim that explicitly needs whole-section coverage.',
 }
 
 
+def _migrate_window_citation_task(task):
+    text = " ".join(str(task.get(key) or "") for key in (
+        "finding_id", "description", "required_action", "instruction", "reason"))
+    legacy = any(marker in text for marker in (
+        "read_remaining_section_before_citing_label_section",
+        "until continuation_offset is null",
+        "Read complete label sections before citing",
+        "被引用章节必须读完",
+    ))
+    if not legacy:
+        return
+    task["description"] = (
+        "Legacy whole-section citation requirement migrated: the exact executed read window "
+        "is eligible for binding; whole-section continuation is optional unless the claim needs it.")
+    action = (
+        "Bind the claim to the exact already-executed evidence_handle for the window that supports "
+        "it. Do not reread old windows or complete the section merely to assemble a citation.")
+    task["required_action"] = action
+    if "instruction" in task:
+        task["instruction"] = action
+    if task.get("status") in {"pending", "unresolved"}:
+        review = task.get("clinical_review")
+        if isinstance(review, dict) and review.get("checked_revision") is not None:
+            task.update(
+                status="pending",
+                baseline_output_id=review.get("checked_output_id"),
+                baseline_revision=review["checked_revision"],
+                superseded_clinical_review=deepcopy(review),
+            )
+            task.pop("clinical_review", None)
+        else:
+            task.update(status="pending", baseline_output_id=None, baseline_revision=-1)
+        task.pop("checked_output_id", None)
+        task.pop("checked_revision", None)
+        task.pop("mechanical_failures", None)
+
+
+def live_task_ledger(ledger):
+    """Remove only explicit tombstones; malformed values must reach fail-closed validators."""
+    return {key: task for key, task in (ledger or {}).items() if task is not None}
+
+
 def open_tasks(ledger, owner=None):
-    return [deepcopy(row) for row in (ledger or {}).values()
-            if row.get("status") not in {"resolved", "blocked"}
+    return [deepcopy(row) for row in live_task_ledger(ledger).values()
+            if isinstance(row, dict) and row.get("status") not in {"resolved", "blocked"}
             and (owner is None or row.get("owner") == owner)]
+
+
+def task_matches_output(task, record):
+    review = task.get("clinical_review") or {}
+    checked_output_id = task.get("checked_output_id") or review.get("checked_output_id")
+    checked_revision = task.get("checked_revision")
+    if checked_revision is None:
+        checked_revision = review.get("checked_revision")
+    output_id = record.get("output_id")
+    revision = record.get("source_revision")
+    if checked_output_id and output_id and checked_output_id != output_id:
+        return False
+    if checked_revision is not None and revision is not None and checked_revision != revision:
+        return False
+    return bool((checked_output_id and output_id and checked_output_id == output_id)
+                or (checked_revision is not None and checked_revision == revision))
+
+
+def contradictory_mechanical_closure(task):
+    if not isinstance(task, dict):
+        return False
+    review = task.get("clinical_review")
+    model_review = review.get("model_review") if isinstance(review, dict) else None
+    return (
+        task.get("status") == "resolved"
+        and task.get("closure_policy") == "mechanical_absence"
+        and task.get("current_workflow_finding_present") is False
+        and isinstance(review, dict) and review.get("status") == "resolved"
+        and isinstance(model_review, dict)
+        and model_review.get("status") in {"unresolved", "blocked"}
+    )
+
+
+def _reopen_contradictory_mechanical_closure(task):
+    if not contradictory_mechanical_closure(task):
+        return
+    _preserve_clinical_review(task)
+    task.update(status="awaiting_clinical_review", mechanical_failures=[])
+    task.pop("clinical_review", None)
 
 
 def prepare_tasks(state, latest):
     ledger = deepcopy(state.get("sa_revision_tasks") or {})
+    deleted = {key for key, task in ledger.items() if task is None}
+    ledger = {key: task for key, task in ledger.items() if task is not None}
+    for task in ledger.values():
+        if str(task.get("finding_id") or "").startswith("binding_"):
+            task["closure_policy"] = "mechanical_absence"
+        _reopen_contradictory_mechanical_closure(task)
     records = {r["agent"]: r for r in latest}
     requests = state.get("sa_revision_requests") or []
     agents = {r.get("agent") for r in requests}
     additions = list(requests)
+    resolved_mechanical_observations = {
+        key: _mechanical_observation(task, records.get(task.get("owner"), {}),
+                                     state.get("workflow_validation") or {})
+        for key, task in ledger.items()
+        if isinstance(task, dict) and task.get("status") == "resolved"
+        and task.get("closure_policy") == "mechanical_absence"
+    }
     # An aggregate pharmacy envelope authorizes one new revision of its current
     # unresolved members. Without this expansion, an already reviewed task stays
     # bound to its rejected generation and never receives the later Output for
-    # exact independent review. Awaiting submissions, resolved and blocked tasks
-    # retain their existing state and exact identities.
+    # exact independent review. Awaiting submissions and blocked tasks retain
+    # their identities; a clear resolved mechanical finding may only rebind to review.
     for req in requests:
         if req.get("finding_id") != "pharmacy_current_findings":
             continue
@@ -84,15 +179,17 @@ def prepare_tasks(state, latest):
                 "instruction": task.get("required_action") or task.get("description"),
                 "target_field": task.get("target_field") or "",
                 "acceptance_checks": task.get("acceptance_checks") or [],
+                "closure_policy": task.get("closure_policy", "clinical_review"),
                 "description": task.get("description"),
             })
     for record in latest:
-        if record.get("agent") in agents:
-            for row in record.get("binding_findings", []):
+        if record.get("agent") in agents and valid_clinical_output(record):
+            for row in valid_binding_findings(record) or []:
                 explanation = _BINDING_REASONS.get(row["reason"], row["reason"])
                 additions.append({"agent": record["agent"], "finding_id": "binding_" + row["claim_id"],
                                   "reason": row["reason"], "instruction": row["recovery"] + " Source handle: " + str(row.get("source_handle")),
                                   "description": explanation, "evaluate_current": True,
+                                  "closure_policy": "mechanical_absence",
                                   "target_field": row["claim_id"], "acceptance_checks": [
                                       {"kind": "bound_claims", "path": "", "claim_ids": [row["claim_id"]]}]})
     # A current workflow finding is a new observation, not a second execution
@@ -106,7 +203,14 @@ def prepare_tasks(state, latest):
                               "evaluate_current": bool(row.get("evaluate_current"))})
     # Normalize only known legacy derivations. This runs even when there is no
     # new execution request, so an old checkpoint cannot bypass the migration.
-    ledger.pop("oncology-pharmacy-specialist:pharmacy_current_findings", None)
+    aggregate_key = "oncology-pharmacy-specialist:pharmacy_current_findings"
+    if aggregate_key in ledger or aggregate_key in deleted:
+        ledger.pop(aggregate_key, None)
+        deleted.add(aggregate_key)
+    for task in ledger.values():
+        _migrate_window_citation_task(task)
+        if str(task.get("finding_id") or "").startswith("binding_"):
+            task["closure_policy"] = "mechanical_absence"
     for key, task in ledger.items():
         if task.get("owner") != "oncology-pharmacy-specialist":
             continue
@@ -121,6 +225,7 @@ def prepare_tasks(state, latest):
             task["acceptance_checks"] = [check for check in task.get("acceptance_checks", [])
                                          if check.get("kind") != "matrix_option_coverage"]
     for req in additions:
+        _migrate_window_citation_task(req)
         if req.get("finding_id") == "pharmacy_current_findings":
             # This aggregate is a routing envelope, not an independent clinical
             # defect. Its member findings own their checks and exact identities.
@@ -131,10 +236,47 @@ def prepare_tasks(state, latest):
         finding_id = req.get("finding_id") or "repair_" + digest([owner, req.get("reason"), req.get("instruction")])[:16]
         key = owner + ":" + finding_id
         prior = ledger.get(key, {})
+        record = records.get(owner, {})
         if prior.get("status") == "resolved":
-            # A saved workflow snapshot can replay the finding that created an
-            # already closed task. Clinical closure is terminal for this task
-            # identity; a genuinely new defect must have its own finding ID.
+            same_output = task_matches_output(prior, record)
+            if prior.get("closure_policy") == "mechanical_absence":
+                present = resolved_mechanical_observations.get(key)
+                if present is not True:
+                    if present is False and not same_output and valid_clinical_output(record):
+                        prior = deepcopy(prior)
+                        prior["current_workflow_finding_present"] = False
+                        _submit_mechanical_task(prior, record)
+                        ledger[key] = prior
+                    # A stale request, unknown observation or invalid Output cannot
+                    # reopen an old mechanical closure or purchase a new revision.
+                    continue
+                current_mechanical_finding = True
+            elif same_output and not isinstance(record.get("local_evidence_patch"), dict):
+                continue
+            else:
+                current_mechanical_finding = False
+            history = list(prior.get("superseded_clinical_reviews") or [])
+            if prior.get("clinical_review"):
+                history.append(deepcopy(prior["clinical_review"]))
+            mechanical_supersession = same_output and prior.get("closure_policy") == "mechanical_absence"
+            prior = {**prior,
+                     "status": "unresolved" if mechanical_supersession else "pending",
+                     "baseline_output_id": record.get("output_id"),
+                     "baseline_revision": record.get("source_revision", -1),
+                     "superseded_clinical_reviews": history}
+            prior.pop("clinical_review", None)
+            if mechanical_supersession:
+                # Fresh deterministic evidence supersedes the old closure without
+                # asking the auditor to write a conflicting verdict for the same generation.
+                prior["mechanical_failures"] = ["Current mechanical workflow finding remains present"]
+                prior["current_workflow_finding_present"] = True
+            else:
+                for field in ("checked_output_id", "checked_revision",
+                              "mechanical_failures", "withdrawn_claim_ids"):
+                    prior.pop(field, None)
+        if prior.get("status") == "awaiting_clinical_review":
+            # The exact submitted Output must be reviewed before another
+            # generation can be purchased for the same finding.
             continue
         # Existing target identity is authoritative. Older ledgers left it
         # empty; never infer an output-wide matrix scope from an empty target
@@ -143,7 +285,6 @@ def prepare_tasks(state, latest):
         if owner == "oncology-pharmacy-specialist" and target == "evidence_support_matrix":
             target = "pharmacy_assessment.evidence_support_matrix"
         checks = deepcopy(req.get("acceptance_checks") or [])
-        record = records.get(owner, {})
         if (owner == "oncology-pharmacy-specialist"
                 and target == "pharmacy_assessment.evidence_support_matrix"):
             # Matrix coverage is one observed, output-wide defect. It is not an
@@ -179,9 +320,16 @@ def prepare_tasks(state, latest):
                        "target_field": target, "required_action": req.get("instruction") or req.get("reason", ""),
                        "description": req.get("description") or req.get("reason", ""),
                        "acceptance_checks": checks,
-                       "status": "pending", "baseline_output_id": baseline_output_id,
+                       "closure_policy": req.get("closure_policy") or prior.get("closure_policy") or "clinical_review",
+                       "status": ("unresolved" if prior.get("status") == "unresolved"
+                                  and prior.get("closure_policy") == "mechanical_absence"
+                                  and prior.get("current_workflow_finding_present") else "pending"),
+                       "baseline_output_id": baseline_output_id,
                        "baseline_revision": baseline_revision,
                        "attempts": prior.get("attempts", 0)}
+    for key in deleted:
+        if key not in ledger:
+            ledger[key] = None
     return ledger
 
 
@@ -202,27 +350,152 @@ def _references_id(value, claim_id):
     return value == claim_id
 
 
-def evaluate_tasks(ledger, latest):
-    """A new valid Output is a submission, never proof of a clinical repair.
+def valid_binding_findings(record):
+    findings = record.get("binding_findings")
+    if not isinstance(findings, list):
+        return None
+    for row in findings:
+        if not isinstance(row, dict) or any(
+                not isinstance(row.get(field), str) or not row[field].strip()
+                for field in ("claim_id", "reason", "recovery")):
+            return None
+        if (row.get("source_handle") is not None
+                and not isinstance(row.get("source_handle"), str)):
+            return None
+    return findings
 
-    The auditor is the only authority that can reopen an admitted limitation.
-    A later Output evaluates only the revision submitted after that review;
-    replaying the already reviewed Output must not undo a blocked/resolved state.
+
+def _mechanical_observation(task, record, workflow_validation):
+    if not valid_clinical_output(record) or workflow_validation is None:
+        return None
+    finding_id = str(task.get("finding_id") or "")
+    if str(finding_id).startswith("binding_"):
+        findings = valid_binding_findings(record)
+        if findings is None:
+            return None
+        claim_id = finding_id.removeprefix("binding_")
+        return any(str(row.get("claim_id")) == claim_id
+                   for row in findings if isinstance(row, dict))
+    findings = [row for row in (workflow_validation or {}).get("findings") or []
+                if isinstance(row, dict)]
+    present = any((row.get("owner"), str(row.get("finding_id"))) == (task.get("owner"), finding_id)
+                  for row in findings)
+    if task.get("owner") == "oncology-pharmacy-specialist":
+        return present
+    return True if present else None
+
+
+def _preserve_clinical_review(task):
+    review = task.get("clinical_review")
+    if review:
+        history = list(task.get("superseded_clinical_reviews") or [])
+        history.append(deepcopy(review))
+        task["superseded_clinical_reviews"] = history
+
+
+def _submit_mechanical_task(task, record):
+    new_identity = (task.get("checked_output_id") != record.get("output_id")
+                    or task.get("checked_revision") != record.get("source_revision"))
+    if new_identity:
+        _preserve_clinical_review(task)
+        task.pop("legacy_withdrawal_reconciliation", None)
+    attempts = task.get("attempts", 0)
+    task.update(
+        status="awaiting_clinical_review",
+        checked_output_id=record.get("output_id"),
+        checked_revision=record.get("source_revision"),
+        mechanical_failures=[],
+        attempts=attempts + 1 if new_identity else max(1, attempts),
+    )
+
+
+def _reopen_mechanical_task(task, record):
+    _preserve_clinical_review(task)
+    task.update(
+        status="unresolved",
+        baseline_output_id=record.get("output_id"),
+        baseline_revision=record.get("source_revision", -1),
+        checked_output_id=record.get("output_id"),
+        checked_revision=record.get("source_revision"),
+        mechanical_failures=["Current mechanical workflow finding remains present"],
+        current_workflow_finding_present=True,
+    )
+    task.pop("clinical_review", None)
+
+
+def reconcile_mechanical_resolution(task, resolution):
+    if (task.get("closure_policy") != "mechanical_absence"
+            or task.get("current_workflow_finding_present") is not False
+            or resolution.get("resolution_source") == "deterministic_mechanical_absence"):
+        return deepcopy(resolution)
+    if resolution.get("status") != "resolved":
+        return deepcopy(resolution)
+    return {
+        "owner": task.get("owner"), "finding_id": task.get("finding_id"),
+        "status": "resolved",
+        "rationale": (
+            "Deterministic mechanical closure: the exact current valid Output no longer "
+            f"contains finding {task.get('finding_id')}."
+        ),
+        "resolution_source": "deterministic_mechanical_absence",
+        "model_review": deepcopy(resolution),
+    }
+
+
+def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
+    """A valid Output is a submission; current mechanical facts bound closure.
+
+    Clinical findings still require exact independent review. A mechanical-absence
+    finding is different: a fresh valid observation can reopen an old closure or
+    submit an old open task for deterministic closure without buying a revision.
     """
     result = deepcopy(ledger or {})
     records = {r["agent"]: r for r in latest}
-    for task in result.values():
+    for key, task in result.items():
+        if not isinstance(task, dict):
+            continue
+        _reopen_contradictory_mechanical_closure(task)
         record = records.get(task["owner"], {})
-        if task.get("status") == "resolved" or record.get("source_revision", -1) <= task.get("baseline_revision", -1):
-            continue
-        reviewed_output_id = (task.get("clinical_review") or {}).get("checked_output_id")
-        if reviewed_output_id:
-            if task.get("status") == "blocked" and record.get("output_id") == reviewed_output_id:
+        legacy_identity = task.get("legacy_withdrawal_reconciliation")
+        if legacy_identity and (
+                not isinstance(legacy_identity, dict)
+                or legacy_identity.get("checked_output_id") != record.get("output_id")
+                or legacy_identity.get("checked_revision") != record.get("source_revision")):
+            task.pop("legacy_withdrawal_reconciliation", None)
+        force_acceptance_evaluation = False
+        legacy_withdrawal_check = False
+        if task.get("closure_policy") == "mechanical_absence":
+            present = _mechanical_observation(task, record, workflow_validation)
+            if present is False:
+                task["current_workflow_finding_present"] = False
+                same_identity = (task.get("checked_output_id") == record.get("output_id")
+                                 and task.get("checked_revision") == record.get("source_revision"))
+                legacy_withdrawal_check = (
+                    "withdrawn_claim_ids" not in task
+                    and any(check.get("kind") == "bound_claims"
+                            for check in task.get("acceptance_checks") or []))
+                if task.get("status") == "resolved" and same_identity and not legacy_withdrawal_check:
+                    continue
+                force_acceptance_evaluation = bool(task.get("acceptance_checks"))
+                if not force_acceptance_evaluation:
+                    _submit_mechanical_task(task, record)
+                    continue
+            if present is True:
+                task["current_workflow_finding_present"] = True
+                if task.get("status") == "resolved":
+                    _reopen_mechanical_task(task, record)
+                    continue
+        if not force_acceptance_evaluation:
+            if task.get("status") == "resolved" or record.get("source_revision", -1) <= task.get("baseline_revision", -1):
                 continue
-            if record.get("output_id") != reviewed_output_id and task.get("status") != "pending":
+            reviewed_output_id = (task.get("clinical_review") or {}).get("checked_output_id")
+            if reviewed_output_id:
+                if task.get("status") == "blocked" and record.get("output_id") == reviewed_output_id:
+                    continue
+                if record.get("output_id") != reviewed_output_id and task.get("status") != "pending":
+                    continue
+            if task.get("checked_output_id") == record.get("output_id") and record.get("output_id"):
                 continue
-        if task.get("checked_output_id") == record.get("output_id") and record.get("output_id"):
-            continue
         failures = []
         withdrawn = []
         if record.get("status") != "success" or record.get("extraction_method") not in {"structured_response", "tool_calls", "direct_structured_completion"}:
@@ -247,18 +520,35 @@ def evaluate_tasks(ledger, latest):
                 claims = {c.get("claim_id"): c for name, rows in output.items()
                           if name.endswith("_citations") and isinstance(rows, list)
                           for c in rows if isinstance(c, dict)}
-                failed_ids = {f.get("claim_id") for f in record.get("binding_findings", [])}
+                failed_ids = {f.get("claim_id") for f in valid_binding_findings(record) or []}
                 for cid in check.get("claim_ids", []):
-                    if cid not in claims and not _references_id(output, cid):
+                    if cid not in claims:
                         withdrawn.append(cid)
-                    elif cid not in claims or not claims[cid].get("evidence_handle") or cid in failed_ids:
+                        if _references_id(output, cid):
+                            failures.append("Withdrawn claim is still referenced by the Output: " + cid)
+                    elif not claims[cid].get("evidence_handle") or cid in failed_ids:
                         failures.append("Claim lacks a valid executed read/source binding: " + cid)
             else:
                 failures.append("Unknown acceptance check: " + str(kind))
+        same_identity = (task.get("checked_output_id") == record.get("output_id")
+                         and task.get("checked_revision") == record.get("source_revision"))
+        if task.get("status") == "resolved":
+            _preserve_clinical_review(task)
+            if legacy_withdrawal_check and same_identity:
+                task["legacy_withdrawal_reconciliation"] = {
+                    "checked_output_id": record.get("output_id"),
+                    "checked_revision": record.get("source_revision"),
+                }
+        attempts = task.get("attempts", 0)
+        charged_attempt = attempt_keys is None or key in attempt_keys
+        updated_attempts = attempts
+        if charged_attempt:
+            updated_attempts = attempts + 1 if not same_identity else max(1, attempts)
         task.update(status="unresolved" if failures else "awaiting_clinical_review",
                     mechanical_failures=failures, checked_output_id=record.get("output_id"),
                     withdrawn_claim_ids=sorted(set(withdrawn)),
-                    checked_revision=record.get("source_revision"), attempts=task.get("attempts", 0) + 1)
+                    checked_revision=record.get("source_revision"),
+                    attempts=updated_attempts)
     return result
 
 
@@ -269,13 +559,17 @@ def apply_audit_resolutions(ledger, resolutions):
         task = result.get(key)
         if not task or not resolution.get("rationale"):
             continue
+        resolution = reconcile_mechanical_resolution(task, resolution)
         status = resolution.get("status")
-        if status == "resolved" and task.get("status") != "awaiting_clinical_review":
+        if status == "resolved" and (task.get("status") != "awaiting_clinical_review" or (
+                task.get("closure_policy") == "mechanical_absence"
+                and task.get("current_workflow_finding_present"))):
             continue
         if status in {"resolved", "unresolved", "blocked"}:
             review = {**deepcopy(resolution), "checked_output_id": task.get("checked_output_id"),
                       "checked_revision": task.get("checked_revision")}
             task.update(status=status, clinical_review=review)
+            task.pop("legacy_withdrawal_reconciliation", None)
     return result
 
 

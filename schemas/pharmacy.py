@@ -15,7 +15,9 @@ class ReviewFinding(BaseModel):
     description: str
     repair_instruction: str
     option_ids: list[str] = Field(default_factory=list)
-    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list, description=(
+        "Existing claim_id values only; upstream specialist claim IDs are allowed here. "
+        "Never use finding_id, obligation_id, condition_id, receipt_id or evidence_handle."))
 
     @field_validator("finding_id", "location", "description", "repair_instruction")
     @classmethod
@@ -25,12 +27,18 @@ class ReviewFinding(BaseModel):
         return value
 
 
+class WorkflowReviewFinding(ReviewFinding):
+    closure_policy: Literal["mechanical_absence", "clinical_review"] = "mechanical_absence"
+
+
 class PharmacyOptionReview(BaseModel):
     source_option_id: str
     status: Literal["reviewed", "conditional", "unresolved", "not_applicable"]
     assessment: str
     limitations: str
-    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list, description=(
+        "Only claim_id values declared in this Output's pharmacy_citations (normally ph_*); "
+        "not finding, obligation, condition or receipt IDs."))
 
 
 class PharmacyFactCheck(BaseModel):
@@ -52,18 +60,28 @@ class EvidenceObligation(BaseModel):
     jurisdiction: str | None = None
     regimen_components: list[str] = Field(default_factory=list)
     required_sections: list[str] = Field(default_factory=list)
-    receipt_ids: list[str] = Field(default_factory=list)
+    receipt_ids: list[str] = Field(default_factory=list, description=(
+        "Exact evidence_handle values returned by executed reads in handoff v1; "
+        "do not manually copy, truncate or alter long er_ receipt hashes."))
     explanation: str
 
 
 class EvidenceSupportRow(BaseModel):
     clinical_question: str
     option_ids: list[str]
-    component_names: list[str] = Field(default_factory=list, description="Exact drug_name values from the source options covered by this question; list each combination component explicitly.")
-    evidence_ids: list[str]
+    component_names: list[str] = Field(default_factory=list, description="Exact drug_name values from the source options covered by this question, including parenthetical qualifiers; list each combination component explicitly without abbreviation or rewriting.")
+    evidence_ids: list[str] = Field(description=(
+        "Only claim_id values declared in this Output's pharmacy_citations (normally ph_*); "
+        "not finding, obligation, condition or receipt IDs."))
     support: Literal['direct','partial','unsupported','uncertain','not_applicable']
     patient_applicability: str
     limitations_and_next_step: str
+
+
+class PharmacySafetyCondition(SafetyCondition):
+    rule_evidence_ids: list[str] = Field(default_factory=list, description=(
+        "Claim IDs declared in this Output's pharmacy_citations, or unique claim IDs from current "
+        "upstream specialist Outputs. Never use finding, obligation, condition, receipt or handle IDs."))
 
 
 class PharmacyAssessment(BaseModel):
@@ -73,7 +91,7 @@ class PharmacyAssessment(BaseModel):
     evidence_support_matrix: list[EvidenceSupportRow] = Field(default_factory=list)
     medication_reconciliation: list[RegimenComponent]
     option_reviews: list[PharmacyOptionReview]
-    eligibility_and_safety: list[SafetyCondition]
+    eligibility_and_safety: list[PharmacySafetyCondition]
     monitoring_and_reassessment: list[Reassessment]
     fact_checks: list[PharmacyFactCheck]
     evidence_obligations: list[EvidenceObligation]
@@ -108,7 +126,7 @@ class WorkflowValidation(BaseModel):
     validation_version: Literal["1.0.0"] = "1.0.0"
     status: Literal["clear", "issues"]
     scope: Literal["structure_receipts_and_identified_fact_candidates"] = "structure_receipts_and_identified_fact_candidates"
-    findings: list[ReviewFinding]
+    findings: list[WorkflowReviewFinding]
     clinical_approval: Literal[False] = False
 
 

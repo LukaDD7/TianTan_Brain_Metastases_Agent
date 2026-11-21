@@ -4,6 +4,40 @@
 
 ---
 
+## [Unreleased] - 2026-11-19
+
+### Clinical Agent Harness 减负与接口收敛
+
+- 参考 DeepSeek Harness 的 scoped tool schema 与 deterministic tool-result pruning：专科改用 `create_clinical_agent` 组装，不注册通用 TODO、task、execute 或写文件工具及对应系统提示；imaging 仅保留只读影像文件能力，模型披露和 ToolNode 执行使用同一专科边界，evidence policy 继续兜底。sandbox 与 `/skills/` 使用一致的只读组合路由，`pdf-inspector` 协议只披露实际可用的页文本/页面工具。
+- 新增只影响当次模型请求的旧证据结果投影：保留最近 12 条消息，对更早的 receipt 结果保留来源、短预览、准确句柄和 `next_read`。原始 checkpoint、receipts、结构化 Output 和图像内容不变；投影在唯一 summarizer 的阈值计算之前执行，同步/异步路径一致。
+- `fetch_evidence_receipt` 的 v1 实际分页上限与公开默认统一为 12000 字符，`next_read` 和修复说明同步；实际读取的证据窗口可直接绑定引用，只有临床结论需要整节覆盖或聚合完整 section 时才继续读取，不再为组装引用强制翻完整个章节。
+- Agent 注册层为 OncoKB、药物相互作用和围手术期查询提供窄 schema；原始函数及旧参数继续用于历史 citation replay。
+- SA inner model 遥测通过 `metadata.agent_name` 记录真实专科，便于比较请求数、上下文大小、耗时和工具行为。
+- Stage 1→Stage 2 交接将原始病历与上游评估分离；下游模型保留完整临床结论，但长证据原文改为带 `read_request` 的预览，恢复原 offset/section 后重读，不再重复携带 replay 参数和冗余 provenance。完整药品 section 聚合快照显式记录父来源和范围，从 section 起点连续恢复，避免 tail-first citation 只能恢复尾窗。原始 SA output 与最终 citation 不变。
+- 专科修订预算按 base、reviewed、preflight 独立计数；prepare 持久化带请求哈希的授权快照，dispatch 不再用已变化的任务状态反推预算。awaiting exact-output review 优先且同批未生成请求可恢复原授权，不重复计费；legacy dispatch 不再执行未计数的 schema recovery。
+- primary schema repair 只允许补齐已声明 `coverage_review.gap_ids` 的确定性子集，不允许借修复增删或替换临床对象；pharmacy 撤回支持分组 ID 和精确边界，pending/保留/驳回不会被误判为撤回完成。
+- 最终执行指标分别记录 `sa_base_revision_count`、`sa_reviewed_revision_count` 和 `sa_preflight_revision_count`；真实 Case17 旧 checkpoint 回放确认两个专科可按一次 preflight 授权继续生成。
+- Receipt 解析将完全相同的重复持久化行视为同一逻辑回执；checkpoint 读取按原始消息顺序恢复多 attempt，避免后续 ordinal 污染前一次 ID。无正文的失败标签不再提示无效章节读取，而是明确要求撤回 CitedClaim 并移入 obligations/findings/limitations；失败检索仍不能作为临床证据。
+- Pharmacy 修订路由在恢复已持久化或新读取收据后重新计算当前任务，不再跳过 exact-output review 或重复追加 reducer 行。resolved verdict 严格绑定 Output ID/修订代际：同代重放保持幂等，新世代重新出现的 workflow/binding 缺陷会重开任务、保留旧 verdict 并审核新 Output；legacy 仅 Output ID 的同代 verdict 不再购买空任务 generation。
+- 终稿执行失败优先于 SA 预算耗尽仲裁：结构化报告合同错误可按原有一次性授权重新生成，不再被提前误判为 SA repair budget exhausted；重试仍绑定请求 ID/attempt，再次失败确定性停止。
+- 真实 Case17 receipt-dedup 对照运行约 76 分钟后仍未交付终稿：204 行 receipt 均为唯一 ID，pharmacy 最终 Output 通过审核，但未闭合任务从 39 降至 5；228 次模型请求、约 3324 万请求字符说明重复检索和全专科质量返修仍是主要性能瓶颈。
+- 后续 report-execution 对照运行约 75 分钟、231 次模型请求、30,111,212 请求字符后仍未发布终稿。第三份报告虽在 checkpoint 中执行完成，但 primary 最新 Output 已因治疗史和剂量合同错误失效；旧报告和旧 complete receipt 被错误用于继续返修，绕过 SA completion 阻断。
+- 报告节点现在统一拒绝失败、缺失或畸形的当前专科 Output，并在模型调用前作废旧报告、Gate、引用与时长派生状态；仲裁不得把来源执行失败改道为报告重写。Graph 级 schema recovery 要求显式 rejected-Output 可恢复证明，同一 checkpoint 已做过正式修复或只有后置校验错误时确定性停止，不重复购买修复。
+- 畸形 Output 历史不再使 schema recovery 或 submitted review 崩溃；缺失记录后的同 finding 新 Output 必须重新进入 exact-output review，不能复用旧 resolved verdict。相关回归 317 passed；完整 V9 + evidence reliability 为 1195 passed、1 skipped、2 failed，两个失败仍是外置卷 symlink 未挂载的 batch-runner mkdir 错误。独立对抗审计已关闭本轮发现，但修复后的全新真实病例尚未运行，不能称为端到端交付通过。
+- 终稿 claim 改为默认逐字交接、必要时单来源 derived：Python 自动记录来源 Output ID/代次、origin、父 claim 和修订 ID，模型不再填写 source agent、verified 或物理 replay 字段。审核指标在沿用原 SCR/EGR 规则与阈值的同时，分组报告 verbatim/derived/unclassified 的支持与失败数量。
+- Orchestrator 的 REF map 保留完整 claim，SA Output 内嵌 citation 仅保留 REF 指针；上一轮 Case17 无模型回放中上下文由 159,914 降至 130,714 字符（-18.26%），52 条 claim 均恰好出现一次。旧终稿的 48 条 derived 中 20 条支持失败，仅作为风险定位，不代表新实现已提高 SCR。
+- 缺来源代次、重复 active claim ID、claim/evidence level 内嵌额外 REF 均为结构失败；inline fatal 不能经仲裁错标阶段、warning admission、checkpoint 直接调用或 artifact 发布绕过。legacy citation merge 同样保留并校验不同 claim，audit reuse fingerprint 绑定来源代次和 origin。独立对抗审计三轮发现均已修复并复核闭合；本轮未启动新真实病例。
+- 最终完整 V9 + evidence reliability 回归为 **1209 passed、1 skipped、2 failed**；两个失败仍为 `workspace/traces/batch_runs` 外置卷 symlink 未挂载导致的 batch-runner mkdir 错误，不能称为全套全绿。真实 SCR、总时延与端到端交付尚未验证。
+- 真实 Case17 验证补全审核后恢复边的注册，terminal 与 artifact 共用 source-review closure；开放或损坏 ledger（包括 falsy 非字典值）不能发布。撤回披露接受与 Output 一致的“删除/移除”及字母数字分组 ID，同时否定、计划动作、跨 claim 保留和 ID 前缀边界继续 fail closed。保存的 r2 pharmacy 四项任务经一次真实独立审核全部 resolved，未重做检索。
+- 三个独立真实 Case17 线程均未交付终稿或执行 Gate：r1 暴露恢复缺边，r2 暴露撤回披露误阻断，r3 因 pharmacy rev5 临床列表结构修复失败保留 5 项未闭合。故新 Orchestrator 的真实 SCR、血缘和端到端交付仍待验证；r2/r3 分别为 124/143 次模型请求、约 1552/2108 万请求字符，不能宣称性能或质量已经改善。最新完整回归为 **1212 passed、1 skipped、2 failed**，两个失败仍为上述既有外置卷问题。
+- 后续 Case17 r4 在 123 次模型请求后因 pharmacy rev0 的非法证据 claim ID（`Unknown evidence claim_id ... ['ph_004], ']`）失败，没有终稿或 Gate。r5 记录 161 次模型请求、194 个 receipt 和 100 次 pharmacy 工具调用，21 项任务中 17 项 resolved、4 项 unresolved，仍无终稿或 Gate；这些旧运行中的问题不能当作当前源码已修复的证据。r6 在 arbitration 后的 SQLite commit 报 `sqlite3.OperationalError: database or disk is full`，无终稿或 Gate；当时工作目录 `df -h .` 约余 20Gi，仅记录实际异常，不据此臆测根因。
+- 修订闭合现在只允许在独立模型 verdict 为 `resolved` 时附加机械缺失误判作为辅助证据，模型 `unresolved` 不再被机械结果覆盖。Local pharmacy patch 每个任务最多尝试两次，非法/越界 attempts 不能继续本地补丁；非逐字 quote、无效 schema 等补丁错误生成 failed revision 并进入仲裁，不使 graph 崩溃，也不提交 continuation receipt delta。同批存在上游专科修订时，pharmacy 等其新 Output join 后再执行，避免基于即将过期的 hash 白白生成并重复消耗预算。
+- `core/local_pharmacy_patch.py` 已纳入运行 source fingerprint，但不加入旧 checkpoint 的 execution-only resume 白名单。上述边界定向回归为 **282 passed**，transport/fingerprint 文件为 **35 passed**；完整 V9 + evidence reliability 回归为 **1311 passed、2 skipped、2 failed**，两个失败仍为 `workspace/traces/batch_runs` 外置卷 symlink 未挂载导致的 batch-runner mkdir 错误，不能称为全套全绿。全新真实病例结果另见运行记录，未实测前不宣称 SCR、Gate 或端到端交付改善。
+- 第二轮独立对抗复审提出的 3 个 P1、2 个 P2 已先做失败反例再修复：旧 checkpoint 中顶层机械 resolved 与嵌套模型 unresolved/blocked 的矛盾状态必须重审，terminal currentness 同步拒绝；local patch 只给实际选中的任务计 attempts，混合 capped/eligible 任务在普通预算耗尽后仍执行可用 patch，再进入仲裁；continuation/prompt/apply 共用 failed-revision 边界；aggregate join 保留 pharmacy 原授权，已提交代次不能借续跑重复生成或双扣预算。相关回归 **336 passed**，最新完整回归 **1317 passed、2 skipped、2 failed**，两个失败仍仅为上述外置卷 mkdir 问题；复审结论和全新 r7 尚待实测。
+- 第三轮复审的两个组合 P1 也已建立失败反例并修复：上游差评先修复，deferred pharmacy 保留原授权但不使用 rejected context；local patch Output 不再冒充整篇 pharmacy 提交，local 不得抢跑已授权整篇续跑。质量修复保留被 pharmacy aggregate 遮蔽的上游差评任务，合并批次只给新上游修复计费。正评/负评延长 join 与 local 竞争相关回归 **338 passed**；完整回归 **1319 passed、2 skipped、2 failed**，两个失败仍仅为上述外置卷 mkdir 问题。
+- 后续独立终审又复现连续差评仲裁单独释放 pharmacy、local 正评吞掉整篇授权，以及 local resolved 后续跑 full Output 未重新进入 exact review 三个 P1。修复后，无新上游授权时只保留 deferred marker 并允许 local patch；local resolved clinical task 在 full prepare 时迁移为以 local Output 为 baseline 的 pending task，full Send 携带原指令，full Output 重新审核且旧 verdict 进入 superseded history。最终独立复核无剩余 P0/P1/P2，定向回归 **339 passed**；完整回归 **1320 passed、2 skipped、2 failed**，两个失败仍仅为上述外置卷 mkdir 问题。
+- **全新真实 Case17 r7 仍未交付**：独立 thread 运行 23,046.3 秒，记录 188 次模型请求、24,220,236 请求字符、179 个 receipt 和 92 次 pharmacy 工具调用；local patch 节点执行 1 次，但最终 latest-Output 指标为 0。19 项任务中 11 项 resolved、7 项 unresolved、1 项 pending。Pharmacy rev5 最终仍因 systemic bundle 引用非法 claim ID（`ph? — 无可用标签claim，见 evidence_obligations.ph_ob_apatinib`）失败，terminal 为 `missing_clinical_execution_provenance` 与 `submitted_revision_unresolved`，没有终稿 JSON/Markdown，Gate 1/2/3 与 SCR/EGR 均未执行。54 个源文件 hash 与当前工作树一致；`returncode=0` 只表示进程结束，不能称为临床交付通过。
+
 ## [v9.0.0-beta.4] - 2026-06-03
 
 ### Agent-Evidence Interface 与输入治理

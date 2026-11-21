@@ -71,13 +71,8 @@ Do not build URLs, JSON strings, query dicts, encoded parameters, or alternate O
 - `tumor_type` must be the clinical diagnosis or OncoTree-style tumor type, not a local guideline corpus id. Prefer `Lung Adenocarcinoma`, `Non-Small Cell Lung Cancer`, `Colorectal Cancer`, `Melanoma`, `Glioma`, or `Breast Cancer` over internal contexts such as `nsclc_oncogene`, `cns_general`, or `colorectal`.
 - When both broad cancer type and histology are known, use the more specific clinical diagnosis. Example: lung adenocarcinoma with EGFR mutation -> `Lung Adenocarcinoma`, not only `NSCLC`.
 - OncoKB's mutation endpoint expects standard protein-change strings in `alteration`, for example `V600E`, `L858R`, or `N486_P490del`; do not send natural-language phrases as the final asserted matched alteration.
-- `oncokb_query_skill` owns common biomarker normalization and endpoint routing. Agents pass the biomarker as written in the patient record; optional `alteration_type` is only a hint for truly ambiguous copy-number words such as bare `deletion`.
-- If the first result has no auditable level/options, inspect `attempted_queries`
-  and make one clearer repair call using simple overrides such as
-  `endpoint_hint="protein_change"`,
-  `alteration_candidates="E746_A750del;L747_A750delinsP"`, or
-  `tumor_type_candidates="Non-Small Cell Lung Cancer"`. See
-  `../oncokb_query_skill/reference/oncokb_tool_request_implementation.md`.
+- `oncokb_query_skill` owns common biomarker normalization, copy-number inference, endpoint routing, and alias fallback. Agents pass exactly three arguments: `gene`, `alteration`, and `tumor_type`; replay-only repair parameters are not part of the agent schema.
+- If the first result has no auditable level/options, inspect `attempted_queries` and make at most one clearer call using the exact patient-record alteration or a more precise patient-specific tumor type. Do not hand-repair endpoint names or candidate lists. Empty options do not prove that no evidence exists.
 - Protein-change reports such as `BRAF: p.(V600E)` are normalized to `V600E` before calling `/annotate/mutations/byProteinChange`.
 - HGVSg strings such as `7:g.55242465G>A` are routed to `/annotate/mutations/byHGVSg`; genomic-location strings formatted as `chromosome,start,end,referenceAllele,variantAllele` are routed to `/annotate/mutations/byGenomicChange`.
 - Fusions are routed to `/annotate/structuralVariants`; copy-number gain/loss/amplification/deletion calls are routed to `/annotate/copyNumberAlterations`.

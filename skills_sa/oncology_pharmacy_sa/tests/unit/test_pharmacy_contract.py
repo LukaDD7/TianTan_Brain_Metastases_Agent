@@ -209,6 +209,18 @@ def test_pharmacy_schema_rejects_dangling_or_duplicate_references(mutation):
     with pytest.raises(ValidationError): OncologyPharmacyOutput.model_validate(p)
 
 
+@pytest.mark.parametrize("invalid_id", [
+    "ph? — 无可用标签claim，见 evidence_obligations.ph_ob_apatinib",
+    "ph_ob_apatinib",
+])
+def test_observed_non_claim_evidence_ids_are_rejected_without_autocleaning(invalid_id):
+    p = pharmacy_output()
+    p["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] = [invalid_id]
+    with pytest.raises(ValidationError, match="Unknown evidence claim_id") as captured:
+        OncologyPharmacyOutput.model_validate(p)
+    assert invalid_id in str(captured.value)
+
+
 def test_empty_fact_placeholder_is_not_a_structured_review():
     p = pharmacy_output(); p["pharmacy_assessment"]["fact_checks"] = []
     with pytest.raises(ValidationError, match="fact_checks must cover"):
@@ -225,6 +237,166 @@ def test_cross_specialty_finding_can_reference_a_real_upstream_claim():
     assert any("跨专科claim" in x["description"] for x in validate_review("", rows, [], context())["findings"])
     rows[0]["output"]["oncology_citations"] = [{"claim_id": "po_source"}]
     assert not any("跨专科claim" in x["description"] for x in validate_review("", rows, [], context())["findings"])
+
+
+def test_safety_rule_can_link_a_real_upstream_claim_without_duplicate_retrieval():
+    rows = records()
+    rows[0]["output"]["oncology_citations"] = [{"claim_id": "cl_7bbd3c0dabd383b1"}]
+    p = pharmacy_output(rows)
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "phc09_gbrca", "option_ids": ["o1"], "parameter": "gBRCA",
+        "rule_statement": "拟用PARP抑制剂者须提供BRCA1/2检测。",
+        "rule_evidence_ids": ["cl_7bbd3c0dabd383b1"],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "discuss testing", "toxicity_adjustment_or_support": "monitor",
+    }]
+    OncologyPharmacyOutput.model_validate(p)
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    result = validate_review("", rows, [], context())
+    assert not any(x["location"] == "eligibility_and_safety.phc09_gbrca" for x in result["findings"])
+    p["pharmacy_assessment"]["eligibility_and_safety"][0]["rule_evidence_ids"] = ["cl_missing"]
+    OncologyPharmacyOutput.model_validate(p)
+    rows[-1]["output"] = p
+    assert any("不存在的claim" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+
+
+def test_explicit_upstream_citation_marker_is_projected_without_inferring_evidence():
+    rows = records()
+    rows[0]["output"]["oncology_citations"] = [
+        {"claim_id": "cl_7bbd3c0dabd383b1"}, {"claim_id": "cl_d63685da0772a180"}]
+    p = pharmacy_output(rows)
+    condition = {
+        "condition_id": "phc09_gbrca", "option_ids": ["o1"], "parameter": "gBRCA",
+        "rule_statement": "拟用药者须检测（见 cl_7bbd3c0dabd383b1）。",
+        "rule_evidence_ids": [], "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "discuss testing", "toxicity_adjustment_or_support": "monitor",
+    }
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [condition]
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    result = validate_review("", rows, [], context())
+    assert not any(x["location"] == "eligibility_and_safety.phc09_gbrca" for x in result["findings"])
+    projected = current_review(rows)["eligibility_and_safety"][0]
+    assert projected["rule_evidence_ids"] == ["cl_7bbd3c0dabd383b1"]
+    assert p["pharmacy_assessment"]["eligibility_and_safety"][0]["rule_evidence_ids"] == []
+    condition["rule_statement"] = "现有材料不足，未见 cl_7bbd3c0dabd383b1 所述推荐正文。"
+    assert any("未关联来源claim" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+    condition["toxicity_adjustment_or_support"] = "MDS/AML风险见 cl_d63685da0772a180；监测血象。"
+    assert not any("未关联来源claim" in x["description"]
+                   for x in validate_review("", rows, [], context())["findings"])
+    assert current_review(rows)["eligibility_and_safety"][0]["rule_evidence_ids"] == [
+        "cl_d63685da0772a180"]
+
+
+def test_safety_rule_still_rejects_an_undeclared_local_pharmacy_claim():
+    p = pharmacy_output()
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "c1", "option_ids": ["o1"], "parameter": "synthetic",
+        "rule_statement": "synthetic", "rule_evidence_ids": ["ph_missing"],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "check", "toxicity_adjustment_or_support": "monitor",
+    }]
+    with pytest.raises(ValidationError, match="Unknown pharmacy evidence claim_id"):
+        OncologyPharmacyOutput.model_validate(p)
+    rows = records()
+    rows[0]["output"]["oncology_citations"] = [{"claim_id": "ph_missing"}]
+    p = pharmacy_output(rows)
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "c1", "option_ids": ["o1"], "parameter": "synthetic",
+        "rule_statement": "synthetic", "rule_evidence_ids": ["ph_missing"],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "check", "toxicity_adjustment_or_support": "monitor",
+    }]
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    assert any("Unknown pharmacy evidence claim_id" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+    assert current_review(rows) is None
+
+
+@pytest.mark.parametrize("statement", [
+    "Do not see cl_real in the submitted evidence.",
+    "Cannot see cl_real in the submitted evidence.",
+    "I don't see cl_real in the submitted evidence.",
+    "I don’t see cl_real in the submitted evidence.",
+    "I don‘t see cl_real in the submitted evidence.",
+    "Cannot really see cl_real in the submitted evidence.",
+    "Do not\nsee cl_real in the submitted evidence.",
+    "现有材料不足，没有\n见 cl_real 所述正文。",
+    "现有材料不足，没有见 cl_real 所述正文。",
+    "现有材料不足，未 见 cl_real 所述正文。",
+])
+def test_negated_citation_marker_never_becomes_structured_support(statement):
+    rows = records()
+    rows[0]["output"]["oncology_citations"] = [{"claim_id": "cl_real"}]
+    p = pharmacy_output(rows)
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "c1", "option_ids": ["o1"], "parameter": "synthetic",
+        "rule_statement": statement, "rule_evidence_ids": [],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "check", "toxicity_adjustment_or_support": "monitor",
+    }]
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    assert any("未关联来源claim" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+    assert current_review(rows)["eligibility_and_safety"][0]["rule_evidence_ids"] == []
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "container"])
+def test_invalid_upstream_option_identity_fails_instead_of_crashing_or_reusing(mutation):
+    rows = records()
+    option = rows[0]["output"]["systemic_assessment"]["systemic_options"][0]
+    if mutation == "missing":
+        del option["option_id"]
+    elif mutation == "duplicate":
+        rows[0]["output"]["systemic_assessment"]["systemic_options"].append(deepcopy(option))
+    else:
+        rows[0]["output"]["systemic_assessment"]["systemic_options"] = {"o1": option}
+    p = pharmacy_output(rows)
+    if mutation == "duplicate":
+        p["pharmacy_assessment"]["option_reviews"] = p["pharmacy_assessment"]["option_reviews"][:1]
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    result = validate_review("", rows, [], context())
+    assert any(x["owner"] == "primary-oncology-specialist"
+               and any(reason in x["description"] for reason in (
+                   "missing_or_invalid_option_id", "duplicate_option_id", "invalid_options_container"))
+               for x in result["findings"])
+    assert current_review(rows) is None
+
+
+def test_duplicate_upstream_claim_id_is_not_a_unique_citation_target():
+    rows = records()
+    rows[0]["output"]["oncology_citations"] = [{"claim_id": "cl_same", "claim": "first"}]
+    rows.insert(1, {"agent": "imaging-specialist", "output_id": "test/imaging/0",
+                    "source_revision": 0, "status": "success", "extraction_method": "structured_response",
+                    "output": {"imaging_citations": [{"claim_id": "cl_same", "claim": "different"}]}})
+    p = pharmacy_output(rows)
+    p["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "c1", "option_ids": ["o1"], "parameter": "synthetic",
+        "rule_statement": "synthetic", "rule_evidence_ids": ["cl_same"],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "check", "toxicity_adjustment_or_support": "monitor",
+    }]
+    rows[-1]["output"] = p
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    assert any("无法确定来源" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+    assert current_review(rows) is None
+    p["pharmacy_assessment"]["eligibility_and_safety"] = []
+    p["pharmacy_assessment"]["findings"] = [{
+        "finding_id": "f1", "kind": "source_plan", "owner": "primary-oncology-specialist",
+        "location": "o1", "description": "ambiguous source", "repair_instruction": "resolve source",
+        "option_ids": ["o1"], "evidence_ids": ["cl_same"],
+    }]
+    rows[-1]["output"] = p
+    assert any(x["location"] == "findings.f1" and "无法确定来源" in x["description"]
+               for x in validate_review("", rows, [], context())["findings"])
+    assert current_review(rows) is None
 
 
 def test_pharmacy_coverage_cannot_skip_a_current_option():
@@ -247,6 +419,27 @@ def test_old_fact_is_not_automatically_a_current_value():
     assert not any("完全缺失" in x["description"] for x in result["findings"])
     f["source_quote"] = "fabricated quote"
     assert any("原始病历子串" in x["description"] for x in validate_review("NEUT 1.31/L", rows, [], context())["findings"])
+
+
+def test_patient_quote_ignores_unicode_whitespace_but_not_clinical_changes():
+    rows = records()
+    check = next(x for x in rows[-1]["output"]["pharmacy_assessment"]["fact_checks"]
+                 if x["parameter"] == "current_medications")
+    check["source_quote"] = "替莫唑胺 240mg d1-5 q4w"
+    patient = "替莫唑胺\u00a0240mg\u00a0d1-5 q4w"
+    result = validate_review(patient, rows, [], context())
+    assert not any(x["location"] == "fact_checks.current_medications"
+                   and "原始病历子串" in x["description"] for x in result["findings"])
+    check["source_quote"] = "替莫唑胺 250mg d1-5 q4w"
+    result = validate_review(patient, rows, [], context())
+    assert any(x["location"] == "fact_checks.current_medications"
+               and "原始病历子串" in x["description"] for x in result["findings"])
+    check["status"] = "present"
+    check["source_quote"] = "\u00a0"
+    result = validate_review(patient, rows, [], context())
+    targeted = [x for x in result["findings"] if x["location"] == "fact_checks.current_medications"]
+    assert any("原始病历子串" in x["description"] for x in targeted)
+    assert any("缺少原始引句" in x["description"] for x in targeted)
 
 
 def test_actual_tool_receipt_roundtrip_and_no_network_replay(monkeypatch):
@@ -321,6 +514,370 @@ def test_declared_but_unattempted_evidence_work_is_an_independent_finding():
         "purpose": "safety", "status": "not_attempted", "receipt_ids": [], "explanation": "deferred"}]
     result = validate_review("", rows, [], context())
     assert any("尚未执行" in x["description"] for x in result["findings"])
+    assert next(x for x in result["findings"] if "尚未执行" in x["description"])[
+        "closure_policy"] == "clinical_review"
+
+
+def test_unaliased_source_identity_and_read_sections_do_not_create_cascade_tasks():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    parent = store.record("pharmacy_label_lookup", {"drug_name": "sacituzumab govitecan"}, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "sacituzumab govitecan",
+                     "active_ingredients": ["SACITUZUMAB GOVITECAN"], "route": "intravenous"},
+        "safety_sections": {"dosage_administration": "dose", "warnings_precautions": "warnings"}}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        for section in ("dosage_administration", "warnings_precautions"):
+            fetch_evidence_receipt(receipt_handle(parent) + ":section:" + section)
+    reads = store.rows()[-2:]
+    receipts = [parent, *reads]
+    rows = records(); rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "sacituzumab govitecan",
+        "canonical_drug": "sacituzumab govitecan", "expected_route": "iv",
+        "required_sections": ["dosage_administration", "warnings_precautions"],
+        "purpose": "safety", "status": "fulfilled",
+        "receipt_ids": [row["receipt_id"] for row in reads], "explanation": "read source sections"}]
+    result = validate_review("", rows, receipts, ctx)
+    assert not any("身份不匹配" in x["description"] or "必需标签章节" in x["description"]
+                   for x in result["findings"])
+
+
+def test_real_pemetrexed_title_and_short_read_handles_satisfy_obligation():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    sections = {name: name + " body" for name in (
+        "dosage_administration", "warnings_precautions", "contraindications",
+        "drug_interactions", "special_populations")}
+    parent = store.record("pharmacy_label_lookup", {
+        "drug_name": "pemetrexed", "expected_route": "intravenous", "jurisdiction": "US",
+        "required_sections": "dosage_administration,special_populations,drug_interactions,warnings_precautions",
+    }, json.dumps({
+        "status": "success", "retrieval_status": "content_available", "missing_sections": [],
+        "identity": {"canonical_name": "pemetrexed", "active_ingredients": [],
+                     "route": "intravenous", "jurisdiction": "US",
+                     "product": "PEMETREXED (PEMETREXED DISODIUM) INJECTION, POWDER, "
+                                "LYOPHILIZED, FOR SOLUTION [SAGENT PHARMACEUTICALS]"},
+        "safety_sections": sections}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        for section in sections:
+            fetch_evidence_receipt(receipt_handle(parent) + ":section:" + section)
+    reads = [row for row in store.rows() if row["tool_name"] == "fetch_evidence_receipt"]
+    rows = records()
+    rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+        "drug_name": "pemetrexed", "route": "IV", "status": "current"}]
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [{
+        "clinical_question": "label implementation and safety", "option_ids": ["o1"],
+        "component_names": ["pemetrexed"], "evidence_ids": [], "support": "not_applicable",
+        "patient_applicability": "synthetic", "limitations_and_next_step": "synthetic"}]
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+        "canonical_drug": "pemetrexed", "regimen_components": ["pemetrexed"],
+        "expected_route": "iv", "jurisdiction": "US", "required_sections": list(sections),
+        "purpose": "safety", "status": "fulfilled",
+        "receipt_ids": [receipt_handle(row) for row in reads],
+        "explanation": "read every required section"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert result["status"] == "clear"
+    from core.run_artifacts import stable_pharmacy_admission
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+    assert admission["current"] is True
+
+
+def test_repeated_keytruda_formulations_satisfy_production_review():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    parent = store.record("pharmacy_label_lookup", {
+        "drug_name": "pembrolizumab", "expected_route": "intravenous", "jurisdiction": "US",
+        "required_sections": "warnings_precautions",
+    }, json.dumps({
+        "status": "success", "retrieval_status": "content_available", "missing_sections": [],
+        "identity": {"canonical_name": "pembrolizumab", "active_ingredients": ["PEMBROLIZUMAB"],
+                     "route": "intravenous", "jurisdiction": "US",
+                     "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION, POWDER, LYOPHILIZED, "
+                                "FOR SOLUTION KEYTRUDA (PEMBROLIZUMAB) INJECTION, SOLUTION "
+                                "[MERCK SHARP & DOHME LLC]"},
+        "safety_sections": {"warnings_precautions": "immune-mediated warnings"}}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        fetch_evidence_receipt(receipt_handle(parent) + ":section:warnings_precautions")
+    read = store.rows()[-1]
+    rows = records()
+    component_name = "帕博利珠单抗 (pembrolizumab)（条件性组件）"
+    rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+        "drug_name": component_name, "route": "IV", "status": "current"}]
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [{
+        "clinical_question": "label safety", "option_ids": ["o1"],
+        "component_names": [component_name], "evidence_ids": [], "support": "direct",
+        "patient_applicability": "synthetic", "limitations_and_next_step": "synthetic"}]
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pembrolizumab",
+        "canonical_drug": "pembrolizumab", "regimen_components": [component_name],
+        "expected_route": "iv", "jurisdiction": "US", "required_sections": ["warnings_precautions"],
+        "purpose": "safety", "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+        "explanation": "read warnings"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert result["status"] == "clear"
+    from core.run_artifacts import stable_pharmacy_admission
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+    assert admission["current"] is True
+    for qualifier in ("CISPLATIN INJECTION", "CISPLATIN 100 MG", "CISPLATIN100MG",
+                      "顺铂100mg", "NIVOLUMAB100MG", "IRESSA TABLETS", "吉非替尼片"):
+        component_name = f"pembrolizumab（{qualifier}）"
+        rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+            "drug_name": component_name, "route": "IV", "status": "current"}]
+        rows[-1]["output"] = pharmacy_output(rows)
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [{
+            "clinical_question": "conflicting qualifier", "option_ids": ["o1"],
+            "component_names": [component_name], "evidence_ids": [], "support": "direct",
+            "patient_applicability": "synthetic", "limitations_and_next_step": "synthetic"}]
+        rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": component_name,
+            "canonical_drug": "pembrolizumab", "regimen_components": [component_name],
+            "expected_route": "iv", "jurisdiction": "US", "required_sections": ["warnings_precautions"],
+            "purpose": "safety", "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+            "explanation": "conflicting qualifier must fail"}]
+        result = validate_review("", rows, store.rows(), ctx)
+        assert any("身份不匹配" in finding["description"] for finding in result["findings"])
+
+
+def test_contradictory_label_identity_cannot_pass_production_review():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    identities = [
+        {"generic_names": ["PEMETREXED"], "product": "PEMETREXED AND CISPLATIN"},
+        {"generic_names": ["PEMETREXED"], "product": "NOT PEMETREXED"},
+        {"active_ingredients": ["PEMETREXED"], "product": "PEMETREXED AND CISPLATIN"},
+        {"active_ingredients": ["PEMETREXED"], "product": "NOT PEMETREXED"},
+        {"product": "PEMETREXED [CISPLATIN PHARMACEUTICALS]"},
+        {"active_ingredients": ["PEMETREXED"], "product": "PEMETREXED VINORELBINE INJECTION"},
+        {"generic_names": ["PEMETREXED"], "product": "PEMETREXED VINORELBINE INJECTION"},
+        {"active_ingredients": ["OSIMERTINIB"],
+         "product": "TAGRISSO (OSIMERTINIB) GEFITINIB TABLET, FILM COATED "
+                    "[ASTRAZENECA PHARMACEUTICALS LP]", "canonical_name": "osimertinib"},
+        {"active_ingredients": ["OSIMERTINIB"],
+         "product": "TAGRISSO-GEFITINIB (OSIMERTINIB) TABLET, FILM COATED "
+                    "[ASTRAZENECA PHARMACEUTICALS LP]", "canonical_name": "osimertinib"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "KEYTRUDA (CISPLATIN) INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "GEFITINIB (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [GEFITINIB LLC]"},
+        {"generic_names": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "CISPLATIN INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "cisplatin",
+         "target_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "generic_names": ["CISPLATIN"],
+         "canonical_name": "pembrolizumab", "target_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "NIVOLUMAB INJECTION [MERCK SHARP & DOHME LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB BIOTECH LLC]"},
+        {"active_ingredients": ["PEMBROLIZUMAB"], "canonical_name": "pembrolizumab",
+         "product": "KEYTRUDA (PEMBROLIZUMAB) INJECTION [NIVOLUMAB HEALTHCARE LLC]"},
+    ]
+    for identity_spec in identities:
+        identity = dict(identity_spec)
+        target = identity.pop("target_name", identity.get("canonical_name", "pemetrexed"))
+        ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+        store = ReceiptStore(ctx, "test/pharmacy")
+        parent = store.record("pharmacy_label_lookup", {"drug_name": "pemetrexed"}, json.dumps({
+            "status": "success", "retrieval_status": "content_available",
+            "identity": {"canonical_name": "pemetrexed", "route": "intravenous", **identity},
+            "safety_sections": {"warnings_precautions": "warnings"}}))
+        with evidence_context({**ctx, "_receipt_store": store}):
+            fetch_evidence_receipt(receipt_handle(parent) + ":section:warnings_precautions")
+        read = store.rows()[-1]
+        rows = records()
+        rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+            "drug_name": target, "route": "IV", "status": "current"}]
+        rows[-1]["output"] = pharmacy_output(rows)
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [{
+            "clinical_question": "identity consistency", "option_ids": ["o1"],
+            "component_names": [target], "evidence_ids": [], "support": "not_applicable",
+            "patient_applicability": "synthetic", "limitations_and_next_step": "synthetic"}]
+        rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": target,
+            "canonical_drug": target, "regimen_components": [target], "required_sections": ["warnings_precautions"],
+            "purpose": "safety", "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+            "explanation": "contradictory identity must fail"}]
+        result = validate_review("", rows, store.rows(), ctx)
+        assert any("身份不匹配" in row["description"] for row in result["findings"])
+        from core.run_artifacts import stable_pharmacy_admission
+        admission = stable_pharmacy_admission({
+            "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+            "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+        assert admission["current"] is False
+
+
+def test_explicit_upstream_route_cannot_be_omitted_to_accept_another_route():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    parent = store.record("pharmacy_label_lookup", {"drug_name": "pemetrexed"}, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "pemetrexed", "active_ingredients": ["PEMETREXED"],
+                     "route": "oral"},
+        "safety_sections": {"dosage_administration": "dose"}}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        fetch_evidence_receipt(receipt_handle(parent) + ":section:dosage_administration")
+    read = store.rows()[-1]
+    rows = records()
+    rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+        "drug_name": "pemetrexed", "route": "IV", "status": "current"}]
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+        "canonical_drug": "pemetrexed", "expected_route": None,
+        "required_sections": ["dosage_administration"], "purpose": "implementation",
+        "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+        "explanation": "upstream IV must constrain this task"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any("身份不匹配" in row["description"] for row in result["findings"])
+    from core.run_artifacts import stable_pharmacy_admission
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+    assert admission["current"] is False
+
+
+def test_obligation_drug_must_belong_to_selected_source_option():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    parent = store.record("pharmacy_label_lookup", {"drug_name": "pemetrexed"}, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "pemetrexed", "active_ingredients": ["PEMETREXED"],
+                     "route": "oral"},
+        "safety_sections": {"dosage_administration": "dose"}}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        fetch_evidence_receipt(receipt_handle(parent) + ":section:dosage_administration")
+    read = store.rows()[-1]
+    rows = records()
+    options = rows[0]["output"]["systemic_assessment"]["systemic_options"]
+    options[0]["components"] = [{"drug_name": "cisplatin", "route": "IV", "status": "current"}]
+    second = deepcopy(options[0]); second["option_id"] = "o2"
+    second["components"] = [{"drug_name": "pemetrexed", "route": "oral", "status": "current"}]
+    options.append(second)
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [
+        {"clinical_question": "component ownership", "option_ids": [option["option_id"]],
+         "component_names": [option["components"][0]["drug_name"]], "evidence_ids": [],
+         "support": "not_applicable", "patient_applicability": "synthetic",
+         "limitations_and_next_step": "synthetic"} for option in options]
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+        "canonical_drug": "pemetrexed", "regimen_components": ["pemetrexed"],
+        "expected_route": None, "required_sections": ["dosage_administration"],
+        "purpose": "implementation", "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+        "explanation": "pemetrexed belongs to o2, not selected o1"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any("方案组件归属" in row["description"] for row in result["findings"])
+    from core.run_artifacts import stable_pharmacy_admission
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+    assert admission["current"] is False
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"][0]["option_ids"] = ["o1", "o2"]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any("方案组件归属" in row["description"] for row in result["findings"])
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**ctx, "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": store.rows()})
+    assert admission["current"] is False
+
+
+def test_unknown_source_route_does_not_reject_matching_label():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    for source_route in (None, "unknown", "未知"):
+        ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+        store = ReceiptStore(ctx, "test/pharmacy")
+        parent = store.record("pharmacy_label_lookup", {"drug_name": "pemetrexed"}, json.dumps({
+            "status": "success", "retrieval_status": "content_available",
+            "identity": {"canonical_name": "pemetrexed", "active_ingredients": ["PEMETREXED"],
+                         "route": "intravenous"},
+            "safety_sections": {"dosage_administration": "dose"}}))
+        with evidence_context({**ctx, "_receipt_store": store}):
+            fetch_evidence_receipt(receipt_handle(parent) + ":section:dosage_administration")
+        read = store.rows()[-1]
+        rows = records()
+        rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [{
+            "drug_name": "pemetrexed", "route": source_route, "status": "current"}]
+        rows[-1]["output"] = pharmacy_output(rows)
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_support_matrix"] = [{
+            "clinical_question": "route disclosure", "option_ids": ["o1"],
+            "component_names": ["pemetrexed"], "evidence_ids": [], "support": "not_applicable",
+            "patient_applicability": "synthetic", "limitations_and_next_step": "synthetic"}]
+        rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+            "canonical_drug": "pemetrexed", "regimen_components": ["pemetrexed"],
+            "expected_route": None, "required_sections": ["dosage_administration"],
+            "purpose": "implementation", "status": "fulfilled", "receipt_ids": [receipt_handle(read)],
+            "explanation": "unknown source route is not a conflicting route"}]
+        result = validate_review("", rows, store.rows(), ctx)
+        assert not any(row["location"] == "evidence_obligations.e" for row in result["findings"])
+
+
+def test_unsourced_rule_cannot_move_into_toxicity_field():
+    rows = records()
+    rows[-1]["output"]["pharmacy_assessment"]["eligibility_and_safety"] = [{
+        "condition_id": "c1", "option_ids": ["o1"], "parameter": "ANC",
+        "rule_statement": None, "rule_evidence_ids": [],
+        "patient_fact": {"statement": "unknown", "value": "unknown"},
+        "prerequisite_action": "Start treatment now.",
+        "toxicity_adjustment_or_support": "Hold treatment when ANC is below 1.5 × 10^9/L."}]
+    result = validate_review("", rows, [], context())
+    assert any(row["location"] == "eligibility_and_safety.c1"
+               and "未关联来源claim" in row["description"] for row in result["findings"])
+    from core.run_artifacts import stable_pharmacy_admission
+    admission = stable_pharmacy_admission({
+        "run_contract_context": {**context(), "pharmacy_execution_mode": "stable_v1"},
+        "patient_input": "", "sa_outputs": rows, "evidence_receipts": []})
+    assert admission["current"] is False
+    condition = rows[-1]["output"]["pharmacy_assessment"]["eligibility_and_safety"][0]
+    condition["toxicity_adjustment_or_support"] = ""
+    result = validate_review("", rows, [], context())
+    assert any(row["location"] == "eligibility_and_safety.c1"
+               and "未关联来源claim" in row["description"] for row in result["findings"])
+
+
+def test_unresolved_identity_does_not_cascade_into_a_section_read_finding():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    parent = store.record("pharmacy_label_lookup", {"drug_name": "unregistered"}, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "unregistered", "route": "intravenous"},
+        "safety_sections": {"warnings_precautions": "warnings"}}))
+    with evidence_context({**ctx, "_receipt_store": store}):
+        fetch_evidence_receipt(receipt_handle(parent) + ":section:warnings_precautions")
+    read = store.rows()[-1]
+    rows = records(); rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "unregistered",
+        "expected_route": "iv", "required_sections": ["warnings_precautions"],
+        "purpose": "safety", "status": "fulfilled", "receipt_ids": [read["receipt_id"]],
+        "explanation": "query echo is not source identity"}]
+    result = validate_review("", rows, [parent, *store.rows()[-1:]], ctx)
+    assert sum("身份不匹配" in x["description"] for x in result["findings"]) == 1
+    assert not any("必需标签章节" in x["description"] for x in result["findings"])
 
 
 def test_normalization_metadata_does_not_fulfill_a_safety_obligation():
@@ -355,6 +912,56 @@ def test_another_drugs_label_cannot_fulfil_a_named_drug_obligation():
     assert any("药物不匹配" in f["description"] for f in result["findings"])
 
 
+def test_non_drug_hold_monitoring_does_not_require_a_label_identity():
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    row = ReceiptStore(ctx, "test/pharmacy").record(
+        "fetch_evidence_passage", {"corpus_id": "synthetic"},
+        '{"status":"success","retrieval_status":"content_available","hits":[{"text":"recovery threshold"}]}')
+    rows = records()
+    rows[0]["output"]["systemic_assessment"]["systemic_options"][0].update(
+        action="hold", components=[])
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "phob_hold", "option_ids": ["o1"],
+        "drug_or_regimen": "暂缓系统治疗（o1）执行阈值", "purpose": "monitoring",
+        "status": "fulfilled", "canonical_drug": None, "expected_route": None,
+        "regimen_components": [], "required_sections": [],
+        "receipt_ids": [row["receipt_id"]], "explanation": "read monitoring source"}]
+    result = validate_review("", rows, [row], ctx)
+    assert not any(x["location"] == "evidence_obligations.phob_hold"
+                   and "身份不匹配" in x["description"] for x in result["findings"])
+
+
+def test_monitoring_purpose_does_not_bypass_identity_for_a_drug_option():
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    row = ReceiptStore(ctx, "test/pharmacy").record(
+        "pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+            "status": "success", "retrieval_status": "content_available",
+            "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"]}}))
+    rows = records()
+    rows[0]["output"]["systemic_assessment"]["systemic_options"][0].update(
+        action="contingent", components=[{"drug_name": "pemetrexed"}])
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+        "canonical_drug": "pemetrexed", "purpose": "monitoring", "status": "fulfilled",
+        "receipt_ids": [row["receipt_id"]], "explanation": "wrong label"}]
+    result = validate_review("", rows, [row], ctx)
+    assert any("身份不匹配" in f["description"] for f in result["findings"])
+    option = rows[0]["output"]["systemic_assessment"]["systemic_options"][0]
+    option.update(action="hold", components=[])
+    rows[-1]["output"] = pharmacy_output(rows)
+    rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "pemetrexed",
+        "purpose": "monitoring", "status": "fulfilled",
+        "receipt_ids": [row["receipt_id"]], "explanation": "drug name is not a non-drug hold label"}]
+    result = validate_review("", rows, [row], ctx)
+    assert any("身份不匹配" in f["description"] for f in result["findings"])
+
+
 def test_no_hits_is_not_policy_blocking_in_standard_mode():
     ctx = context(); rows = records()
     rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
@@ -362,6 +969,358 @@ def test_no_hits_is_not_policy_blocking_in_standard_mode():
         "purpose": "safety", "status": "blocked_by_policy", "receipt_ids": [], "explanation": "no_hits"}]
     result = validate_review("", rows, [], ctx)
     assert any("策略阻断" in f["description"] for f in result["findings"])
+
+
+def test_cutoff_policy_block_still_requires_its_execution_receipt():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0",
+                            "knowledge_cutoff": "2026-10-20"})
+    row = ReceiptStore(ctx, "test/pharmacy").record(
+        "pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+            "status": "blocked_by_policy", "retrieval_status": "error",
+            "reason": "label_date_outside_or_unknown_at_knowledge_cutoff",
+            "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                         "route": "intravenous", "source_version": "20261109"},
+            "safety_sections": {}}))
+    rows = records()
+    obligation = {
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+        "purpose": "implementation", "status": "blocked_by_policy",
+        "receipt_ids": [receipt_handle(row)], "explanation": "label version is after cutoff"}
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [obligation]
+    result = validate_review("", rows, [row], ctx)
+    assert not any(f["location"] == "evidence_obligations.e"
+                   and "策略阻断" in f["description"] for f in result["findings"])
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        **obligation, "receipt_ids": []}]
+    result = validate_review("", rows, [row], ctx)
+    assert any(f["location"] == "evidence_obligations.e"
+               and "策略阻断" in f["description"] for f in result["findings"])
+
+
+def test_execution_status_receipts_are_relevant_complete_and_current_specialist_owned():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0",
+                            "knowledge_cutoff": "2026-10-20"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+
+    def blocked(drug, target_store=store, tool="pharmacy_label_lookup"):
+        args = {"drug_name": drug} if tool == "pharmacy_label_lookup" else {"query": drug}
+        return target_store.record(tool, args, json.dumps({
+            "status": "blocked_by_policy", "retrieval_status": "error",
+            "reason": "label_date_outside_or_unknown_at_knowledge_cutoff",
+            "identity": {"canonical_name": drug, "active_ingredients": [drug.upper()],
+                         "route": "intravenous"},
+            "safety_sections": {}}))
+
+    carboplatin = blocked("carboplatin")
+    cisplatin = blocked("cisplatin")
+    unrelated = blocked("carboplatin", tool="pubmed_search_skill")
+    foreign = blocked("carboplatin", ReceiptStore(ctx, "test/other"))
+
+    def findings_for(receipt_ids, receipt_rows, status="blocked_by_policy"):
+        rows = records()
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+            "canonical_drug": "carboplatin", "purpose": "implementation", "status": status,
+            "receipt_ids": receipt_ids, "explanation": "synthetic execution state"}]
+        return validate_review("", rows, receipt_rows, ctx)["findings"]
+
+    good_handle = receipt_handle(carboplatin)
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for([good_handle], [carboplatin]))
+    for receipt_ids, receipt_rows in (
+            ([receipt_handle(cisplatin)], [cisplatin]),
+            ([receipt_handle(unrelated)], [unrelated]),
+            ([receipt_handle(foreign)], [foreign]),
+            ([good_handle, "er_forged"], [carboplatin]),
+            ([good_handle + ":section:dosage_administration"], [carboplatin])):
+        assert any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for(receipt_ids, receipt_rows))
+
+    for status in ("attempted_failed", "partial_content"):
+        assert any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for([], [], status))
+        assert any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for([good_handle], [carboplatin], status))
+
+    partial = store.record("pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+        "status": "partial", "retrieval_status": "partial_content",
+        "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                     "route": "intravenous"},
+        "safety_sections": {"dosage_administration": "synthetic partial body"}}))
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for([receipt_handle(partial)], [partial], "partial_content"))
+
+    error = store.record("pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+        "status": "error", "retrieval_status": "error", "reason": "timeout",
+        "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                     "route": "intravenous"},
+        "safety_sections": {}}))
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings_for([receipt_handle(error)], [error], "attempted_failed"))
+
+
+def test_execution_matching_supports_alternative_drugs_and_interaction_pairs():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+
+    def obligation(drug_or_regimen, components, purpose, status, receipts, route=None):
+        rows = records()
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"],
+            "drug_or_regimen": drug_or_regimen, "canonical_drug": None,
+            "regimen_components": components, "expected_route": route,
+            "purpose": purpose, "status": status,
+            "receipt_ids": [receipt_handle(row) for row in receipts],
+            "explanation": "synthetic execution state"}]
+        return validate_review("", rows, store.rows(), ctx)["findings"]
+
+    platinum = [store.record("pharmacy_label_lookup", {
+        "drug_name": drug, "expected_route": "intravenous"}, json.dumps({
+            "status": "blocked_by_policy", "retrieval_status": "error",
+            "identity": {"canonical_name": drug, "active_ingredients": [drug.upper()],
+                         "route": "intravenous", "product": product},
+            "safety_sections": {}})) for drug, product in (
+                ("carboplatin", "KYXATA (CARBOPLATIN) INJECTION [NEW PHARMA, LLC]"),
+                ("cisplatin", "AXYCIS (CISPLATIN) INJECTION [NEW PHARMA, LLC]"))]
+    assert not any(f["location"] == "evidence_obligations.e" for f in obligation(
+        "卡铂或顺铂（含铂骨架，择一）", ["卡铂或顺铂（含铂骨架，择一）"],
+        "implementation", "blocked_by_policy", platinum, "intravenous"))
+
+    interaction = store.record("drug_interaction_skill", {
+        "drug_a": "osimertinib", "drug_b": "dexamethasone"}, json.dumps({
+            "status": "error", "interaction_status": "unknown", "source_text": "network failure"}))
+    assert not any(f["location"] == "evidence_obligations.e" for f in obligation(
+        "osimertinib + dexamethasone", ["奥希替尼 (osimertinib)", "地塞米松（预处理）"],
+        "interaction", "attempted_failed", [interaction], "oral"))
+    assert any(f["location"] == "evidence_obligations.e" for f in obligation(
+        "osimertinib + dexamethasone", ["奥希替尼 (osimertinib)", "地塞米松（预处理）"],
+        "safety", "attempted_failed", [interaction], "oral"))
+
+
+def test_policy_block_without_source_identity_uses_only_matching_query_metadata():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+
+    def findings(status, args=None, result_status="blocked_by_policy"):
+        row = store.record("pharmacy_label_lookup", args or {
+            "drug_name": "carboplatin", "expected_route": "intravenous"}, json.dumps({
+                "status": result_status, "retrieval_status": "error", "safety_sections": {}}))
+        rows = records()
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+            "expected_route": "intravenous", "purpose": "implementation", "status": status,
+            "receipt_ids": [receipt_handle(row)], "explanation": "no source identity"}]
+        return validate_review("", rows, [row], ctx)["findings"]
+
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings("blocked_by_policy"))
+    for status, args, result_status in (
+            ("attempted_failed", None, "error"),
+            ("blocked_by_policy", {"drug_name": "cisplatin", "expected_route": "intravenous"},
+             "blocked_by_policy"),
+            ("blocked_by_policy", {"drug_name": "carboplatin", "expected_route": "oral"},
+             "blocked_by_policy")):
+        assert any(f["location"] == "evidence_obligations.e"
+                   for f in findings(status, args, result_status))
+
+
+def test_execution_status_cannot_hide_an_opposite_result_for_the_same_attempt():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    args = {"drug_name": "carboplatin", "expected_route": "intravenous",
+            "required_sections": "dosage_administration"}
+    blocked = store.record("pharmacy_label_lookup", {**args, "expected_route": "iv"}, json.dumps({
+        "status": "blocked_by_policy", "retrieval_status": "error", "safety_sections": {}}))
+    store.record("pharmacy_label_lookup", args, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                     "route": "intravenous"},
+        "safety_sections": {"dosage_administration": "later successful body"}}))
+    rows = records()
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+        "expected_route": "intravenous", "purpose": "implementation",
+        "status": "blocked_by_policy", "receipt_ids": [receipt_handle(blocked)],
+        "explanation": "omit the later successful attempt"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any(f["location"] == "evidence_obligations.e" for f in result["findings"])
+
+
+def test_default_us_jurisdiction_cannot_hide_an_explicit_us_success():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    args = {"drug_name": "carboplatin", "expected_route": "intravenous",
+            "required_sections": "dosage_administration"}
+    blocked = store.record("pharmacy_label_lookup", args, json.dumps({
+        "status": "blocked_by_policy", "retrieval_status": "error", "safety_sections": {}}))
+    store.record("pharmacy_label_lookup", {**args, "jurisdiction": "US"}, json.dumps({
+        "status": "success", "retrieval_status": "content_available",
+        "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                     "route": "intravenous", "jurisdiction": "US"},
+        "safety_sections": {"dosage_administration": "later successful body"}}))
+    rows = records()
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+        "expected_route": "intravenous", "purpose": "implementation",
+        "status": "blocked_by_policy", "receipt_ids": [receipt_handle(blocked)],
+        "explanation": "omit equivalent default-US success"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any(f["location"] == "evidence_obligations.e" for f in result["findings"])
+
+
+def test_total_name_cannot_override_a_conflicting_known_component():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    row = ReceiptStore(ctx, "test/pharmacy").record(
+        "pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+            "status": "error", "identity": {"canonical_name": "carboplatin",
+                                            "active_ingredients": ["CARBOPLATIN"]}}))
+    rows = records()
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+        "regimen_components": ["cisplatin"], "purpose": "safety", "status": "attempted_failed",
+        "receipt_ids": [receipt_handle(row)], "explanation": "conflicting names"}]
+    result = validate_review("", rows, [row], ctx)
+    assert any(f["location"] == "evidence_obligations.e" and "身份冲突" in f["description"]
+               for f in result["findings"])
+
+
+def test_interaction_attempt_completeness_treats_drug_order_as_equivalent():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    blocked = store.record("drug_interaction_skill", {
+        "drug_a": "carboplatin", "drug_b": "etoposide"}, '{"status":"blocked_by_policy"}')
+    store.record("drug_interaction_skill", {
+        "drug_a": "etoposide", "drug_b": "carboplatin"},
+        '{"status":"success","retrieval_status":"content_available"}')
+    rows = records()
+    rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "e", "option_ids": ["o1"],
+        "drug_or_regimen": "carboplatin + etoposide",
+        "regimen_components": ["carboplatin", "etoposide"], "purpose": "interaction",
+        "status": "blocked_by_policy", "receipt_ids": [receipt_handle(blocked)],
+        "explanation": "omit reversed later success"}]
+    result = validate_review("", rows, store.rows(), ctx)
+    assert any(f["location"] == "evidence_obligations.e" for f in result["findings"])
+
+
+def test_combination_and_interaction_obligations_require_complete_component_coverage():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+
+    def error_label(drug):
+        return store.record("pharmacy_label_lookup", {"drug_name": drug}, json.dumps({
+            "status": "error", "retrieval_status": "error",
+            "identity": {"canonical_name": drug, "active_ingredients": [drug.upper()]},
+            "safety_sections": {}}))
+
+    def failed_pair(a, b):
+        return store.record("drug_interaction_skill", {"drug_a": a, "drug_b": b},
+                            '{"status":"error","interaction_status":"unknown"}')
+
+    def findings(components, receipts, purpose="safety", explicit_components=True):
+        rows = records()
+        rows[0]["output"]["systemic_assessment"]["systemic_options"][0]["components"] = [
+            {"drug_name": drug, "route": "intravenous"} for drug in components]
+        rows[-1]["output"] = pharmacy_output(rows)
+        rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": " + ".join(components),
+            "regimen_components": components if explicit_components else [],
+            "purpose": purpose, "status": "attempted_failed",
+            "receipt_ids": [receipt_handle(row) for row in receipts], "explanation": "execution state"}]
+        return validate_review("", rows, store.rows(), ctx)["findings"]
+
+    carboplatin = error_label("carboplatin")
+    etoposide = error_label("etoposide")
+    bevacizumab = error_label("bevacizumab")
+    pair_ce = failed_pair("carboplatin", "etoposide")
+    pair_cb = failed_pair("carboplatin", "bevacizumab")
+    pair_eb = failed_pair("etoposide", "bevacizumab")
+    two = ["carboplatin", "etoposide"]
+    assert any(f["location"] == "evidence_obligations.e" for f in findings(two, [carboplatin]))
+    assert any(f["location"] == "evidence_obligations.e"
+               for f in findings(two, [carboplatin], explicit_components=False))
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings(two, [carboplatin, etoposide]))
+    three = ["carboplatin", "etoposide", "bevacizumab"]
+    assert any(f["location"] == "evidence_obligations.e"
+               for f in findings(three, [pair_ce], "interaction"))
+    assert any(f["location"] == "evidence_obligations.e"
+               for f in findings(three, [pair_ce], "interaction", False))
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings(three, [pair_ce, pair_cb, pair_eb], "interaction"))
+    pair_cisb = failed_pair("cisplatin", "bevacizumab")
+    pair_cise = failed_pair("cisplatin", "etoposide")
+    alternatives = ["(carboplatin or cisplatin)", "etoposide", "bevacizumab"]
+    assert any(f["location"] == "evidence_obligations.e" for f in findings(
+        alternatives, [pair_ce, pair_cisb, pair_eb], "interaction"))
+    assert not any(f["location"] == "evidence_obligations.e" for f in findings(
+        alternatives, [pair_ce, pair_cise, pair_cb, pair_cisb, pair_eb], "interaction"))
+    assert bevacizumab["receipt_id"]
+
+
+def test_non_drug_hold_still_rejects_an_unrelated_interaction_receipt():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+    unrelated = store.record("drug_interaction_skill", {
+        "drug_a": "osimertinib", "drug_b": "dexamethasone"}, '{"status":"error"}')
+    unrelated_label = store.record("pharmacy_label_lookup", {
+        "drug_name": "osimertinib", "expected_route": "oral"}, '{"status":"error"}')
+    relevant = store.record("fetch_evidence_passage", {"corpus_id": "hold", "start_line": 1},
+                            '{"status":"error","retrieval_status":"error"}')
+
+    def findings(row):
+        rows = records()
+        rows[0]["output"]["systemic_assessment"]["systemic_options"][0].update(
+            action="hold", components=[])
+        rows[-1]["output"] = pharmacy_output(rows)
+        rows[-1]["review_context_sha256"] = source_context(rows)["source_context_sha256"]
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"],
+            "drug_or_regimen": "non_drug_hold_monitoring", "purpose": "monitoring",
+            "status": "attempted_failed", "receipt_ids": [receipt_handle(row)],
+            "explanation": "hold monitoring retrieval"}]
+        return validate_review("", rows, [row], ctx)["findings"]
+
+    assert any(f["location"] == "evidence_obligations.e" for f in findings(unrelated))
+    assert any(f["location"] == "evidence_obligations.e" for f in findings(unrelated_label))
+    assert not any(f["location"] == "evidence_obligations.e" for f in findings(relevant))
+
+
+def test_execution_identity_rejects_combinations_and_normalizes_unknown_routes():
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    ctx = validate_context({**context(), "evidence_handoff_version": "1.0.0"})
+    store = ReceiptStore(ctx, "test/pharmacy")
+
+    def findings(expected_route, product="CARBOPLATIN INJECTION"):
+        row = store.record("pharmacy_label_lookup", {"drug_name": "carboplatin"}, json.dumps({
+            "status": "error", "retrieval_status": "error",
+            "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"],
+                         "route": "intravenous", "product": product},
+            "safety_sections": {}}))
+        rows = records()
+        rows[-1]["output"]["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "e", "option_ids": ["o1"], "drug_or_regimen": "carboplatin",
+            "expected_route": expected_route, "purpose": "safety", "status": "attempted_failed",
+            "receipt_ids": [receipt_handle(row)], "explanation": "identity and route"}]
+        return validate_review("", rows, [row], ctx)["findings"]
+
+    for route in (None, "unknown", "未知"):
+        assert not any(f["location"] == "evidence_obligations.e" for f in findings(route))
+    assert not any(f["location"] == "evidence_obligations.e"
+                   for f in findings(None, "CARBOPLATIN INJECTION 450 MG/45 ML"))
+    assert any(f["location"] == "evidence_obligations.e"
+               for f in findings(None, "CARBOPLATIN + CISPLATIN INJECTION"))
 
 
 def test_actual_exception_has_a_failed_receipt_without_logging_exception_secrets():

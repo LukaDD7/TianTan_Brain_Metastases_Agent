@@ -1,0 +1,166 @@
+{
+  "contract_id": "TTBM-SYSTEMIC-THERAPY",
+  "contract_version": "1.0.0-draft.1",
+  "status": "DRAFT_FOR_USER_REVIEW",
+  "document_date": "2026-10-17",
+  "baseline": {
+    "git_branch": "v9-langgraph-refactor",
+    "git_commit": "1f2edc572f272ecdd51826dc3b59577f08080b4b",
+    "declared_agents_version": "v9.0.0-beta.3",
+    "observed_contract_version": null,
+    "note": "现有实现未声明本contract版本；不是已经实现的v0合同，也未把应用版本升级为beta.4。"
+  },
+  "proposed_versions": {
+    "systemic_payload_version": "2.0.0",
+    "evidence_provenance_version": "2.0.0",
+    "drug_label_result_version": "2.0.0",
+    "knowledge_manifest_version": "1.0.0"
+  },
+  "docs": [
+    "PLAN.md",
+    "CONTRACT.md",
+    "VERSION_DIFF.md"
+  ],
+  "implementation_started": false,
+  "new_mdt_runs_executed": false,
+  "baseline_source_files": [
+    {
+      "path": "AGENTS.md",
+      "sha256": "1b4bf461c9027c40124edb5d88f9dceef38302d277dc9ffba5fd61bee37d5fe0",
+      "lines": 196
+    },
+    {
+      "path": "core/sa_configs.py",
+      "sha256": "d9e662537d61d3360b86daa724ce2473766e5b4e8c093f0b4d85baaddb407b98",
+      "lines": 343
+    },
+    {
+      "path": "core/v9_state.py",
+      "sha256": "fa2c3b5c45f7111e13958a83ef5cf7a357cf715e6770746f92961c360ddc515f",
+      "lines": 124
+    },
+    {
+      "path": "core/v9_orchestrator_graph.py",
+      "sha256": "e055f9c5d32ece9c07172458869fa0dd3b3b98551ddb3cb488dd9f3d14192ce3",
+      "lines": 4875
+    },
+    {
+      "path": "schemas/v6_expert_schemas.py",
+      "sha256": "3334eb48794874d930afb1d28dbc15bc609a67fa039600aeb1352a4d99d66176",
+      "lines": 693
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/SKILL.md",
+      "sha256": "b8fed5463d4dc3bb1207b8017f87aa8a2bb256a871d7d2342bad5b82896da4c6",
+      "lines": 287
+    },
+    {
+      "path": "skills_sa/evidence_auditor_sa/SKILL.md",
+      "sha256": "09eb209a12bf87440c670efc95f2a33cbb0e8cb780af867d9f07688ca93e91b4",
+      "lines": 82
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/SKILL.md",
+      "sha256": "da0937cc5a5a873d795674332033b829304fcd35c3abe3cc28cc513dbf05b17c",
+      "lines": 231
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py",
+      "sha256": "ce44944f4576426c08b643ad75aecd68af68b9265eab102f2f421294ffbc078f",
+      "lines": 280
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/scripts/search_evidence.py",
+      "sha256": "58179cd1a5b9c04990ebbac82e8c256f54dcd66124023cbd53d61575bb6d86c7",
+      "lines": 488
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/contracts/output.py",
+      "sha256": "923fa46e211d9dad20df2c7b8d0184aa06e5b47fb72a3ee2fad3a4a689c6cf46",
+      "lines": 53
+    },
+    {
+      "path": "skills/molecular_evidence_tools/scripts/api_tools.py",
+      "sha256": "c6673d0a84efff550050f4a8bcceb704253c293294466ac62f45bdcbbfb3351c",
+      "lines": 1298
+    },
+    {
+      "path": "skills/universal_bm_mdt_skill/scripts/format_report.py",
+      "sha256": "ecf389d9252efcdca5636dd1f99bf74b25eb10ffcea2c83b28e78d730917f219",
+      "lines": 1514
+    },
+    {
+      "path": "core/safety_invariants.py",
+      "sha256": "c3f45d1f70c42921a7ed167ab67ff390be6788192981695ec88bcf98367f6297",
+      "lines": 802
+    }
+  ],
+  "evidence_archive_sha256": "532392fdaa42610604c161b57e759848aa58acf8642bdadad5d78b80b93184a2",
+  "known_input_scope": {
+    "primary_independent_cases": 11,
+    "supplemental_cases": 4
+  },
+  "release_history": [
+    {
+      "version": "1.0.0-draft.1",
+      "date": "2026-10-17",
+      "change": "首次把两轮审计转换为可追踪的contract、版本diff及实施Plan；仅文档。"
+    }
+  ],
+  "requirement_ids": [
+    "CT-01",
+    "CT-02",
+    "CT-03",
+    "CT-04",
+    "CT-05",
+    "CT-06",
+    "CT-07",
+    "CT-08",
+    "CT-09",
+    "CT-10",
+    "CT-11",
+    "CT-12",
+    "CT-13",
+    "CT-14",
+    "CT-15",
+    "CT-16",
+    "CT-17",
+    "CT-18",
+    "CT-19",
+    "CT-20"
+  ],
+  "version_diff_ids": [
+    "VD-01",
+    "VD-02",
+    "VD-03",
+    "VD-04",
+    "VD-05",
+    "VD-06",
+    "VD-07",
+    "VD-08",
+    "VD-09",
+    "VD-10",
+    "VD-11",
+    "VD-12",
+    "VD-13",
+    "VD-14",
+    "VD-15",
+    "VD-16"
+  ],
+  "source_hashes_verified_unchanged": true,
+  "document_sha256": {
+    "CONTRACT.md": "c52fc1c2919b6628d81c54fab06a3faab2f8130adab5d34b55939f0a7a4dee05",
+    "PLAN.md": "ffd0ebcea7d61b916f1927173c9d00fe63ed2e6f5fa8921135889a354fecd9d4",
+    "VERSION_DIFF.md": "29844ce673971f5cadbe48ebf92d6160af41bf4efe8b1a8df40d4dd8f40fb8fb"
+  },
+  "document_validation": {
+    "contract_requirements": 20,
+    "version_diff_items": 16,
+    "local_links_checked": 12,
+    "missing_links": [],
+    "relative_local_links": [],
+    "code_tests_run": false,
+    "runtime_source_hashes_unchanged": 14,
+    "notes": "仅文档一致性与基线hash校验，不代表拟议实现或临床效果已通过验收。"
+  }
+}

@@ -19,6 +19,14 @@ def merge_dict_state(left: Optional[Dict[str, Any]], right: Optional[Dict[str, A
     return merged
 
 
+def merge_revision_task_state(left, right):
+    merged = merge_dict_state(left, right)
+    for key, value in (right or {}).items():
+        if value is None:
+            merged.pop(key, None)
+    return merged
+
+
 def merge_harness_observability(left, right):
     from core.harness_observability import merge_observability
     return merge_observability(left, right)
@@ -71,12 +79,15 @@ class MDTState(TypedDict):
     sa_preflight_decision: Optional[Dict[str, Any]]
     sa_revision_requests: Optional[List[Dict[str, Any]]]
     sa_revision_count: Optional[int]
+    sa_base_revision_count: Optional[int]
+    sa_reviewed_revision_count: Optional[int]
     sa_schema_recovery_count: Optional[int]
     sa_preflight_revision_count: Optional[int]
+    sa_revision_dispatch: Optional[Dict[str, Any]]
     submitted_revision_review_retry_count: Optional[int]
     submitted_revision_review_recovery: Optional[Dict[str, Any]]
     pharmacy_execution_recovery: Optional[Dict[str, Any]]
-    sa_revision_tasks: Annotated[Dict[str, Any], merge_dict_state]
+    sa_revision_tasks: Annotated[Dict[str, Any], merge_revision_task_state]
     failure_arbitration_decision: Optional[Dict[str, Any]]
     failure_arbitration_count: Optional[int]
     failure_arbitration_stage_counts: Optional[Dict[str, int]]

@@ -86,6 +86,376 @@ def test_frozen_route_shape_reviews_before_pharmacy_and_preflight():
     }) == "node_submitted_revision_review"
 
 
+def test_completed_review_resumes_deferred_generation_on_registered_edge():
+    import core.v9_orchestrator_graph as graph
+
+    request = {"agent": OWNER, "reason": "non-structured SA output", "instruction": "Repair Output"}
+    current = {
+        **state(),
+        "sa_revision_count": 1,
+        "sa_base_revision_count": 1,
+        "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0,
+        "sa_revision_dispatch": {
+            "authorized": True,
+            "revision_count": 1,
+            "base_revision_count": 1,
+            "reviewed_revision_count": 0,
+            "preflight_revision_count": 0,
+            "requests": [request],
+        },
+        "audit_result": {"submitted_revision_review": {"status": "complete"}},
+    }
+    assert graph._resumable_sa_revision_requests(current) == [request]
+    assert graph.route_after_submitted_revision_review(current) == "node_prepare_sa_revisions"
+    edges = {(edge.source, edge.target) for edge in graph.build_v9_mdt_graph().get_graph().edges}
+    assert ("node_submitted_revision_review", "node_prepare_sa_revisions") in edges
+
+
+@pytest.mark.parametrize("fresh_finding_present", [False, True])
+def test_pharmacy_review_uses_fresh_current_output_findings(monkeypatch, fresh_finding_present):
+    owner = "oncology-pharmacy-specialist"
+    finding = {"owner": owner, "finding_id": "identity", "description": "Current identity defect",
+               "location": "evidence_obligations.e", "repair_instruction": "Reconcile identity",
+               "closure_policy": "mechanical_absence"}
+    current = {
+        "patient_input": "synthetic", "evidence_receipts": [],
+        "workflow_validation": {"findings": [] if fresh_finding_present else [finding]},
+        "sa_outputs": [{"agent": owner, "output_id": "ph/2", "source_revision": 2,
+                        "status": "success", "extraction_method": "structured_response",
+                        "output": {"pharmacy_assessment": {"limitations": "current"}}}],
+        "sa_revision_tasks": {owner + ":identity": {
+            "owner": owner, "finding_id": "identity", "status": "awaiting_clinical_review",
+            "required_action": "Reconcile identity", "description": "Identity defect",
+            "acceptance_checks": [], "checked_revision": 2, "checked_output_id": "ph/2",
+            "attempts": 1, "closure_policy": "mechanical_absence"}},
+    }
+    monkeypatch.setattr(
+        "skills_sa.oncology_pharmacy_sa.scripts.review_contract.validate_review",
+        lambda *args: {"status": "issues" if fresh_finding_present else "clear",
+                       "findings": [finding] if fresh_finding_present else []})
+    verdict = "resolved" if fresh_finding_present else "unresolved"
+    auditor = Auditor([raw_response(resolutions(submitted_tasks(current), status=verdict)),
+                       raw_response(resolutions(submitted_tasks(current), status=verdict))])
+    review = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["workflow_validation"]["findings"] == ([finding] if fresh_finding_present else [])
+    if fresh_finding_present:
+        assert review["status"] == "incomplete"
+        assert "mechanical-absence" in review["errors"][0]
+    else:
+        assert review["status"] == "complete"
+        updated = submitted_review_audit_update({}, review)
+        row = updated["sa_revision_tasks"][owner + ":identity"]
+        assert row["status"] == "unresolved"
+        assert row["current_workflow_finding_present"] is False
+        assert "resolution_source" not in row["clinical_review"]
+        assert row["clinical_review"]["rationale"] == "Compared exact submitted output with required action."
+
+
+def test_invalid_pharmacy_output_cannot_mechanically_close_old_task(monkeypatch):
+    owner = "oncology-pharmacy-specialist"
+    key = owner + ":identity"
+    current = {
+        "patient_input": "synthetic", "evidence_receipts": [],
+        "sa_outputs": [{"agent": owner, "output_id": "ph/2", "source_revision": 2,
+                        "status": "error", "extraction_method": "direct_structured_completion",
+                        "output": {}}],
+        "sa_revision_tasks": {key: {
+            "owner": owner, "finding_id": "identity", "status": "awaiting_clinical_review",
+            "required_action": "Reconcile identity", "description": "Identity defect",
+            "acceptance_checks": [], "checked_revision": 2, "checked_output_id": "ph/2",
+            "attempts": 1, "closure_policy": "mechanical_absence",
+            "current_workflow_finding_present": False}},
+    }
+    monkeypatch.setattr(
+        "skills_sa.oncology_pharmacy_sa.scripts.review_contract.validate_review",
+        lambda *args: (_ for _ in ()).throw(AssertionError("invalid Output cannot supply a fresh observation")))
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    row = review["sa_revision_tasks"][key]
+    assert review["status"] == "incomplete"
+    assert row["status"] == "awaiting_clinical_review"
+    assert row["current_workflow_finding_present"] is True
+
+
+def test_deleted_binding_requires_withdrawal_disclosure_before_mechanical_closure():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    current["sa_outputs"][0]["output"]["oncology_citations"] = []
+    current["sa_outputs"][0]["binding_findings"] = []
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0", "unresolved"),
+        "closure_policy": "mechanical_absence", "baseline_revision": 2,
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    row = review["sa_revision_tasks"][key]
+    assert review["status"] == "not_required"
+    assert review["errors"] == [f"withdrawal_disclosure_required: {key}"]
+    assert row["status"] == "unresolved"
+    assert row["withdrawn_claim_ids"] == ["repair-0"]
+    audit = submitted_review_audit_update({}, review)
+    reduced = audit["sa_revision_tasks"][key]
+    assert reduced["status"] == "unresolved"
+    assert reduced["withdrawn_claim_ids"] == ["repair-0"]
+    assert graph.route_after_submitted_revision_review({
+        **current, "sa_revision_tasks": audit["sa_revision_tasks"], "audit_result": audit,
+    }) == "node_prepare_quality_repair"
+
+
+def test_non_pharmacy_source_owned_withdrawal_disclosure_can_close():
+    current = state()
+    current["sa_outputs"][0]["output"].update(
+        oncology_citations=[],
+        local_rejected_alternatives=[
+            "repair-0 withdrawn because unsupported; remaining limitation: reassess if new evidence arrives",
+        ])
+    current["sa_outputs"][0]["binding_findings"] = []
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0"),
+        "closure_policy": "mechanical_absence", "baseline_revision": 2,
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    row = audit["sa_revision_tasks"][key]
+    assert review["status"] == "complete"
+    assert row["status"] == "resolved"
+    assert row["withdrawn_claim_ids"] == ["repair-0"]
+
+
+def test_withdrawal_negative_review_is_not_overridden_by_mechanical_absence():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    current["sa_outputs"][0]["output"].update(
+        oncology_citations=[],
+        local_rejected_alternatives=[
+            "repair-0 withdrawn because the cited passage did not support the prior wording; "
+            "remaining limitation: reassess only if direct evidence becomes available",
+        ])
+    current["sa_outputs"][0]["binding_findings"] = []
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0"),
+        "closure_policy": "mechanical_absence", "baseline_revision": 2,
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    reviewed = {**current, "sa_revision_tasks": audit["sa_revision_tasks"],
+                "audit_result": audit}
+    row = reviewed["sa_revision_tasks"][key]
+    assert review["status"] == "complete"
+    assert row["status"] == "unresolved"
+    assert row["clinical_review"]["status"] == "unresolved"
+    assert row["clinical_review"].get("resolution_source") != "deterministic_mechanical_absence"
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_prepare_quality_repair"
+
+
+def test_legacy_withdrawal_reconciliation_can_supersede_old_deterministic_receipt():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    current["sa_outputs"][0]["output"].update(
+        oncology_citations=[],
+        local_rejected_alternatives=[
+            "repair-0 withdrawn because the cited passage did not support the prior wording; "
+            "remaining limitation: reassess only if direct evidence becomes available",
+        ])
+    current["sa_outputs"][0]["binding_findings"] = []
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0"),
+        "closure_policy": "mechanical_absence", "baseline_revision": 2,
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    first = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    first_audit = submitted_review_audit_update({}, first)
+    assert first_audit["sa_revision_tasks"][key]["status"] == "resolved"
+
+    legacy = {**current, "sa_revision_tasks": {
+        key_: dict(row) for key_, row in first_audit["sa_revision_tasks"].items()},
+              "audit_result": first_audit}
+    legacy["sa_revision_tasks"][key].pop("withdrawn_claim_ids")
+    second = review_submitted_revisions(
+        legacy, auditor_config={"model": Auditor([
+            raw_response(resolutions([legacy["sa_revision_tasks"][key]], status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    second_audit = submitted_review_audit_update(first_audit, second)
+    reviewed = {**legacy, "sa_revision_tasks": second_audit["sa_revision_tasks"],
+                "audit_result": second_audit}
+    row = reviewed["sa_revision_tasks"][key]
+    assert second["status"] == "complete"
+    assert second_audit["submitted_revision_review"]["status"] == "complete"
+    assert row["status"] == "unresolved"
+    assert "legacy_withdrawal_reconciliation" not in row
+    retained = second_audit["submitted_revision_review"]["revision_resolutions"][0]
+    assert retained["status"] == "unresolved"
+    assert retained["superseded_review"]["status"] == "resolved"
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_prepare_quality_repair"
+
+
+def test_missing_binding_observation_is_not_explicit_absence():
+    current = state()
+    current["sa_outputs"][0].pop("binding_findings", None)
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0"), "closure_policy": "mechanical_absence",
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    row = review["sa_revision_tasks"][key]
+    assert review["status"] == "complete"
+    assert row["status"] == "unresolved"
+    assert row["current_workflow_finding_present"] is True
+    assert row["clinical_review"].get("resolution_source") != "deterministic_mechanical_absence"
+
+
+def test_fresh_binding_reopens_old_resolved_task_during_mixed_review():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    current["sa_outputs"][0]["binding_findings"] = [
+        {"claim_id": "old", "reason": "unbound", "recovery": "Bind the executed receipt"}]
+    old_key = f"{OWNER}:binding_old"
+    identity = {"owner": OWNER, "finding_id": "binding_old",
+                "checked_output_id": "output-2", "checked_revision": 2}
+    current["sa_revision_tasks"][old_key] = {
+        **identity, "status": "resolved", "target_field": "old",
+        "required_action": "Bind old", "description": "Old binding", "acceptance_checks": [],
+        "closure_policy": "mechanical_absence", "current_workflow_finding_present": False,
+        "clinical_review": {**identity, "status": "resolved", "rationale": "Previously clear"},
+    }
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([
+            raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    reviewed = {**current, "sa_revision_tasks": audit["sa_revision_tasks"],
+                "audit_result": audit}
+    old = reviewed["sa_revision_tasks"][old_key]
+    assert review["status"] == "complete"
+    assert old["status"] == "unresolved"
+    assert old["current_workflow_finding_present"] is True
+    assert not submitted_review_is_current(reviewed)
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_prepare_quality_repair"
+
+
+def test_reopened_old_binding_survives_not_required_review_reduction():
+    import core.v9_orchestrator_graph as graph
+    current = state(statuses=())
+    current["run_contract_context"] = {"pharmacy_review_v1": True}
+    current["sa_outputs"][0]["binding_findings"] = [
+        {"claim_id": "old", "reason": "unbound", "recovery": "Bind the executed receipt"}]
+    key = f"{OWNER}:binding_old"
+    identity = {"owner": OWNER, "finding_id": "binding_old",
+                "checked_output_id": "output-2", "checked_revision": 2}
+    current["sa_revision_tasks"] = {key: {
+        **identity, "status": "resolved", "target_field": "old",
+        "required_action": "Bind old", "description": "Old binding", "acceptance_checks": [],
+        "closure_policy": "mechanical_absence",
+        "clinical_review": {**identity, "status": "resolved", "rationale": "Previously clear"},
+    }}
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    reviewed = {**current, "sa_revision_tasks": audit["sa_revision_tasks"], "audit_result": audit}
+    assert review["status"] == "not_required"
+    assert reviewed["sa_revision_tasks"][key]["status"] == "unresolved"
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_prepare_quality_repair"
+
+
+def test_submitted_review_and_pharmacy_share_handoff_context_without_regeneration(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import current_context
+
+    owner = "oncology-pharmacy-specialist"
+    key = owner + ":identity"
+    run_context = validate_context({
+        "pharmacy_review_v1": True, "evidence_handoff_version": "1.0.0",
+        "receipt_run_id": "shared-context-test",
+    })
+    current = {
+        "patient_input": "synthetic", "evidence_receipts": [],
+        "run_contract_context": run_context,
+        "sa_revision_requests": [{
+            "agent": owner, "finding_id": "identity", "reason": "Stale pre-review request",
+            "instruction": "Reconcile identity", "target_field": "evidence_obligations.e",
+        }],
+        "workflow_validation": {"findings": []},
+        "sa_outputs": [{"agent": owner, "output_id": "ph/2", "source_revision": 2,
+                        "status": "success", "extraction_method": "structured_response",
+                        "output": {"pharmacy_assessment": {"limitations": "current"}}}],
+        "sa_revision_tasks": {key: {
+            "owner": owner, "finding_id": "identity", "status": "awaiting_clinical_review",
+            "required_action": "Reconcile identity", "description": "Identity defect",
+            "acceptance_checks": [], "checked_revision": 2, "checked_output_id": "ph/2",
+            "attempts": 1, "closure_policy": "mechanical_absence"}},
+    }
+    contexts = []
+
+    def clear_review(*args):
+        contexts.append(dict(current_context()))
+        return {"status": "clear", "findings": []}
+
+    monkeypatch.setattr(
+        "skills_sa.oncology_pharmacy_sa.scripts.review_contract.validate_review", clear_review)
+    monkeypatch.setattr(graph, "validate_review", clear_review)
+    monkeypatch.setattr(graph, "current_review", lambda *args: {"status": "valid"})
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda *args, **kwargs: {
+        "source_context_sha256": "source-hash", "source_option_ids": []})
+    monkeypatch.setattr(graph, "call_specialist", lambda *args, **kwargs: (
+        (_ for _ in ()).throw(AssertionError("a clear handoff-only review cannot buy another SA generation"))))
+
+    review = review_submitted_revisions(
+        current, auditor_config={"model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "workflow_validation": review["workflow_validation"],
+        "audit_result": submitted_review_audit_update({}, review),
+    }
+    result = graph.node_pharmacy_review(reviewed_state)
+
+    assert review["status"] == "complete"
+    assert result["sa_revision_requests"] == []
+    assert result["sa_revision_tasks"][key]["status"] == "resolved"
+    assert len(contexts) == 2
+    assert all(context.get("evidence_handoff_version") == "1.0.0" for context in contexts)
+    assert all(context.get("receipt_run_id") == "shared-context-test" for context in contexts)
+
+
+def test_malformed_output_history_does_not_crash_submitted_review():
+    current = state()
+    current["sa_outputs"] = [None, *current["sa_outputs"]]
+    auditor = Auditor([raw_response(resolutions(submitted_tasks(current)))])
+    review = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages),
+    )
+    assert review["status"] == "complete"
+    assert len(auditor.calls) == 1
+
+
 def test_completed_review_of_actual_resolved_ledger_advances_to_pharmacy():
     import core.v9_orchestrator_graph as graph
     current = state()
@@ -97,6 +467,54 @@ def test_completed_review_of_actual_resolved_ledger_advances_to_pharmacy():
         "audit_result": {"submitted_revision_review": review},
     }
     assert graph.route_after_submitted_revision_review(reviewed_state) == "node_pharmacy_review"
+
+
+def test_repeated_review_of_reduced_complete_ledger_is_idempotent():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
+    first = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    first_audit = submitted_review_audit_update({}, first)
+    reduced = {
+        **current,
+        "sa_revision_tasks": first_audit["sa_revision_tasks"],
+        "audit_result": first_audit,
+    }
+    second = review_submitted_revisions(reduced, auditor_config={"model": Auditor([])},
+                                        invoke=lambda call, messages, **kwargs: call(messages))
+    assert second["status"] == "not_required"
+    second_audit = submitted_review_audit_update(first_audit, second)
+    replayed = {
+        **reduced,
+        "sa_revision_tasks": second_audit["sa_revision_tasks"],
+        "audit_result": second_audit,
+    }
+    assert second_audit["submitted_revision_review"]["status"] == "complete"
+    assert submitted_review_is_current(replayed)
+    assert graph.route_after_submitted_revision_review(replayed) == "node_pharmacy_review"
+
+    without_history = submitted_review_audit_update({}, second)
+    orphan = {**reduced, "sa_revision_tasks": without_history["sa_revision_tasks"],
+              "audit_result": without_history}
+    assert without_history["submitted_revision_review"]["status"] == "not_required"
+    assert not submitted_review_is_current(orphan)
+    assert graph.route_after_submitted_revision_review(orphan) == graph.END
+
+
+def test_resolved_mechanical_task_with_current_finding_is_not_current():
+    current = state()
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    ledger = audit["sa_revision_tasks"]
+    key = next(iter(ledger))
+    ledger[key].update(closure_policy="mechanical_absence",
+                       current_workflow_finding_present=True)
+    assert not submitted_review_is_current({
+        **current, "sa_revision_tasks": ledger, "audit_result": audit,
+    })
 
 
 def test_completed_negative_review_uses_remaining_source_repair_budget():
@@ -267,6 +685,54 @@ def test_duplicate_or_mismatched_resolution_receipts_cannot_close():
             "revision_resolutions": resolutions_,
         }}
         assert not submitted_review_is_current(current)
+
+
+def test_deterministic_mechanical_closure_supersedes_but_preserves_old_model_verdict():
+    from core.revision_review import merge_submission_reviews
+    identity = _reviewed_submission_identities(submitted_tasks(state()))[0]
+    previous = {
+        "status": "complete", "errors": [],
+        "reviewed_submission_identities": [identity],
+        "revision_resolutions": [{**identity, "status": "unresolved",
+                                  "rationale": "Old mechanical observation still failed"}],
+    }
+    current = {
+        "status": "complete", "errors": [], "audit_request_receipts": [],
+        "reviewed_submission_identities": [identity],
+        "revision_resolutions": [{
+            **identity, "status": "resolved", "rationale": "Current finding is absent",
+            "resolution_source": "deterministic_mechanical_absence",
+            "model_review": {**identity, "status": "unresolved", "rationale": "Contrary model verdict"},
+        }],
+    }
+    merged = merge_submission_reviews({"submitted_revision_review": previous}, current)
+    assert merged["status"] == "complete"
+    row = merged["revision_resolutions"][0]
+    assert row["status"] == "resolved"
+    assert row["superseded_review"]["status"] == "unresolved"
+    assert row["superseded_review"]["rationale"] == "Old mechanical observation still failed"
+
+
+def test_conflicting_verdict_does_not_mutate_task_ledger():
+    current = state()
+    identity = submitted_tasks(current)[0]
+    first = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, first)
+    current["sa_revision_tasks"] = {f"{OWNER}:repair-0": {
+        **identity, "status": "awaiting_clinical_review",
+    }}
+    second = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="resolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert second["sa_revision_tasks"][f"{OWNER}:repair-0"]["status"] == "resolved"
+    updated = submitted_review_audit_update(audit, second)
+    assert updated["submitted_revision_review"]["status"] == "incomplete"
+    assert any("conflicts" in error for error in updated["submitted_revision_review"]["errors"])
+    row = updated["sa_revision_tasks"][f"{OWNER}:repair-0"]
+    assert row["status"] == "awaiting_clinical_review"
+    assert "clinical_review" not in row
 
 
 def test_complete_empty_cannot_inherit_closure_but_identical_retry_is_idempotent():
@@ -858,6 +1324,14 @@ def test_malformed_currentness_shapes_fail_closed_without_crashing():
     resolution = {**identity, "status": "resolved", "rationale": "Synthetic resolved"}
     review = {"status": "complete", "reviewed_submission_identities": [identity],
               "revision_resolutions": [resolution]}
+    valid = {"sa_revision_tasks": {f"{OWNER}:repair-0": task_with_review},
+             "audit_result": {"submitted_revision_review": review}}
+    assert submitted_review_is_current(valid)
+    for malformed in ("bad", [], 1):
+        assert not submitted_review_is_current({
+            "sa_revision_tasks": {f"{OWNER}:repair-0": task_with_review, "corrupt": malformed},
+            "audit_result": {"submitted_revision_review": review},
+        })
     for current in (
         {"sa_revision_tasks": {f"{OWNER}:repair-0": task_with_review},
          "audit_result": {"submitted_revision_review": "bad"}},
@@ -1395,3 +1869,22 @@ def test_full_report_audit_does_not_duplicate_completed_submission_review(monkey
     assert not any(row.get("batch_id", "").startswith("submitted_revision_review")
                    for row in result["audit_result"]["audit_request_receipts"])
     assert result["sa_revision_tasks"][f"{OWNER}:duration"]["status"] == "awaiting_clinical_review"
+
+
+def test_legacy_nested_negative_verdict_fails_terminal_currentness():
+    from core.run_artifacts import terminal_execution_reasons
+    current = state()
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    audit = submitted_review_audit_update({}, review)
+    ledger = audit["sa_revision_tasks"]
+    key = next(iter(ledger))
+    ledger[key].update(closure_policy="mechanical_absence",
+                       current_workflow_finding_present=False)
+    ledger[key]["clinical_review"].update(
+        resolution_source="deterministic_mechanical_absence",
+        model_review={"status": "unresolved", "rationale": "Legacy negative clinical verdict"})
+    migrated = {**current, "sa_revision_tasks": ledger, "audit_result": audit}
+    assert not submitted_review_is_current(migrated)
+    assert "submitted_revision_unresolved" in terminal_execution_reasons(migrated)

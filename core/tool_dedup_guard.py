@@ -51,7 +51,28 @@ def current_history_snapshot() -> Dict[_CallKey, int]:
     return dict(h) if h is not None else {}
 
 
-def seed_dedup_history(prior_calls: list) -> int:
+def normalized_tool_call_key(
+    tool_name: str,
+    args_dict: dict,
+    tool_functions: Optional[Dict[str, Callable[..., Any]]] = None,
+) -> _CallKey:
+    normalized = dict(args_dict or {})
+    fn = (tool_functions or {}).get(tool_name)
+    if fn is not None:
+        try:
+            bound = inspect.signature(fn).bind(**normalized)
+            bound.apply_defaults()
+            normalized = dict(bound.arguments)
+        except (TypeError, ValueError):
+            pass
+    try:
+        args_key = json.dumps(normalized, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        args_key = repr(sorted(normalized.items()))
+    return tool_name, args_key
+
+
+def seed_dedup_history(prior_calls: list, tool_functions=None) -> int:
     """Pre-populate the active dedup session with prior tool calls.
 
     Used when resuming an SA's checkpoint for a revision pass: the model
@@ -77,11 +98,7 @@ def seed_dedup_history(prior_calls: list) -> int:
             continue
         if "Output" in name:  # don't suppress the final structured-output tool
             continue
-        try:
-            args_key = json.dumps(args_dict or {}, sort_keys=True, default=str)
-        except (TypeError, ValueError):
-            args_key = repr(sorted((args_dict or {}).items()))
-        key = (name, args_key)
+        key = normalized_tool_call_key(name, args_dict, tool_functions)
         history[key] = history.get(key, 0) + 1
         seeded += 1
     return seeded

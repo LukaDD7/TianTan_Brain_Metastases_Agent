@@ -4,7 +4,7 @@ Engineering rc1.engineering.7.1 (core implementation7 plus ACI compatibility pat
 
 ## Receipt handoff
 
-Large labels return a bounded metadata envelope with the actual receipt alias, product identity, available section handles and character counts. Original bodies remain immutable execution rows. The Agent reads a section/hit through fetch_evidence_receipt and cites the resulting evidence_handle. It uses continuation_handle and continuation_offset to continue the source, rather than paging a new nested read result. Maximum text per read is6000 characters.
+Large labels return a bounded metadata envelope with the actual receipt alias, product identity, available section handles and character counts. Original bodies remain immutable execution rows. The Agent reads a section/hit through fetch_evidence_receipt and cites the resulting evidence_handle. It uses continuation_handle and continuation_offset to continue the source, rather than paging a new nested read result. Maximum text per read is 12000 characters. The agent-facing reader caches exact normalized windows and accepts new windows only at the disclosed continuation offset; the raw replay API remains compatible.
 
 Aliases are exact hashes of full receipt IDs, validated against the current run/policy. A shortened original er_ ID is rejected. The alias does not authorize a source owned by another specialist when creating a new claim; an independent auditor can read run evidence. Binding copies the actual selected text and provenance, clears self-verified flags, and returns owner-addressed failures. Multi-hit receipts require a specific hit. A long truncated preview must be read before binding. Metadata/catalog/normalization/failure events are not positive clinical evidence.
 

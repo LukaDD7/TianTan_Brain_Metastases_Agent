@@ -1,16 +1,4 @@
-"""All label-reading SAs must teach the section-coverage binding contract.
-
-Commit f5db353 added the label-section coverage gate
-(`read_remaining_section_before_citing_label_section`) in
-skills/evidence_reliability/scripts/binding.py, but only the pharmacy SA's
-SKILL.md taught the read-the-whole-cited-section SOP. Case21 rerun
-(mdt_session_f865a8a1) showed primary-oncology citing 13456/16572/7897/8048
-char sections from single 6000-char windows — the SA had no instruction to
-continue reading, so the gate bounced claims the SA did not know how to
-repair. This test pins the SOP in every SA skill that documents
-fetch_evidence_receipt label sections, so the recovery path is discoverable
-at the point of failure.
-"""
+"""Label-reading SAs must distinguish window citations from whole-section claims."""
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -31,10 +19,10 @@ SA_SKILLS_WITH_LABEL_READS = [
 ]
 
 REQUIRED_MARKERS = (
-    "被引用章节必须读完",
-    "read_remaining_section_before_citing_label_section",
+    "具体窗口结论可直接引用",
+    "整节性结论必须读完",
     "continuation_offset为null",
-    ">24000",
+    "不反复重读旧窗口",
 )
 
 
@@ -45,7 +33,6 @@ def test_every_label_reading_sa_skill_teaches_the_section_coverage_contract():
             assert marker in text, (
                 f"{relative_path} is missing the section-coverage SOP marker "
                 f"'{marker}': an SA reading label sections must be told to "
-                "continue reading until continuation_offset is null before "
-                "citing the whole section, and that >24000-char sections keep "
-                "windowed citations."
+                "cite exact windows without paging, continue only for "
+                "whole-section claims, and avoid rereading old windows."
             )

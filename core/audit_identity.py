@@ -112,8 +112,17 @@ For every task in REVIEW BATCH, return exactly one revision_resolution with its 
 finding_id, in request order. Compare the submitted_output, not a later or earlier draft, with the
 required_action and acceptance checks. Mechanical submission alone is not clinical resolution.
 Use resolved only when the submission addresses the repair; unresolved when it does not; blocked
-only when a submitted repair cannot be completed. Never omit a task, copy an unrelated task ID,
-or fabricate evidence/closure. Put your comparison in rationale.
+only when a submitted repair cannot be completed. For closure_policy=mechanical_absence,
+current_workflow_finding_present=true means the objective defect still exists: return unresolved
+or blocked, never resolved. When it is false, the exact current valid Output no longer has that
+objective defect: return resolved; Python deterministically closes it and preserves any contrary
+model verdict as model_review. For closure_policy=clinical_review, a truthful disclosed limitation may
+be accepted even when the corresponding true-state finding remains. For a stale_review task, compare
+the exact prior and current pharmacy Outputs, their clinical differences, and the current upstream
+projection in supplemental_context. Resolve only after independently judging that the current upstream
+changes were reassessed and each retained prior conclusion remains clinically applicable; resubmitting
+identical fields or refreshing a source hash is never sufficient by itself. Never omit a task, copy an
+unrelated task ID, or fabricate evidence/closure. Put your comparison in rationale.
 When withdrawn_claim_ids is present, require a claim-specific withdrawal or qualification disclosure
 in the submitted clinical findings/limitations, including why the prior wording lacked support and
 its remaining limitation/next step. Simply deleting the citation, leaving a dangling evidence reference,
@@ -219,7 +228,7 @@ def _review_projection_identity(task):
     )
 
 
-def revision_review_input(latest_source_outputs, tasks):
+def revision_review_input(latest_source_outputs, tasks, supplemental_context=None):
     records = {record.get('agent'): record for record in latest_source_outputs or []}
     rows = []
     for task in tasks:
@@ -251,9 +260,12 @@ def revision_review_input(latest_source_outputs, tasks):
             'checked_output_id': task.get('checked_output_id'),
             'target_field': task.get('target_field'), 'required_action': task.get('required_action'),
             'description': task.get('description'), 'acceptance_checks': task.get('acceptance_checks'),
+            'closure_policy': task.get('closure_policy', 'clinical_review'),
+            'current_workflow_finding_present': bool(task.get('current_workflow_finding_present')),
             'withdrawn_claim_ids': task.get('withdrawn_claim_ids') or [],
             'mechanical_failures': task.get('mechanical_failures'), 'attempts': task.get('attempts'),
         })
+    supplemental_context = supplemental_context or {}
     batches = []
     batch_tasks = []
     batch_outputs = {}
@@ -273,6 +285,14 @@ def revision_review_input(latest_source_outputs, tasks):
         return _task_source_projection(
             records[key[0]].get('output') or {}, scope_tasks[0], scope_tasks)
 
+    def review_batch(batch_rows, outputs, contexts):
+        batch = {'tasks': batch_rows, 'submitted_outputs': outputs}
+        selected = {owner: contexts[owner] for owner in dict.fromkeys(
+            row['owner'] for row in batch_rows) if owner in contexts}
+        if selected:
+            batch['supplemental_context'] = selected
+        return batch
+
     for row in rows:
         key = _review_projection_identity(row)
         output = generation_projections[key]
@@ -280,18 +300,18 @@ def revision_review_input(latest_source_outputs, tasks):
         candidate_outputs = dict(batch_outputs)
         candidate_outputs[key] = output if _review_projection_scope(row) == 'full_clinical' \
             else batch_projection(candidate_tasks, key)
-        if _review_batch_exceeds_limit({
-                'tasks': candidate_tasks, 'submitted_outputs': candidate_outputs}):
+        if _review_batch_exceeds_limit(review_batch(
+                candidate_tasks, candidate_outputs, supplemental_context)):
             if not batch_tasks:
                 raise ValueError(
                     f"Submitted review task exceeds {MAX_SUBMITTED_REVIEW_BATCH_CHARS} chars: "
                     f"{row['owner']}:{row['finding_id']}"
                 )
-            batches.append({'tasks': batch_tasks, 'submitted_outputs': batch_outputs})
+            batches.append(review_batch(batch_tasks, batch_outputs, supplemental_context))
             batch_tasks = [row]
             batch_outputs = {key: batch_projection(batch_tasks, key)}
-            if _review_batch_exceeds_limit({
-                    'tasks': batch_tasks, 'submitted_outputs': batch_outputs}):
+            if _review_batch_exceeds_limit(review_batch(
+                    batch_tasks, batch_outputs, supplemental_context)):
                 raise ValueError(
                     f"Submitted review task exceeds {MAX_SUBMITTED_REVIEW_BATCH_CHARS} chars: "
                     f"{row['owner']}:{row['finding_id']}"
@@ -300,7 +320,7 @@ def revision_review_input(latest_source_outputs, tasks):
             batch_tasks = candidate_tasks
             batch_outputs = candidate_outputs
     if batch_tasks:
-        batches.append({'tasks': batch_tasks, 'submitted_outputs': batch_outputs})
+        batches.append(review_batch(batch_tasks, batch_outputs, supplemental_context))
     return batches
 
 
@@ -328,6 +348,11 @@ def _revision_review_prompt(batch):
                 for (owner, output_id, revision, projection_scope), output in batch['submitted_outputs'].items()
             ],
         }
+        if batch.get('supplemental_context'):
+            body['supplemental_context'] = [
+                {'owner': owner, **context}
+                for owner, context in batch['supplemental_context'].items()
+            ]
     else:
         body = {'tasks': tasks}
     return (
@@ -357,6 +382,12 @@ def validate_revision_review_batch(response, tasks):
     from schemas.pharmacy import RevisionResolution
     result = [RevisionResolution.model_validate(row).model_dump() for row in resolutions]
     for task, row in zip(tasks, result):
+        if (row['status'] == 'resolved'
+                and task.get('closure_policy') == 'mechanical_absence'
+                and task.get('current_workflow_finding_present')):
+            raise HolisticAuditIdentityError(
+                'A mechanical-absence task cannot resolve while its current workflow finding remains present',
+                {'clinical_findings': [], 'detected_violations': [], 'revision_resolutions': []})
         if row['status'] == 'blocked' and (task.get('checked_revision') is None or task.get('attempts', 0) < 1):
             raise HolisticAuditIdentityError(
                 'Blocked requires a reviewed submitted Output, not an unexecuted repair',

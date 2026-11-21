@@ -23,11 +23,19 @@ def schema_repair_recovery_requests(state):
         row = next(row for row in state.get("sa_revision_requests") or []
                    if isinstance(row, dict) and row.get("agent") == agent)
         records = [record for record in state.get("sa_outputs") or []
-                   if record.get("agent") == row["agent"]]
+                   if isinstance(record, dict) and record.get("agent") == row["agent"]]
         record = records[-1] if records else None
         # If a valid output arrived after the arbitration request, its ordinary
         # exact review/SA completion path owns it; no schema recovery is needed.
         if not record or record.get("error_type") not in SCHEMA_REPAIR_ERRORS:
+            continue
+        if record.get("formal_repair_attempted") is True:
+            # The same rejected checkpoint already received its direct repair.
+            # A graph-level attempt must not repeat that identical model call.
+            continue
+        if record.get("schema_recovery_available") is not True:
+            # Only an explicitly recorded rejected-Output candidate is recoverable.
+            # Legacy or malformed records without that proof fail closed.
             continue
         requests.append({
             **row,
@@ -67,12 +75,16 @@ def schema_repair_recovery_plan(state):
     owners = {request["agent"] for request in candidates}
     requests = [{key: value for key, value in request.items()
                  if key not in {"reason", "description"}} for request in candidates]
-    tasks = prepare_tasks({**state, "sa_revision_requests": requests},
-                          state.get("sa_outputs") or [])
-    # A failed source Output's old mechanical placeholder is not a second
-    # clinical revision. Keep other owners and awaiting exact reviews intact.
+    records = [record for record in state.get("sa_outputs") or []
+               if isinstance(record, dict) and isinstance(record.get("agent"), str)
+               and record["agent"].strip()]
+    tasks = prepare_tasks({**state, "sa_revision_requests": requests}, records)
+    # Replace only the execution-recovery task. The worker projection is
+    # schema-only, but the canonical ledger must retain independent clinical
+    # findings and exact reviews for the same owner.
     retained = {key: task for key, task in tasks.items()
-                if task.get("owner") not in owners}
+                if task.get("owner") not in owners
+                or not schema_repair_task_identity(task)}
     return {
         "authorized": True, "requests": requests,
         "owner_tasks": {
@@ -88,4 +100,5 @@ def schema_repair_recovery_plan(state):
 
 
 def schema_repair_task_identity(task):
-    return task.get("finding_id", "").startswith("schema_repair_")
+    finding_id = task.get("finding_id")
+    return isinstance(finding_id, str) and finding_id.startswith("schema_repair_")

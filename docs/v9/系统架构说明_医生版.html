@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TiantanBM 脑转移瘤 MDT Agent —— 系统说明（医生版）</title>
+<style>
+  :root{
+    --ink:#1d2530; --sub:#55626f; --line:#e2e7ee; --soft:#f6f8fb;
+    --blue:#3f6fb0; --blue-bg:#eef4fb; --green:#3f9d57; --green-bg:#eef7f0;
+    --amber:#c9912f; --amber-bg:#fdf6e6; --rose:#c0506e; --rose-bg:#fbeef1;
+    --teal:#3f9a9a; --purple:#7a63b8;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0; color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    line-height:1.75; background:#eef1f5;
+  }
+  .page{max-width:920px; margin:0 auto; background:#fff; padding:56px 60px 72px;
+        box-shadow:0 1px 24px rgba(30,40,55,.08);}
+  header{border-bottom:3px solid var(--blue); padding-bottom:22px; margin-bottom:8px}
+  h1{font-size:26px; margin:0 0 8px; letter-spacing:.3px}
+  .meta{color:var(--sub); font-size:13.5px}
+  .meta code{background:var(--soft); padding:1px 6px; border-radius:4px; font-size:12.5px}
+  h2{font-size:20px; margin:42px 0 14px; padding-left:12px; border-left:5px solid var(--blue); line-height:1.3}
+  h3{font-size:16.5px; margin:26px 0 8px; color:#26323f}
+  p{margin:10px 0}
+  .lead{background:var(--soft); border:1px solid var(--line); border-radius:12px; padding:20px 24px; margin:22px 0}
+  .lead p:first-child{margin-top:0}.lead p:last-child{margin-bottom:0}
+  .callout{border-left:5px solid var(--amber); background:var(--amber-bg);
+           padding:14px 20px; border-radius:0 10px 10px 0; margin:18px 0; font-size:15px}
+  .callout.note{border-color:var(--blue); background:var(--blue-bg)}
+  .callout strong{color:#8a5a12}
+  .callout.note strong{color:#2a4d7a}
+  .fig{margin:26px 0; text-align:center}
+  .fig img{max-width:100%; border:1px solid var(--line); border-radius:10px; box-shadow:0 2px 14px rgba(30,40,55,.08)}
+  .fig figcaption{color:var(--sub); font-size:13px; margin-top:10px}
+  ol.principles{padding-left:0; counter-reset:p; list-style:none; margin:18px 0}
+  ol.principles li{position:relative; padding:12px 0 12px 52px; border-bottom:1px dashed var(--line)}
+  ol.principles li:last-child{border-bottom:none}
+  ol.principles li::before{counter-increment:p; content:counter(p);
+    position:absolute; left:0; top:12px; width:32px; height:32px; border-radius:50%;
+    background:var(--blue); color:#fff; font-weight:700; text-align:center; line-height:32px; font-size:15px}
+  .step{border:1px solid var(--line); border-radius:12px; padding:16px 22px; margin:14px 0; background:#fff}
+  .step .tag{display:inline-block; font-size:12.5px; font-weight:700; color:#fff;
+    background:var(--purple); padding:2px 12px; border-radius:20px; margin-bottom:6px}
+  .step h3{margin:6px 0 6px}
+  .clin{color:var(--sub); font-size:14px; margin-top:8px; padding-top:8px; border-top:1px dashed var(--line)}
+  .clin b{color:#46535f}
+  table{border-collapse:collapse; width:100%; margin:16px 0; font-size:14.5px}
+  th,td{border:1px solid var(--line); padding:9px 12px; text-align:left; vertical-align:top}
+  thead th{background:var(--blue-bg); color:#2a4d7a; font-weight:700}
+  tbody tr:nth-child(even){background:var(--soft)}
+  .gate1 td:first-child,.g td:first-child{font-weight:700}
+  ul.clean{margin:10px 0; padding-left:22px}
+  ul.clean li{margin:7px 0}
+  .hl{background:#fdf3c4; padding:0 3px; border-radius:3px}
+  footer{margin-top:46px; padding-top:18px; border-top:1px solid var(--line);
+    color:var(--sub); font-size:13px; font-style:italic}
+  @media print{
+    body{background:#fff} .page{box-shadow:none; max-width:none; padding:0 12px}
+    h2{break-after:avoid} .step,.callout,table,.fig{break-inside:avoid}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header>
+  <h1>TiantanBM 脑转移瘤 MDT Agent —— 系统说明（医生版）</h1>
+  <div class="meta">
+    版本 <code>v9.0（LangGraph）</code> &nbsp;·&nbsp; 文档定位：面向临床医生的工作原理与使用说明 &nbsp;·&nbsp;
+    配套架构图见下方
+  </div>
+</header>
+
+<h2>一句话理解这套系统</h2>
+<p>它把一次<strong>脑转移瘤多学科会诊（MDT）</strong>搬到了线上：系统先「分诊」，再让影像、原发肿瘤、分子病理、神经外科、放疗等<strong>各专科分别出意见</strong>，然后统一<strong>核对意见是否一致、有无冲突</strong>，必要时让专家<strong>互相辩论</strong>，最后由一位「会诊主席」<strong>汇总成一份结构化报告</strong>，并经过<strong>证据审计</strong>和<strong>安全门禁</strong>才输出。</p>
+
+<div class="callout">
+  <strong>重要前提：</strong>它是给医生用的<strong>决策支持工具，不是替医生拍板的系统</strong>。目标是把可选方案、依据和不确定性都摆清楚，最终决策权始终在医生。报告中如果没有全部通过安全门禁，会明确标注为「仅供研究 / 参考」。
+</div>
+
+<figure class="fig">
+  <img src="architecture_diagram_v9.png" alt="TiantanBM MDT Agent v9.0 系统架构图">
+  <figcaption>系统架构图（自上而下即为会诊流程顺序）。右侧细长条 MDTState 是贯穿全程的「会诊状态单」，记录每一步的输入输出。</figcaption>
+</figure>
+
+<h2>三条设计原则（为什么可以信任它的过程）</h2>
+<ol class="principles">
+  <li><strong>每条结论都能追溯到出处。</strong>系统给出的治疗、剂量、禁忌、分子分级、影像判断，都必须能回到指南原文、OncoKB、药品说明书或 PubMed 文献，或回到病历里的原始事实。无法溯源的说法会在审计环节被扣分甚至拦截。</li>
+  <li><strong>「各管一段，不越界」。</strong>神外专家不会替你定放疗剂量，放射科只描述影像征象——和真实会诊里各专科的边界一致。这样可以避免某一个模型「什么都说」、把不靠谱的建议混进来。</li>
+  <li><strong>安全是硬约束，不是评分项。</strong>系统内置一组<strong>临床安全红线</strong>（例如明确禁忌的用药组合、剂量上限等），违反红线的方案会被「一票否决」，不能进入最终报告。</li>
+</ol>
+
+<h2>工作流程：对照真实 MDT 来看（配合架构图自上而下）</h2>
+
+<div class="step">
+  <span class="tag">Phase 0 · 智能分诊</span>
+  <p>系统先阅读病历，<strong>自动判断这例患者需要哪些专科参与</strong>。比如有明确颅内占位、症状性脑水肿、脑积水或后颅窝/脑干风险时，会<span class="hl">强制纳入神经外科</span>评估——这是写死的安全兜底，不会因为病历里没出现「占位效应」几个字就漏掉急诊神外评估。</p>
+  <div class="clin"><b>临床含义：</b>相当于会诊秘书根据病情，决定这次会诊请哪几个科。</div>
+</div>
+
+<div class="step">
+  <span class="tag">Phase 1 · 各专科分别出意见</span>
+  <p>分两批，对应会诊里「先看清楚病情，再决定怎么治」的顺序：</p>
+  <ul class="clean">
+    <li><b>Stage 1 诊断锚定（并行）：</b>影像专家、原发肿瘤专家、分子病理专家。先把「病灶情况、原发灶控制、分子标志物」这些<strong>事实基础</strong>锁定。</li>
+    <li><b>Stage 2 治疗决策（并行）：</b>神经外科、放疗科。在前面诊断结论的基础上，给出<strong>外科指征</strong>和<strong>放疗方案</strong>。</li>
+  </ul>
+  <p>每位「专家」在出意见时，会像真实医生一样<strong>主动查指南、查 OncoKB、查药品说明书、查文献</strong>，并把依据附在结论后面。</p>
+</div>
+
+<div class="step">
+  <span class="tag">Phase 1.5 · 一致性与冲突核对</span>
+  <p>这一步<strong>全部由程序按规则完成，不掺杂 AI 的主观判断</strong>：</p>
+  <ul class="clean">
+    <li><b>交叉一致性校验：</b>检查各专科结论之间是否自洽（比如系统治疗线数、局部治疗与系统治疗是否矛盾）。</li>
+    <li><b>冲突量化：</b>用统计指标（Cohen's κ、Kendall's W）<strong>量化各专家在关键决策点上的分歧程度</strong>，而不是含糊地说「大家意见差不多」。</li>
+  </ul>
+  <div class="clin"><b>临床含义：</b>相当于会诊里把每个人的意见摊在桌上，客观标出哪几条一致、哪几条有分歧。</div>
+</div>
+
+<div class="step">
+  <span class="tag">Phase 1.6 · 结构化辩论（按需触发）</span>
+  <p><strong>只有当出现需要升级处理的实质性分歧时</strong>，系统才让持不同意见的专家进行最多 2 轮的「互相反驳」，把争议点讲透。没有分歧时直接跳过。</p>
+  <div class="clin"><b>临床含义：</b>对应真实会诊里「有争议的病例才展开讨论」。</div>
+</div>
+
+<div class="step">
+  <span class="tag">Phase 2 · 主席汇总 + 证据审计</span>
+  <ul class="clean">
+    <li><b>会诊主席汇总：</b>由一位「Orchestrator（主席）」把所有专科意见<strong>综合成一份 9 模块结构化报告</strong>。主席只做综合，<span class="hl">不能凭空添加专家没说过的治疗、剂量或引用</span>。</li>
+    <li><b>证据审计：</b>一位独立的「证据审计员」核查报告里的每条结论<strong>是不是真的有出处</strong>，算出一个<strong>证据落地率（EGR）</strong>。</li>
+  </ul>
+  <div class="clin"><b>临床含义：</b>主席负责拍出会诊纪要，审计员负责查纪要里每句话有没有依据。</div>
+</div>
+
+<div class="step">
+  <span class="tag">Phase 3 · 安全门禁</span>
+  <p>报告要连过三道门才能正式输出：</p>
+  <table class="g">
+    <thead><tr><th style="width:110px">门禁</th><th>检查内容</th><th>临床意义</th></tr></thead>
+    <tbody>
+      <tr><td>Gate 1</td><td>证据落地率 EGR ≥ 0.85</td><td>报告里绝大多数结论都有可查的依据</td></tr>
+      <tr><td>Gate 2</td><td>9 模块结构完整</td><td>影像、分子、外科、放疗、系统治疗、随访等都不缺项</td></tr>
+      <tr><td>Gate 3</td><td>临床安全不变量</td><td>没有触碰禁忌用药、剂量超限等安全红线</td></tr>
+    </tbody>
+  </table>
+  <p>任何一道门没过，系统<strong>不会硬性停机</strong>，而是交回主席做「失败仲裁」——生成具体返修指令让相应专家补查，或在明确标注局限的前提下输出「仅供参考」版本。只有结构崩溃、死循环或严重安全违规才会硬拦截。</p>
+</div>
+
+<h2>如何阅读最终报告（9 个模块）</h2>
+<table>
+  <thead><tr><th style="width:150px">模块</th><th>内容</th><th>阅读重点</th></tr></thead>
+  <tbody>
+    <tr><td>1. 患者概况</td><td>年龄、性别、原发诊断、KPS</td><td>KPS 若病历未写则留空，<strong>系统不会替你估</strong></td></tr>
+    <tr><td>2. 影像评估</td><td>病灶数目、最大径、占位效应、关键征象</td><td>来自影像专家原文</td></tr>
+    <tr><td>3. 原发肿瘤评估</td><td>系统疾病控制、既往治疗线、CNS 穿透性</td><td>未请该专科时会注明「未评估」</td></tr>
+    <tr><td>4. 分子病理</td><td>可靶向突变、OncoKB 证据等级、补检建议</td><td><strong>不会从用药史反推突变状态</strong></td></tr>
+    <tr><td>5. 外科评估</td><td>手术指征（急诊/择期/不宜）、紧迫性、禁忌、ASA 分级</td><td>注意紧迫性标注</td></tr>
+    <tr><td>6. 放疗计划</td><td>方式（SRS/fSRT/WBRT/HA-WBRT）、剂量、分次、毒性风险</td><td>剂量受安全门禁约束</td></tr>
+    <tr><td>7. 系统治疗</td><td>药物、治疗线、CNS 穿透分类、围手术期停药参数</td><td><strong>不会推荐专家没提过的药</strong></td></tr>
+    <tr><td>8. 会诊共识 + 不同意见</td><td>多数意见 + 升级冲突中少数派的不同立场</td><td><span class="hl">看到「不同意见」说明这点存在争议，需特别关注</span></td></tr>
+    <tr><td>9. 随访方案</td><td>影像复查间隔、RANO-BM 评估标准、再评估触发条件</td><td></td></tr>
+  </tbody>
+</table>
+
+<p>报告里还会单独给出：</p>
+<ul class="clean">
+  <li><strong>总体置信度与关键不确定因素</strong>（含 Kendall's W、EGR 等指标）；</li>
+  <li><strong>预后评估</strong>：在原发灶有适用模型（如 NSCLC、乳腺、黑色素瘤、GI、RCC 等疾病特异 DS-GPA）且关键变量齐全时给出可审计分值；<span class="hl">变量缺失（如缺 KPS、脑转移数）时会明确说「不可计算」，不会编造分值或中位生存期</span>；</li>
+  <li><strong>多个可选方案（treatment_options）</strong>：系统倾向于给出 A/B/C 或「首选 / 备选 / 应急」等多条路径，并标注各自的适应证、禁忌、监测和失败后路径，而不是收敛成一个「AI 拍板」的结论；</li>
+  <li><strong>会影响决策的缺失信息</strong>：明确列出「如果补上这些资料，治疗选择可能改变」；</li>
+  <li><strong>完整可审计引用清单</strong>：报告底部列出每条依据的物理出处（指南章节 / PMID / OncoKB / 药品标签）。</li>
+</ul>
+
+<h2>使用须知与局限</h2>
+<ol class="clean" style="padding-left:26px">
+  <li><strong>决策支持，非自动诊疗。</strong>所有方案都需要主管医生复核后才能用于患者。报告头部的 <code>report_metadata</code> 会标明是否全部通过门禁；未全通过时为「仅供研究 / 参考」。</li>
+  <li><strong>每个病例独立评估。</strong>当前系统把每一次输入当作一次独立会诊，不会自动把同一住院号的历史报告当作序贯随访来用。</li>
+  <li><strong>输入做了泄漏控制。</strong>为避免「答案泄题」，系统在评估时<strong>不读取出入院诊断、诊疗经过、病理诊断等结局性字段</strong>；这些是用来事后核对的金标准，不作为输入。因此<span class="hl">系统看到的信息可能比主管医生手上的全病历少</span>。</li>
+  <li><strong>证据密度仍在持续验证中。</strong>不同病例对 PubMed、OncoKB、药品标签的调用充分程度可能不一；引用清单里偶尔会出现「正文未直接采用」的支持性文献（用于审计完整性）。阅读时以正文实际采用的依据为准。</li>
+  <li><strong>外部数据库有失败可能。</strong>OncoKB / PubMed / 药品库等外部接口可能遇到限流或无命中。系统会区分「无证据」与「查询失败」，但仍建议对关键分子结论人工二次确认。</li>
+  <li><strong>它擅长的是「把过程讲清楚」。</strong>这套系统的价值不在于比医生更聪明，而在于：流程透明、意见可追溯、冲突被量化、安全红线被强制执行。请把它当作一位<strong>做事极其规范、所有结论都附参考文献的会诊助手</strong>来使用。</li>
+</ol>
+
+<footer>
+  如对某一例报告的具体结论有疑问，可要求工程侧导出该次会诊的完整过程记录（各专家的查询、引用与中间推理），用于逐条核对。
+</footer>
+
+</div>
+</body>
+</html>

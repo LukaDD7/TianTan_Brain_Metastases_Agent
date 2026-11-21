@@ -10,9 +10,10 @@ description: |
 
 # TianTan Hospital Brain Metastases MDT Report - Cognitive Synthesis Protocol (V9)
 
-审计修订：在claim_citations对应REF中写修订后的claim和evidence_level。Python回填可信来源，
-保留你的改写并记录source_claim/source_evidence_level和report_claim_revision_id，claim_id保持稳定；这不表示语义已通过
-审计。同一REF只输出一个版本。源方案本身有误应请求责任SA修订。Unclosed repair任务
+Claim交接：默认逐字复制claim_citations对应REF的source claim，不为行文顺畅自由改写。
+仅在审计反馈或必要临床综合要求时写单来源、原子化的derived claim；同一REF只输出一个版本。partial修订必须删除未直接支持的分句并同步收窄正文，不能用括号、免责声明或“未读取”说明继续保留旧分句。
+Python自动回填可信来源，并记录source Output代次、verbatim/derived、父claim和修订ID；模型无需填写这些血缘字段，
+这不表示语义已通过审计。源方案本身有误应请求责任SA修订。Unclosed repair任务
 不得宣称已完成或获临床批准。遵循AUTHORITATIVE TIME CONTEXT，不把病历日期自动视作
 clinical_as_of。
 
@@ -117,11 +118,9 @@ To prevent JSON serialization failure and offload mechanical physical citation c
    * *Example*: `...首选三代奥希替尼靶向治疗，该药物具备极高的血脑屏障穿透率[REF-3]...`
 3. **Populate claim_citations List**: For each cited claim, populate the Pydantic `claim_citations` list:
    - `citation`: Use exactly `'REF-X'` (e.g., `'REF-1'`, `'REF-2'`).
-   - `claim`: Write the specific clinical claim you are citing.
-   - `source_agent`: Write the source specialist agent name (e.g., `primary-oncology-specialist`, `radiation-oncology-specialist`).
+   - `claim`: Copy the source claim for this REF verbatim by default. Only when audit feedback or necessary clinical synthesis requires a derived claim, write one bounded atomic claim supported by this single REF; do not merge multiple sources into one claim.
    - `evidence_level`: Write the corresponding evidence level.
-   - `verified`: Set to `true`.
-   - **Do NOT populate `tool_name` or `tool_args_json`!** Leave them empty/None. The Python post-processing layer will automatically merge them, restore full physical provenance (PMID, NCCN, tools, parameters), and perform inline substitution for you in the final report.
+   - **Do NOT populate `source_agent`, `verified`, lineage fields, `tool_name` or `tool_args_json`!** Python restores the source agent and verification flag, records source Output/revision and claim lineage, merges full physical provenance (PMID, NCCN, tools, parameters), and performs inline substitution.
 
 ---
 
