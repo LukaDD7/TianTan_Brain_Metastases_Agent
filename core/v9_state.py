@@ -160,6 +160,8 @@ class AgentCallState(TypedDict, total=False):
     clinical_context: str
     review_context_sha256: str
     review_option_ids: List[str]
+    review_source_options: List[Dict[str, Any]]
+    review_upstream_outputs: List[Dict[str, Any]]
     evidence_receipts: List[Dict[str, Any]]
     revision_tasks: List[Dict[str, Any]]
     prior_output: Dict[str, Any]

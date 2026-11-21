@@ -411,6 +411,16 @@ def test_execution_only_repair_modules_are_fingerprinted_and_allowlisted():
     assert "core/local_pharmacy_patch.py" not in EXECUTION_ONLY_RESUME_SOURCES
 
 
+def test_pharmacy_hydration_modules_are_fingerprinted_without_resume_exemption():
+    from core.evidence_policy import build_fingerprint
+    from core.execution_resume import EXECUTION_ONLY_RESUME_SOURCES
+    from pathlib import Path
+    expected = {"core/stable_pharmacy_revision.py", "core/pharmacy_execution_ledger.py",
+                "core/pharmacy_output_hydration.py"}
+    assert expected <= set(build_fingerprint(Path(__file__).resolve().parents[2]))
+    assert expected.isdisjoint(EXECUTION_ONLY_RESUME_SOURCES)
+
+
 def test_reviewed_execution_commit_preserves_saved_fingerprint(monkeypatch):
     import hashlib
     from types import SimpleNamespace

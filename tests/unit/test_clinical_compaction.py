@@ -418,7 +418,9 @@ def test_evidence_workset_preserves_real_handles_ranges_and_unique_continuation(
     from core.clinical_sa_middleware import build_evidence_workset
 
     messages = []
-    for index, (offset, size) in enumerate(zip((0, 1600, 4600), (1600, 3000, 3000))):
+    offsets = (0, 1600, 4600, 7600, 8600, 9600)
+    sizes = (1600, 3000, 3000, 1000, 1000, 1000)
+    for index, (offset, size) in enumerate(zip(offsets, sizes)):
         messages.append(ToolMessage(content=json.dumps({
             "status": "success", "resolved_source_handle": "E-parent:section:dosage",
             "continuation_handle": "E-parent:section:dosage", "parent_receipt_id": "er-parent",
@@ -430,30 +432,37 @@ def test_evidence_workset_preserves_real_handles_ranges_and_unique_continuation(
         }), tool_call_id=f"read-{index}", name="fetch_evidence_receipt"))
     messages.append(ToolMessage(content=json.dumps({
         "status": "error", "reason": "non_contiguous_receipt_read", "evidence_handle": "not-executed",
-        "offset": 0, "text": "must not enter workset",
+        "offset": 0, "text": "must not enter sources or attempts",
     }), tool_call_id="rejected", name="fetch_evidence_receipt"))
     messages.append(ToolMessage(content=json.dumps([
         {"path": "/patient/imaging.pdf", "size": 1234},
     ]), tool_call_id="file-list", name="glob"))
     workset = build_evidence_workset(messages)
     source = workset["sources"][0]
-    assert source["covered_ranges"] == [[0, 7600]]
+    assert source["covered_ranges"] == [[0, 10600]]
     assert [read["evidence_handle"] for read in source["reads"]] == [
-        "E-read-0", "E-read-1", "E-read-2"]
-    assert source["next_read"]["args"]["offset"] == 7600
+        "E-read-2", "E-read-3", "E-read-4", "E-read-5"]
+    assert source["reads_omitted"] == 2
+    assert source["next_read"]["args"]["offset"] == 10600
     assert len(source["text_preview"]) == 240
-    assert "not-executed" not in json.dumps(workset)
+    assert workset["execution_attempts"] == [{
+        "status": "error", "reason": "non_contiguous_receipt_read",
+        "evidence_handle": "not-executed",
+    }]
+    assert "must not enter sources or attempts" not in json.dumps(workset)
 
 
-def test_workset_is_bounded_and_added_only_to_model_request():
-    from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-    from core.clinical_sa_middleware import ClinicalHistoryProjectionMiddleware
+def test_workset_preserves_all_sources_and_is_added_only_to_model_request():
+    from langchain_core.messages import SystemMessage, ToolMessage
+    from core.clinical_sa_middleware import ClinicalHistoryProjectionMiddleware, build_evidence_workset
 
     reads = []
-    for index in range(12):
+    for index in range(10):
+        source_handle = "E-source-0:section:dosage" if index == 0 else f"E-source-{index}"
+        evidence_handle = "E-dosage-read" if index == 0 else f"E-read-{index}"
         reads.append(ToolMessage(content=json.dumps({
-            "status": "success", "continuation_handle": f"E-source-{index}",
-            "evidence_handle": f"E-read-{index}", "offset": 0, "text": "x" * 500,
+            "status": "success", "continuation_handle": source_handle,
+            "evidence_handle": evidence_handle, "offset": 0, "text": "x" * 500,
             "next_read": None,
         }), tool_call_id=f"read-{index}", name="fetch_evidence_receipt"))
     original = SystemMessage(content="clinical instructions")
@@ -461,11 +470,63 @@ def test_workset_is_bounded_and_added_only_to_model_request():
     request.override = lambda **updates: SimpleNamespace(**{**request.__dict__, **updates})
     projected = ClinicalHistoryProjectionMiddleware().wrap_model_call(request, lambda value: value)
     workset = json.loads(projected.system_message.content_blocks[-1]["text"])
-    assert len(workset["sources"]) == 8
-    assert workset["sources_omitted"] == 4
-    assert workset["sources"][0]["source_handle"] == "E-source-4"
+    assert len(workset["sources"]) == 10
+    assert workset["sources_omitted"] == 0
+    assert workset["sources"][0]["source_handle"] == "E-source-0:section:dosage"
+    assert workset["sources"][0]["reads"][0]["evidence_handle"] == "E-dosage-read"
+    assert build_evidence_workset(reads, max_sources=1)["sources"] == workset["sources"]
     assert request.system_message is original
     assert all("executed_evidence_workset" not in message.content for message in reads)
+
+
+def test_failed_handoffs_are_compact_execution_attempts_even_without_sources():
+    from langchain_core.messages import SystemMessage, ToolMessage
+    from core.clinical_sa_middleware import ClinicalHistoryProjectionMiddleware, build_evidence_workset
+
+    messages = [
+        ToolMessage(content=json.dumps({
+            "handoff_version": "1.0.0", "receipt_handle": "E-blocked",
+            "evidence_receipt_id": "er-blocked", "evidence_handle": "E-blocked:hit:1",
+            "status": "blocked_by_policy", "retrieval_status": "error",
+            "reason": "label_date_outside_or_unknown_at_knowledge_cutoff",
+            "origin_tool_name": "drug_label_lookup_skill",
+            "origin_tool_args_json": json.dumps({"drug_name": "osimertinib"}),
+            "identity": {"canonical_name": "osimertinib"},
+            "text": "blocked full body must not be projected",
+        }), tool_call_id="blocked", name="fetch_evidence_receipt"),
+        ToolMessage(content=json.dumps({
+            "handoff_version": "1.0.0", "requested_handle": "E-error",
+            "status": "error", "retrieval_status": "error", "reason": "network_failure",
+            "tool_name": "search_evidence", "tool_args_json": json.dumps({"query": "osimertinib"}),
+            "text": "error full body must not be projected",
+        }), tool_call_id="error", name="search_evidence"),
+    ]
+    workset = build_evidence_workset(messages)
+    assert workset["sources"] == []
+    assert workset["sources_omitted"] == 0
+    assert len(workset["execution_attempts"]) == 2
+    blocked, error = workset["execution_attempts"]
+    assert blocked["status"] == "blocked_by_policy"
+    assert blocked["retrieval_status"] == "error"
+    assert blocked["reason"] == "label_date_outside_or_unknown_at_knowledge_cutoff"
+    assert blocked["origin_tool_name"] == "drug_label_lookup_skill"
+    assert json.loads(blocked["origin_tool_args_json"]) == {"drug_name": "osimertinib"}
+    assert blocked["identity"] == {"canonical_name": "osimertinib"}
+    assert blocked["receipt_handle"] == "E-blocked"
+    assert blocked["evidence_handle"] == "E-blocked:hit:1"
+    assert error["status"] == "error" and error["requested_handle"] == "E-error"
+    assert json.loads(error["tool_args_json"]) == {"query": "osimertinib"}
+    serialized = json.dumps(workset)
+    assert "full body must not be projected" not in serialized
+
+    original = SystemMessage(content="clinical instructions")
+    request = SimpleNamespace(messages=messages, system_message=original)
+    request.override = lambda **updates: SimpleNamespace(**{**request.__dict__, **updates})
+    projected = ClinicalHistoryProjectionMiddleware().wrap_model_call(request, lambda value: value)
+    injected = json.loads(projected.system_message.content_blocks[-1]["text"])
+    assert injected["execution_attempts"] == workset["execution_attempts"]
+    assert request.system_message is original
+    assert all("executed_evidence_workset" not in message.content for message in messages)
 
 
 def test_scoped_receipt_reader_runs_through_real_tool_node_with_cache():

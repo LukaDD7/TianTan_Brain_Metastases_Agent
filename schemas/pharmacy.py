@@ -78,6 +78,25 @@ class EvidenceSupportRow(BaseModel):
     limitations_and_next_step: str
 
 
+class EvidenceObligationDraft(BaseModel):
+    obligation_id: str
+    option_ids: list[str]
+    drug_or_regimen: str
+    purpose: Literal["implementation", "safety", "interaction", "support", "monitoring"]
+    explanation: str
+
+
+class EvidenceSupportRowDraft(BaseModel):
+    clinical_question: str
+    option_ids: list[str]
+    evidence_ids: list[str] = Field(description=(
+        "Only claim_id values declared in this Output's pharmacy_citations (normally ph_*); "
+        "not finding, obligation, condition or receipt IDs."))
+    support: Literal['direct','partial','unsupported','uncertain','not_applicable']
+    patient_applicability: str
+    limitations_and_next_step: str
+
+
 class PharmacySafetyCondition(SafetyCondition):
     rule_evidence_ids: list[str] = Field(default_factory=list, description=(
         "Claim IDs declared in this Output's pharmacy_citations, or unique claim IDs from current "
@@ -120,6 +139,11 @@ class PharmacyAssessment(BaseModel):
             if not set(row.option_ids).issubset(ids):
                 raise ValueError("Unknown pharmacy option reference")
         return self
+
+
+class PharmacyAssessmentDraft(PharmacyAssessment):
+    evidence_support_matrix: list[EvidenceSupportRowDraft] = Field(default_factory=list)
+    evidence_obligations: list[EvidenceObligationDraft]
 
 
 class WorkflowValidation(BaseModel):

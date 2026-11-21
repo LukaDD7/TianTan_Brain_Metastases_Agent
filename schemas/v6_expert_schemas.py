@@ -9,7 +9,7 @@ v7.0 升级:
 """
 
 from typing import List, Optional, Literal, Dict, Any
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, create_model, model_validator
 from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessmentV1, SourceProvenanceV2, validate_evidence_links
 
 
@@ -736,7 +736,12 @@ class PrimaryOncologyOutputV2(PrimaryOncologyOutput):
         return self
 
 
-from schemas.pharmacy import PharmacyAssessment, ClinicalAuditFinding, RevisionResolution
+from schemas.pharmacy import (
+    ClinicalAuditFinding,
+    PharmacyAssessment,
+    PharmacyAssessmentDraft,
+    RevisionResolution,
+)
 
 
 class OncologyPharmacyOutput(BaseModel):
@@ -770,6 +775,14 @@ class OncologyPharmacyOutput(BaseModel):
                     "Unknown pharmacy evidence claim_id in safety rule: "
                     + str(sorted(unknown_local)))
         return self
+
+
+def pharmacy_output_draft_schema():
+    return create_model(
+        "OncologyPharmacyOutput",
+        __base__=OncologyPharmacyOutput,
+        pharmacy_assessment=(PharmacyAssessmentDraft, Field(...)),
+    )
 
 
 class ClinicalAuditorOutput(AuditorOutput):

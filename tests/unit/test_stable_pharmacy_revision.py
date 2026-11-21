@@ -1,6 +1,7 @@
 """Stable pharmacy revisions cannot rewrite unrelated clinical objects."""
 from copy import deepcopy
 import json
+from typing import get_args
 
 import pytest
 
@@ -13,7 +14,8 @@ from core.stable_pharmacy_revision import (
     revision_scope,
     stable_revision_prompt,
 )
-from schemas.v6_expert_schemas import OncologyPharmacyOutput
+from schemas.pharmacy import PharmacyAssessment
+from schemas.v6_expert_schemas import OncologyPharmacyOutput, pharmacy_output_draft_schema
 from tests.unit.test_local_pharmacy_patch import fixture
 
 
@@ -46,6 +48,13 @@ def _patch(**values):
         revision_note=values.pop("revision_note", "Repair only the authorized task."),
         **values,
     ).model_dump(exclude_none=True)
+
+
+def _legacy_patch(**values):
+    return {
+        "revision_note": values.pop("revision_note", "Repair only the authorized task."),
+        **values,
+    }
 
 
 def _task(target):
@@ -92,6 +101,11 @@ def test_obligation_upsert_preserves_other_obligations_and_matrix_is_explicit():
         "drug_or_regimen": "synthetic",
         "purpose": "safety",
         "status": "not_attempted",
+        "canonical_drug": "synthetic",
+        "expected_route": None,
+        "jurisdiction": None,
+        "regimen_components": ["synthetic"],
+        "required_sections": [],
         "receipt_ids": [],
         "explanation": "Original execution state",
     } for obligation_id in ("OB-1", "OB-2")]
@@ -112,13 +126,218 @@ def test_obligation_upsert_preserves_other_obligations_and_matrix_is_explicit():
     baseline = _normalized(record)["pharmacy_assessment"]
 
     merged, metadata = apply_stable_pharmacy_revision(
-        record, _patch(evidence_obligations=[changed], evidence_support_matrix=matrix), tasks)
+        record, _legacy_patch(evidence_obligations=[changed], evidence_support_matrix=matrix), tasks)
 
     obligations = merged["pharmacy_assessment"]["evidence_obligations"]
     assert obligations[0]["status"] == "attempted_failed"
     assert obligations[1] == baseline["evidence_obligations"][1]
     assert merged["pharmacy_assessment"]["evidence_support_matrix"] == matrix
     assert set(metadata["changed_fields"]) == {"evidence_obligations", "evidence_support_matrix"}
+
+
+def _hydratable_record():
+    from core.evidence_policy import validate_context
+
+    _, _, _, record = fixture()
+    options = [{
+        "option_id": "o1",
+        "action": "contingent",
+        "title": "Synthetic option",
+        "components": [{"drug_name": "synthetic", "route": "oral", "status": "current"}],
+    }]
+    assessment = record["output"]["pharmacy_assessment"]
+    assessment["option_reviews"] = [{
+        "source_option_id": "o1", "status": "reviewed",
+        "assessment": "Synthetic review", "limitations": "None", "evidence_ids": [],
+    }]
+    assessment["evidence_support_matrix"] = [{
+        "clinical_question": "Unsubmitted prior matrix",
+        "option_ids": ["o1"],
+        "component_names": ["prior mechanical component"],
+        "evidence_ids": [],
+        "support": "uncertain",
+        "patient_applicability": "Prior text",
+        "limitations_and_next_step": "Prior next step",
+    }]
+    assessment["evidence_obligations"] = [{
+        "obligation_id": obligation_id,
+        "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic",
+        "purpose": "safety",
+        "status": "not_attempted",
+        "canonical_drug": "prior mechanical identity " + obligation_id,
+        "expected_route": "intrathecal",
+        "jurisdiction": "prior jurisdiction",
+        "regimen_components": ["prior mechanical component " + obligation_id],
+        "required_sections": ["prior mechanical section"],
+        "receipt_ids": [],
+        "explanation": "Prior clinical explanation " + obligation_id,
+    } for obligation_id in ("OB-1", "OB-2")]
+    upstream = [{
+        "agent": "primary-oncology-specialist",
+        "output_id": "synthetic/primary/0",
+        "source_revision": 0,
+        "status": "success",
+        "extraction_method": "structured_response",
+        "output": {"systemic_assessment": {"systemic_options": options}},
+    }]
+    hydration_context = {
+        "upstream_outputs": upstream,
+        "source_options": options,
+        "receipts": [],
+        "context": validate_context({
+            "pharmacy_review_v1": True,
+            "evidence_handoff_version": "1.0.0",
+            "receipt_run_id": "synthetic",
+        }),
+        "pharmacy_scope": "synthetic/oncology-pharmacy-specialist",
+    }
+    return record, hydration_context
+
+
+def test_sparse_obligation_hydration_preserves_unsubmitted_prior_rows():
+    record, hydration_context = _hydratable_record()
+    before = deepcopy(record["output"])
+    draft = {
+        "obligation_id": "OB-1",
+        "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic",
+        "purpose": "safety",
+        "explanation": "Updated clinical explanation",
+    }
+    merged, metadata = apply_stable_pharmacy_revision(
+        record, _patch(evidence_obligations=[draft]),
+        [_task("evidence_obligations.OB-1")], hydration_context=hydration_context)
+
+    assessment = merged["pharmacy_assessment"]
+    updated = next(row for row in assessment["evidence_obligations"]
+                   if row["obligation_id"] == "OB-1")
+    assert updated["status"] == "not_attempted"
+    assert updated["canonical_drug"] == "synthetic"
+    assert updated["expected_route"] == "oral"
+    assert updated["regimen_components"] == ["synthetic"]
+    assert updated["required_sections"] == []
+    assert updated["receipt_ids"] == []
+    assert updated["explanation"] == "Updated clinical explanation"
+    assert next(row for row in assessment["evidence_obligations"]
+                if row["obligation_id"] == "OB-2") == (
+                    before["pharmacy_assessment"]["evidence_obligations"][1])
+    assert assessment["evidence_support_matrix"] == before["pharmacy_assessment"][
+        "evidence_support_matrix"]
+    assert record["output"] == before
+    assert metadata["changed_fields"] == ["evidence_obligations"]
+
+
+def test_recovery_projection_uses_same_sparse_matrix_hydration_and_preserves_prior():
+    record, hydration_context = _hydratable_record()
+    before = deepcopy(record["output"])
+    draft = {
+        "clinical_question": "Updated clinical matrix question",
+        "option_ids": ["o1"],
+        "evidence_ids": [],
+        "support": "uncertain",
+        "patient_applicability": "Updated applicability",
+        "limitations_and_next_step": "Updated next step",
+    }
+    complete = deepcopy(record["output"])
+    complete["pharmacy_assessment"]["evidence_support_matrix"] = [draft]
+    recovery = OncologyPharmacyRecoveryOutput.model_validate(complete).model_dump()
+    task = _task("evidence_support_matrix")
+    patch = project_full_pharmacy_revision(recovery, record["output"], [task])
+    assert "component_names" not in patch["evidence_support_matrix"][0]
+    merged, metadata = apply_stable_pharmacy_revision(
+        record, patch, [task], hydration_context=hydration_context)
+
+    assessment = merged["pharmacy_assessment"]
+    assert assessment["evidence_support_matrix"][0]["component_names"] == ["synthetic"]
+    assert assessment["evidence_obligations"] == before["pharmacy_assessment"][
+        "evidence_obligations"]
+    assert record["output"] == before
+    assert metadata["changed_fields"] == ["evidence_support_matrix"]
+
+
+def test_sparse_hydration_validates_against_claims_added_in_the_same_patch():
+    record, hydration_context = _hydratable_record()
+    claim = deepcopy(record["output"]["pharmacy_citations"][0])
+    claim["claim_id"] = "ph_new"
+    row = {
+        "clinical_question": "Matrix supported by a same-patch claim",
+        "option_ids": ["o1"],
+        "evidence_ids": ["ph_new"],
+        "support": "direct",
+        "patient_applicability": "Synthetic",
+        "limitations_and_next_step": "Synthetic",
+    }
+    merged, _ = apply_stable_pharmacy_revision(
+        record, _patch(pharmacy_citations=[claim], evidence_support_matrix=[row]),
+        [_task("evidence_support_matrix")], hydration_context=hydration_context)
+    assert merged["pharmacy_assessment"]["evidence_support_matrix"][0]["evidence_ids"] == [
+        "ph_new"]
+    assert merged["pharmacy_assessment"]["evidence_support_matrix"][0]["component_names"] == [
+        "synthetic"]
+    assert {row["claim_id"] for row in merged["pharmacy_citations"]} == {"ph_1", "ph_new"}
+
+
+def test_stable_revision_does_not_fulfil_explicitly_partial_parent_after_raw_read():
+    from core.evidence_policy import evidence_context
+    from core.evidence_receipts import ReceiptStore, fetch_evidence_receipt
+    from skills.evidence_reliability.scripts.handoff import receipt_handle
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_context
+
+    record, hydration_context = _hydratable_record()
+    options = deepcopy(hydration_context["source_options"])
+    options[0].update(action="hold", components=[])
+    hydration_context["source_options"] = options
+    hydration_context["upstream_outputs"][0]["output"]["systemic_assessment"]["systemic_options"] = options
+    context_digest = source_context(hydration_context["upstream_outputs"], "")["source_context_sha256"]
+    record["review_context_sha256"] = context_digest
+    assessment = record["output"]["pharmacy_assessment"]
+    assessment["source_context_sha256"] = context_digest
+    assessment["evidence_support_matrix"] = []
+    context = hydration_context["context"]
+    store = ReceiptStore(context, hydration_context["pharmacy_scope"])
+    context["_receipt_store"] = store
+    parent = store.record("search_evidence", {"query": "monitoring thresholds"}, {
+        "status": "success", "retrieval_status": "partial_content",
+        "hits": [{"text": "explicitly partial parent result"}],
+    })
+    with evidence_context(context):
+        read = json.loads(fetch_evidence_receipt(receipt_handle(parent), max_chars=12000))
+    assert read["status"] == "success" and read["continuation_offset"] is None
+    hydration_context["receipts"] = store.rows()
+    draft = {
+        "obligation_id": "OB-1", "option_ids": ["o1"],
+        "drug_or_regimen": "non_drug_hold_monitoring", "purpose": "monitoring",
+        "explanation": "An explicitly partial parent cannot be fulfilled by reading its preview.",
+    }
+    merged, _ = apply_stable_pharmacy_revision(
+        record, _patch(evidence_obligations=[draft]),
+        [_task("evidence_obligations.OB-1")], hydration_context=hydration_context)
+    obligation = next(row for row in merged["pharmacy_assessment"]["evidence_obligations"]
+                      if row["obligation_id"] == "OB-1")
+    assert obligation["status"] == "partial_content"
+
+
+@pytest.mark.parametrize("field", ["evidence_support_matrix", "evidence_obligations"])
+def test_sparse_draft_without_hydration_context_fails_explicitly(field):
+    record, _ = _hydratable_record()
+    if field == "evidence_support_matrix":
+        row = {
+            "clinical_question": "Draft without execution fields",
+            "option_ids": ["o1"], "evidence_ids": [], "support": "uncertain",
+            "patient_applicability": "Synthetic", "limitations_and_next_step": "Read evidence",
+        }
+        target = field
+    else:
+        row = {
+            "obligation_id": "OB-1", "option_ids": ["o1"],
+            "drug_or_regimen": "synthetic", "purpose": "safety",
+            "explanation": "Draft without execution fields",
+        }
+        target = field + ".OB-1"
+    with pytest.raises(ValueError, match="requires hydration_context.*" + field):
+        apply_stable_pharmacy_revision(
+            record, _legacy_patch(**{field: [row]}), [_task(target)])
 
 
 def test_fact_upsert_does_not_rewrite_other_fact_checks():
@@ -150,7 +369,7 @@ def test_new_claim_must_be_linked_from_the_authorized_revision():
         "limitations_and_next_step": "None",
     }]
     merged, _ = apply_stable_pharmacy_revision(
-        record, _patch(pharmacy_citations=[new_claim], evidence_support_matrix=matrix),
+        record, _legacy_patch(pharmacy_citations=[new_claim], evidence_support_matrix=matrix),
         [_task("evidence_support_matrix")])
     assert len(merged["pharmacy_citations"]) == 2
     assert merged["pharmacy_citations"][0]["claim_id"] == "ph_1"
@@ -177,8 +396,10 @@ def test_scope_and_prompt_expose_only_authorized_identities():
     assert "StablePharmacyRevisionOutput" in prompt
     assert "ph_carbo_label" in prompt
     assert "OB-OSI-LABEL" in prompt
-    assert "including failed or policy-blocked attempts" in prompt
-    assert "never leave receipt_ids empty when an execution receipt exists" in prompt
+    assert "Python derives component names, execution status" in prompt
+    assert "actual execution receipts" in prompt
+    assert "do not copy or invent those mechanical fields" in prompt
+    assert "copy the exact evidence_handle" not in prompt
 
 
 def test_recovery_schema_requires_exactly_the_task_authorized_assessment_fields():
@@ -193,6 +414,94 @@ def test_recovery_schema_requires_exactly_the_task_authorized_assessment_fields(
     assert "fact_checks" not in assessment_schema.model_json_schema().get("required", [])
     with pytest.raises(ValueError, match="eligibility_and_safety"):
         schema.model_validate({"pharmacy_assessment": {"evidence_obligations": []}})
+
+
+def test_agent_facing_pharmacy_draft_preserves_final_contract_and_validators():
+    _, _, _, record = fixture()
+    payload = deepcopy(record["output"])
+    payload["pharmacy_assessment"]["evidence_support_matrix"] = [{
+        "clinical_question": "Draft only",
+        "option_ids": [],
+        "evidence_ids": ["ph_1"],
+        "support": "uncertain",
+        "patient_applicability": "Synthetic",
+        "limitations_and_next_step": "Read evidence",
+    }]
+    schema = pharmacy_output_draft_schema()
+    assert schema.__name__ == "OncologyPharmacyOutput"
+    assert schema is not OncologyPharmacyOutput
+    assert OncologyPharmacyOutput.model_fields["pharmacy_assessment"].annotation is PharmacyAssessment
+    assessment_schema = schema.model_fields["pharmacy_assessment"].annotation
+    matrix_schema = get_args(assessment_schema.model_fields[
+        "evidence_support_matrix"].annotation)[0]
+    obligation_schema = get_args(assessment_schema.model_fields[
+        "evidence_obligations"].annotation)[0]
+    assert "component_names" not in matrix_schema.model_fields
+    assert set(obligation_schema.model_fields) == {
+        "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+    }
+    validated = schema.model_validate(payload).model_dump()
+    assert "component_names" not in validated["pharmacy_assessment"]["evidence_support_matrix"][0]
+    payload["pharmacy_assessment"]["fact_checks"] = []
+    with pytest.raises(ValueError, match="fact_checks must cover"):
+        schema.model_validate(payload)
+
+
+def test_stable_and_recovery_schemas_hide_and_ignore_checkpoint_derived_fields():
+    old_checkpoint_patch = {
+        "revision_note": "Repair the clinical draft only.",
+        "legacy_checkpoint_extension": "ignored",
+        "evidence_support_matrix": [{
+            "clinical_question": "Draft only",
+            "option_ids": [],
+            "component_names": ["stale component"],
+            "evidence_ids": [],
+            "support": "uncertain",
+            "patient_applicability": "Synthetic",
+            "limitations_and_next_step": "Read evidence",
+        }],
+        "evidence_obligations": [{
+            "obligation_id": "OB-1",
+            "option_ids": [],
+            "drug_or_regimen": "synthetic",
+            "purpose": "safety",
+            "status": "fulfilled",
+            "canonical_drug": "stale identity",
+            "expected_route": "IV",
+            "jurisdiction": "US",
+            "regimen_components": ["stale component"],
+            "required_sections": ["stale section"],
+            "receipt_ids": ["stale receipt"],
+            "explanation": "Preserve clinical explanation",
+        }],
+    }
+    dumped = StablePharmacyRevisionOutput.model_validate(old_checkpoint_patch).model_dump()
+    assert StablePharmacyRevisionOutput.__name__ == "StablePharmacyRevisionOutput"
+    assert StablePharmacyRevisionOutput.model_config["extra"] == "ignore"
+    assert "legacy_checkpoint_extension" not in dumped
+    assert "component_names" not in dumped["evidence_support_matrix"][0]
+    assert set(dumped["evidence_obligations"][0]) == {
+        "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+    }
+    schema_text = json.dumps(StablePharmacyRevisionOutput.model_json_schema())
+    for derived_field in ("component_names", "canonical_drug", "regimen_components",
+                          "required_sections", "receipt_ids"):
+        assert derived_field not in schema_text
+
+    _, _, _, record = fixture()
+    recovery = pharmacy_recovery_output_schema(
+        [_task("evidence_support_matrix"), _task("evidence_obligations")], record["output"])
+    assert recovery.__name__ == "OncologyPharmacyRecoveryOutput"
+    assessment_schema = recovery.model_fields["pharmacy_assessment"].annotation
+    for field in ("evidence_support_matrix", "evidence_obligations"):
+        list_annotation = get_args(assessment_schema.model_fields[field].annotation)[0]
+        row_schema = get_args(list_annotation)[0]
+        assert row_schema in {
+            get_args(get_args(StablePharmacyRevisionOutput.model_fields[
+                "evidence_support_matrix"].annotation)[0])[0],
+            get_args(get_args(StablePharmacyRevisionOutput.model_fields[
+                "evidence_obligations"].annotation)[0])[0],
+        }
 
 
 def test_unlinked_safety_rule_authorizes_only_the_disclosed_fallback_fields():
@@ -817,8 +1126,9 @@ def test_note_only_rejected_patch_uses_bounded_clinical_completion(monkeypatch, 
     assert "only narrated intended changes" in prompt_payload["clinical_submission_limit"]
     assert "no reasoning field" in prompt_payload["clinical_submission_limit"]
     assert "must be linked from evidence_ids or rule_evidence_ids" in prompt_payload["clinical_submission_limit"]
+    assert "Python derives" in prompt_payload["clinical_submission_limit"]
+    assert "receipt_ids from actual" in prompt_payload["clinical_submission_limit"]
     assert "including failed or policy-blocked attempts" in prompt_payload["clinical_submission_limit"]
-    assert "never leave receipt_ids empty when an execution receipt exists" in prompt_payload["clinical_submission_limit"]
     assert output_record["path"] == "deepagent+direct_structured_completion"
     assert output_record["formal_repair_attempted"] is False
     if completion_kind == "limitations":
@@ -903,7 +1213,8 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(monkeypatch, vali
         }, {"configurable": {"thread_id": "synthetic-rebuild", "trace_run_dir": "synthetic"}})
 
     output_record = result["sa_outputs"][0]
-    assert captured["response_format"].schema is OncologyPharmacyOutput
+    assert captured["response_format"].schema.__name__ == OncologyPharmacyOutput.__name__
+    assert captured["response_format"].schema is not OncologyPharmacyOutput
     assert "stable_revision" not in output_record
     if valid_completion:
         assert output_record["status"] == "success"

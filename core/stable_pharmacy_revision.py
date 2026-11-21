@@ -6,8 +6,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 from schemas.pharmacy import (
-    EvidenceObligation,
-    EvidenceSupportRow,
+    EvidenceObligationDraft,
+    EvidenceSupportRowDraft,
     PharmacyAssessment,
     PharmacyFactCheck,
     PharmacyOptionReview,
@@ -21,13 +21,13 @@ from schemas.v6_expert_schemas import CitedClaim, OncologyPharmacyOutput
 class PharmacyRecoveryAssessment(BaseModel):
     review_version: Literal["1.0.0"] = "1.0.0"
     source_context_sha256: Optional[str] = None
-    evidence_support_matrix: Optional[list[EvidenceSupportRow]] = None
+    evidence_support_matrix: Optional[list[EvidenceSupportRowDraft]] = None
     medication_reconciliation: Optional[list[RegimenComponent]] = None
     option_reviews: Optional[list[PharmacyOptionReview]] = None
     eligibility_and_safety: Optional[list[PharmacySafetyCondition]] = None
     monitoring_and_reassessment: Optional[list[Reassessment]] = None
     fact_checks: Optional[list[PharmacyFactCheck]] = None
-    evidence_obligations: Optional[list[EvidenceObligation]] = None
+    evidence_obligations: Optional[list[EvidenceObligationDraft]] = None
     findings: Optional[list[ReviewFinding]] = None
     limitations: Optional[str] = None
     source_sa_output_id: Optional[str] = None
@@ -61,32 +61,37 @@ def pharmacy_recovery_output_schema(tasks, prior_output=None):
     )
 
 
-class StablePharmacyRevisionOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+def _require_stable_clinical_change(self):
+    metadata_fields = {"revision_note", "withdraw_claim_ids", "withdrawal_disclosure"}
+    if not self.withdraw_claim_ids and all(
+            getattr(self, name) is None
+            for name in type(self).model_fields if name not in metadata_fields):
+        raise ValueError(
+            "Stable pharmacy revision requires a clinical field update or claim withdrawal")
+    return self
 
-    revision_note: str = Field(min_length=1)
-    pharmacy_citations: Optional[list[CitedClaim]] = None
-    withdraw_claim_ids: list[str] = Field(default_factory=list)
-    withdrawal_disclosure: Optional[str] = None
-    evidence_support_matrix: Optional[list[EvidenceSupportRow]] = None
-    medication_reconciliation: Optional[list[RegimenComponent]] = None
-    option_reviews: Optional[list[PharmacyOptionReview]] = None
-    eligibility_and_safety: Optional[list[PharmacySafetyCondition]] = None
-    monitoring_and_reassessment: Optional[list[Reassessment]] = None
-    fact_checks: Optional[list[PharmacyFactCheck]] = None
-    evidence_obligations: Optional[list[EvidenceObligation]] = None
-    findings: Optional[list[ReviewFinding]] = None
-    limitations: Optional[str] = None
 
-    @model_validator(mode="after")
-    def require_clinical_change(self):
-        metadata_fields = {"revision_note", "withdraw_claim_ids", "withdrawal_disclosure"}
-        if not self.withdraw_claim_ids and all(
-                getattr(self, name) is None
-                for name in type(self).model_fields if name not in metadata_fields):
-            raise ValueError(
-                "Stable pharmacy revision requires a clinical field update or claim withdrawal")
-        return self
+StablePharmacyRevisionOutput = create_model(
+    "StablePharmacyRevisionOutput",
+    __config__=ConfigDict(extra="ignore"),
+    __validators__={
+        "require_clinical_change": model_validator(mode="after")(
+            _require_stable_clinical_change),
+    },
+    revision_note=(str, Field(min_length=1)),
+    pharmacy_citations=(Optional[list[CitedClaim]], None),
+    withdraw_claim_ids=(list[str], Field(default_factory=list)),
+    withdrawal_disclosure=(Optional[str], None),
+    evidence_support_matrix=(Optional[list[EvidenceSupportRowDraft]], None),
+    medication_reconciliation=(Optional[list[RegimenComponent]], None),
+    option_reviews=(Optional[list[PharmacyOptionReview]], None),
+    eligibility_and_safety=(Optional[list[PharmacySafetyCondition]], None),
+    monitoring_and_reassessment=(Optional[list[Reassessment]], None),
+    fact_checks=(Optional[list[PharmacyFactCheck]], None),
+    evidence_obligations=(Optional[list[EvidenceObligationDraft]], None),
+    findings=(Optional[list[ReviewFinding]], None),
+    limitations=(Optional[str], None),
+)
 
 
 _ASSESSMENT_FIELDS = {
@@ -250,10 +255,12 @@ def stable_revision_prompt(tasks, prior_output=None):
         "medication_reconciliation, monitoring_and_reassessment and limitations replace that whole "
         "field only when authorized. Do not rewrite reasoning or execution hashes. A source-context "
         "repair requires an actual clinical-field submission after reviewing the current sources; "
-        "a revision_note alone is not a clinical revision. For every submitted evidence_obligation, "
-        "copy the exact evidence_handle of each relevant executed attempt into receipt_ids, including "
-        "failed or policy-blocked attempts; never leave receipt_ids empty when an execution receipt "
-        "exists. New clinical claims require newly executed evidence; a revision note is not evidence.\n"
+        "a revision_note alone is not a clinical revision. For evidence_support_matrix and "
+        "evidence_obligations, submit only the clinical draft fields in the schema. After schema "
+        "repair, Python derives component names, execution status, drug identity, regimen components, "
+        "required sections, jurisdiction and receipt_ids from source options and actual execution "
+        "receipts; do not copy or invent those mechanical fields. New clinical claims require newly "
+        "executed evidence; a revision note is not evidence.\n"
         "Authorized field and identity scope:\n" + json.dumps(scope, ensure_ascii=False)
     )
 
@@ -304,15 +311,65 @@ def _evidence_references(value):
     return references
 
 
-def apply_stable_pharmacy_revision(record, patch, tasks):
+_EXECUTION_OWNED_FIELDS = {
+    "evidence_support_matrix": {"component_names"},
+    "evidence_obligations": {
+        "status", "canonical_drug", "expected_route", "jurisdiction",
+        "regimen_components", "required_sections", "receipt_ids",
+    },
+}
+
+
+def _hydrate_submitted_execution_fields(output, patch, hydration_context):
+    submitted = [field for field in _EXECUTION_OWNED_FIELDS if patch.get(field) is not None]
+    if not submitted:
+        return
+    if hydration_context is None:
+        for field in submitted:
+            rows = patch[field]
+            if not isinstance(rows, list):
+                continue
+            for index, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    continue
+                missing = sorted(_EXECUTION_OWNED_FIELDS[field] - set(row))
+                if missing:
+                    raise ValueError(
+                        "Stable pharmacy revision draft requires hydration_context for "
+                        f"execution-owned fields: {field}[{index}].{', '.join(missing)}")
+        return
+    candidate = deepcopy(output)
+    citation_updates = patch.get("pharmacy_citations") or []
+    if citation_updates:
+        citations = deepcopy(candidate.get("pharmacy_citations") or [])
+        positions = {row.get("claim_id"): index for index, row in enumerate(citations)}
+        for row in citation_updates:
+            claim_id = row.get("claim_id")
+            if claim_id in positions:
+                citations[positions[claim_id]] = deepcopy(row)
+            else:
+                positions[claim_id] = len(citations)
+                citations.append(deepcopy(row))
+        candidate["pharmacy_citations"] = citations
+    for field in submitted:
+        candidate["pharmacy_assessment"][field] = deepcopy(patch[field])
+    from core.pharmacy_output_hydration import hydrate_pharmacy_output
+    hydrated = hydrate_pharmacy_output(candidate, **hydration_context)
+    for field in submitted:
+        patch[field] = deepcopy(hydrated["pharmacy_assessment"][field])
+
+
+def apply_stable_pharmacy_revision(record, patch, tasks, *, hydration_context=None):
     if not isinstance(patch, dict):
         raise ValueError("Stable pharmacy revision requires a structured patch")
+    patch = deepcopy(patch)
     output = deepcopy(record.get("output") or {})
     scope = revision_scope(tasks, output)
     prior_claim_ids = {row.get("claim_id") for row in output.get("pharmacy_citations") or []}
     if not output.get("pharmacy_assessment"):
         raise ValueError("Stable pharmacy revision requires a valid prior Output")
     normalized_prior = OncologyPharmacyOutput.model_validate(output).model_dump()
+    _hydrate_submitted_execution_fields(output, patch, hydration_context)
     clinical_revalidation = any(
         str(task.get("target_field") or "").removeprefix("pharmacy_assessment.")
         in {"pharmacy_assessment", "source_context_sha256"}

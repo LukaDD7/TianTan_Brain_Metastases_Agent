@@ -1079,6 +1079,8 @@ def test_pharmacy_reuse_refreshes_current_ledger_before_review(monkeypatch):
              "sa_revision_tasks": {}, "workflow_validation": {"findings": []}}
     graph.node_pharmacy_review(state)
     assert len(contexts) == 1 and contexts[0]["is_revision"] is True
+    assert contexts[0]["review_upstream_outputs"] == state["sa_outputs"]
+    assert contexts[0]["review_source_options"] == []
 
 
 def test_unclosed_pharmacy_task_forces_real_submission_not_context_reuse(monkeypatch):
@@ -1897,6 +1899,8 @@ def test_stable_preflight_uses_one_full_revision_instead_of_local_patch():
     assert len(sends) == 1
     assert sends[0].arg["agent_name"] == PHARMACY_AGENT
     assert sends[0].arg["source_revision"] == 1
+    assert sends[0].arg["review_source_options"] == []
+    assert sends[0].arg["review_upstream_outputs"] == state["sa_outputs"]
 
 
 def test_stable_negative_rev1_stops_without_second_send_or_local_patch(monkeypatch):

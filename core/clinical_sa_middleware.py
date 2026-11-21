@@ -41,6 +41,12 @@ _PROVENANCE_KEYS = (
     "extraction_version", "quality_status", "quality_flags", "corpus_id", "line_range",
     "published_at", "eligible_as_of_cutoff",
 )
+_EXECUTION_ATTEMPT_KEYS = (
+    "handoff_version", "status", "retrieval_status", "original_retrieval_status", "reason",
+    "tool_name", "origin_tool_name", "origin_tool_args_json", "tool_args_json", "identity",
+    "receipt_handle", "evidence_receipt_id", "evidence_handle", "requested_handle",
+    "resolved_source_handle", "parent_receipt_id", "continuation_handle", "retryable",
+)
 
 
 def clinical_context_token_limit():
@@ -385,8 +391,9 @@ def project_clinical_history(messages, keep_recent=CLINICAL_HISTORY_TAIL_MESSAGE
 
 
 def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
-    """Project actual read results into a bounded citation and continuation ledger."""
+    """Project all executed sources and failed handoffs without replaying evidence bodies."""
     sources = {}
+    execution_attempts = []
     for message in messages:
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
@@ -394,10 +401,17 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
             data = json.loads(message.content)
         except (TypeError, ValueError):
             continue
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not any(
+                data.get(key) for key in ("handoff_version", "receipt_handle", "evidence_handle")):
             continue
-        if (data.get("status") != "success" or not data.get("evidence_handle")
-                or not isinstance(data.get("text"), str) or data.get("offset") is None):
+        successful_read = (
+            data.get("status") == "success" and data.get("evidence_handle")
+            and isinstance(data.get("text"), str) and data.get("offset") is not None
+        )
+        if not successful_read:
+            execution_attempts.append({
+                key: deepcopy(data[key]) for key in _EXECUTION_ATTEMPT_KEYS if key in data
+            })
             continue
         handle = (data.get("continuation_handle") or data.get("resolved_source_handle")
                   or data.get("parent_receipt_id"))
@@ -412,7 +426,7 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
         if not source["text_preview"]:
             source["text_preview"] = data["text"][:EVIDENCE_WORKSET_PREVIEW_CHARS]
     projected = []
-    for source in list(sources.values())[-max_sources:]:
+    for source in sources.values():
         reads = source["reads"]
         ranges = sorted((read["offset"], read["offset"] + read["chars"]) for read in reads)
         covered = []
@@ -437,17 +451,18 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
         })
     return {
         "kind": "executed_evidence_workset", "sources": projected,
-        "sources_omitted": max(0, len(sources) - len(projected)),
+        "sources_omitted": 0, "execution_attempts": execution_attempts,
         "instruction": (
-            "These windows were actually executed. Cite their evidence_handle values directly; "
-            "do not reread a window merely to reconstruct a citation. For new text, use only next_read."
+            "These windows and execution attempts actually occurred. Cite successful evidence_handle "
+            "values directly; do not reread a window merely to reconstruct a citation. For new text, "
+            "use only next_read. Do not report a blocked or failed execution attempt as not_attempted."
         ),
     }
 
 
 def _with_evidence_workset(request, messages):
     workset = build_evidence_workset(request.messages)
-    if not workset["sources"]:
+    if not workset["sources"] and not workset["execution_attempts"]:
         return request.override(messages=messages)
     original = request.system_message
     content = [*original.content_blocks] if original is not None else []

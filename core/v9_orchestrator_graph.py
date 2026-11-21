@@ -1192,10 +1192,11 @@ def _run_bounded_clinical_structured_completion(
             "submitting the corresponding structured objects. Every new pharmacy_citations claim_id "
             "must be linked from evidence_ids or rule_evidence_ids in a submitted authorized field; "
             "omit unused claims. Use the executed evidence to complete actual clinical fields; if evidence is "
-            "insufficient, use truthful execution statuses and limitations. For every submitted "
-            "evidence_obligation, copy the exact evidence_handle of each relevant executed attempt "
-            "into receipt_ids, including failed or policy-blocked attempts; never leave receipt_ids "
-            "empty when an execution receipt exists. Do not infer a claim withdrawal from omission."
+            "insufficient, disclose the clinical limitation and next step. Submitted support rows and "
+            "evidence_obligation drafts contain only their schema-visible clinical fields: Python derives "
+            "component names, execution statuses, identities, sections and receipt_ids from actual "
+            "execution receipts, including failed or policy-blocked attempts. Do not infer a claim "
+            "withdrawal from omission."
             if stable_note_only else ""),
         **_bounded_completion_checkpoint(
             all_messages,
@@ -1330,11 +1331,15 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     if _DEEPAGENTS_AVAILABLE and create_deep_agent is not None:
         for attempt in range(SA_RATE_LIMIT_RETRIES + 1):
             try:
-                sa_config = get_sa_config(agent_name, resolve_model=True)
+                sa_config = {**get_sa_config(agent_name, resolve_model=True)}
                 if _stable_pharmacy_bounded_revision(state):
                     sa_config["response_format"] = make_tool_strategy(StablePharmacyRevisionOutput)
                     sa_config["system_prompt"] += stable_revision_prompt(
                         state.get("revision_tasks"), state.get("prior_output"))
+                elif _stable_pharmacy_agent(state):
+                    from schemas.v6_expert_schemas import pharmacy_output_draft_schema
+                    sa_config["response_format"] = make_tool_strategy(
+                        pharmacy_output_draft_schema())
                 configure_clinical_model_profile(sa_config["model"])
                 agent_kwargs = {k: v for k, v in sa_config.items() if k in _DEEPAGENTS_PARAMS}
                 tool_functions = {
@@ -1969,6 +1974,20 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     if extraction_method == "error" or (isinstance(final_output, dict) and final_output.get("_error")):
         status = "failed"
 
+    receipt_rows = [
+        *state.get("evidence_receipts", []),
+        *_receipt_delta(receipt_store, recovered_rows.values()),
+    ]
+    hydration_context = None
+    if _stable_pharmacy_agent(state) and status == "success":
+        hydration_context = {
+            "upstream_outputs": state.get("review_upstream_outputs") or [],
+            "source_options": state.get("review_source_options") or [],
+            "receipts": receipt_rows,
+            "context": current_context(),
+            "pharmacy_scope": f"{run_id}/{agent_name}",
+        }
+
     if _stable_pharmacy_bounded_revision(state) and status == "success":
         revision = state.get("source_revision", 0)
         prior_record = {
@@ -1978,7 +1997,18 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
         }
         try:
             final_output, stable_revision_metadata = apply_stable_pharmacy_revision(
-                prior_record, final_output, state.get("revision_tasks"))
+                prior_record, final_output, state.get("revision_tasks"),
+                hydration_context=hydration_context)
+        except (ValueError, TypeError, KeyError) as exc:
+            status = "failed"
+            error_type = "PharmacyContractValidationError"
+            error_message = str(exc)
+            schema_recovery_available = False
+    elif hydration_context is not None:
+        from core.pharmacy_output_hydration import hydrate_pharmacy_output
+        try:
+            final_output = hydrate_pharmacy_output(
+                final_output, **hydration_context)
         except (ValueError, TypeError, KeyError) as exc:
             status = "failed"
             error_type = "PharmacyContractValidationError"
@@ -2016,10 +2046,10 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 status, error_type, error_message = "degraded", "PharmacyContractValidationError", str(exc)
                 schema_recovery_available = False
         if isinstance(final_output, dict):
-            rows = [*state.get("evidence_receipts", []), *_receipt_delta(receipt_store, recovered_rows.values())]
             for name, claims in final_output.items():
                 if name.endswith("_citations") and isinstance(claims, list):
-                    binding_findings.extend(bind_claim_receipts(claims, rows, current_context()))
+                    binding_findings.extend(bind_claim_receipts(
+                        claims, receipt_rows, current_context()))
     # Exact Output provenance remains the existing run/agent/revision identity.
     output_id = f"{run_id}/{agent_name}/{state.get('source_revision', 0)}"
     sa_message = AIMessage(
@@ -2180,6 +2210,17 @@ def _latest_sa_outputs(sa_outputs: list) -> list[Dict[str, Any]]:
             order.append(agent)
         latest[agent] = entry
     return [latest[a] for a in order if a in latest]
+
+
+def _pharmacy_execution_review_fields(outputs):
+    primary = next((row for row in outputs
+                    if row.get("agent") == "primary-oncology-specialist"), {})
+    options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get(
+        "systemic_options") or []
+    return {
+        "review_source_options": deepcopy(options),
+        "review_upstream_outputs": deepcopy(outputs),
+    }
 
 
 def _unavailable_current_clinical_outputs(state):
@@ -3309,6 +3350,7 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         "clinical_context": clinical_context, "evidence_receipts": state["evidence_receipts"],
         "review_context_sha256": context["source_context_sha256"],
         "review_option_ids": context["source_option_ids"],
+        **_pharmacy_execution_review_fields(outputs),
         "run_contract_context": state.get("run_contract_context") or {},
         "is_revision": bool(prior), "source_revision": (prior.get("source_revision", 0) + 1) if prior else 0,
         # This direct call is a submission too: preserve its prior payload just
@@ -8846,6 +8888,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
                 tasks=tasks, receipts=state.get("evidence_receipts", []))
             pharmacy_fields = {"review_context_sha256": pharmacy_context["source_context_sha256"],
                                "review_option_ids": pharmacy_context["source_option_ids"],
+                               **_pharmacy_execution_review_fields(latest_outputs),
                                "clinical_context": json.dumps(pharmacy_context, ensure_ascii=False)}
             revision_context += "\n\nOther SA context is available in the CURRENT CLINICAL CONTEXT; do not duplicate it here."
 
