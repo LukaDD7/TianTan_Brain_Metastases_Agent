@@ -75,7 +75,7 @@ from core.schema_recovery import (
     schema_repair_recovery_allows, schema_repair_recovery_plan,
     schema_repair_recovery_requests, schema_repair_task_identity,
 )
-from core.revision_context import revision_source_context, revision_task_instructions
+from core.revision_context import iter_claim_collections, revision_source_context, revision_task_instructions
 from core.clinical_sa_middleware import (
     SpecialistExecutionControlFlow,
     SpecialistExecutionGuardMiddleware,
@@ -657,6 +657,13 @@ class MDTFinalReportV31(MDTFinalReportV3):
     payload_version: Literal['3.1.0'] = '3.1.0'
     contract_version: Literal['1.1.0-rc.1'] = '1.1.0-rc.1'
     proposed_actions: list[ProposedAction] = Field(default_factory=list)
+
+
+class MDTFinalReportDraftV31(MDTFinalReportV31):
+    cns_exposure_assessment: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional draft only; Python replaces it with the validated primary-oncology bundle.",
+    )
 
 
 def read_final_report(payload: Dict[str, Any]):
@@ -2051,10 +2058,9 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 status, error_type, error_message = "degraded", "PharmacyContractValidationError", str(exc)
                 schema_recovery_available = False
         if isinstance(final_output, dict):
-            for name, claims in final_output.items():
-                if name.endswith("_citations") and isinstance(claims, list):
-                    binding_findings.extend(bind_claim_receipts(
-                        claims, receipt_rows, current_context()))
+            for _, claims in iter_claim_collections(final_output):
+                binding_findings.extend(bind_claim_receipts(
+                    claims, receipt_rows, current_context()))
     # Exact Output provenance remains the existing run/agent/revision identity.
     output_id = f"{run_id}/{agent_name}/{state.get('source_revision', 0)}"
     sa_message = AIMessage(
@@ -3214,9 +3220,8 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
                 continue
             findings = []
             output = deepcopy(row.get("output") or {})
-            for field, claims in output.items():
-                if field.endswith("_citations") and isinstance(claims, list):
-                    findings.extend(bind_claim_receipts(claims, [*receipts, *recovered_receipts], current_context()))
+            for _, claims in iter_claim_collections(output):
+                findings.extend(bind_claim_receipts(claims, [*receipts, *recovered_receipts], current_context()))
             refreshed.append({**row, "output": output, "binding_findings": findings,
                               "replayed_read_receipt_ids": list(recovered_by_id)})
         state["sa_outputs"] = refreshed
@@ -3400,10 +3405,9 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
                 continue
             output = deepcopy(row.get("output") or {})
             findings = []
-            for field, claims in output.items():
-                if field.endswith("_citations") and isinstance(claims, list):
-                    findings.extend(bind_claim_receipts(
-                        claims, submitted_receipts, current_context()))
+            for _, claims in iter_claim_collections(output):
+                findings.extend(bind_claim_receipts(
+                    claims, submitted_receipts, current_context()))
             rebound_outputs.append({**row, "output": output,
                                     "binding_findings": findings})
         rebound_state = {**state, "sa_outputs": [
@@ -4953,7 +4957,7 @@ def _has_rejected_upstream_revision(state: MDTState) -> bool:
 
 
 def _rejected_upstream_revision_requests(state: MDTState) -> list[Dict[str, Any]]:
-    return [{
+    requests = [{
         "agent": task["owner"], "finding_id": task["finding_id"],
         "reason": task.get("description"), "instruction": task.get("required_action"),
         "target_field": task.get("target_field") or "",
@@ -4961,6 +4965,7 @@ def _rejected_upstream_revision_requests(state: MDTState) -> list[Dict[str, Any]
         "severity": "clinical_audit",
     } for task in open_tasks(state.get("sa_revision_tasks"))
         if _is_rejected_upstream_revision_task(task)]
+    return _normalize_scr_revision_requests(requests)
 
 
 def _sa_revision_request_task_key(request: Dict[str, Any]) -> str:
@@ -5019,11 +5024,26 @@ def _resumable_sa_revision_requests(state: MDTState) -> list[Dict[str, Any]]:
                 or (task.get("status") not in {"resolved", "blocked"}
                     and not _revision_request_already_submitted(task, local_patch_output_ids))):
             requests.append(deepcopy(request))
-    return requests
+    return _normalize_scr_revision_requests(requests)
 
 
 def node_prepare_sa_revisions(state: MDTState):
-
+    dispatch = state.get("sa_revision_dispatch")
+    if isinstance(dispatch, dict):
+        dispatch = {
+            **dispatch,
+            **({"requests": _normalize_scr_revision_requests(dispatch.get("requests"))}
+               if "requests" in dispatch else {}),
+            **({"blocked_upstream_requests": _normalize_scr_revision_requests(
+                dispatch.get("blocked_upstream_requests"))}
+               if "blocked_upstream_requests" in dispatch else {}),
+        }
+    state = {
+        **state,
+        "sa_revision_requests": _normalize_scr_revision_requests(
+            state.get("sa_revision_requests")),
+        **({"sa_revision_dispatch": dispatch} if isinstance(dispatch, dict) else {}),
+    }
     resumable = _resumable_sa_revision_requests(state)
     marker = state.get("sa_revision_dispatch") or {}
     blocked_upstream_requests = [
@@ -6971,7 +6991,10 @@ def node_orchestrator_review(state: MDTState):
         print(f"  ⚠️ Failed to load universal_bm_mdt_skill: {e}")
 
     llm = get_brain_client_langchain()
-    report_schema = MDTFinalReportV31 if current_context().get("evidence_handoff_version") else MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
+    authoritative_cns_handoff = bool(
+        current_context().get("evidence_handoff_version")
+        and current_context().get("systemic_contract_v2"))
+    report_schema = MDTFinalReportDraftV31 if authoritative_cns_handoff else MDTFinalReportV31 if current_context().get("evidence_handoff_version") else MDTFinalReportV3 if current_context().get("pharmacy_review_v1") else MDTFinalReportV2 if current_context().get("systemic_contract_v2") else MDTFinalReport
     structured_llm = llm.with_structured_output(report_schema, include_raw=True)
 
     if current_context().get("systemic_contract_v2"):
@@ -6980,7 +7003,9 @@ def node_orchestrator_review(state: MDTState):
             "rank/link its option IDs in treatment_options.source_option_ids. Do not introduce new components, "
             "doses or safety rules. Read every decision_gap; request targeted SA repair or disclose the "
             "specific limitation and next action. Missing data is not a global stop. "
-            "Source IDs/revision are attached by Python. Clinical choice remains yours."
+            "Source IDs/revision are attached by Python. Clinical choice remains yours. "
+            "Python also replaces cns_exposure_assessment with the validated primary-oncology bundle; "
+            "you may leave that draft field null instead of copying its mechanical evidence fields."
         )
     if current_context().get("pharmacy_review_v1"):
         skill_content += (
@@ -7438,6 +7463,8 @@ def node_orchestrator_review(state: MDTState):
         report_dict["systemic_contract_warnings"] = systemic_warnings
     actionability_warnings = _report_actionability_warnings(report_dict) + systemic_warnings
     _downgrade_actionable_language_for_missing_data(report_dict, actionability_warnings)
+    if report_schema is MDTFinalReportDraftV31:
+        MDTFinalReportV31.model_validate(report_dict)
 
     report_json = json.dumps(report_dict, indent=2, ensure_ascii=False)
     from core.duration_handoff import duration_handoff_gaps
@@ -9158,6 +9185,36 @@ def route_after_submitted_revision_review(state: MDTState) -> str:
     return END
 
 
+_SCR_WITHDRAWAL_DISCLOSURE_INSTRUCTION = (
+    "If withdrawing, remove the old claim and every evidence/reference link to its ID, "
+    "and add a separate local_rejected_alternatives entry for each withdrawn ID stating: "
+    "withdrawn; why the prior wording lacked support; the remaining limitation; and the "
+    "next action. Do not put this disclosure only in reasoning, which the independent "
+    "reviewer cannot see."
+)
+
+
+def _with_scr_withdrawal_disclosure(instruction):
+    if _SCR_WITHDRAWAL_DISCLOSURE_INSTRUCTION in instruction:
+        return instruction
+    return instruction.rstrip() + " " + _SCR_WITHDRAWAL_DISCLOSURE_INSTRUCTION
+
+
+def _normalize_scr_revision_request(request):
+    if (not isinstance(request, dict)
+            or not str(request.get("finding_id") or "").startswith("scr_")
+            or not isinstance(request.get("instruction"), str)
+            or not request["instruction"].strip()):
+        return request
+    updated = deepcopy(request)
+    updated["instruction"] = _with_scr_withdrawal_disclosure(request["instruction"])
+    return updated
+
+
+def _normalize_scr_revision_requests(requests):
+    return [_normalize_scr_revision_request(request) for request in requests or []]
+
+
 def _scr_repair_requests(state):
     """Deterministic D-direction: SCR-failing per-claim findings become SA repairs.
 
@@ -9265,7 +9322,7 @@ def _scr_repair_requests(state):
             "description": (
                 "The independent auditor judged the report's wording of this source claim "
                 "as not fully supported by the cited evidence."),
-            "instruction": (
+            "instruction": _with_scr_withdrawal_disclosure(
                 f"Per-claim auditor observations ({len(findings)} report claim(s)): "
                 f"{observations} "
                 f"Re-read the complete underlying source for claim {finding_id[4:]} "
@@ -9329,8 +9386,11 @@ def _source_repair_requests(state):
             review = task.get("clinical_review") or {}
             if isinstance(review, dict) and review.get("status") == "blocked":
                 continue
+            instruction = task["required_action"]
+            if str(task["finding_id"]).startswith("scr_"):
+                instruction = _with_scr_withdrawal_disclosure(instruction)
             requests.append({"agent":task["owner"], "finding_id":task["finding_id"], "reason":task["description"],
-                             "instruction":task["required_action"], "target_field":task["target_field"],
+                             "instruction":instruction, "target_field":task["target_field"],
                              "acceptance_checks":task["acceptance_checks"], "severity":"clinical_audit"})
     return requests
 

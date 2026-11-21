@@ -45,6 +45,12 @@ _CLAIM_PROJECTION_FIELDS = (
 )
 
 
+def iter_claim_collections(output):
+    for name, value in (output or {}).items():
+        if (name.endswith("_citations") or name == "surgical_rationale") and isinstance(value, list):
+            yield name, value
+
+
 def _bounded_text(value, limit=MAX_REVISION_OBSERVATION_CHARS):
     if value is None or isinstance(value, bool):
         return value
@@ -83,18 +89,12 @@ def _claim_projection(claim):
 
 def _clinical_observation(output):
     """Project a current source for a resumed SA revision, not for final review."""
+    claim_fields = {name for name, _ in iter_claim_collections(output)}
     projected = {
         key: _bounded_observation_value(value) for key, value in (output or {}).items()
-        if key in _OBSERVATION_FIELDS and not key.endswith("_citations")
+        if key in _OBSERVATION_FIELDS and key not in claim_fields
     }
-    surgical_claims = (output or {}).get("surgical_rationale")
-    if isinstance(surgical_claims, list):
-        projected["surgical_rationale"] = [
-            _claim_projection(claim) for claim in surgical_claims if isinstance(claim, dict)
-        ]
-    for name, claims in (output or {}).items():
-        if not name.endswith("_citations") or not isinstance(claims, list):
-            continue
+    for name, claims in iter_claim_collections(output):
         projected[name] = [_claim_projection(claim) for claim in claims
                            if isinstance(claim, dict)]
     return projected
@@ -152,16 +152,13 @@ def submitted_clinical_observation(output):
     has its own narrow evidence projection in ``core.audit_identity``.
     """
     projected = {}
+    claim_fields = {name for name, _ in iter_claim_collections(output)}
     for key, value in (output or {}).items():
-        if key in _OBSERVATION_FIELDS and not key.endswith("_citations"):
+        if key in _OBSERVATION_FIELDS and key not in claim_fields:
             projected[key] = _bounded_clinical_value(value)
-        elif key.endswith("_citations") and isinstance(value, list):
-            projected[key] = [review_citation_projection(claim) for claim in value
-                              if isinstance(claim, dict)]
-    surgical_claims = (output or {}).get("surgical_rationale")
-    if isinstance(surgical_claims, list):
-        projected["surgical_rationale"] = [review_citation_projection(claim) for claim in surgical_claims
-                                           if isinstance(claim, dict)]
+    for key, value in iter_claim_collections(output):
+        projected[key] = [review_citation_projection(claim) for claim in value
+                          if isinstance(claim, dict)]
     serialized = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
     if len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
         raise ValueError(

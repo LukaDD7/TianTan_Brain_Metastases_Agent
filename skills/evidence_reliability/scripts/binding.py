@@ -10,12 +10,17 @@ from .section_snapshot import aggregated_section_text
 _SECTION_READ_COMPLETE_LIMIT = 24000
 
 
+def is_patient_record_claim(claim):
+    return (claim.get('evidence_level') == 'N/A' and not claim.get('evidence_handle')
+            and claim.get('tool_name') in {None, '', 'patient_record'})
+
+
 def bind_one(claim, rows, context):
     store = context.get('_receipt_store'); owner = store.scope_id.rsplit('/', 1)[-1] if store else claim.get('source_agent', 'unknown')
     if not claim.get('claim_id'):
         claim['claim_id'] = 'cl_' + hashlib.sha256(json.dumps([owner,claim.get('claim'),claim.get('citation')],ensure_ascii=False).encode()).hexdigest()[:16]
     # Patient observations do not require an external receipt. Never classify an external handle as a fact.
-    if claim.get('evidence_level') == 'N/A' and not claim.get('evidence_handle') and claim.get('tool_name') in {None,'','patient_record'}:
+    if is_patient_record_claim(claim):
         return None
     claim['verified'] = False
     value = claim.get('evidence_handle') or claim.get('evidence_receipt_id')

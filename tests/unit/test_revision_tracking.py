@@ -546,3 +546,80 @@ def test_legacy_negative_model_verdict_cannot_stay_mechanically_resolved():
         assert row["attempts"] == 1
         assert row["superseded_clinical_reviews"] == [review]
         assert "clinical_review" not in row
+
+
+
+def _bound_claim_task(owner, claim_id):
+    key = f"{owner}:binding_{claim_id}"
+    return key, {key: {
+        "owner": owner, "finding_id": f"binding_{claim_id}", "status": "unresolved",
+        "baseline_revision": 0, "attempts": 0, "acceptance_checks": [
+            {"kind": "bound_claims", "path": "", "claim_ids": [claim_id]}],
+    }}
+
+
+def _claim_record(owner, field, claim):
+    return {
+        "agent": owner, "source_revision": 1, "output_id": f"{owner}/1",
+        "status": "success", "extraction_method": "structured_response",
+        "binding_findings": [], "output": {field: [claim]},
+    }
+
+
+def test_surgical_rationale_is_an_active_claim_not_a_withdrawn_reference():
+    owner = "neurosurgery-specialist"
+    key, ledger = _bound_claim_task(owner, "NS-C1")
+    record = _claim_record(owner, "surgical_rationale", {
+        "claim_id": "NS-C1", "claim": "修订后的手术判断",
+        "evidence_handle": "run/neurosurgery/1:receipt:read", "evidence_level": "Level 1",
+    })
+    row = evaluate_tasks(ledger, [record])[key]
+    assert row["status"] == "awaiting_clinical_review"
+    assert row["mechanical_failures"] == []
+    assert row["withdrawn_claim_ids"] == []
+
+
+@pytest.mark.parametrize("tool_name", [None, "", "patient_record"])
+@pytest.mark.parametrize("field,owner,claim_id", [
+    ("imaging_citations", "imaging-specialist", "IMG-C1"),
+    ("surgical_rationale", "neurosurgery-specialist", "NS-C10"),
+])
+def test_patient_record_claims_do_not_require_an_external_handle(tool_name, field, owner, claim_id):
+    key, ledger = _bound_claim_task(owner, claim_id)
+    record = _claim_record(owner, field, {
+        "claim_id": claim_id, "claim": "病历中的患者观察", "citation": "Patient record",
+        "evidence_level": "N/A", "tool_name": tool_name,
+    })
+    row = evaluate_tasks(ledger, [record])[key]
+    assert row["status"] == "awaiting_clinical_review"
+    assert row["mechanical_failures"] == []
+
+
+@pytest.mark.parametrize("claim", [
+    {"evidence_level": "N/A", "tool_name": "search_evidence"},
+    {"evidence_level": "Level 1", "tool_name": "patient_record"},
+])
+def test_non_exempt_claims_still_require_an_executed_handle(claim):
+    owner = "imaging-specialist"
+    key, ledger = _bound_claim_task(owner, "IMG-C1")
+    record = _claim_record(owner, "imaging_citations", {
+        "claim_id": "IMG-C1", "claim": "需要外部证据的判断", **claim,
+    })
+    row = evaluate_tasks(ledger, [record])[key]
+    assert row["status"] == "unresolved"
+    assert row["mechanical_failures"] == [
+        "Claim lacks a valid executed read/source binding: IMG-C1"]
+
+
+def test_surgical_binding_review_sees_only_the_requested_rationale_claim():
+    from core.audit_identity import _task_source_projection
+    owner = "neurosurgery-specialist"
+    _, ledger = _bound_claim_task(owner, "NS-C1")
+    task = next(iter(ledger.values()))
+    output = {"surgical_rationale": [
+        {"claim_id": "NS-C1", "claim": "目标手术判断", "evidence_handle": "read-target"},
+        {"claim_id": "NS-C9", "claim": "无关手术判断", "evidence_handle": "read-other"},
+    ]}
+    assert _task_source_projection(output, task) == {"surgical_rationale": [{
+        "claim_id": "NS-C1", "claim": "目标手术判断", "evidence_handle": "read-target",
+    }]}

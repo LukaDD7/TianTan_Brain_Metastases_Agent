@@ -2062,6 +2062,92 @@ def test_scr_failures_become_deterministic_sa_repair_requests():
         {"kind": "bound_claims", "path": "", "claim_ids": ["po_e01"]}]
     assert "report_x1" in request["instruction"]
     assert "po_e01" in request["instruction"]
+    assert "local_rejected_alternatives" in request["instruction"]
+    assert "remaining limitation" in request["instruction"]
+    assert "only in reasoning" in request["instruction"]
+
+
+def test_existing_scr_retry_inherits_withdrawal_disclosure_contract_idempotently():
+    from core.v9_orchestrator_graph import _source_repair_requests
+    state = _scr_state()
+    key = "primary-oncology-specialist:scr_po_e01"
+    state["sa_revision_tasks"] = {key: {
+        "owner": "primary-oncology-specialist", "finding_id": "scr_po_e01",
+        "status": "pending", "description": "Existing SCR finding",
+        "required_action": "OLD AUDITOR OBSERVATION; repair or withdraw the claim.",
+        "target_field": "po_e01", "acceptance_checks": [
+            {"kind": "bound_claims", "path": "", "claim_ids": ["po_e01"]}],
+    }}
+    requests = _source_repair_requests(state)
+    assert len(requests) == 1
+    instruction = requests[0]["instruction"]
+    assert "OLD AUDITOR OBSERVATION" in instruction
+    assert "local_rejected_alternatives" in instruction
+    assert "remaining limitation" in instruction
+    state["sa_revision_tasks"][key]["required_action"] = instruction
+    retried = _source_repair_requests(state)[0]["instruction"]
+    assert retried == instruction
+    assert retried.count("local_rejected_alternatives") == 1
+
+
+def test_pharmacy_priority_still_normalizes_rejected_scr_retry(monkeypatch):
+    from core import v9_orchestrator_graph as graph
+    state = _scr_state()
+    key = "primary-oncology-specialist:scr_po_e01"
+    state["sa_revision_tasks"] = {key: {
+        "owner": "primary-oncology-specialist", "finding_id": "scr_po_e01",
+        "status": "unresolved", "description": "Rejected SCR finding",
+        "required_action": "OLD REJECTED SCR INSTRUCTION", "target_field": "po_e01",
+        "baseline_revision": 0, "checked_revision": 1, "checked_output_id": "po/1",
+        "clinical_review": {"status": "unresolved", "rationale": "Not repaired"},
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["po_e01"]}],
+    }}
+    monkeypatch.setattr(graph, "_current_pharmacy_repair_request", lambda *_args, **_kwargs: {
+        "agent": graph.PHARMACY_AGENT, "finding_id": "pharmacy_current_findings",
+        "instruction": "Repair pharmacy first", "acceptance_checks": [],
+    })
+    requests = graph.node_prepare_quality_repair(state)["sa_revision_requests"]
+    assert [request["finding_id"] for request in requests] == [
+        "pharmacy_current_findings", "scr_po_e01"]
+    instruction = requests[1]["instruction"]
+    assert "OLD REJECTED SCR INSTRUCTION" in instruction
+    assert "local_rejected_alternatives" in instruction
+    assert instruction.count("local_rejected_alternatives") == 1
+
+
+def test_old_dispatch_resume_normalizes_scr_instruction_and_marker():
+    from core.v9_orchestrator_graph import node_prepare_sa_revisions
+    state = _scr_state()
+    key = "primary-oncology-specialist:scr_po_e01"
+    old_request = {
+        "agent": "primary-oncology-specialist", "finding_id": "scr_po_e01",
+        "reason": "Existing SCR finding", "instruction": "OLD DISPATCH SCR INSTRUCTION",
+        "target_field": "po_e01", "severity": "clinical_audit",
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["po_e01"]}],
+    }
+    state.update({
+        "sa_revision_requests": [],
+        "sa_base_revision_count": 0, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0,
+        "sa_revision_tasks": {key: {
+            "owner": "primary-oncology-specialist", "finding_id": "scr_po_e01",
+            "status": "pending", "description": "Existing SCR finding",
+            "required_action": "OLD DISPATCH SCR INSTRUCTION", "target_field": "po_e01",
+            "baseline_revision": 0, "acceptance_checks": old_request["acceptance_checks"],
+        }},
+        "sa_revision_dispatch": {
+            "authorized": True, "revision_count": 1, "base_revision_count": 0,
+            "reviewed_revision_count": 0, "preflight_revision_count": 0,
+            "requests": [old_request], "blocked_upstream_requests": [],
+        },
+    })
+    result = node_prepare_sa_revisions(state)
+    assert "sa_revision_count" not in result
+    instruction = result["sa_revision_requests"][0]["instruction"]
+    assert "OLD DISPATCH SCR INSTRUCTION" in instruction
+    assert "local_rejected_alternatives" in instruction
+    assert instruction.count("local_rejected_alternatives") == 1
+    assert result["sa_revision_dispatch"]["requests"][0]["instruction"] == instruction
 
 
 def test_scr_applicability_only_failures_stay_with_arbitration():

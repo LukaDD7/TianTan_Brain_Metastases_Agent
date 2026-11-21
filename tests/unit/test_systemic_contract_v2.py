@@ -154,6 +154,117 @@ def test_rejected_latest_systemic_bundle_cannot_replace_or_restore_clinical_cont
     assert any("No valid primary-oncology" in warning for warning in warnings)
 
 
+def _incomplete_cns_candidate():
+    return {
+        "patient_summary": {"patient_demographics": "58F", "primary_diagnosis": "NSCLC",
+                            "kps_score": 80},
+        "imaging_assessment": {"lesion_count": 2, "max_diameter_cm": 2.3,
+                               "mass_effect": "mild", "key_imaging_findings": "Two BM."},
+        "primary_tumor_assessment": "合成", "molecular_profile": "合成",
+        "surgical_assessment": "合成", "radiation_plan": "合成",
+        "systemic_therapy_recommendation": "合成", "prognostic_assessment": "合成",
+        "mdt_consensus": "合成", "follow_up_protocol": "合成", "overall_confidence": "合成",
+        "claim_citations": [], "treatment_options": [],
+        "cns_exposure_assessment": {
+            "evidence_status": "supported", "penetrance_category": "high",
+            "limitations": "r4 形态的缺失机械字段草稿",
+        },
+    }
+
+
+def test_incomplete_chair_cns_draft_is_replaced_before_strict_final_validation(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from core import v9_orchestrator_graph as graph
+
+    source = primary()
+    source["cns_exposure_assessment"] = {
+        "evidence_status": "supported", "penetrance_category": "high",
+        "category_basis": "agent_interpretation", "evidence_ids": ["po_e08", "po_e09"],
+        "limitations": "合成上游 CNS 判断",
+    }
+    source["oncology_citations"] = [
+        {"claim_id": "po_e08", "claim": "合成 CNS 证据 1", "citation": "Synthetic 1"},
+        {"claim_id": "po_e09", "claim": "合成 CNS 证据 2", "citation": "Synthetic 2"},
+    ]
+    candidate = _incomplete_cns_candidate()
+    with pytest.raises(ValidationError, match="needs evidence and its basis"):
+        graph.MDTFinalReportV31.model_validate(candidate)
+    assert graph.MDTFinalReportDraftV31.model_validate(candidate).cns_exposure_assessment == candidate[
+        "cns_exposure_assessment"]
+
+    bound_schemas = []
+
+    class Structured:
+        def invoke(self, *_args, **_kwargs):
+            try:
+                parsed = bound_schemas[0].model_validate(candidate)
+                error = None
+            except ValidationError as exc:
+                parsed, error = None, exc
+            return {"parsed": parsed, "parsing_error": error,
+                    "raw": AIMessage(content="", response_metadata={"finish_reason": "tool_calls"})}
+
+    class Model:
+        def with_structured_output(self, schema, include_raw):
+            assert include_raw is True
+            bound_schemas.append(schema)
+            return Structured()
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: Model())
+    result = graph.node_orchestrator_review({
+        "patient_input": "synthetic", "messages": [], "revision_count": 1,
+        "run_contract_context": {
+            "evidence_policy": "standard", "systemic_contract_v2": True,
+            "evidence_handoff_version": "1.0.0",
+        },
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "status": "success",
+            "extraction_method": "structured_response", "output": source,
+            "source_revision": 2, "output_id": "run/primary/2",
+        }],
+    })
+    assert bound_schemas == [graph.MDTFinalReportDraftV31]
+    assert result["report_execution_receipt"]["status"] == "complete"
+    final = json.loads(result["final_report"])
+    assert final["cns_exposure_assessment"] == CnsExposureAssessmentV1.model_validate(
+        source["cns_exposure_assessment"]).model_dump()
+    graph.MDTFinalReportV31.model_validate(final)
+
+
+def test_handoff_without_systemic_backfill_keeps_strict_cns_failure_receipt(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from core import v9_orchestrator_graph as graph
+    candidate = _incomplete_cns_candidate()
+    bound_schemas = []
+
+    class Structured:
+        def invoke(self, *_args, **_kwargs):
+            try:
+                parsed, error = bound_schemas[0].model_validate(candidate), None
+            except ValidationError as exc:
+                parsed, error = None, exc
+            return {"parsed": parsed, "parsing_error": error,
+                    "raw": AIMessage(content="", response_metadata={"finish_reason": "tool_calls"})}
+
+    class Model:
+        def with_structured_output(self, schema, include_raw):
+            bound_schemas.append(schema)
+            return Structured()
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: Model())
+    result = graph.node_orchestrator_review({
+        "patient_input": "synthetic", "messages": [], "sa_outputs": [],
+        "run_contract_context": {
+            "evidence_policy": "standard", "systemic_contract_v2": False,
+            "evidence_handoff_version": "1.0.0",
+        },
+    })
+    assert bound_schemas == [graph.MDTFinalReportV31]
+    assert result["final_report"] is None
+    assert result["report_execution_receipt"]["status"] == "incomplete"
+    assert result["report_execution_receipt"]["error_kind"] == "structured_report_contract_failure"
+
+
 @pytest.mark.parametrize("field", [
     "eligibility_and_safety", "monitoring_and_reassessment", "decision_gaps",
 ])

@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
+from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS, iter_claim_collections
 
 from skills.evidence_reliability.scripts.report import (
     audit_findings_schema_errors,
@@ -185,15 +185,14 @@ def _task_source_projection(output, task, scope_tasks=None):
         clinical = submitted_clinical_observation(output)
         projected.update({key: value for key, value in clinical.items()
                           if not key.endswith('_citations') and key != 'surgical_rationale'})
-    for key, value in (output or {}).items():
-        if key.endswith('_citations') and isinstance(value, list):
-            # This batch's binding scope is the union of only its own tasks.
-            # Keep the explicitly requested claim IDs in source order, never
-            # unrelated claims found by recursive scalar/key matching.
-            claims = [review_citation_projection(claim) for claim in value
-                      if isinstance(claim, dict) and claim.get('claim_id') in claim_ids]
-            if claims:
-                projected[key] = claims
+    for key, value in iter_claim_collections(output):
+        # This batch's binding scope is the union of only its own tasks.
+        # Keep the explicitly requested claim IDs in source order, never
+        # unrelated claims found by recursive scalar/key matching.
+        claims = [review_citation_projection(claim) for claim in value
+                  if isinstance(claim, dict) and claim.get('claim_id') in claim_ids]
+        if claims:
+            projected[key] = claims
     serialized = json.dumps(projected, ensure_ascii=False, separators=(',', ':'))
     if len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
         raise ValueError(

@@ -1652,6 +1652,33 @@ def test_withdrawal_disclosure_is_visible_to_binding_reviewer_without_auto_closu
     assert undisclosed == {}
 
 
+def test_surgical_claim_text_cannot_substitute_for_review_visible_withdrawal_disclosure():
+    from core.audit_identity import _task_source_projection
+    from core.local_pharmacy_patch import require_complete_withdrawal_disclosure
+    disclosure = (
+        "NS-C1 withdrawn because the prior wording was unsupported; "
+        "remaining limitation: no surgical recommendation; next reassess with direct evidence."
+    )
+    output = {
+        "surgical_rationale": [{
+            "claim_id": "NS-DISCLOSURE", "claim": disclosure,
+            "citation": "Patient record", "evidence_level": "N/A",
+        }],
+        "local_rejected_alternatives": [],
+    }
+    withdrawn = {
+        "owner": "neurosurgery-specialist", "finding_id": "scr_NS-C1",
+        "target_field": "NS-C1", "withdrawn_claim_ids": ["NS-C1"],
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["NS-C1"]}],
+    }
+    assert require_complete_withdrawal_disclosure(output, "NS-C1") == {
+        "complete": False, "reason": "withdrawal_disclosure_required"}
+    assert disclosure not in json.dumps(_task_source_projection(output, withdrawn))
+    output["local_rejected_alternatives"] = [disclosure]
+    assert require_complete_withdrawal_disclosure(output, "NS-C1")["complete"] is True
+    assert disclosure in json.dumps(_task_source_projection(output, withdrawn))
+
+
 def test_binding_and_workflow_findings_review_the_same_withdrawn_generation():
     from core.revision_tracking import evaluate_tasks
     current = state(("awaiting_clinical_review", "awaiting_clinical_review"))

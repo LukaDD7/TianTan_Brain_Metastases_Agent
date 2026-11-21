@@ -3,6 +3,8 @@ from copy import deepcopy
 
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest
+from core.revision_context import iter_claim_collections
+from skills.evidence_reliability.scripts.binding import is_patient_record_claim
 
 
 # Human-readable explanations for machine binding-failure codes. The codes are
@@ -517,8 +519,7 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import matrix_gaps
                 failures.extend(matrix_gaps(latest, value or []))
             elif kind == "bound_claims":
-                claims = {c.get("claim_id"): c for name, rows in output.items()
-                          if name.endswith("_citations") and isinstance(rows, list)
+                claims = {c.get("claim_id"): c for _, rows in iter_claim_collections(output)
                           for c in rows if isinstance(c, dict)}
                 failed_ids = {f.get("claim_id") for f in valid_binding_findings(record) or []}
                 for cid in check.get("claim_ids", []):
@@ -526,7 +527,8 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                         withdrawn.append(cid)
                         if _references_id(output, cid):
                             failures.append("Withdrawn claim is still referenced by the Output: " + cid)
-                    elif not claims[cid].get("evidence_handle") or cid in failed_ids:
+                    elif ((not is_patient_record_claim(claims[cid])
+                           and not claims[cid].get("evidence_handle")) or cid in failed_ids):
                         failures.append("Claim lacks a valid executed read/source binding: " + cid)
             else:
                 failures.append("Unknown acceptance check: " + str(kind))
@@ -579,8 +581,7 @@ def source_repair_requests(findings, citations, latest):
     source_claims = {
         (r.get("agent"), c.get("claim_id")): c for r in latest
         if valid_clinical_output(r)
-        for name, values in r["output"].items()
-        if name.endswith("_citations") and isinstance(values, list)
+        for _, values in iter_claim_collections(r["output"])
         for c in values if isinstance(c, dict) and c.get("claim_id")}
     by_id = {c.get("claim_id"): c for c in citations if c.get("claim_id")}
     requests = []

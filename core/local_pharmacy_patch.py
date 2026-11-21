@@ -197,15 +197,16 @@ def _disclosure_elements(value):
 
 def require_complete_withdrawal_disclosure(output, claim_id):
     """Mechanical visibility of withdrawal rationale, never automatic approval."""
-    from core.revision_context import submitted_clinical_observation
+    from core.revision_context import iter_claim_collections, submitted_clinical_observation
     projection = submitted_clinical_observation(output)
+    claim_fields = {name for name, _ in iter_claim_collections(projection)}
     assessment = projection.get("pharmacy_assessment") or {}
     disclosures = []
     for finding in assessment.get("findings") or []:
         disclosures.extend(_disclosure_elements(finding))
     disclosures.append(str(assessment.get("limitations") or ""))
     for name, value in projection.items():
-        if name == "pharmacy_assessment" or name.endswith("_citations"):
+        if name == "pharmacy_assessment" or name in claim_fields:
             continue
         disclosures.extend(_disclosure_elements(value))
     for element in disclosures:
