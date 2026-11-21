@@ -355,25 +355,51 @@ def _with_declared_upstream_rule_links(output, outputs):
     return linked
 
 
+def _has_non_drug_hold_monitoring_label(task):
+    option_ids = getattr(task, "option_ids", None) or []
+    label = re.sub(r"\s+", "", getattr(task, "drug_or_regimen", "")).casefold()
+    legacy_labels = {f"暂缓系统治疗（{option_id}）执行阈值" for option_id in option_ids}
+    legacy_labels |= {f"暂缓系统治疗({option_id})执行阈值" for option_id in option_ids}
+    return label == "non_drug_hold_monitoring" or label in legacy_labels
+
+
+def _hold_has_only_non_drug_placeholders(selected):
+    from skills.evidence_reliability.scripts.identity import drug_key, route_key
+    unknown_routes = {"", "unknown", "未知", "不详", "未明确", "未记录", "n/a", "none"}
+    administration_fields = (
+        "dose_value", "dose_basis", "dose_unit", "administration_days", "cycle", "evidence_ids",
+    )
+    for option in selected:
+        for component in option.get("components") or []:
+            if not isinstance(component, dict) or not component.get("drug_name"):
+                return False
+            if (component.get("component_kind", "drug") != "non_drug_placeholder"
+                    or component.get("status") != "held"
+                    or route_key(component.get("route")) not in unknown_routes
+                    or any(component.get(field) for field in administration_fields)
+                    or drug_key(component["drug_name"])[1]):
+                return False
+    return True
+
+
 def _is_non_drug_hold_monitoring(task, outputs):
-    if (task.purpose != "monitoring" or not task.option_ids
-            or any((task.canonical_drug, task.expected_route, task.jurisdiction))
-            or task.regimen_components or task.required_sections):
-        return False
-    label = re.sub(r"\s+", "", task.drug_or_regimen).casefold()
-    legacy_labels = {f"暂缓系统治疗（{option_id}）执行阈值" for option_id in task.option_ids}
-    legacy_labels |= {f"暂缓系统治疗({option_id})执行阈值" for option_id in task.option_ids}
-    if label != "non_drug_hold_monitoring" and label not in legacy_labels:
+    option_ids = getattr(task, "option_ids", None) or []
+    if (getattr(task, "purpose", None) != "monitoring" or not option_ids
+            or any(getattr(task, name, None) for name in (
+                "canonical_drug", "expected_route", "jurisdiction"))
+            or getattr(task, "regimen_components", None)
+            or getattr(task, "required_sections", None)
+            or not _has_non_drug_hold_monitoring_label(task)):
         return False
     primary = next((row for row in outputs
                     if row.get("agent") == "primary-oncology-specialist"
                     and valid_clinical_output(row)), {})
     options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get("systemic_options") or []
     selected = [option for option in options if isinstance(option, dict)
-                and option.get("option_id") in task.option_ids]
-    return (len(selected) == len(set(task.option_ids))
-            and all(option.get("action") == "hold" and not option.get("components")
-                    for option in selected))
+                and option.get("option_id") in option_ids]
+    return (len(selected) == len(set(option_ids))
+            and all(option.get("action") == "hold" for option in selected)
+            and _hold_has_only_non_drug_placeholders(selected))
 
 
 def _target_names(value):

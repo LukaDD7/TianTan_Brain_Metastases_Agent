@@ -18,13 +18,14 @@ from tests.unit.test_pharmacy_execution_ledger import _read_windows
 SCOPE = "r13/oncology-pharmacy-specialist"
 
 
-def _option(option_id, components, action="contingent"):
+def _option(option_id, components, action="contingent", non_drug=False):
     return {
         "option_id": option_id,
         "action": action,
         "title": option_id + " synthetic option",
         "components": [{
             "drug_name": name,
+            **({"component_kind": "non_drug_placeholder"} if non_drug else {}),
             "route": route,
             "status": "held" if action == "hold" else "current",
         } for name, route in components],
@@ -122,7 +123,7 @@ def r13_hydration():
             ("cisplatin", "intravenous"),
             ("dexamethasone（预处理）", "IV"),
         ]),
-        _option("opt_C", [("暂缓系统治疗（opt_C）", None)], action="hold"),
+        _option("opt_C", [("暂缓系统治疗（opt_C）", None)], action="hold", non_drug=True),
         _option("opt_D", [("帕博利珠单抗 (pembrolizumab)（条件性组件）", "IV")]),
     ]
     output, upstream = _draft_output(options)
@@ -217,8 +218,8 @@ def _obligation(output, obligation_id):
                 if row["obligation_id"] == obligation_id)
 
 
-def _generic_monitoring_draft():
-    options = [_option("opt_hold", [], action="hold")]
+def _generic_monitoring_draft(components=None):
+    options = [_option("opt_hold", components or [], action="hold", non_drug=True)]
     output, upstream = _draft_output(options)
     output["pharmacy_assessment"]["evidence_obligations"] = [{
         "obligation_id": "ob_monitoring",
@@ -451,6 +452,84 @@ def test_multiple_jurisdictions_fail_closed(r13_hydration):
         _hydrate(r13_hydration)
 
 
+def test_supportive_option_cannot_use_non_drug_hold_sentinel(r13_hydration):
+    _, _, _, store, context = r13_hydration
+    options = [_option("opt_supportive", [("支持治疗（按需）", None)], action="supportive")]
+    output, upstream = _draft_output(options)
+    output["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "ob_supportive",
+        "option_ids": ["opt_supportive"],
+        "drug_or_regimen": "non_drug_hold_monitoring",
+        "purpose": "monitoring",
+        "explanation": "a future hypothetical medication is not a hold-monitoring task",
+    }]
+    with pytest.raises(
+            ValueError,
+            match="non_drug_hold_monitoring_requires_hold_options:ob_supportive"):
+        hydrate_pharmacy_output(
+            output, upstream_outputs=upstream, source_options=options,
+            receipts=store.rows(), context=context, pharmacy_scope=SCOPE)
+
+
+@pytest.mark.parametrize("component", [
+    {"drug_name": "osimertinib", "route": None, "status": "held"},
+    {"drug_name": "osimertinib", "component_kind": "non_drug_placeholder",
+     "route": None, "status": "held"},
+    {"drug_name": "repotrectinib", "route": None, "status": "held"},
+    {"drug_name": "unregistered_investigational_drug", "route": "IV", "status": "held"},
+    {"drug_name": "unregistered_investigational_drug", "route": None, "status": "held",
+     "dose_value": 100},
+])
+def test_hold_with_actual_drug_attributes_cannot_use_non_drug_sentinel(
+        r13_hydration, component):
+    _, _, _, store, context = r13_hydration
+    options = [_option("opt_hold", [], action="hold")]
+    options[0]["components"] = [component]
+    output, upstream = _draft_output(options)
+    output["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "ob_disguised_drug",
+        "option_ids": ["opt_hold"],
+        "drug_or_regimen": "non_drug_hold_monitoring",
+        "purpose": "monitoring",
+        "explanation": "a real or administration-specific drug needs drug identity review",
+    }]
+    with pytest.raises(
+            ValueError,
+            match="non_drug_hold_monitoring_requires_hold_options:ob_disguised_drug"):
+        hydrate_pharmacy_output(
+            output, upstream_outputs=upstream, source_options=options,
+            receipts=store.rows(), context=context, pharmacy_scope=SCOPE)
+
+
+def test_structural_error_reports_other_unattempted_obligations_in_same_submission(r13_hydration):
+    _, _, _, store, context = r13_hydration
+    options = [
+        _option("opt_bad", [("osimertinib", "oral")]),
+        _option("opt_pending", [("pemetrexed", "IV")]),
+    ]
+    output, upstream = _draft_output(options)
+    output["pharmacy_assessment"]["evidence_obligations"] = [{
+        "obligation_id": "ob_bad",
+        "option_ids": ["opt_bad"],
+        "drug_or_regimen": "cisplatin",
+        "purpose": "implementation",
+        "explanation": "structural mismatch",
+    }, {
+        "obligation_id": "ob_pending",
+        "option_ids": ["opt_pending"],
+        "drug_or_regimen": "pemetrexed",
+        "purpose": "safety",
+        "explanation": "already declared but not executed",
+    }]
+    with pytest.raises(ValueError) as caught:
+        hydrate_pharmacy_output(
+            output, upstream_outputs=upstream, source_options=options,
+            receipts=store.rows(), context=context, pharmacy_scope=SCOPE)
+    message = str(caught.value)
+    assert "obligation_has_no_selected_source_component:ob_bad" in message
+    assert "obligation_not_attempted:ob_pending" in message
+
+
 def test_complete_schema_failure_is_not_silently_accepted(r13_hydration):
     output, _, _, _, _ = r13_hydration
     output["pharmacy_assessment"]["fact_checks"] = []
@@ -672,9 +751,14 @@ def test_non_label_failed_read_is_not_fulfilled(r13_hydration):
 
 
 @pytest.mark.parametrize("retrieval_status", ["content_available", None])
-def test_non_label_complete_contiguous_raw_read_can_be_fulfilled(r13_hydration, retrieval_status):
+@pytest.mark.parametrize("components", [
+    None,
+    [("全身抗肿瘤治疗（暂缓启动）", None)],
+])
+def test_non_label_complete_contiguous_raw_read_can_be_fulfilled(
+        r13_hydration, retrieval_status, components):
     _, _, _, store, context = r13_hydration
-    output, upstream, options = _generic_monitoring_draft()
+    output, upstream, options = _generic_monitoring_draft(components)
     body = {"status": "success", "hits": [{"text": "synthetic monitoring excerpt " * 8}]}
     if retrieval_status is not None:
         body["retrieval_status"] = retrieval_status

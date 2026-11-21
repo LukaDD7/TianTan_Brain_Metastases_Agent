@@ -416,6 +416,8 @@ def apply_stable_pharmacy_revision(record, patch, tasks, *, hydration_context=No
             _upsert(assessment, field, value, scope)
         submitted_fields.append(field)
 
+    from core.pharmacy_output_hydration import reject_new_unattempted_obligations
+    reject_new_unattempted_obligations(record.get("output"), output)
     normalized_assessment = PharmacyAssessment.model_validate(assessment).model_dump()
     for field in submitted_fields:
         if (clinical_revalidation

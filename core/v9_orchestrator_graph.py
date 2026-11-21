@@ -2005,10 +2005,15 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             error_message = str(exc)
             schema_recovery_available = False
     elif hydration_context is not None:
-        from core.pharmacy_output_hydration import hydrate_pharmacy_output
+        from core.pharmacy_output_hydration import (
+            hydrate_pharmacy_output, reject_new_unattempted_obligations,
+        )
         try:
             final_output = hydrate_pharmacy_output(
                 final_output, **hydration_context)
+            if is_revision:
+                reject_new_unattempted_obligations(
+                    state.get("prior_output"), final_output)
         except (ValueError, TypeError, KeyError) as exc:
             status = "failed"
             error_type = "PharmacyContractValidationError"

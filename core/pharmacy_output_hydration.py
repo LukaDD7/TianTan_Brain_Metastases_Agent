@@ -11,6 +11,8 @@ from skills.evidence_reliability.scripts.identity import SECTION_ALIASES, drug_k
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
     PHARMACY_AGENT,
     _execution_receipt_matches,
+    _has_non_drug_hold_monitoring_label,
+    _is_non_drug_hold_monitoring,
     _target_names,
 )
 
@@ -84,21 +86,33 @@ def _name_keys(value):
     return keys
 
 
-def _generic_monitoring(obligation):
+def _patient_parameter_monitoring(obligation):
     if obligation.get("purpose") != "monitoring":
         return False
     label = re.sub(r"\s+", "", str(obligation.get("drug_or_regimen") or "")).casefold()
     parameter_label = re.sub(r"[（(][^()（）]*[）)]", "", label)
-    return (label == "non_drug_hold_monitoring" or "hold_monitoring" in label
-            or "暂缓" in label or "执行阈值" in label
-            or parameter_label in {"给药前安全参数核验", "安全参数核验"})
+    return parameter_label in {"给药前安全参数核验", "安全参数核验"}
 
 
-def _obligation_metadata(obligation, table):
+def _obligation_metadata(obligation, table, upstream_outputs):
     selected = _selected_options(
         obligation.get("option_ids") or [], table,
         location=f"evidence_obligations.{obligation.get('obligation_id')}")
-    if _generic_monitoring(obligation):
+    task = SimpleNamespace(**{
+        **obligation,
+        "canonical_drug": None,
+        "expected_route": None,
+        "jurisdiction": None,
+        "regimen_components": [],
+        "required_sections": [],
+    })
+    if _is_non_drug_hold_monitoring(task, upstream_outputs):
+        return [], None, None
+    if _has_non_drug_hold_monitoring_label(task):
+        raise ValueError(
+            "non_drug_hold_monitoring_requires_hold_options:"
+            + str(obligation.get("obligation_id")))
+    if _patient_parameter_monitoring(obligation):
         return [], None, None
     targets = _name_keys(obligation.get("drug_or_regimen"))
     source_keys = set()
@@ -326,6 +340,33 @@ def _contract_findings(hydrated, upstream_outputs, receipts, context, pharmacy_s
         raise ValueError("pharmacy_contract_validation_failed") from exc
 
 
+def _obligation_clinical_identity(row):
+    return (
+        tuple(sorted(str(option_id) for option_id in row.get("option_ids") or [])),
+        str(row.get("drug_or_regimen") or ""),
+        str(row.get("purpose") or ""),
+    )
+
+
+def reject_new_unattempted_obligations(prior_output, candidate_output):
+    prior_assessment = (prior_output or {}).get("pharmacy_assessment") or {}
+    candidate_assessment = (candidate_output or {}).get("pharmacy_assessment") or {}
+    prior = {
+        row.get("obligation_id"): _obligation_clinical_identity(row)
+        for row in prior_assessment.get("evidence_obligations") or []
+        if isinstance(row, dict)
+    }
+    introduced = sorted(
+        str(row.get("obligation_id"))
+        for row in candidate_assessment.get("evidence_obligations") or []
+        if isinstance(row, dict) and row.get("status") == "not_attempted"
+        and prior.get(row.get("obligation_id")) != _obligation_clinical_identity(row)
+    )
+    if introduced:
+        raise ValueError(
+            "revision_introduces_unexecuted_obligations:" + ",".join(introduced))
+
+
 def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipts,
                             context, pharmacy_scope) -> dict:
     """Hydrate mechanical fields without changing clinical text or source hash."""
@@ -344,8 +385,15 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
     for read in ledger["reads"]:
         reads_by_parent.setdefault(read["parent_receipt_id"], []).append(read)
 
+    structural_errors = []
+    unattempted = []
     for obligation in assessment.get("evidence_obligations") or []:
-        components, canonical_drug, expected_route = _obligation_metadata(obligation, table)
+        try:
+            components, canonical_drug, expected_route = _obligation_metadata(
+                obligation, table, upstream_outputs)
+        except ValueError as exc:
+            structural_errors.append(str(exc))
+            continue
         obligation.update({
             "canonical_drug": canonical_drug,
             "expected_route": expected_route,
@@ -373,6 +421,11 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
         obligation["required_sections"] = required
         obligation["receipt_ids"] = _receipt_ids(matches, reads_by_parent, context)
         obligation["status"] = _status(matches, has_body, complete)
+        if obligation["status"] == "not_attempted":
+            unattempted.append("obligation_not_attempted:" + str(
+                obligation.get("obligation_id")))
+    if structural_errors:
+        raise ValueError(";".join([*structural_errors, *unattempted]))
 
     findings = _contract_findings(
         hydrated, upstream_outputs, receipts, context, pharmacy_scope)

@@ -228,6 +228,69 @@ def test_sparse_obligation_hydration_preserves_unsubmitted_prior_rows():
     assert metadata["changed_fields"] == ["evidence_obligations"]
 
 
+def test_whole_list_revision_rejects_new_unattempted_obligation():
+    record, hydration_context = _hydratable_record()
+    drafts = [{
+        "obligation_id": "OB-1", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "safety",
+        "explanation": "Update the existing task.",
+    }, {
+        "obligation_id": "OB-NEW", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "monitoring",
+        "explanation": "Do not create a new task merely to explain a gap.",
+    }]
+    with pytest.raises(
+            ValueError, match="revision_introduces_unexecuted_obligations:OB-NEW"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=drafts),
+            [_task("evidence_obligations")], hydration_context=hydration_context)
+
+
+def test_revision_cannot_redefine_existing_id_as_a_new_unattempted_task():
+    record, hydration_context = _hydratable_record()
+    draft = {
+        "obligation_id": "OB-1", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "interaction",
+        "explanation": "The same ID now names a different clinical evidence question.",
+    }
+    with pytest.raises(
+            ValueError, match="revision_introduces_unexecuted_obligations:OB-1"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[draft]),
+            [_task("evidence_obligations")], hydration_context=hydration_context)
+
+
+@pytest.mark.parametrize("execution_status", ["attempted_failed", "partial_content"])
+def test_revision_does_not_reject_new_obligation_with_real_execution(
+        execution_status):
+    from core.evidence_receipts import ReceiptStore
+
+    record, hydration_context = _hydratable_record()
+    context = hydration_context["context"]
+    store = ReceiptStore(context, hydration_context["pharmacy_scope"])
+    failed = execution_status == "attempted_failed"
+    store.record("pharmacy_label_lookup", {
+        "drug_name": "synthetic", "expected_route": "oral",
+        "required_sections": "warnings_precautions",
+    }, {
+        "status": "error" if failed else "success",
+        "retrieval_status": "error" if failed else "content_available",
+        "identity": {"canonical_name": "synthetic", "route": "oral"},
+        "safety_sections": {} if failed else {"warnings_precautions": "unread body"},
+    })
+    hydration_context["receipts"] = store.rows()
+    draft = {
+        "obligation_id": "OB-NEW", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "safety",
+        "explanation": "Execution owns the disclosed failed or partial state.",
+    }
+    merged, _ = apply_stable_pharmacy_revision(
+        record, _patch(evidence_obligations=[draft]),
+        [_task("evidence_obligations")], hydration_context=hydration_context)
+    assert merged["pharmacy_assessment"]["evidence_obligations"][0]["status"] == (
+        execution_status)
+
+
 def test_recovery_projection_uses_same_sparse_matrix_hydration_and_preserves_prior():
     record, hydration_context = _hydratable_record()
     before = deepcopy(record["output"])
@@ -1142,7 +1205,9 @@ def test_note_only_rejected_patch_uses_bounded_clinical_completion(monkeypatch, 
 
 
 @pytest.mark.parametrize("valid_completion", [True, False])
-def test_invalid_prior_output_uses_complete_structured_rebuild(monkeypatch, valid_completion):
+@pytest.mark.parametrize("introduce_unattempted", [False, True])
+def test_invalid_prior_output_uses_complete_structured_rebuild(
+        monkeypatch, valid_completion, introduce_unattempted):
     import core.v9_orchestrator_graph as graph
     from types import SimpleNamespace
     from langchain_core.messages import AIMessage, ToolMessage
@@ -1153,9 +1218,21 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(monkeypatch, vali
 
     context, store, _, record = fixture()
     context["pharmacy_execution_mode"] = "stable_v1"
-    completion = record["output"] if valid_completion else {
+    completion = deepcopy(record["output"]) if valid_completion else {
         "raw_text": "still not a valid pharmacy Output",
     }
+    if valid_completion:
+        completion["pharmacy_assessment"]["evidence_obligations"] = [{
+            "obligation_id": "ob_existing_patient_gap", "option_ids": [],
+            "drug_or_regimen": "给药前安全参数核验", "purpose": "monitoring",
+            "explanation": "The invalid prior output already declared this patient-data gap.",
+        }]
+    if valid_completion and introduce_unattempted:
+        completion["pharmacy_assessment"]["evidence_obligations"].append({
+            "obligation_id": "ob_new_patient_gap", "option_ids": [],
+            "drug_or_regimen": "给药前安全参数核验", "purpose": "monitoring",
+            "explanation": "A patient-data gap must not become a new external evidence task.",
+        })
     messages = [
         AIMessage(content="", tool_calls=[{
             "id": "rebuilt-output", "name": "OncologyPharmacyOutput", "args": completion,
@@ -1208,7 +1285,13 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(monkeypatch, vali
             "review_option_ids": [],
             "is_revision": True,
             "source_revision": 1,
-            "prior_output": {"raw_text": "invalid", "_note": "schema recovery failed"},
+            "prior_output": {
+                "raw_text": "invalid", "_note": "schema recovery failed",
+                "pharmacy_assessment": {"evidence_obligations": [{
+                    "obligation_id": "ob_existing_patient_gap", "option_ids": [],
+                    "drug_or_regimen": "给药前安全参数核验", "purpose": "monitoring",
+                }]},
+            },
             "revision_tasks": [_task("ph_1")],
         }, {"configurable": {"thread_id": "synthetic-rebuild", "trace_run_dir": "synthetic"}})
 
@@ -1216,9 +1299,14 @@ def test_invalid_prior_output_uses_complete_structured_rebuild(monkeypatch, vali
     assert captured["response_format"].schema.__name__ == OncologyPharmacyOutput.__name__
     assert captured["response_format"].schema is not OncologyPharmacyOutput
     assert "stable_revision" not in output_record
-    if valid_completion:
+    if valid_completion and not introduce_unattempted:
         assert output_record["status"] == "success"
         assert output_record["output"]["pharmacy_assessment"]["source_context_sha256"] == "a" * 64
+    elif valid_completion:
+        assert output_record["status"] == "failed"
+        assert output_record["error_type"] == "PharmacyContractValidationError"
+        assert "revision_introduces_unexecuted_obligations:ob_new_patient_gap" in (
+            output_record["error_message"])
     else:
         assert output_record["status"] == "failed"
         assert output_record["extraction_method"] == "error"

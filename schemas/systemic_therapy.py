@@ -36,6 +36,9 @@ class PatientFact(BaseModel):
 
 class RegimenComponent(BaseModel):
     drug_name: str
+    component_kind: Literal["drug", "non_drug_placeholder"] = Field(
+        default="drug",
+        description="Use non_drug_placeholder only for a hold/supportive planning placeholder that names no actual medication; unknown or unregistered drugs remain drug.")
     raw_drug_name: str | None = None
     route: str | None = None
     status: Literal["current", "recent", "held", "stopped", "historical", "unknown"]

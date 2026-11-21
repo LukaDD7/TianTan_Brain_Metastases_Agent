@@ -77,7 +77,7 @@ eligibility_and_safety把两条链分开：rule_statement+rule_evidence_ids是�
 
 ## 5. 方案比较与适用性
 
-systemic_options[]稳定option_id；action为continue/hold/modify/switch/supportive/contingent；写目标区室、完整组件、理由、选择条件、限制、备选和不选原因。患者偏好、既往失败和毒性、支持与复评进入比较；不把“能进脑”排在病理/人群/线次适用性之前。
+systemic_options[]稳定option_id；action为continue/hold/modify/switch/supportive/contingent；写目标区室、完整组件、理由、选择条件、限制、备选和不选原因。实际药物组件的component_kind保持默认drug，无需额外填写；只有不指代任何具体药物的hold/supportive规划占位才显式写component_kind=non_drug_placeholder，未收录、身份不明或未来可能选择的真实药物仍是drug，不得标成占位。患者偏好、既往失败和毒性、支持与复评进入比较；不把“能进脑”排在病理/人群/线次适用性之前。
 
 每个高影响claim在oncology_citations写稳定claim_id，例如po_e01，不用REF-X；bundle的evidence_ids/rule_evidence_ids只能引用这些claim_id。来源工具参数必须足够回放，source_core_summary包含原文核心段落和条件。固定库命中同时复制source_provenance的document_id/source_sha256/source_version/pdf_pages/block_id/extraction_version/quality_status/corpus_id/line_range，不能编hash/页码。
 
