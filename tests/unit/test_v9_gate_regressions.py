@@ -159,12 +159,13 @@ def test_gate_1_does_not_let_inconsistent_auditor_veto_override_passing_findings
     assert out["gate_1_metrics"]["support_consistency_rate"] == pytest.approx(15 / 17)
 
 
-def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass():
+@pytest.mark.parametrize("pass_threshold", [False, True])
+def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass(pass_threshold):
     out = node_gate_1({
         "audit_result": {
             "evidence_grounding_rate": 1.0,
             "support_consistency_rate": 1.0,
-            "pass_threshold": False,
+            "pass_threshold": pass_threshold,
             "detected_violations": [{"rule_id": "SI-001", "severity": "critical"}],
             "audit_findings": [{"support_consistency": True} for _ in range(10)],
         },
@@ -172,6 +173,9 @@ def test_gate_1_keeps_safety_violations_as_hard_veto_even_when_scores_pass():
     })
 
     assert out["gate_1_passed"] is False
+    assert route_after_gate_1({
+        "gate_1_passed": out["gate_1_passed"], "revision_count": 3,
+    }) == "node_orchestrator_failure_arbitration"
 
 
 def test_gate_1_soft_warns_when_auditor_text_flags_partial_support_but_metrics_pass():
@@ -1413,6 +1417,23 @@ def test_failure_arbitration_admission_requires_current_complete_audit():
     assert route == "node_evidence_audit"
 
 
+def test_warning_admission_cannot_bypass_holistic_safety_veto():
+    report = json.dumps({"claim_citations": []})
+    import hashlib
+    route = route_after_failure_arbitration({
+        "final_report": report,
+        "report_execution_receipt": {"status": "complete"},
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audited_report_sha256": hashlib.sha256(report.encode()).hexdigest(),
+            "detected_violations": [{"rule_id": "PERIOP", "severity": "major"}],
+        },
+        "failure_arbitration_decision": {
+            "failure_stage": "gate_1", "action": "continue_with_warnings"},
+    })
+    assert route == END
+
+
 def test_failure_arbitration_cannot_reaudit_after_exhausting_gate_1_override():
     route = route_after_failure_arbitration({
         "final_report": json.dumps({"claim_citations": []}),
@@ -1930,6 +1951,27 @@ def test_arbitration_failure_predicate_matches_scr_semantics():
     assert len(projected_ids) == 4
 
 
+def test_patient_record_not_applicable_replay_is_not_an_external_repair_failure():
+    from core.v9_orchestrator_graph import _failing_audit_findings, _scr_repair_requests
+    finding = {
+        "claim_id": "patient_fact", "support_consistency": True,
+        "semantic_support_status": "direct", "patient_applicability": "applicable",
+        "physical_traceability": False, "physical_replay_status": "not_applicable",
+    }
+    citation = {
+        "claim_id": "patient_fact", "source_claim_id": "patient_fact",
+        "source_agent": "neurosurgery-specialist", "tool_name": "patient_record",
+        "claim": "Patient-record fact", "source_claim": "Patient-record fact",
+    }
+    state = _scr_state(findings=[finding], citations=[citation])
+    assert _failing_audit_findings(state["audit_result"], json.loads(state["final_report"])) == []
+    assert _scr_repair_requests(state) == []
+    external = {**citation, "tool_name": "search_evidence"}
+    external_state = _scr_state(findings=[finding], citations=[external])
+    assert len(_failing_audit_findings(
+        external_state["audit_result"], json.loads(external_state["final_report"]))) == 1
+
+
 def test_execution_failures_do_not_consume_clinical_revision_budget():
     """Truncation/parse/missing-report failures are execution events, not
     clinical revisions: revision_count must not grow when no report was
@@ -1976,6 +2018,261 @@ def test_successful_report_still_consumes_revision_budget():
         result = node_orchestrator_review(state)
     assert result["final_report"]
     assert result["revision_count"] == 2
+
+
+def test_report_revision_receives_holistic_gate_veto_details():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    report = _mock_report_for_budget()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": report, "parsing_error": None, "raw": AIMessage(content="ok")}
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    violation = {
+        "rule_id": "PERIOP_ANTI_VEGF_HOLD_WINDOW_0001",
+        "rule_name": "Conflicting holding windows",
+        "severity": "major",
+        "description": "The report gives both 28 and 42 days.",
+        "remediation": "Use the single SA-supported holding rule everywhere.",
+        "clinical_reason": "Inconsistent instructions create bleeding and wound risk.",
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [], "conflict_records": [], "revision_count": 1,
+        "gate_1_passed": False,
+        "audit_result": {
+            "support_consistency_rate": 0.75,
+            "detected_violations": [violation],
+        },
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        result = node_orchestrator_review(state)
+    assert result["final_report"]
+    prompt = structured.invoke.call_args.args[0][0].content
+    assert "HOLISTIC SAFETY VIOLATIONS" in prompt
+    assert violation["rule_id"] in prompt
+    assert violation["description"] in prompt
+    assert violation["remediation"] in prompt
+
+
+@pytest.mark.parametrize("failure_kind", ["truncation", "schema"])
+def test_execution_retry_preserves_stale_safety_feedback_but_not_audit_authority(failure_kind):
+    from unittest.mock import MagicMock, patch
+    from pydantic import BaseModel, ValidationError
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    violation = {
+        "rule_id": "PERIOP_ANTI_VEGF_HOLD_WINDOW_0001",
+        "rule_name": "Conflicting holding windows",
+        "severity": "major",
+        "description": "The report gives both 28 and 42 days.",
+        "remediation": "Use the single SA-supported holding rule everywhere.",
+        "clinical_reason": "Inconsistent instructions create bleeding and wound risk.",
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [], "conflict_records": [], "revision_count": 1,
+        "final_report": json.dumps({"claim_citations": []}),
+        "gate_1_passed": False,
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "detected_violations": [violation],
+        },
+    }
+    if failure_kind == "schema":
+        class RequiredField(BaseModel):
+            value: int
+        try:
+            RequiredField()
+        except ValidationError as exc:
+            parsing_error = exc
+        first_response = {
+            "parsed": None, "parsing_error": parsing_error,
+            "raw": AIMessage(content="{}", response_metadata={"finish_reason": "stop"}),
+        }
+    else:
+        first_response = {
+            "parsed": None, "parsing_error": None,
+            "raw": AIMessage(content="", response_metadata={"finish_reason": "length"}),
+        }
+    first_structured = MagicMock()
+    first_structured.invoke.return_value = first_response
+    first_llm = MagicMock()
+    first_llm.with_structured_output.return_value = first_structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=first_llm):
+        failed = node_orchestrator_review(state)
+    assert failed["final_report"] is None
+    assert failed["audit_result"] == {}
+    feedback = failed["report_execution_receipt"]["revision_feedback"]
+    assert feedback["status"] == "complete"
+    assert feedback["violations"] == [violation]
+    assert feedback["source_report_sha256"]
+
+    second_structured = MagicMock()
+    second_structured.invoke.return_value = {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }
+    second_llm = MagicMock()
+    second_llm.with_structured_output.return_value = second_structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=second_llm):
+        recovered = node_orchestrator_review({**state, **failed})
+    prompt = second_structured.invoke.call_args.args[0][0].content
+    assert "HOLISTIC SAFETY VIOLATIONS" in prompt
+    assert violation["rule_id"] in prompt
+    assert violation["remediation"] in prompt
+    assert '"stale_revision_feedback": true' in prompt
+    assert recovered["audit_result"]["audit_execution_status"] == "incomplete"
+    assert recovered["audit_result"]["detected_violations"] == []
+
+
+def test_oversized_safety_feedback_fails_delivery_closed():
+    from core.v9_orchestrator_graph import _holistic_violation_feedback
+    row = {key: "x" for key in (
+        "rule_id", "rule_name", "severity", "description", "remediation", "clinical_reason")}
+    row["remediation"] = "x" * 4001
+    feedback = _holistic_violation_feedback({"detected_violations": [row]}, "{}")
+    assert feedback["status"] == "incomplete"
+    assert feedback["violations"] == []
+    assert feedback["error"] == "violation_field_exceeds_bounded_delivery"
+
+
+def _safety_feedback_row():
+    return {
+        "rule_id": "PERIOP_ANTI_VEGF_HOLD_WINDOW_0001",
+        "rule_name": "Conflicting holding windows",
+        "severity": "major",
+        "description": "The report gives both 28 and 42 days.",
+        "remediation": "Use the single SA-supported holding rule everywhere.",
+        "clinical_reason": "Inconsistent instructions create bleeding and wound risk.",
+    }
+
+
+@pytest.mark.parametrize("damage", [
+    "not_a_dict", "bad_hash", "bad_row", "oversized", "empty_bad_hash",
+    "missing_rows", "none_rows", "dict_rows", "string_rows",
+])
+def test_stored_safety_feedback_is_revalidated_at_consumer(damage):
+    from core.v9_orchestrator_graph import _report_revision_feedback
+    stored = {
+        "status": "complete", "source_report_sha256": "a" * 64,
+        "violations": [_safety_feedback_row()],
+    }
+    if damage == "not_a_dict":
+        stored = "broken checkpoint value"
+    elif damage == "bad_hash":
+        stored["source_report_sha256"] = "not-a-sha256"
+    elif damage == "bad_row":
+        stored["violations"] = [{"rule_id": "missing required fields"}]
+    elif damage == "oversized":
+        stored["violations"][0]["remediation"] = "x" * 4001
+    elif damage == "empty_bad_hash":
+        stored.update(source_report_sha256="bad", violations=[])
+    elif damage == "missing_rows":
+        del stored["violations"]
+    elif damage == "none_rows":
+        stored["violations"] = None
+    elif damage == "dict_rows":
+        stored["violations"] = {}
+    elif damage == "string_rows":
+        stored["violations"] = ""
+
+    feedback = _report_revision_feedback(
+        {"audit_result": {}, "final_report": None},
+        {"revision_feedback": stored},
+    )
+
+    assert feedback["status"] == "incomplete"
+    assert feedback["violations"] == []
+    assert feedback["stale_revision_feedback"] is True
+    assert feedback["error"] == "invalid_stored_violation_feedback"
+
+
+def test_current_report_hash_mismatch_does_not_fall_back_to_stored_feedback():
+    from core.v9_orchestrator_graph import _report_revision_feedback
+    feedback = _report_revision_feedback({
+        "final_report": "{}",
+        "audit_result": {
+            "audited_report_sha256": "0" * 64,
+            "detected_violations": [_safety_feedback_row()],
+        },
+    }, {"revision_feedback": {
+        "status": "complete", "source_report_sha256": "a" * 64,
+        "violations": [_safety_feedback_row()],
+    }})
+
+    assert feedback["status"] == "incomplete"
+    assert feedback["error"] == "violation_source_report_hash_mismatch"
+    assert "stale_revision_feedback" not in feedback
+
+
+def test_valid_empty_stored_feedback_without_report_hash_is_not_a_defect():
+    from core.v9_orchestrator_graph import _report_revision_feedback
+    feedback = _report_revision_feedback(
+        {"audit_result": {}, "final_report": None},
+        {"revision_feedback": {
+            "status": "complete", "source_report_sha256": None, "violations": [],
+        }},
+    )
+    assert feedback["status"] == "complete"
+    assert feedback["violations"] == []
+    assert "stale_revision_feedback" not in feedback
+
+
+def test_stored_feedback_from_another_current_report_is_not_delivered():
+    import hashlib
+    from core.v9_orchestrator_graph import _report_revision_feedback
+    feedback = _report_revision_feedback({
+        "final_report": "{}", "audit_result": {},
+    }, {"revision_feedback": {
+        "status": "complete", "source_report_sha256": "a" * 64,
+        "violations": [_safety_feedback_row()],
+    }})
+    assert feedback["status"] == "incomplete"
+    assert feedback["error"] == "stored_violation_source_report_hash_mismatch"
+    assert feedback["source_report_sha256"] == hashlib.sha256(b"{}").hexdigest()
+
+
+def test_second_consecutive_truncation_preserves_original_safety_feedback():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [], "conflict_records": [], "revision_count": 1,
+        "final_report": json.dumps({"claim_citations": []}),
+        "gate_1_passed": False,
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "detected_violations": [_safety_feedback_row()],
+        },
+    }
+    truncated = {
+        "parsed": None, "parsing_error": None,
+        "raw": AIMessage(content="", response_metadata={"finish_reason": "length"}),
+    }
+    first_structured = MagicMock()
+    first_structured.invoke.return_value = truncated
+    first_llm = MagicMock()
+    first_llm.with_structured_output.return_value = first_structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=first_llm):
+        first = node_orchestrator_review(state)
+
+    second_structured = MagicMock()
+    second_structured.invoke.return_value = truncated
+    second_llm = MagicMock()
+    second_llm.with_structured_output.return_value = second_structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=second_llm):
+        second = node_orchestrator_review({**state, **first})
+
+    feedback = second["report_execution_receipt"]["revision_feedback"]
+    assert second["final_report"] is None
+    assert second["audit_result"] == {}
+    assert feedback["status"] == "complete"
+    assert feedback["violations"] == [_safety_feedback_row()]
+    assert feedback["stale_revision_feedback"] is True
+    assert "HOLISTIC SAFETY VIOLATIONS" in second_structured.invoke.call_args.args[0][0].content
 
 
 def _mock_report_for_budget():

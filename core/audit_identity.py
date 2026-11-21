@@ -587,6 +587,17 @@ def _audit_claim_projection(claim):
 def holistic_report_projection(report):
     """Clinical report wording, current typed actions, and no duplicated bundles."""
     projected = claim_batch_report_projection(report, [])
+    claims = active_claims(report)
+    projected.pop('claim_citations', None)
+    projected['projection_contract'] = {
+        'scope': 'current_report_wording_only',
+        'active_claim_count': len(claims),
+        'active_claim_ids': [claim['claim_id'] for claim in claims],
+        'active_claims_location': 'CONTEXT 1.bounded_source_excerpts',
+        'instruction': ('These IDs describe the separately supplied active claims; '
+                        'the empty batch used to build this wording projection is not '
+                        'an empty final-report claim list.'),
+    }
     projected['current_actions'] = deepcopy(report.get('proposed_actions') or [])
     return projected
 def _source_audit_projection(record):
@@ -720,6 +731,13 @@ def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=Fal
           'For a directly verified patient fact, use applicable, not direct_patient_fact. '
           'For a general source applied to this patient, use extrapolated; scope limits belong in '
           'audit_comments, never in the enum value. '
+          'Judge patient_applicability for the exact claim as written and its actual role in this report, '
+          'not merely whether the patient currently satisfies every treatment-eligibility trigger. '
+          'A directly supported conditional claim whose trigger is unknown remains applicable or '
+          'extrapolated when the report preserves that trigger and uses it only as a conditional pathway; '
+          'record the unmet/unknown trigger in audit_comments instead of automatically choosing uncertain. '
+          'Use uncertain when applicability as written genuinely cannot be judged, and not_applicable when '
+          'the source condition excludes this patient or the report applies the claim outside its stated scope. '
           'Preserve uncertainty; never invent evidence or upgrade partial support to direct.'
     )
 
@@ -742,7 +760,12 @@ For each claim, read its source_core_summary and compare it with the exact clini
 Independently judge physical replay, semantic support, patient applicability and evidence level.
 Fill every schema field, including all three semantic statuses and nonempty claim-specific
 audit_comments. An empty judgment, null status or copied prefix is not a completed audit.
-Preserve uncertainty; do not invent evidence or upgrade partial support to direct."""
+Patient applicability concerns the exact claim as written and its role in the report, not just
+current treatment eligibility. When a supported claim explicitly preserves an unknown biomarker,
+diagnosis or other trigger and the report uses it only conditionally, judge that conditional claim
+applicable/extrapolated as appropriate and explain the unresolved trigger in audit_comments; do not
+automatically mark it uncertain. Use not_applicable when the patient is outside the source scope or
+the report ignores that scope. Preserve uncertainty; do not invent evidence or upgrade partial support to direct."""
 
 
 def validate_batch_judgments(claims, response):

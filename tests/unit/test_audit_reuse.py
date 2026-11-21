@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 
 from langchain_core.messages import AIMessage
+import pytest
+
 from core.audit_identity import (
     AuditBatchOutput, HolisticAuditOutput, audit_active_claims,
 )
@@ -61,6 +63,29 @@ def test_only_changed_claim_gets_a_fresh_audit_and_reused_verdict_is_preserved()
     assert merged['audit_findings'][1]['semantic_support_status'] == 'partial'
     assert merged['audit_execution_status'] == 'complete'
     assert merged['audit_reuse']['reused_claim_ids'] == ['c1']
+
+
+def test_legacy_policy_fingerprints_are_never_reused_for_same_report():
+    from core.audit_reuse import (
+        AUDIT_CLAIM_PROJECTION_FIELDS, _digest, _report_projection,
+        audit_findings_match_current_policy,
+    )
+    current = report()
+    previous = previous_audit()
+    for row in previous['audit_findings']:
+        claim = next(claim for claim in current['claim_citations']
+                     if claim['claim_id'] == row['claim_id'])
+        row['audit_context_fingerprint'] = _digest({
+            'report_context': _report_projection(current),
+            'claim': {key: claim.get(key) for key in AUDIT_CLAIM_PROJECTION_FIELDS},
+        })
+    plan = audit_reuse_plan(previous, current)
+    assert not plan['reusable']
+    assert [claim['claim_id'] for claim in plan['pending']] == ['c1', 'c2']
+    assert not audit_findings_match_current_policy(
+        current, previous['audit_findings'])
+    assert audit_findings_match_current_policy(
+        current, previous_audit()['audit_findings'])
 
 
 def test_changed_report_context_forces_both_claims_to_be_reviewed():
@@ -189,6 +214,102 @@ def test_graph_audit_transport_recovery_keeps_reused_claim_out_of_new_calls(monk
     preserved = next(row for row in recovered['audit_findings'] if row['claim_id'] == 'duration')
     assert preserved['audit_reuse_status'] == 'exact_claim_and_context_reused'
     assert preserved['semantic_support_status'] == 'direct'
+
+
+@pytest.mark.parametrize('malformed_previous', [False, True])
+def test_recovery_reuses_only_valid_previous_findings(monkeypatch, malformed_previous):
+    import hashlib
+    import core.v9_orchestrator_graph as graph
+    from tests.unit.test_holistic_audit_contract import (
+        AuditModel, audit_state, install_auditor,
+    )
+    from tests.unit.test_audit_identity import _finding
+    state = audit_state()
+    current = json.loads(state['final_report'])
+    current['claim_citations'].extend([{
+        'claim_id': 'new-claim', 'claim': 'new claim', 'citation': 'new source',
+        'source_core_summary': 'new evidence', 'evidence_level': 'N/A', 'verified': True,
+    }, {
+        'claim_id': 'never-audited', 'claim': 'unreviewed claim', 'citation': 'other source',
+        'source_core_summary': 'other evidence', 'evidence_level': 'N/A', 'verified': True,
+    }])
+    state['final_report'] = json.dumps(current)
+    report_sha = hashlib.sha256(state['final_report'].encode()).hexdigest()
+    old = previous_audit()['audit_findings'][0]
+    old['claim_id'] = 'duration'
+    old.update(_finding('duration'))
+    old['claim'] = current['claim_citations'][0]['claim']
+    old['citation'] = current['claim_citations'][0]['citation']
+    old['audit_context_fingerprint'] = audit_claim_fingerprint(
+        current, current['claim_citations'][0])
+    if malformed_previous:
+        old['claim'] = 'stale text that does not match the current claim'
+    state['audit_result'] = {
+        'audit_execution_status': 'incomplete', 'audited_report_sha256': report_sha,
+        'audit_findings': [old], 'audit_receipt': {'status': 'complete'},
+        'audit_coverage': {'retryable_claim_ids': ['new-claim']},
+        'audit_execution_error': {
+            'kind': 'retryable_transport', 'claim_ids': ['new-claim']},
+    }
+    state['audit_recovery'] = {
+        'status': 'pending', 'attempt': 0, 'audited_report_sha256': report_sha,
+        'claim_ids': ['new-claim'],
+    }
+    model = AuditModel([{}], _finding('new-claim'))
+    graph = install_auditor(monkeypatch, model)
+
+    result = graph.node_evidence_audit(state)
+
+    audit = result['audit_result']
+    assert audit['audit_execution_status'] == 'incomplete'
+    assert audit['audit_reuse']['reused_claim_ids'] == (
+        [] if malformed_previous else ['duration'])
+    assert audit['audit_reuse']['freshly_audited_claim_ids'] == ['new-claim']
+    assert audit['_python_metrics']['missing_audit_claim_ids'] == (
+        ['duration', 'never-audited'] if malformed_previous else ['never-audited'])
+
+
+def test_legacy_policy_transport_recovery_falls_back_to_full_claim_audit(monkeypatch):
+    import hashlib
+    import core.v9_orchestrator_graph as graph
+    from tests.unit.test_holistic_audit_contract import (
+        AuditModel, audit_state, claim_judgment, install_auditor,
+    )
+    from tests.unit.test_audit_identity import _finding
+    state = audit_state()
+    current = json.loads(state['final_report'])
+    current['claim_citations'].append({
+        'claim_id': 'new-claim', 'claim': 'new claim', 'citation': 'new source',
+        'source_core_summary': 'new evidence', 'evidence_level': 'N/A', 'verified': True,
+    })
+    state['final_report'] = json.dumps(current)
+    report_sha = hashlib.sha256(state['final_report'].encode()).hexdigest()
+    old = previous_audit()['audit_findings'][0]
+    old['claim_id'] = 'duration'
+    old.update(_finding('duration'))
+    old['claim'] = current['claim_citations'][0]['claim']
+    old['citation'] = current['claim_citations'][0]['citation']
+    old['audit_context_fingerprint'] = 'legacy-policy-fingerprint'
+    state['audit_result'] = {
+        'audit_execution_status': 'incomplete', 'audited_report_sha256': report_sha,
+        'audit_findings': [old], 'audit_receipt': {'status': 'complete'},
+        'audit_coverage': {'retryable_claim_ids': ['new-claim']},
+        'audit_execution_error': {'kind': 'retryable_transport',
+                                  'claim_ids': ['new-claim']},
+    }
+    state['audit_recovery'] = {
+        'status': 'pending', 'attempt': 0, 'audited_report_sha256': report_sha,
+        'claim_ids': ['new-claim'],
+    }
+    fresh_rows = [claim_judgment(), _finding('new-claim')]
+    model = AuditModel([{}], fresh_rows)
+    graph = install_auditor(monkeypatch, model)
+    result = graph.node_evidence_audit(state)
+    audit = result['audit_result']
+    assert audit['audit_execution_status'] == 'complete'
+    assert audit['audit_reuse']['reused_claim_ids'] == []
+    assert audit['audit_reuse']['freshly_audited_claim_ids'] == ['duration', 'new-claim']
+    assert [row['claim_id'] for row in audit['audit_findings']] == ['duration', 'new-claim']
 
 
 def test_old_fingerprint_is_never_trusted_after_evidence_change():

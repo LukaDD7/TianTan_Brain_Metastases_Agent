@@ -5,6 +5,7 @@ from core.audit_identity import (
     active_claim_batch_system_prompt,
     audit_active_claims,
     claim_batch_report_projection,
+    holistic_report_projection,
 )
 
 
@@ -48,6 +49,21 @@ def test_claim_batch_projection_excludes_other_claims_and_replay_payloads():
     assert "audit metadata" not in text
     assert "large_upstream_copy" not in text
     assert projected["projection_contract"]["active_claim_ids"] == ["one", "two"]
+
+
+def test_holistic_projection_preserves_separately_supplied_active_claim_identity():
+    report = {
+        "patient_summary": "synthetic",
+        "claim_citations": [_claim("one"), _claim("two")],
+        "proposed_actions": [{"action": "conditional review"}],
+    }
+    projected = holistic_report_projection(report)
+    assert "claim_citations" not in projected
+    assert projected["projection_contract"]["active_claim_count"] == 2
+    assert projected["projection_contract"]["active_claim_ids"] == ["one", "two"]
+    assert projected["projection_contract"]["active_claims_location"] == (
+        "CONTEXT 1.bounded_source_excerpts")
+    assert projected["current_actions"] == report["proposed_actions"]
 
 
 def test_claim_batch_audit_never_receives_unrelated_report_claims():
@@ -103,6 +119,18 @@ def test_batch_system_prompt_excludes_legacy_deepagent_and_holistic_duties():
     assert "nonempty claim-specific" in prompt
     assert "AuditorOutput" not in prompt
     assert "write_todos" not in prompt
+
+
+def test_batch_prompt_distinguishes_conditional_claims_from_current_eligibility():
+    from core.audit_identity import audit_claim_batch_prompt
+    system = active_claim_batch_system_prompt()
+    human = audit_claim_batch_prompt(
+        {"claim_citations": [_claim("one")]}, [_claim("one")], "record", "cutoff")
+    for prompt in (system, human):
+        assert "exact claim as written" in prompt
+        assert "conditional" in prompt
+        assert "automatically" in prompt
+        assert "not_applicable" in prompt
 
 
 def test_empty_semantic_placeholder_is_not_an_audit():

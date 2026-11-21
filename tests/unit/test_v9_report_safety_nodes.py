@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from core.clinical_output_admission import valid_clinical_output
 from core.v9_orchestrator_graph import (
     _apply_mandatory_brain_met_routing,
@@ -379,15 +381,93 @@ def test_audit_quality_metrics_recomputes_scr_from_findings_and_overrides_incons
     assert metrics["passed"] is True
 
 
-def test_audit_quality_metrics_keeps_detected_violations_as_veto():
+@pytest.mark.parametrize("pass_threshold", [False, True])
+def test_audit_quality_metrics_keeps_detected_violations_as_veto(pass_threshold):
     metrics = _audit_quality_metrics({
         "evidence_grounding_rate": 1.0,
         "support_consistency_rate": 1.0,
-        "pass_threshold": False,
+        "pass_threshold": pass_threshold,
         "detected_violations": [{"rule_id": "SI-001"}],
         "audit_findings": [{"support_consistency": True}],
     })
 
+    assert metrics["has_detected_violations"] is True
+    assert metrics["auditor_passed"] is False
+    assert metrics["passed"] is False
+
+
+@pytest.mark.parametrize("violation_shape", ["object", "json_string"])
+def test_malformed_detected_violations_fail_closed_from_direct_json_to_metadata(
+        monkeypatch, violation_shape):
+    from langchain_core.messages import AIMessage
+    from core.v9_orchestrator_graph import node_evidence_audit, node_gate_1, node_gate_3
+    violation = {
+        "rule_id": "SI-CRITICAL", "severity": "critical",
+        "description": "Unsafe recommendation", "remediation": "Remove it",
+    }
+    detected = violation if violation_shape == "object" else json.dumps([violation])
+    payload = {
+        "evidence_grounding_rate": 1.0,
+        "support_consistency_rate": 1.0,
+        "pass_threshold": True,
+        "detected_violations": detected,
+        "audit_findings": [{"support_consistency": True, "physical_traceability": True}],
+    }
+
+    class DirectModel:
+        def invoke(self, messages):
+            return AIMessage(content=json.dumps(payload))
+
+    monkeypatch.setattr("core.v9_orchestrator_graph._DEEPAGENTS_AVAILABLE", False)
+    monkeypatch.setattr("core.v9_orchestrator_graph.get_sa_config", lambda *args, **kwargs: {
+        "model": DirectModel(), "system_prompt": "audit",
+    })
+    monkeypatch.setattr("core.safety_invariants.run_safety_check", lambda *args: {
+        "passed": True, "critical_violations": [], "major_violations": [],
+        "minor_violations": [], "summary": "rules passed",
+    })
+    state = {
+        "run_contract_context": {}, "patient_input": "synthetic",
+        "final_report": json.dumps({"claim_citations": []}),
+        "sa_outputs": [], "sa_revision_tasks": {}, "messages": [],
+    }
+
+    audited = node_evidence_audit(state)
+    assert audited["audit_passed"] is False
+    assert audited["audit_result"]["audit_execution_status"] == "incomplete"
+    assert audited["audit_result"]["audit_execution_error"]["reason"] == (
+        "invalid_detected_violations_shape")
+
+    first = node_gate_1({**state, **audited})
+    third = node_gate_3({**state, **audited})
+    assert first["gate_1_passed"] is False
+    assert first["gate_1_metrics"]["detected_violations_shape_valid"] is False
+    assert third["gate_3_passed"] is False
+    assert "AUDIT_CONTRACT_DETECTED_VIOLATIONS_SHAPE" in third["gate_3_critical_violations"]
+
+    metadata = _build_report_metadata({
+        **state, **audited,
+        "gate_1_passed": first["gate_1_passed"], "gate_2_passed": True,
+        "gate_3_passed": third["gate_3_passed"],
+        "inline_citation_audit_passed": True,
+    })
+    assert metadata["completion_status"] == "research_report_saved_with_unresolved_gates"
+    assert metadata["research_use_only"] is True
+
+
+@pytest.mark.parametrize("detected,shape_valid", [
+    ({}, False), ([{"rule_id": "SI-001", "severity": "critical"}], True),
+])
+def test_python_metrics_cannot_override_detected_violations(detected, shape_valid):
+    metrics = _audit_quality_metrics({
+        "detected_violations": detected,
+        "_python_metrics": {
+            "egr": 1.0, "support_consistency_rate": 1.0,
+            "egr_passed": True, "support_passed": True,
+            "auditor_passed": True, "passed": True,
+        },
+    })
+    assert metrics["detected_violations_shape_valid"] is shape_valid
     assert metrics["has_detected_violations"] is True
     assert metrics["auditor_passed"] is False
     assert metrics["passed"] is False

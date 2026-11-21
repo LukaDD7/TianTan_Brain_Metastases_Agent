@@ -6,6 +6,9 @@ import hashlib
 import json
 
 
+AUDIT_POLICY_VERSION = 'conditional-applicability-v1'
+
+
 AUDIT_CLAIM_PROJECTION_FIELDS = (
     'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
     'evidence_handle', 'evidence_receipt_id', 'verified', 'source_agent',
@@ -37,10 +40,26 @@ def _report_projection(report):
 def audit_claim_fingerprint(report, claim):
     """Bind a judgment to its exact evidence and report wording context."""
     return _digest({
+        'audit_policy_version': AUDIT_POLICY_VERSION,
         'report_context': _report_projection(report),
         'claim': {key: deepcopy(claim.get(key))
                   for key in AUDIT_CLAIM_PROJECTION_FIELDS},
     })
+
+
+def audit_findings_match_current_policy(report, findings):
+    """Require every preserved judgment to use the current semantic policy."""
+    from core.audit_identity import active_claims
+    by_id = {claim['claim_id']: claim for claim in active_claims(report)}
+    if not isinstance(findings, list):
+        return False
+    return all(
+        isinstance(row, dict)
+        and row.get('claim_id') in by_id
+        and row.get('audit_context_fingerprint') == audit_claim_fingerprint(
+            report, by_id[row['claim_id']])
+        for row in findings
+    )
 
 
 def audit_reuse_plan(previous, report):

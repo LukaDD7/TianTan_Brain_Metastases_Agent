@@ -2727,10 +2727,25 @@ def _coerce_finding_flag(value: Any, aliases: dict[str, bool]) -> bool | None:
     return None
 
 
+def _detected_violations_shape_valid(value):
+    return value is None or isinstance(value, list)
+
+
 def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
     """Extract the deterministic Gate 1 metrics from AuditorOutput."""
+    detected_violations = audit_output.get("detected_violations")
+    violations_shape_valid = _detected_violations_shape_valid(detected_violations)
     if audit_output.get('_python_metrics'):
-        return audit_output['_python_metrics']
+        metrics = audit_output['_python_metrics']
+        if not violations_shape_valid or detected_violations:
+            return {
+                **metrics,
+                'detected_violations_shape_valid': violations_shape_valid,
+                'has_detected_violations': True,
+                'auditor_passed': False,
+                'passed': False,
+            }
+        return metrics
     _egr_raw = next(
         (audit_output[k] for k in ("evidence_grounding_rate", "egr_score")
          if k in audit_output and audit_output[k] is not None),
@@ -2798,8 +2813,9 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
         support_consistency_rate = None
 
     auditor_pass_threshold = audit_output.get("pass_threshold")
-    detected_violations = audit_output.get("detected_violations")
-    has_detected_violations = isinstance(detected_violations, list) and bool(detected_violations)
+    has_detected_violations = (
+        bool(detected_violations) if violations_shape_valid else True
+    )
     egr_passed = egr >= EGR_THRESHOLD
     support_passed = (
         support_consistency_rate is None
@@ -2810,8 +2826,10 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
     # to a passing SCR and no safety violations exist). Explicit detected
     # violations remain a veto; otherwise deterministic metrics own Gate 1.
     auditor_passed = (
-        auditor_pass_threshold is not False
-        or (egr_passed and support_passed and not has_detected_violations)
+        violations_shape_valid
+        and not has_detected_violations
+        and (auditor_pass_threshold is not False
+             or (egr_passed and support_passed))
     )
 
     return {
@@ -2823,6 +2841,7 @@ def _audit_quality_metrics(audit_output: dict[str, Any]) -> dict[str, Any]:
         + max(0, finding_rows - len(recognized_support_values)),
         "audit_findings_count": finding_rows,
         "has_detected_violations": has_detected_violations,
+        "detected_violations_shape_valid": violations_shape_valid,
         "egr_passed": egr_passed,
         "support_passed": support_passed,
         "auditor_passed": auditor_passed,
@@ -4347,6 +4366,7 @@ def _report_execution_failure_receipt(
     report_request_receipt: Dict[str, Any], *, retryable: bool = False,
     transport_retry_attempt: int = 0,
     entry_retry_authorized: bool = False,
+    revision_feedback: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Keep routing classification separate from sensitive provider diagnostics.
 
@@ -4365,6 +4385,8 @@ def _report_execution_failure_receipt(
         'entry_retry_authorized': entry_retry_authorized,
         'request_receipt_batch_id': 'orchestrator_final_report',
         'schema_remediation': report_request_receipt.get('schema_remediation', ''),
+        **({'revision_feedback': deepcopy(revision_feedback)}
+           if revision_feedback is not None else {}),
     }
 
 
@@ -4420,7 +4442,7 @@ def _bounded_arbitration_value(value, *, max_chars=1600, max_items=30):
     return str(value)[:max_chars]
 
 
-def _failing_audit_findings(audit):
+def _failing_audit_findings(audit, report=None):
     """Per-claim findings that the deterministic SCR/EGR computation fails.
 
     Mirrors the authoritative supported() semantics in
@@ -4430,11 +4452,19 @@ def _failing_audit_findings(audit):
     (uncertain semantics, not-applicable patients, string aliases that coerce
     to False) drives the SCR numerator down and must therefore be visible to
     the arbitrator first — an invisible failure row is exactly the Case21
-    pathology, whatever enum produced it.
+    pathology, whatever enum produced it. External physical failures are also
+    visible. A patient-record fact has no external physical replay and is excluded
+    from that leg when the report identifies its tool_name; this does not excuse
+    its semantic-support or patient-applicability judgments.
     """
     findings = audit.get('audit_findings') if isinstance(audit, dict) else None
     if not isinstance(findings, list):
         return []
+    claims_by_id = {
+        claim.get('claim_id'): claim
+        for claim in (report.get('claim_citations') or [])
+        if isinstance(claim, dict)
+    } if isinstance(report, dict) else {}
     failing = []
     for finding in findings:
         if not isinstance(finding, dict):
@@ -4447,12 +4477,15 @@ def _failing_audit_findings(audit):
             finding.get('physical_traceability'), _PHYSICAL_TRACEABILITY_ALIASES)
         supported = (support is True and semantic == 'direct'
                      and applicability in {'applicable', 'extrapolated'})
-        if not supported or physical is False:
+        claim = claims_by_id.get(finding.get('claim_id'))
+        physical_failed = physical is False and (
+            not isinstance(claim, dict) or claim.get('tool_name') != 'patient_record')
+        if not supported or physical_failed:
             failing.append(finding)
     return failing
 
 
-def _bounded_arbitration_audit(audit):
+def _bounded_arbitration_audit(audit, report=None):
     if not isinstance(audit, dict):
         return _bounded_arbitration_value(audit)
     projected = {key: _bounded_arbitration_value(value)
@@ -4464,7 +4497,7 @@ def _bounded_arbitration_audit(audit):
     # arbitrator because the cap kept the first 30 rows in original order).
     # The failing rows are selected from the ORIGINAL findings (before the
     # generic list cap discards a tail) and re-projected individually.
-    failing = [finding for finding in _failing_audit_findings(audit)
+    failing = [finding for finding in _failing_audit_findings(audit, report)
                if isinstance(finding, dict)]
     if failing:
         keys = ('claim_id', 'claim', 'citation', 'semantic_support_status',
@@ -4685,6 +4718,10 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         if isinstance(record, dict)
     ]
 
+    try:
+        arbitration_report = json.loads(state.get('final_report') or '{}')
+    except (TypeError, ValueError):
+        arbitration_report = None
     failure_context = {
         "failure_stage": failure_stage,
         "sa_completion_passed": state.get("sa_completion_passed"),
@@ -4698,7 +4735,8 @@ def node_orchestrator_failure_arbitration(state: MDTState):
         "inline_citation_patch_count": state.get("inline_citation_patch_count"),
         "inline_citation_patch_requests": state.get("inline_citation_patch_requests"),
         "revision_count": state.get("revision_count"),
-        "audit_result": _bounded_arbitration_audit(state.get("audit_result")),
+        "audit_result": _bounded_arbitration_audit(
+            state.get("audit_result"), arbitration_report),
         "egr_score": state.get("egr_score"),
         "gate_1_passed": state.get("gate_1_passed"),
         "gate_2_passed": state.get("gate_2_passed"),
@@ -6874,6 +6912,100 @@ def _synthesis_value_projection(value, ref_lookup=None, source_identity=None):
     }
 
 
+_REPORT_VIOLATION_FEEDBACK_MAX_ROWS = 12
+_REPORT_VIOLATION_FEEDBACK_MAX_FIELD_CHARS = 4000
+_REPORT_VIOLATION_FEEDBACK_FIELDS = (
+    'rule_id', 'rule_name', 'severity', 'description', 'remediation', 'clinical_reason')
+
+
+def _holistic_violation_feedback(audit, report_raw=None):
+    """Bound stale safety feedback without truncating away a required repair."""
+    source_sha256 = (hashlib.sha256(report_raw.encode()).hexdigest()
+                     if isinstance(report_raw, str) and report_raw else None)
+    audited_sha256 = audit.get('audited_report_sha256') if isinstance(audit, dict) else None
+    if (source_sha256 and isinstance(audited_sha256, str)
+            and audited_sha256 != source_sha256):
+        return {'status': 'incomplete', 'source_report_sha256': source_sha256,
+                'violations': [], 'error': 'violation_source_report_hash_mismatch'}
+    rows = audit.get('detected_violations') if isinstance(audit, dict) else []
+    rows = rows or []
+    if not isinstance(rows, list) or len(rows) > _REPORT_VIOLATION_FEEDBACK_MAX_ROWS:
+        return {'status': 'incomplete', 'source_report_sha256': source_sha256,
+                'violations': [], 'error': 'violation_count_or_shape_exceeds_bounded_delivery'}
+    projected = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return {'status': 'incomplete', 'source_report_sha256': source_sha256,
+                    'violations': [], 'error': 'violation_row_is_not_an_object'}
+        values = {key: row.get(key) for key in _REPORT_VIOLATION_FEEDBACK_FIELDS}
+        if any(not isinstance(value, str) or not value.strip()
+               or len(value) > _REPORT_VIOLATION_FEEDBACK_MAX_FIELD_CHARS
+               for value in values.values()):
+            return {'status': 'incomplete', 'source_report_sha256': source_sha256,
+                    'violations': [], 'error': 'violation_field_exceeds_bounded_delivery'}
+        projected.append(values)
+    return {'status': 'complete', 'source_report_sha256': source_sha256,
+            'violations': projected}
+
+
+def _validated_stored_violation_feedback(stored):
+    """Revalidate checkpoint feedback at the consumer, not only at creation."""
+    if not isinstance(stored, dict):
+        return {'status': 'incomplete', 'source_report_sha256': None,
+                'violations': [], 'error': 'invalid_stored_violation_feedback',
+                'stale_revision_feedback': True}
+    if stored.get('status') == 'incomplete':
+        return {
+            'status': 'incomplete', 'source_report_sha256': None, 'violations': [],
+            'error': str(stored.get('error') or 'stored_violation_delivery_incomplete')[:300],
+            'stale_revision_feedback': True,
+        }
+    source_sha256 = stored.get('source_report_sha256')
+    if (stored.get('status') != 'complete'
+            or not isinstance(source_sha256, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', source_sha256)
+            or not isinstance(stored.get('violations'), list)):
+        return {'status': 'incomplete', 'source_report_sha256': None,
+                'violations': [], 'error': 'invalid_stored_violation_feedback',
+                'stale_revision_feedback': True}
+    feedback = _holistic_violation_feedback({
+        'detected_violations': stored['violations'],
+        'audited_report_sha256': source_sha256,
+    })
+    if feedback['status'] == 'incomplete':
+        feedback['error'] = 'invalid_stored_violation_feedback'
+    feedback['source_report_sha256'] = source_sha256
+    feedback['stale_revision_feedback'] = True
+    return feedback
+
+
+def _report_revision_feedback(state, previous_execution=None):
+    previous_execution = (previous_execution if isinstance(previous_execution, dict)
+                          else state.get('report_execution_receipt') or {})
+    current = _holistic_violation_feedback(
+        state.get('audit_result'), state.get('final_report'))
+    stored = previous_execution.get('revision_feedback')
+    if current['status'] == 'complete' and not current['violations'] and stored is not None:
+        stored_hash = stored.get('source_report_sha256') if isinstance(stored, dict) else None
+        if (isinstance(stored, dict) and stored.get('status') == 'complete'
+                and stored.get('violations') == []
+                and (stored_hash is None
+                     or isinstance(stored_hash, str)
+                     and re.fullmatch(r'[0-9a-f]{64}', stored_hash))):
+            return current
+        validated = _validated_stored_violation_feedback(stored)
+        current_hash = current.get('source_report_sha256')
+        if (validated['status'] == 'complete' and current_hash
+                and validated.get('source_report_sha256') != current_hash):
+            return {
+                'status': 'incomplete', 'source_report_sha256': current_hash,
+                'violations': [], 'error': 'stored_violation_source_report_hash_mismatch',
+                'stale_revision_feedback': True,
+            }
+        return validated
+    return current
+
+
 def _invalidated_report_audit(state):
     """Drop stale report judgments, never source-submission review provenance."""
     previous = state.get("audit_result") or {}
@@ -7094,8 +7226,8 @@ def node_orchestrator_review(state: MDTState):
             "options, safety conditions or citations to save space — compress the wording instead.\n"
         )
     remediation_block = ""
-    audit_result = state.get("audit_result")
-    if audit_result:
+    audit_result = state.get("audit_result") or {}
+    if audit_result or previous_execution.get('revision_feedback'):
         audit_label = "Previous audit failed" if state.get("gate_1_passed") is False else "Previous audit feedback"
         audit_egr = state.get('egr_score')
         audit_scr = audit_result.get('support_consistency_rate')
@@ -7111,6 +7243,27 @@ def node_orchestrator_review(state: MDTState):
         )
         if current_context().get("pharmacy_review_v1"):
             remediation_block += "Typed clinical findings:\n" + json.dumps(audit_result.get("clinical_findings", []), ensure_ascii=False) + "\n"
+        violation_feedback = _report_revision_feedback(state, previous_execution)
+        if violation_feedback.get('status') == 'incomplete':
+            remediation_block += (
+                "\n[HOLISTIC SAFETY FEEDBACK DELIVERY INCOMPLETE]\n"
+                "The previous auditor reported safety violations, but their bounded "
+                "remediation could not be delivered without truncation. Do not assume "
+                "they were resolved or fabricate the missing clinical instruction. "
+                f"Delivery error: {violation_feedback.get('error')}\n"
+            )
+        elif violation_feedback['violations']:
+            remediation_block += (
+                "\n[HOLISTIC SAFETY VIOLATIONS — GATE VETOES]\n"
+                "The holistic auditor independently rejected the report being revised for "
+                "these violations. They are separate from Gate 3 and were not necessarily "
+                "shown in any earlier revision. Resolve every listed conflict in the report "
+                "wording and all linked options/actions using only existing SA evidence; do "
+                "not merely repeat the remediation or choose a shorter safety window for "
+                "convenience. If stale_revision_feedback=true, this is preserved repair "
+                "context after an execution failure, not a current audit or Gate pass:\n"
+                f"{json.dumps(violation_feedback, ensure_ascii=False, indent=2)}\n"
+            )
         try:
             claim_feedback = _audit_claim_remediation(audit_result)
         except ValueError as exc:
@@ -7337,7 +7490,8 @@ def node_orchestrator_review(state: MDTState):
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, retryable=True,
                 transport_retry_attempt=transport_retry_attempt,
-                entry_retry_authorized=retry_authorized),
+                entry_retry_authorized=retry_authorized,
+                revision_feedback=_report_revision_feedback(state)),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': _invalidated_report_audit(state),
@@ -7398,7 +7552,8 @@ def node_orchestrator_review(state: MDTState):
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, retryable=contract_retryable,
                 transport_retry_attempt=transport_retry_attempt,
-                entry_retry_authorized=retry_authorized),
+                entry_retry_authorized=retry_authorized,
+                revision_feedback=_report_revision_feedback(state)),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': _invalidated_report_audit(state),
@@ -7431,7 +7586,8 @@ def node_orchestrator_review(state: MDTState):
             'revision_count': revision_count,
             'report_execution_receipt': _report_execution_failure_receipt(
                 report_request_receipt, transport_retry_attempt=transport_retry_attempt,
-                entry_retry_authorized=retry_authorized),
+                entry_retry_authorized=retry_authorized,
+                revision_feedback=_report_revision_feedback(state)),
             'report_request_receipts': [
                 *(state.get('report_request_receipts') or []), report_request_receipt],
             'audit_result': _invalidated_report_audit(state),
@@ -7941,6 +8097,17 @@ def node_evidence_audit(state: MDTState):
         except Exception as e:
             audit_output = {"_error": str(e)}
 
+    violations_shape_valid = _detected_violations_shape_valid(
+        audit_output.get('detected_violations'))
+    if not violations_shape_valid:
+        audit_output.update({
+            'audit_execution_status': 'incomplete',
+            'audit_execution_error': {
+                'kind': 'audit_contract', 'claim_ids': [],
+                'reason': 'invalid_detected_violations_shape',
+            },
+        })
+
     if current_context().get('evidence_handoff_version'):
         report_sha256 = hashlib.sha256(final_report.encode()).hexdigest()
         from core.audit_identity import (
@@ -8030,6 +8197,16 @@ def node_evidence_audit(state: MDTState):
             if not isinstance(previous_audit, dict):
                 previous_audit = {}
             previous_ids = _audit_recovery_request(state, report_sha256)
+            if previous_ids is not None:
+                from core.audit_reuse import audit_findings_match_current_policy
+                if not audit_findings_match_current_policy(
+                        report_dict, previous_audit.get('audit_findings') or []):
+                    # A same-report transport recovery may not preserve judgments
+                    # produced under an older semantic policy. Fall back to the
+                    # normal reuse plan, whose versioned fingerprint audits every
+                    # legacy claim instead of failing with invalid recovery identity.
+                    previous_ids = None
+                    recovery = None
             invalid_recovery = (
                 recovery is not None and previous_ids is None
                 and not (isinstance(recovery, dict)
@@ -8138,6 +8315,10 @@ def node_evidence_audit(state: MDTState):
         if active_claims(report_dict) and previous_ids is not None:
             from core.audit_reuse import audit_claim_fingerprint
             recovered_ids = set(previous_ids)
+            previous_finding_ids = {
+                row.get('claim_id') for row in (previous_audit.get('audit_findings') or [])
+                if isinstance(row, dict) and row.get('claim_id')
+            }
             audit_output['audit_findings'] = [{
                 **finding,
                 'audit_context_fingerprint': audit_claim_fingerprint(report_dict, claim),
@@ -8149,10 +8330,18 @@ def node_evidence_audit(state: MDTState):
             } for claim in active_claims(report_dict)
                 for finding in audit_output.get('audit_findings') or []
                 if finding.get('claim_id') == claim['claim_id']]
+            merged_finding_ids = {
+                row.get('claim_id') for row in (audit_output.get('audit_findings') or [])
+                if isinstance(row, dict) and row.get('claim_id')
+            }
             audit_output['audit_reuse'] = {
                 'status': 'applied',
-                'reused_claim_ids': [claim['claim_id'] for claim in active_claims(report_dict)
-                                     if claim['claim_id'] not in recovered_ids],
+                'reused_claim_ids': [
+                    claim['claim_id'] for claim in active_claims(report_dict)
+                    if claim['claim_id'] not in recovered_ids
+                    and claim['claim_id'] in previous_finding_ids
+                    and claim['claim_id'] in merged_finding_ids
+                ],
                 'freshly_audited_claim_ids': previous_ids,
                 'fingerprints': {
                     claim['claim_id']: audit_claim_fingerprint(report_dict, claim)
@@ -8168,7 +8357,13 @@ def node_evidence_audit(state: MDTState):
         )
         audit_output['_python_metrics'] = compute_audit_metrics(report_dict, audit_output)
         coverage = audit_output.get('audit_coverage') or {}
-        if recovery_identity_error:
+        if not violations_shape_valid:
+            audit_output['audit_execution_status'] = 'incomplete'
+            audit_output['audit_execution_error'] = {
+                'kind': 'audit_contract', 'claim_ids': [],
+                'reason': 'invalid_detected_violations_shape',
+            }
+        elif recovery_identity_error:
             audit_output['audit_execution_status'] = 'incomplete'
             audit_output['audit_execution_error'] = {
                 'kind': 'invalid_recovery_identity',
@@ -8546,6 +8741,8 @@ def node_gate_1(state: MDTState):
         reasons.append("EGR unavailable (audit incomplete)" if egr is None else f"EGR<{EGR_THRESHOLD:.2f}")
     if not metrics["support_passed"]:
         reasons.append("SCR unavailable (audit incomplete)" if support is None else f"SCR<{EGR_THRESHOLD:.2f}")
+    if metrics.get("detected_violations_shape_valid") is False:
+        reasons.append("invalid detected_violations shape")
     if not metrics["auditor_passed"]:
         reasons.append("auditor pass_threshold=false")
     reason_text = f" ({'; '.join(reasons)})" if reasons else ""
@@ -8646,7 +8843,30 @@ def node_gate_3(state: MDTState):
 
     print("🔒 [Gate 3] Running 15 safety invariants...")
 
-    if isinstance(detected_violations, list):
+    if not _detected_violations_shape_valid(detected_violations):
+        contract_violation = {
+            'rule_id': 'AUDIT_CONTRACT_DETECTED_VIOLATIONS_SHAPE',
+            'severity': 'critical',
+            'description': (
+                'Evidence audit returned detected_violations as '
+                f'{type(detected_violations).__name__}, not a list or null.'),
+            'remediation': 'Repeat the audit with the required structured output contract.',
+        }
+        critical = [contract_violation, *(rule_result.get('critical_violations') or [])]
+        major = list(rule_result.get('major_violations') or [])
+        minor = list(rule_result.get('minor_violations') or [])
+        result = {
+            **rule_result,
+            'passed': False,
+            'critical_violations': critical,
+            'major_violations': major,
+            'minor_violations': minor,
+            'total_violations': len(critical) + len(major) + len(minor),
+            'summary': '🚨 CRITICAL: malformed semantic safety audit — SUBMISSION BLOCKED',
+            'semantic_audit_status': 'invalid_detected_violations_shape',
+            'action_scope': safety_action_scope,
+        }
+    elif isinstance(detected_violations, list):
         print(f"  Consuming semantic safety audit output from evidence-auditor ({len(detected_violations)} violation(s) detected)...")
         # Standardize violation dictionaries (in case they are Pydantic models)
         violations = []
@@ -9272,8 +9492,9 @@ def _scr_repair_requests(state):
         # The judgments describe a historical draft, not the current report.
         return []
     try:
-        citations = json.loads(report_raw).get("claim_citations") or []
-    except (ValueError, TypeError):
+        report_dict = json.loads(report_raw)
+        citations = report_dict.get("claim_citations") or []
+    except (ValueError, TypeError, AttributeError):
         return []
     if not isinstance(citations, list):
         return []
@@ -9287,7 +9508,7 @@ def _scr_repair_requests(state):
     # silently discarded.
     grouped = {}
     order = []
-    for finding in _failing_audit_findings(audit):
+    for finding in _failing_audit_findings(audit, report_dict):
         if not isinstance(finding, dict):
             continue
         support = _coerce_finding_flag(
@@ -9606,6 +9827,10 @@ def route_after_failure_arbitration(state: MDTState) -> Union[List[str], str]:
         return "node_evidence_audit"
     if stage == "gate_1":
         audit = state.get("audit_result") or {}
+        if audit.get("detected_violations"):
+            # Gate 1 treats every holistic safety violation as a veto. Warning
+            # admission cannot reclassify that same judgment as a warning here.
+            return END
         execution_complete = (
             (state.get("report_execution_receipt") or {}).get("status") == "complete")
         if (state.get("final_report") and execution_complete

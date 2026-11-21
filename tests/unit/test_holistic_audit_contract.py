@@ -106,7 +106,8 @@ class AuditModel:
                               if model.revision is not None else {'revision_resolutions': [resolution()]})
                     name = schema.__name__
                 else:
-                    parsed = {"audit_findings": [model.claim]}
+                    parsed = {"audit_findings": (
+                        model.claim if isinstance(model.claim, list) else [model.claim])}
                     name = "AuditBatchOutput"
                 if not include_raw:
                     return parsed
