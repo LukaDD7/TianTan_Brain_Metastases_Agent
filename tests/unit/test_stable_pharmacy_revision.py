@@ -42,6 +42,27 @@ def test_bounded_revision_requires_a_valid_prior_output():
         **base, "prior_output": {"raw_text": "invalid", "_note": "schema recovery failed"},
     }) is False
 
+    draft_record, _ = _hydratable_record()
+    draft = deepcopy(draft_record["output"])
+    for row in draft["pharmacy_assessment"]["evidence_obligations"]:
+        for field in ("status", "canonical_drug", "expected_route", "jurisdiction",
+                      "regimen_components", "required_sections", "receipt_ids"):
+            row.pop(field, None)
+    with pytest.raises(ValueError):
+        OncologyPharmacyOutput.model_validate(draft)
+    pharmacy_output_draft_schema().model_validate(draft)
+    assert graph._stable_pharmacy_bounded_revision({
+        **base, "prior_output": draft,
+    }) is False
+    assert graph._stable_pharmacy_bounded_revision({
+        **base, "prior_output": draft, "revision_tasks": [_task("pharmacy_assessment")],
+    }) is True
+    broken = deepcopy(draft)
+    broken["pharmacy_assessment"]["evidence_support_matrix"][0]["evidence_ids"] = ["ph_missing"]
+    assert graph._stable_pharmacy_bounded_revision({
+        **base, "prior_output": broken, "revision_tasks": [_task("pharmacy_assessment")],
+    }) is False
+
 
 def _patch(**values):
     return StablePharmacyRevisionOutput(
@@ -195,6 +216,241 @@ def _hydratable_record():
     return record, hydration_context
 
 
+def test_r5_unhydrated_prior_preserves_claims_during_scoped_revision():
+    record, hydration_context = _hydratable_record()
+    assessment = record["output"]["pharmacy_assessment"]
+    obligation_drafts = []
+    for row in assessment["evidence_obligations"]:
+        draft = {key: deepcopy(value) for key, value in row.items() if key in {
+            "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+        }}
+        draft["explanation"] = "Corrected after deterministic hydration rejected the prior row."
+        obligation_drafts.append(draft)
+    assessment["evidence_obligations"] = deepcopy(obligation_drafts)
+    for row in assessment["evidence_support_matrix"]:
+        row.pop("component_names", None)
+    original = deepcopy(record["output"])
+
+    merged, metadata = apply_stable_pharmacy_revision(
+        record, _patch(evidence_obligations=obligation_drafts),
+        [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+    assert merged["pharmacy_citations"] == pharmacy_output_draft_schema().model_validate(
+        original).model_dump()["pharmacy_citations"]
+    assert merged["pharmacy_assessment"]["option_reviews"] == (
+        original["pharmacy_assessment"]["option_reviews"])
+    assert merged["pharmacy_assessment"]["evidence_support_matrix"][0]["evidence_ids"] == (
+        original["pharmacy_assessment"]["evidence_support_matrix"][0]["evidence_ids"])
+    assert merged["pharmacy_assessment"]["evidence_support_matrix"][0]["component_names"] == [
+        "synthetic"]
+    assert [row["status"] for row in merged["pharmacy_assessment"]["evidence_obligations"]] == [
+        "not_attempted", "not_attempted"]
+    assert metadata["changed_fields"] == ["evidence_obligations"]
+    assert record["output"] == original
+
+
+@pytest.mark.parametrize("remaining", [[], ["OB-1"]])
+def test_unhydrated_prior_cannot_delete_safety_obligations(remaining):
+    record, hydration_context = _hydratable_record()
+    drafts = []
+    for row in record["output"]["pharmacy_assessment"]["evidence_obligations"]:
+        drafts.append({key: deepcopy(value) for key, value in row.items() if key in {
+            "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+        }})
+    record["output"]["pharmacy_assessment"]["evidence_obligations"] = deepcopy(drafts)
+    submitted = [row for row in drafts if row["obligation_id"] in remaining]
+
+    with pytest.raises(ValueError, match="evidence_obligation_withdrawal_requires_unmatched_source_component"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=submitted),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+
+def test_unhydrated_prior_allows_only_explicit_authorized_obligation_withdrawal():
+    record, hydration_context = _hydratable_record()
+    drafts = [{key: deepcopy(value) for key, value in row.items() if key in {
+        "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+    }} for row in record["output"]["pharmacy_assessment"]["evidence_obligations"]]
+    drafts[1]["drug_or_regimen"] = "not_a_source_component"
+    record["output"]["pharmacy_assessment"]["evidence_obligations"] = deepcopy(drafts)
+    disclosure = (
+        "Withdraw OB-2 because its prior obligation is unsupported by the current source option; "
+        "remaining limitation: no obligation-specific evidence is asserted, next step is to reassess "
+        "if a future source option explicitly adds that component.")
+
+    task = _task("evidence_obligations")
+    assert revision_scope([task], record["output"])["limitations"] == "*"
+    merged, metadata = apply_stable_pharmacy_revision(
+        record, _patch(evidence_obligations=[drafts[0]], limitations=disclosure),
+        [task], hydration_context=hydration_context)
+
+    assert [row["obligation_id"] for row in merged["pharmacy_assessment"][
+        "evidence_obligations"]] == ["OB-1"]
+    assert disclosure in merged["pharmacy_assessment"]["limitations"]
+    assert set(metadata["changed_fields"]) == {"evidence_obligations", "limitations"}
+
+    recovery = deepcopy(record["output"])
+    recovery["pharmacy_assessment"]["evidence_obligations"] = [drafts[0]]
+    recovery["pharmacy_assessment"]["limitations"] = disclosure
+    projected = project_full_pharmacy_revision(
+        recovery, record["output"], [task])
+    assert projected["limitations"] == disclosure
+    projected_merged, _ = apply_stable_pharmacy_revision(
+        record, projected, [task], hydration_context=hydration_context)
+    assert [row["obligation_id"] for row in projected_merged["pharmacy_assessment"][
+        "evidence_obligations"]] == ["OB-1"]
+
+    revised_record = {**record, "output": merged}
+    with pytest.raises(ValueError, match="withdrawal_disclosure_must_remain_visible:OB-2"):
+        apply_stable_pharmacy_revision(
+            revised_record, _patch(limitations="No remaining limitations or next steps."),
+            [task], hydration_context=hydration_context)
+
+    with pytest.raises(ValueError, match="Complete withdrawal disclosure required for OB-2"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[drafts[0]], limitations="Withdraw OB-2."),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+    findings_only = deepcopy(record["output"]["pharmacy_assessment"]["findings"])
+    findings_only.append({
+        "finding_id": "ob-2-withdrawal", "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist", "location": "evidence_obligations.OB-2",
+        "description": disclosure, "repair_instruction": "Reassess if sources change.",
+        "option_ids": ["o1"], "evidence_ids": [],
+    })
+    with pytest.raises(ValueError, match="Complete withdrawal disclosure required for OB-2"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[drafts[0]], findings=findings_only),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+    unrelated = (
+        "Withdraw OB-2 because unsupported is unrelated to this decision; "
+        "remaining limitation and next step are also unrelated.")
+    with pytest.raises(ValueError, match="Complete withdrawal disclosure required for OB-2"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[drafts[0]], limitations=unrelated),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+    for incomplete in (
+            "Withdraw OB-2 because the prior obligation is unsupported; "
+            "remaining limitation: evidence is missing.",
+            "Withdraw OB-2 because the prior obligation is unsupported; "
+            "remaining limitation: evidence is missing; next step is unrelated."):
+        with pytest.raises(ValueError, match="Complete withdrawal disclosure required for OB-2"):
+            apply_stable_pharmacy_revision(
+                record, _patch(evidence_obligations=[drafts[0]], limitations=incomplete),
+                [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+    from core.local_pharmacy_patch import require_complete_withdrawal_disclosure
+    clinically_relevant = deepcopy(record["output"])
+    clinically_relevant["pharmacy_assessment"]["limitations"] = (
+        "Withdraw ph_1 because the cited source is unrelated to this patient and provides "
+        "no support; remaining limitation: no patient-specific direct evidence; "
+        "next step: seek patient-specific evidence.")
+    assert require_complete_withdrawal_disclosure(clinically_relevant, "ph_1")["complete"] is True
+
+    narrow_record, narrow_context = _hydratable_record()
+    narrow_draft = {key: deepcopy(value) for key, value in narrow_record["output"][
+        "pharmacy_assessment"]["evidence_obligations"][0].items() if key in {
+            "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+        }}
+    narrow, _ = apply_stable_pharmacy_revision(
+        narrow_record, _patch(evidence_obligations=[narrow_draft]),
+        [_task("evidence_obligations.OB-1")], hydration_context=narrow_context)
+    assert [row["obligation_id"] for row in narrow["pharmacy_assessment"][
+        "evidence_obligations"]] == ["OB-1", "OB-2"]
+
+
+def test_legacy_withdrawal_disclosure_does_not_block_narrow_revision():
+    record, _ = _hydratable_record()
+    assessment = record["output"]["pharmacy_assessment"]
+    assessment["evidence_obligations"] = [deepcopy(assessment["evidence_obligations"][0])]
+    assessment["limitations"] = "Withdraw OB-2 because unsupported; reassess with direct evidence."
+    changed_fact = deepcopy(assessment["fact_checks"][0])
+    changed_fact["assessment"] = "Update only the authorized patient fact."
+
+    merged, metadata = apply_stable_pharmacy_revision(
+        record, _patch(fact_checks=[changed_fact]),
+        [_task("fact_checks." + changed_fact["parameter"])])
+
+    assert metadata["changed_fields"] == ["fact_checks"]
+    assert merged["pharmacy_assessment"]["limitations"] == assessment["limitations"]
+
+
+def test_full_prior_cannot_delete_source_matched_obligations():
+    record, hydration_context = _hydratable_record()
+    with pytest.raises(ValueError, match="evidence_obligation_withdrawal_requires_unmatched_source_component"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[]),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+
+@pytest.mark.parametrize("obligation_id,error", [
+    ("", "invalid_pharmacy_obligation_id:prior"),
+    ("   ", "invalid_pharmacy_obligation_id:prior"),
+    ("OB-1", "duplicate_pharmacy_obligation_id:prior:OB-1"),
+])
+def test_withdrawal_validation_rejects_invalid_prior_obligation_identities(
+        obligation_id, error):
+    from core.pharmacy_output_hydration import validate_obligation_withdrawals
+
+    record, hydration_context = _hydratable_record()
+    record["output"]["pharmacy_assessment"]["evidence_obligations"][1][
+        "obligation_id"] = obligation_id
+    candidate = deepcopy(record["output"])
+    candidate["pharmacy_assessment"]["evidence_obligations"] = [
+        deepcopy(record["output"]["pharmacy_assessment"]["evidence_obligations"][0])]
+    with pytest.raises(ValueError, match=error):
+        validate_obligation_withdrawals(
+            record["output"], candidate, authorized=True,
+            upstream_outputs=hydration_context["upstream_outputs"],
+            source_options=hydration_context["source_options"])
+
+
+@pytest.mark.parametrize("draft_prior", [False, True])
+@pytest.mark.parametrize("obligation_id", ["", "   ", "OB-1"])
+def test_stable_revision_rejects_invalid_prior_obligation_identities(
+        draft_prior, obligation_id):
+    record, hydration_context = _hydratable_record()
+    obligations = record["output"]["pharmacy_assessment"]["evidence_obligations"]
+    obligations[1]["obligation_id"] = obligation_id
+    if draft_prior:
+        for row in obligations:
+            for field in ("status", "canonical_drug", "expected_route", "jurisdiction",
+                          "regimen_components", "required_sections", "receipt_ids"):
+                row.pop(field, None)
+    with pytest.raises(ValueError, match="obligation_id|Duplicate pharmacy evidence obligation"):
+        apply_stable_pharmacy_revision(
+            record, _patch(evidence_obligations=[deepcopy(obligations[0])]),
+            [_task("pharmacy_assessment")], hydration_context=hydration_context)
+
+
+def test_unhydrated_prior_cannot_skip_obligation_repair():
+    record, hydration_context = _hydratable_record()
+    for row in record["output"]["pharmacy_assessment"]["evidence_obligations"]:
+        for field in ("status", "canonical_drug", "expected_route", "jurisdiction",
+                      "regimen_components", "required_sections", "receipt_ids"):
+            row.pop(field, None)
+    changed_fact = deepcopy(record["output"]["pharmacy_assessment"]["fact_checks"][0])
+    changed_fact["assessment"] = "Unrelated updates cannot admit a partially hydrated prior."
+    import core.v9_orchestrator_graph as graph
+    worker = {
+        "agent_name": graph.PHARMACY_AGENT,
+        "run_contract_context": {
+            "pharmacy_review_v1": True, "pharmacy_execution_mode": "stable_v1",
+        },
+        "is_revision": True,
+        "prior_output": record["output"],
+        "revision_tasks": [_task("fact_checks." + changed_fact["parameter"])],
+    }
+    assert graph._stable_pharmacy_bounded_revision(worker) is False
+
+    with pytest.raises(ValueError, match="Draft pharmacy prior requires authorized evidence_obligations"):
+        apply_stable_pharmacy_revision(
+            record, _patch(fact_checks=[changed_fact]),
+            [_task("fact_checks." + changed_fact["parameter"])],
+            hydration_context=hydration_context)
+
+
 def test_sparse_obligation_hydration_preserves_unsubmitted_prior_rows():
     record, hydration_context = _hydratable_record()
     before = deepcopy(record["output"])
@@ -238,6 +494,10 @@ def test_whole_list_revision_rejects_new_unattempted_obligation():
         "obligation_id": "OB-NEW", "option_ids": ["o1"],
         "drug_or_regimen": "synthetic", "purpose": "monitoring",
         "explanation": "Do not create a new task merely to explain a gap.",
+    }, {
+        "obligation_id": "OB-2", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "safety",
+        "explanation": "Retain the unrelated existing obligation.",
     }]
     with pytest.raises(
             ValueError, match="revision_introduces_unexecuted_obligations:OB-NEW"):
@@ -253,10 +513,15 @@ def test_revision_cannot_redefine_existing_id_as_a_new_unattempted_task():
         "drug_or_regimen": "synthetic", "purpose": "interaction",
         "explanation": "The same ID now names a different clinical evidence question.",
     }
+    unchanged = {
+        "obligation_id": "OB-2", "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "safety",
+        "explanation": "Retain the unrelated existing obligation.",
+    }
     with pytest.raises(
             ValueError, match="revision_introduces_unexecuted_obligations:OB-1"):
         apply_stable_pharmacy_revision(
-            record, _patch(evidence_obligations=[draft]),
+            record, _patch(evidence_obligations=[draft, unchanged]),
             [_task("evidence_obligations")], hydration_context=hydration_context)
 
 
@@ -284,8 +549,13 @@ def test_revision_does_not_reject_new_obligation_with_real_execution(
         "drug_or_regimen": "synthetic", "purpose": "safety",
         "explanation": "Execution owns the disclosed failed or partial state.",
     }
+    retained = [{
+        "obligation_id": obligation_id, "option_ids": ["o1"],
+        "drug_or_regimen": "synthetic", "purpose": "safety",
+        "explanation": "Retain the unrelated existing obligation.",
+    } for obligation_id in ("OB-1", "OB-2")]
     merged, _ = apply_stable_pharmacy_revision(
-        record, _patch(evidence_obligations=[draft]),
+        record, _patch(evidence_obligations=[draft, *retained]),
         [_task("evidence_obligations")], hydration_context=hydration_context)
     assert merged["pharmacy_assessment"]["evidence_obligations"][0]["status"] == (
         execution_status)
@@ -995,6 +1265,41 @@ def test_single_claim_withdrawal_closes_through_evaluation_review_and_admission(
     assert review["status"] == "complete"
     assert audit["sa_revision_tasks"][key]["status"] == "resolved"
     assert stable_pharmacy_admission({**state, **audit, "final_report": None})["current"] is True
+
+
+def test_formal_failure_gate_routes_unhydrated_draft_by_actual_task_scope():
+    import core.v9_orchestrator_graph as graph
+    from tests.unit.test_pharmacy_execution_repair import _state, _stable
+
+    record, _ = _hydratable_record()
+    drafts = [{key: deepcopy(value) for key, value in row.items() if key in {
+        "obligation_id", "option_ids", "drug_or_regimen", "purpose", "explanation",
+    }} for row in record["output"]["pharmacy_assessment"]["evidence_obligations"]]
+    record["output"]["pharmacy_assessment"]["evidence_obligations"] = drafts
+    record.update(
+        status="failed", error_type="PharmacyContractValidationError",
+        error_message="obligation_has_no_selected_source_component:OB-1",
+        source_revision=0, output_id="synthetic/oncology-pharmacy-specialist/0")
+    state = _stable(_state())
+    state.update(sa_outputs=[record], stage_2_agents=[graph.PHARMACY_AGENT])
+
+    gate = graph.node_sa_completion_gate(state)
+    assert "target_field" not in gate["sa_revision_requests"][0]
+    prepared = graph.node_prepare_sa_revisions({**state, **gate})
+    routed = {**state, **gate, **prepared}
+    sends = graph.dispatch_sa_revisions(routed)
+    assert len(sends) == 1
+    assert sends[0].arg["revision_tasks"][0]["target_field"] == ""
+    assert graph._stable_pharmacy_bounded_revision(sends[0].arg) is False
+    assert "Submit the COMPLETE OncologyPharmacyOutput" in sends[0].arg["revision_reason"]
+
+    wide_gate = deepcopy(gate)
+    wide_gate["sa_revision_requests"][0]["target_field"] = "pharmacy_assessment"
+    wide_prepared = graph.node_prepare_sa_revisions({**state, **wide_gate})
+    wide_sends = graph.dispatch_sa_revisions({**state, **wide_gate, **wide_prepared})
+    assert len(wide_sends) == 1
+    assert graph._stable_pharmacy_bounded_revision(wide_sends[0].arg) is True
+    assert "Submit StablePharmacyRevisionOutput" in wide_sends[0].arg["revision_reason"]
 
 
 def test_real_repair_instruction_matches_prior_output_validity():

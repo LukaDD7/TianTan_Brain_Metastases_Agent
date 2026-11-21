@@ -48,6 +48,8 @@ WITHDRAWAL_REASON_MARKERS = (
 LIMITATION_MARKERS = (
     "limitation", "remaining", "next", "reassess", "re-evaluate",
     "限制", "后续", "重新评估", "待", "未能", "不能")
+EXPLICIT_LIMITATION_MARKERS = ("limitation", "remaining", "限制", "剩余")
+NEXT_STEP_MARKERS = ("next", "reassess", "re-evaluate", "后续", "下一步", "重新评估", "再评估", "待")
 RETENTION_MARKERS = (
     "not withdraw", "retain", "keep", "continue", "不撤回", "未撤回", "并非撤回",
     "保留", "维持", "继续", "仍")
@@ -120,6 +122,21 @@ def _claim_id_withdrawn(disclosure, claim_id):
         for clause in clauses if clause not in target_clauses)
 
 
+def disclosed_withdrawal_ids(disclosure):
+    tokens = re.findall(
+        r"(?<![A-Za-z0-9_/])(?:[A-Za-z]+_[A-Za-z0-9]+(?:/[A-Za-z0-9_]+)*|"
+        r"[A-Za-z]+-[0-9]+)(?![A-Za-z0-9_/])", str(disclosure or ""))
+    identities = set()
+    for token in tokens:
+        if "/" not in token:
+            identities.add(token)
+            continue
+        prefix = token.split("_", 1)[0] + "_"
+        for member in token.split("/"):
+            identities.add(member if "_" in member else prefix + member)
+    return sorted(value for value in identities if _claim_id_withdrawn(disclosure, value))
+
+
 def _without_reference_lists(value):
     if isinstance(value, dict):
         return {key: _without_reference_lists(item) for key, item in value.items()
@@ -158,7 +175,12 @@ def _limitation_negated(clause):
         or re.search(r"\b(?:reassess\w*|re-evaluat\w*)\s+is\s+not\s+(?:needed|required)",
                      clause, flags=re.IGNORECASE)
         or re.search(r"(?:无|没有|无需|无须|不需要|不必)(?:剩余)?(?:限制|后续|下一步|重新评估|再评估)",
-                     clause))
+                     clause)
+        or re.search(r"(?:remaining\s+)?limitation[^.;\n]*\b(?:unrelated|not related)\b",
+                     clause, flags=re.IGNORECASE)
+        or re.search(r"next\s+step[^.;\n]*\b(?:unrelated|not related)\b",
+                     clause, flags=re.IGNORECASE)
+        or re.search(r"(?:剩余)?限制[^。；\n]*无关|下一步[^。；\n]*无关", clause))
 
 
 def _claim_scoped_marker(disclosure, claim_id, markers, negated=None):
@@ -195,7 +217,8 @@ def _disclosure_elements(value):
     return [value]
 
 
-def require_complete_withdrawal_disclosure(output, claim_id):
+def require_complete_withdrawal_disclosure(
+        output, claim_id, *, require_explicit_next_step=False):
     """Mechanical visibility of withdrawal rationale, never automatic approval."""
     from core.revision_context import iter_claim_collections, submitted_clinical_observation
     projection = submitted_clinical_observation(output)
@@ -218,6 +241,12 @@ def require_complete_withdrawal_disclosure(output, claim_id):
             continue
         if not _claim_scoped_marker(
                 disclosure, claim_id, LIMITATION_MARKERS, _limitation_negated):
+            continue
+        if require_explicit_next_step and not _claim_scoped_marker(
+                disclosure, claim_id, EXPLICIT_LIMITATION_MARKERS, _limitation_negated):
+            continue
+        if require_explicit_next_step and not _claim_scoped_marker(
+                disclosure, claim_id, NEXT_STEP_MARKERS, _limitation_negated):
             continue
         return {"complete": True, "reason": None}
     return {"complete": False, "reason": "withdrawal_disclosure_required"}

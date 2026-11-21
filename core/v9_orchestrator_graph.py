@@ -41,7 +41,8 @@ from core.local_pharmacy_patch import (
 )
 from core.stable_pharmacy_revision import (
     StablePharmacyRevisionOutput, apply_stable_pharmacy_revision,
-    pharmacy_recovery_output_schema, project_full_pharmacy_revision, stable_revision_prompt,
+    pharmacy_recovery_output_schema, project_full_pharmacy_revision, revision_scope,
+    stable_revision_prompt, validate_stable_pharmacy_prior_output,
 )
 from core.schema_utils import make_tool_strategy
 from core.checkpoint_recovery import (
@@ -1248,23 +1249,29 @@ def _stable_pharmacy_agent(state) -> bool:
             and context.get("pharmacy_execution_mode") == PHARMACY_STABLE_EXECUTION)
 
 
-def _valid_stable_pharmacy_prior_output(prior_output) -> bool:
-    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+def _valid_stable_pharmacy_prior_output(prior_output, revision_tasks=None) -> bool:
     try:
-        OncologyPharmacyOutput.model_validate(prior_output)
+        _, requires_hydration = validate_stable_pharmacy_prior_output(prior_output)
     except (TypeError, ValueError):
         return False
-    return True
+    return (not requires_hydration
+            or revision_scope(revision_tasks, prior_output).get("evidence_obligations") == "*")
 
 
 def _stable_pharmacy_bounded_revision(state) -> bool:
     return (_stable_pharmacy_agent(state) and bool(state.get("is_revision"))
-            and _valid_stable_pharmacy_prior_output(state.get("prior_output")))
+            and _valid_stable_pharmacy_prior_output(
+                state.get("prior_output"), state.get("revision_tasks")))
 
 
-def _pharmacy_submission_rule(state, prior_output) -> str:
+def _pharmacy_submission_rule(state, prior_output, revision_tasks=None) -> str:
+    tasks = revision_tasks
+    if tasks is None:
+        tasks = state.get("revision_tasks")
+    if tasks is None:
+        tasks = open_tasks(state.get("sa_revision_tasks"), PHARMACY_AGENT)
     if (_stable_pharmacy_execution(state)
-            and _valid_stable_pharmacy_prior_output(prior_output)):
+            and _valid_stable_pharmacy_prior_output(prior_output, tasks)):
         return ("Submit StablePharmacyRevisionOutput with only task-authorized updates; "
                 "Python preserves all omitted clinical fields and objects. Do not reconstruct "
                 "the complete prior Output.")
@@ -2014,11 +2021,16 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
     elif hydration_context is not None:
         from core.pharmacy_output_hydration import (
             hydrate_pharmacy_output, reject_new_unattempted_obligations,
+            validate_obligation_withdrawals,
         )
         try:
             final_output = hydrate_pharmacy_output(
                 final_output, **hydration_context)
             if is_revision:
+                validate_obligation_withdrawals(
+                    state.get("prior_output"), final_output, authorized=True,
+                    upstream_outputs=hydration_context["upstream_outputs"],
+                    source_options=hydration_context["source_options"])
                 reject_new_unattempted_obligations(
                     state.get("prior_output"), final_output)
         except (ValueError, TypeError, KeyError) as exc:
@@ -3373,7 +3385,8 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
             "Python preserves every omitted field and object from the prior review and attaches the current "
             "context hash. Do not submit a complete OncologyPharmacyOutput or add unexecuted obligations."
             if _stable_pharmacy_execution(state) and _valid_stable_pharmacy_prior_output(
-                    (prior.get("output") or {}) if prior else {}) else
+                    (prior.get("output") or {}) if prior else {},
+                    open_tasks(pending_tasks, PHARMACY_AGENT)) else
             "Submit a fresh complete pharmacy review using the current context hash. Correct every unresolved repair task while preserving unaffected clinical fields and option/component rows from the prior review; do not add unexecuted obligations merely to explain a limitation."),
         "revision_context": revision_context,
     }, config)
@@ -3717,7 +3730,8 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
             })
     if not candidates:
         return None
-    submission_rule = _pharmacy_submission_rule(state, record.get("output") or {})
+    submission_rule = _pharmacy_submission_rule(
+        state, record.get("output") or {}, list(candidates.values()))
     return {
         "agent": PHARMACY_AGENT, "finding_id": "pharmacy_current_findings",
         "reason": (
@@ -3735,12 +3749,14 @@ def _current_pharmacy_repair_request(state, *, pending_request=False):
             "continue only when the claim needs whole-section coverage, and preserve partial_content. "
             "Do not reread old windows to assemble citations. " + submission_rule + " " +
             "Use verbatim patient source_quote substrings "
-            "(Unicode whitespace differences are accepted). Correct "
-            "fulfilled/not_attempted/attempted_failed/partial_content states to "
-            "match actual execution. A genuinely inapplicable obligation must instead be marked "
-            "not_applicable with its explicit reason; a policy-blocked obligation must retain "
-            "blocked_by_policy with its corresponding policy receipt. Do not convert an honest "
-            "not_attempted disclosure into an invented retrieval status. Supplement, qualify or "
+            "(Unicode whitespace differences are accepted). Python derives "
+            "fulfilled/not_attempted/attempted_failed/partial_content/blocked_by_policy states "
+            "from actual execution receipts; do not write or overwrite those machine fields and "
+            "never mark an obligation not_applicable to bypass it. An obligation genuinely outside "
+            "the current source options may be removed only in an output-wide obligation replacement, "
+            "with limitations naming its ID, explicit withdrawal, clinical reason and remaining "
+            "limitation/next step; source-matched obligations must be retained. Do not convert an "
+            "honest not_attempted disclosure into an invented retrieval status. Supplement, qualify or "
             "withdraw unsupported claims rather than claiming verification. A fresh Output is only "
             "a submission for exact independent clinical review, not self-approval."
         ),
@@ -8914,7 +8930,7 @@ def dispatch_sa_revisions(state: MDTState) -> Union[List[Send], str]:
         submission_rule = ""
         if agent == PHARMACY_AGENT:
             submission_rule = _pharmacy_submission_rule(
-                state, outputs_by_agent.get(agent, {}))
+                state, outputs_by_agent.get(agent, {}), tasks)
             pharmacy_context = pharmacy_source_context(
                 latest_outputs, state.get("patient_input", ""),
                 tasks=tasks, receipts=state.get("evidence_receipts", []))

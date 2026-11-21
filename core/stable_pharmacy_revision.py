@@ -15,7 +15,16 @@ from schemas.pharmacy import (
     ReviewFinding,
 )
 from schemas.systemic_therapy import Reassessment, RegimenComponent
-from schemas.v6_expert_schemas import CitedClaim, OncologyPharmacyOutput
+from schemas.v6_expert_schemas import (
+    CitedClaim, OncologyPharmacyOutput, pharmacy_output_draft_schema,
+)
+
+
+def validate_stable_pharmacy_prior_output(prior_output):
+    try:
+        return OncologyPharmacyOutput.model_validate(prior_output), False
+    except (TypeError, ValueError):
+        return pharmacy_output_draft_schema().model_validate(prior_output), True
 
 
 class PharmacyRecoveryAssessment(BaseModel):
@@ -189,6 +198,8 @@ def revision_scope(tasks, prior_output=None):
             scope.setdefault(field, set())
             if scope[field] != "*":
                 scope[field].update(row[identity_key] for row in affected if row.get(identity_key))
+    if scope.get("evidence_obligations") == "*":
+        scope["limitations"] = "*"
     return scope
 
 
@@ -251,7 +262,13 @@ def stable_revision_prompt(tasks, prior_output=None):
         "and remove its references through the affected fields/identities authorized from the prior "
         "Output. Every withdrawal requires withdrawal_disclosure naming each claim ID, why its prior "
         "wording lacked support, and the remaining limitation/next step; Python appends that disclosure "
-        "to limitations without replacing existing limitations. evidence_support_matrix, "
+        "to limitations without replacing existing limitations. An ID-scoped evidence_obligations "
+        "upsert cannot delete an obligation. Only an output-wide evidence_obligations replacement may "
+        "remove an obligation, and only when that prior obligation has no matching component in the "
+        "current source options. Every such removal requires limitations to name the obligation ID, "
+        "withdraw it explicitly, explain the clinical reason, and state the remaining limitation and "
+        "next step. Valid source-matched obligations and undisclosed deletions are rejected; never use "
+        "not_applicable to bypass an execution obligation. evidence_support_matrix, "
         "medication_reconciliation, monitoring_and_reassessment and limitations replace that whole "
         "field only when authorized. Do not rewrite reasoning or execution hashes. A source-context "
         "repair requires an actual clinical-field submission after reviewing the current sources; "
@@ -370,7 +387,12 @@ def apply_stable_pharmacy_revision(record, patch, tasks, *, hydration_context=No
     prior_claim_ids = {row.get("claim_id") for row in output.get("pharmacy_citations") or []}
     if not output.get("pharmacy_assessment"):
         raise ValueError("Stable pharmacy revision requires a valid prior Output")
-    normalized_prior = OncologyPharmacyOutput.model_validate(output).model_dump()
+    prior, prior_requires_hydration = validate_stable_pharmacy_prior_output(output)
+    normalized_prior = prior.model_dump()
+    if prior_requires_hydration and (
+            patch.get("evidence_obligations") is None or hydration_context is None):
+        raise ValueError(
+            "Draft pharmacy prior requires authorized evidence_obligations and hydration_context")
     _hydrate_submitted_execution_fields(output, patch, hydration_context)
     clinical_revalidation = any(
         str(task.get("target_field") or "").removeprefix("pharmacy_assessment.")
@@ -418,8 +440,19 @@ def apply_stable_pharmacy_revision(record, patch, tasks, *, hydration_context=No
             _upsert(assessment, field, value, scope)
         submitted_fields.append(field)
 
-    from core.pharmacy_output_hydration import reject_new_unattempted_obligations
+    from core.pharmacy_output_hydration import (
+        hydrate_pharmacy_output, reject_new_unattempted_obligations,
+        validate_obligation_withdrawals,
+    )
+    validate_obligation_withdrawals(
+        record.get("output"), output,
+        authorized=scope.get("evidence_obligations") == "*",
+        upstream_outputs=(hydration_context or {}).get("upstream_outputs"),
+        source_options=(hydration_context or {}).get("source_options"))
     reject_new_unattempted_obligations(record.get("output"), output)
+    if prior_requires_hydration:
+        output = hydrate_pharmacy_output(output, **hydration_context)
+        assessment = output["pharmacy_assessment"]
     normalized_assessment = PharmacyAssessment.model_validate(assessment).model_dump()
     for field in submitted_fields:
         if (clinical_revalidation

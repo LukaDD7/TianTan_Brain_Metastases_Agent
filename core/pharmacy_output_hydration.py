@@ -348,23 +348,96 @@ def _obligation_clinical_identity(row):
     )
 
 
+def _obligation_rows(output, *, location):
+    assessment = (output or {}).get("pharmacy_assessment") or {}
+    rows = assessment.get("evidence_obligations") or []
+    identities = []
+    for row in rows:
+        obligation_id = row.get("obligation_id") if isinstance(row, dict) else None
+        if not isinstance(obligation_id, str) or not obligation_id.strip():
+            raise ValueError("invalid_pharmacy_obligation_id:" + location)
+        identities.append(obligation_id)
+    duplicates = sorted({value for value in identities if identities.count(value) > 1})
+    if duplicates:
+        raise ValueError(
+            "duplicate_pharmacy_obligation_id:" + location + ":" + ",".join(duplicates))
+    return dict(zip(identities, rows))
+
+
 def reject_new_unattempted_obligations(prior_output, candidate_output):
-    prior_assessment = (prior_output or {}).get("pharmacy_assessment") or {}
-    candidate_assessment = (candidate_output or {}).get("pharmacy_assessment") or {}
     prior = {
-        row.get("obligation_id"): _obligation_clinical_identity(row)
-        for row in prior_assessment.get("evidence_obligations") or []
-        if isinstance(row, dict)
+        obligation_id: _obligation_clinical_identity(row)
+        for obligation_id, row in _obligation_rows(
+            prior_output, location="prior").items()
     }
+    candidate = _obligation_rows(candidate_output, location="candidate")
     introduced = sorted(
-        str(row.get("obligation_id"))
-        for row in candidate_assessment.get("evidence_obligations") or []
-        if isinstance(row, dict) and row.get("status") == "not_attempted"
-        and prior.get(row.get("obligation_id")) != _obligation_clinical_identity(row)
+        obligation_id
+        for obligation_id, row in candidate.items()
+        if row.get("status") == "not_attempted"
+        and prior.get(obligation_id) != _obligation_clinical_identity(row)
     )
     if introduced:
         raise ValueError(
             "revision_introduces_unexecuted_obligations:" + ",".join(introduced))
+
+
+def validate_obligation_withdrawals(prior_output, candidate_output, *, authorized,
+                                    upstream_outputs, source_options):
+    from core.local_pharmacy_patch import (
+        disclosed_withdrawal_ids, require_complete_withdrawal_disclosure,
+    )
+    prior_assessment = (prior_output or {}).get("pharmacy_assessment") or {}
+    candidate_assessment = (candidate_output or {}).get("pharmacy_assessment") or {}
+    prior = _obligation_rows(prior_output, location="prior")
+    current = _obligation_rows(candidate_output, location="candidate")
+    removed = sorted(set(prior) - set(current))
+
+    def complete_disclosure(output, obligation_id, *, explicit_next_step=False):
+        assessment = (output or {}).get("pharmacy_assessment") or {}
+        return require_complete_withdrawal_disclosure({
+            "pharmacy_assessment": {"limitations": assessment.get("limitations") or ""},
+        }, obligation_id, require_explicit_next_step=explicit_next_step)["complete"]
+
+    current_claims = {
+        row.get("claim_id") for row in (candidate_output or {}).get("pharmacy_citations") or []
+        if isinstance(row, dict)
+    }
+    historical = sorted(
+        set(disclosed_withdrawal_ids(prior_assessment.get("limitations") or ""))
+        - set(current) - current_claims)
+    for obligation_id in historical:
+        explicit_next_step = complete_disclosure(
+            prior_output, obligation_id, explicit_next_step=True)
+        if not complete_disclosure(
+                candidate_output, obligation_id, explicit_next_step=explicit_next_step):
+            raise ValueError("withdrawal_disclosure_must_remain_visible:" + obligation_id)
+
+    if not removed:
+        return
+    if not authorized:
+        raise ValueError(
+            "evidence_obligation_withdrawal_requires_output_wide_scope:" + ",".join(removed))
+    if upstream_outputs is None or source_options is None:
+        raise ValueError("evidence_obligation_withdrawal_requires_hydration_context")
+    table = _options(source_options)
+    for obligation_id in removed:
+        try:
+            _obligation_metadata(prior[obligation_id], table, upstream_outputs)
+        except ValueError as exc:
+            if str(exc) != "obligation_has_no_selected_source_component:" + obligation_id:
+                raise ValueError(
+                    "evidence_obligation_withdrawal_requires_unmatched_source_component:"
+                    + obligation_id) from exc
+        else:
+            raise ValueError(
+                "evidence_obligation_withdrawal_requires_unmatched_source_component:"
+                + obligation_id)
+        if not complete_disclosure(
+                candidate_output, obligation_id, explicit_next_step=True):
+            raise ValueError(
+                "Complete withdrawal disclosure required for " + obligation_id
+                + ": name the obligation, its clinical removal reason, and remaining limitation/next step")
 
 
 def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipts,

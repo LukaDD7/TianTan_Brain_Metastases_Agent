@@ -50,7 +50,7 @@ class PharmacyFactCheck(BaseModel):
 
 
 class EvidenceObligation(BaseModel):
-    obligation_id: str
+    obligation_id: str = Field(min_length=1, pattern=r"\S")
     option_ids: list[str]
     drug_or_regimen: str
     purpose: Literal["implementation", "safety", "interaction", "support", "monitoring"]
@@ -79,7 +79,7 @@ class EvidenceSupportRow(BaseModel):
 
 
 class EvidenceObligationDraft(BaseModel):
-    obligation_id: str
+    obligation_id: str = Field(min_length=1, pattern=r"\S")
     option_ids: list[str]
     drug_or_regimen: str
     purpose: Literal["implementation", "safety", "interaction", "support", "monitoring"]
@@ -134,6 +134,9 @@ class PharmacyAssessment(BaseModel):
         findings = [r.finding_id for r in self.findings]
         if len(findings) != len(set(findings)):
             raise ValueError("Duplicate pharmacy finding")
+        obligations = [r.obligation_id for r in self.evidence_obligations]
+        if len(obligations) != len(set(obligations)):
+            raise ValueError("Duplicate pharmacy evidence obligation")
         ids = set(options)
         for row in [*self.eligibility_and_safety, *self.monitoring_and_reassessment, *self.findings, *self.evidence_obligations]:
             if not set(row.option_ids).issubset(ids):
