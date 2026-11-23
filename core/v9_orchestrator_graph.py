@@ -50,6 +50,7 @@ from core.checkpoint_recovery import (
     PHARMACY_REVISION_RECOVERY, REPORT_RECOVERY, SUBMITTED_REVIEW_RECOVERY,
     consume_execution_recovery, execution_recovery_plan, recovery_sha256,
     physical_rebind_execution_recovery, reconcile_execution_recovery,
+    rebase_current_output_review_tasks,
 )
 from core.revision_tracking import (
     _mechanical_observation,
@@ -3593,6 +3594,14 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
         }.values())
     result["sa_revision_requests"] = ([pharmacy_repair] if pharmacy_repair else []) + upstream_requests
     return result
+
+
+def _submitted_review_recovery_update(update, baseline):
+    return {
+        **update,
+        "sa_revision_tasks": baseline["sa_revision_tasks"],
+        "workflow_validation": baseline["workflow_validation"],
+    }
 
 
 def route_after_workflow_validation(state: MDTState) -> str:
@@ -10635,9 +10644,13 @@ if __name__ == "__main__":
                         **saved, "workflow_validation": _current_pharmacy_findings(saved),
                     }
                     request = _current_pharmacy_repair_request(refreshed, pending_request=True)
+                    review_only = args.recover_terminal_checkpoint == SUBMITTED_REVIEW_RECOVERY
                     pending_tasks = prepare_tasks({
-                        **refreshed, "sa_revision_requests": [request] if request else [],
+                        **refreshed,
+                        "sa_revision_requests": [] if review_only else ([request] if request else []),
                     }, latest)
+                    if review_only:
+                        pending_tasks = rebase_current_output_review_tasks(pending_tasks, latest)
                     baseline = {
                         **refreshed,
                         "sa_revision_tasks": evaluate_tasks(pending_tasks, latest),
@@ -10656,7 +10669,10 @@ if __name__ == "__main__":
                     update = execution_recovery_plan(
                         baseline, kind=SUBMITTED_REVIEW_RECOVERY, **recovery_args,
                     )
-                    app.update_state(config, update, as_node="node_workflow_validation")
+                    app.update_state(
+                        config, _submitted_review_recovery_update(update, baseline),
+                        as_node="node_workflow_validation",
+                    )
                 elif args.recover_terminal_checkpoint == PHARMACY_REVISION_RECOVERY:
                     if not request:
                         raise ValueError("No current unresolved pharmacy finding authorizes a revision recovery.")

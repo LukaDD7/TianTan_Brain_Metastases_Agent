@@ -52,6 +52,38 @@ def _awaiting_identities(values):
     ], key=lambda row: (str(row["owner"]), str(row["finding_id"])))
 
 
+def _review_recovery_has_unsubmitted_work(tasks):
+    for task in tasks:
+        if task.get("status") == "pending":
+            return True
+        if task.get("status") == "unresolved":
+            review = task.get("clinical_review") or {}
+            if (review.get("status") != "unresolved"
+                    or review.get("checked_output_id") != task.get("checked_output_id")
+                    or review.get("checked_revision") != task.get("checked_revision")):
+                return True
+    return False
+
+
+def rebase_current_output_review_tasks(tasks, outputs):
+    """Evaluate a carried-forward finding on the already-submitted generation."""
+    current = {row.get("output_id"): row.get("source_revision") for row in outputs}
+    result = deepcopy(tasks)
+    for task in result.values():
+        if (not isinstance(task, dict) or task.get("status") != "pending"
+                or task.get("clinical_review")
+                or task.get("baseline_output_id") not in current
+                or task.get("baseline_revision") != current[task["baseline_output_id"]]):
+            continue
+        history = task.get("superseded_clinical_reviews") or []
+        prior = history[-1] if history else {}
+        if (prior.get("status") == "resolved" and prior.get("checked_output_id")
+                and prior.get("checked_revision") is not None):
+            task["baseline_output_id"] = prior["checked_output_id"]
+            task["baseline_revision"] = prior["checked_revision"]
+    return result
+
+
 def execution_recovery_plan(values, *, repair_commit, repair_sha256,
                             kind, baseline_values=None,
                             source_repair_requests=None, prepared_tasks=None):
@@ -84,7 +116,12 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
     if any(baseline_values.get(key) != values.get(key) for key in (
             "patient_input", "run_contract_context", "sa_outputs", "evidence_receipts")):
         raise ValueError("Checkpoint recovery must use the exact saved patient and execution state")
-    if values.get("pharmacy_execution_recovery"):
+    existing_recovery = values.get("pharmacy_execution_recovery") or {}
+    if existing_recovery and not (
+            kind == SUBMITTED_REVIEW_RECOVERY
+            and existing_recovery.get("kind") == PHARMACY_REVISION_RECOVERY
+            and existing_recovery.get("status") == "consumed"
+            and existing_recovery.get("physical_rebind_count") == 1):
         raise ValueError("Checkpoint recovery has already been authorized")
     baseline_tasks = live_task_ledger(baseline_values["sa_revision_tasks"])
     if any(not isinstance(task, dict) for task in baseline_tasks.values()):
@@ -96,9 +133,8 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
         # awaiting. Revision recovery refreshes the whole current pharmacy Output.
         if kind not in {SUBMITTED_REVIEW_RECOVERY, PHARMACY_REVISION_RECOVERY}:
             raise ValueError("An awaiting exact Output must be reviewed before another recovery")
-        if kind == SUBMITTED_REVIEW_RECOVERY and any(
-                task.get("status") in {"pending", "unresolved"}
-                for task in baseline_tasks.values()):
+        if kind == SUBMITTED_REVIEW_RECOVERY and _review_recovery_has_unsubmitted_work(
+                baseline_tasks.values()):
             raise ValueError("Review recovery cannot skip an unreviewed mechanical failure")
     elif kind == SUBMITTED_REVIEW_RECOVERY:
         raise ValueError("Review recovery requires an exact current awaiting submission")
@@ -181,6 +217,13 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
                         clinical.get(key) != resolution.get(key) for key in (
                             "status", "rationale", "checked_output_id", "checked_revision"))):
                 raise ValueError("Checkpoint recovery cannot reopen a resolved or admitted task")
+        elif (task.get("status") == "unresolved"
+              and kind == SUBMITTED_REVIEW_RECOVERY):
+            if (resolution is None or resolution.get("status") != "unresolved"
+                    or not isinstance(clinical, dict) or any(
+                        clinical.get(key) != resolution.get(key) for key in (
+                            "status", "rationale", "checked_output_id", "checked_revision"))):
+                raise ValueError("Checkpoint recovery requires the exact recorded negative verdict")
         elif resolution is not None and resolution.get("status") == "resolved":
             raise ValueError("Checkpoint recovery refuses a resolution without its exact submission")
 
@@ -198,12 +241,19 @@ def execution_recovery_plan(values, *, repair_commit, repair_sha256,
         awaiting = [task for task in tasks if task.get("status") == "awaiting_clinical_review"]
         if not awaiting or any(task.get("checked_output_id") not in current_sources for task in awaiting):
             raise ValueError("Review recovery requires an exact current awaiting Output")
-        if any(task.get("status") in {"pending", "unresolved"} for task in tasks):
+        if _review_recovery_has_unsubmitted_work(tasks):
             raise ValueError("Review recovery cannot skip an unreviewed mechanical failure")
         # The fresh baseline must also identify this exact submission. This
         # blocks a replayed old Output from being relabelled as a repair.
         if _awaiting_identities(values) != _awaiting_identities(baseline_values):
             raise ValueError("Review recovery requires a newly admitted exact mechanical submission")
+        if existing_recovery:
+            marker = {**deepcopy(existing_recovery), **marker,
+                      "physical_rebind_count": 1,
+                      "physical_rebind_repair_commit": existing_recovery.get(
+                          "physical_rebind_repair_commit"),
+                      "physical_rebind_repair_sha256": existing_recovery.get(
+                          "physical_rebind_repair_sha256")}
         return {
             "pharmacy_execution_recovery": {
                 **marker, "awaiting_task_identities": _awaiting_identities(values)},

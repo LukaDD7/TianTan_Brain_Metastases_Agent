@@ -540,6 +540,139 @@ def test_physical_rebind_checkpoint_reopens_at_its_legal_destination(
         assert downstream.next == ("node_cross_validate",)
 
 
+def test_physical_replay_reviews_carried_forward_disclosures_without_rev3(tmp_path):
+    from core.checkpoint_recovery import rebase_current_output_review_tasks
+    state = checkpoint()
+    state["sa_outputs"] = [record(2), record(3)]
+    disclosure = {
+        "owner": OWNER, "finding_id": "wv_disclosure", "status": "pending",
+        "target_field": "evidence_obligations.P-01", "acceptance_checks": [],
+        "closure_policy": "clinical_review", "baseline_output_id": "ph/3",
+        "baseline_revision": 3, "attempts": 1, "clinical_review": None,
+        "superseded_clinical_reviews": [{
+            "owner": OWNER, "finding_id": "wv_disclosure", "status": "resolved",
+            "rationale": "Truthful limitation on rev2", "checked_output_id": "ph/2",
+            "checked_revision": 2,
+        }],
+    }
+    rejected = {
+        "owner": OWNER, "finding_id": "wv_quote", "status": "unresolved",
+        "target_field": "fact_checks.current_medications.source_quote",
+        "acceptance_checks": [], "closure_policy": "mechanical_absence",
+        "baseline_output_id": "ph/2", "baseline_revision": 2,
+        "checked_output_id": "ph/3", "checked_revision": 3,
+        "current_workflow_finding_present": True,
+        "clinical_review": {"owner": OWNER, "finding_id": "wv_quote",
+                            "status": "unresolved", "rationale": "Quote is not verbatim",
+                            "checked_output_id": "ph/3", "checked_revision": 3},
+    }
+    state["sa_revision_tasks"] = {f"{OWNER}:wv_disclosure": disclosure,
+                                  f"{OWNER}:wv_quote": rejected}
+    state["audit_result"]["submitted_revision_review"].update(
+        revision_resolutions=[rejected["clinical_review"]],
+        reviewed_submission_identities=[{key: rejected[key] for key in (
+            "owner", "finding_id", "checked_output_id", "checked_revision")}])
+    state["pharmacy_execution_recovery"] = {
+        "version": "1.0.0", "kind": PHARMACY_REVISION_RECOVERY,
+        "reviewed_repair_commit": COMMIT, "reviewed_repair_sha256": TREE,
+        "source_output_identities": [{"owner": OWNER, "output_id": "ph/3",
+                                      "source_revision": 3}],
+        "attempt": 1, "max_attempts": 1, "extra_revision_budget": 1,
+        "status": "consumed", "consumed_by": "node_prepare_sa_revisions",
+        "clinical_approval": False, "physical_rebind_count": 1,
+        "physical_rebind_repair_commit": COMMIT,
+        "physical_rebind_repair_sha256": TREE,
+    }
+
+    pending = rebase_current_output_review_tasks(state["sa_revision_tasks"], [record(3)])
+    assert pending[f"{OWNER}:wv_disclosure"]["baseline_revision"] == 2
+    evaluated = evaluate_tasks(pending, [record(3)], {"findings": [{
+        "owner": OWNER, "finding_id": "wv_quote", "kind": "patient_fact",
+        "location": rejected["target_field"], "description": "Quote remains non-verbatim",
+        "repair_instruction": "Use exact patient-record text",
+    }]})
+    assert evaluated[f"{OWNER}:wv_disclosure"]["status"] == "awaiting_clinical_review"
+    assert evaluated[f"{OWNER}:wv_quote"]["status"] == "unresolved"
+    baseline = {**state, "sa_revision_tasks": evaluated}
+    update = execution_recovery_plan(
+        baseline, repair_commit=COMMIT, repair_sha256=TREE,
+        kind=SUBMITTED_REVIEW_RECOVERY, baseline_values=baseline)
+    marker = update["pharmacy_execution_recovery"]
+    assert marker["kind"] == SUBMITTED_REVIEW_RECOVERY
+    assert marker["physical_rebind_count"] == 1
+    assert "sa_revision_count" not in update
+    actual = {**state, **update, "sa_revision_tasks": baseline["sa_revision_tasks"],
+              "workflow_validation": baseline["workflow_validation"]}
+    assert state["sa_revision_tasks"][f"{OWNER}:wv_disclosure"]["status"] == "pending"
+    assert actual["sa_revision_tasks"][f"{OWNER}:wv_disclosure"]["status"] == "awaiting_clinical_review"
+
+    from langgraph.graph import END, START, StateGraph
+    import core.v9_orchestrator_graph as graph
+    from core.trace_recorder import make_sqlite_checkpointer
+    from core.v9_state import MDTState
+
+    def review_current(current):
+        return consume_execution_recovery(current, SUBMITTED_REVIEW_RECOVERY)
+
+    builder = StateGraph(MDTState)
+    builder.add_node("setup", lambda current: {})
+    builder.add_node("node_workflow_validation", lambda current: {})
+    builder.add_node("node_submitted_revision_review", review_current)
+    builder.add_node("node_orchestrator_sa_preflight_review", lambda current: {})
+    builder.add_node("node_orchestrator_failure_arbitration", lambda current: {})
+    builder.add_edge(START, "setup")
+    builder.add_edge("setup", "node_workflow_validation")
+    builder.add_conditional_edges(
+        "node_workflow_validation", graph.route_after_workflow_validation,
+        {"node_submitted_revision_review": "node_submitted_revision_review",
+         "node_orchestrator_sa_preflight_review": "node_orchestrator_sa_preflight_review",
+         "node_orchestrator_failure_arbitration": "node_orchestrator_failure_arbitration"})
+    builder.add_edge("node_submitted_revision_review", END)
+    builder.add_edge("node_orchestrator_sa_preflight_review", END)
+    builder.add_edge("node_orchestrator_failure_arbitration", END)
+    db_path = str(tmp_path / "review_recovery.db")
+    config = {"configurable": {"thread_id": "review-recovery"}}
+    app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path))
+    app.invoke(state, config)
+    app.update_state(
+        config, graph._submitted_review_recovery_update(update, baseline),
+        as_node="node_workflow_validation")
+    resumed_app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path))
+    resumed = resumed_app.get_state(config)
+    assert resumed.next == ("node_submitted_revision_review",)
+    assert resumed.values["sa_revision_tasks"] == evaluated
+    assert resumed.values["workflow_validation"] == baseline["workflow_validation"]
+    assert resumed.values["sa_outputs"] == state["sa_outputs"]
+    assert resumed.values["sa_revision_count"] == state["sa_revision_count"]
+    assert resumed.values["revision_count"] == state["revision_count"]
+    list(resumed_app.stream(None, config))
+    finished = builder.compile(
+        checkpointer=make_sqlite_checkpointer(db_path)).get_state(config)
+    assert finished.next == ()
+    assert finished.values["pharmacy_execution_recovery"]["status"] == "consumed"
+    assert finished.values["pharmacy_execution_recovery"]["physical_rebind_count"] == 1
+
+    consumed = consume_execution_recovery(actual, SUBMITTED_REVIEW_RECOVERY)
+    assert consumed["pharmacy_execution_recovery"]["consumed_by"] == "node_submitted_revision_review"
+    with pytest.raises(ValueError, match="already been authorized"):
+        execution_recovery_plan(
+            {**actual, **consumed}, repair_commit=COMMIT,
+            repair_sha256=TREE, kind=SUBMITTED_REVIEW_RECOVERY,
+            baseline_values=baseline)
+    for verdict in ("missing", "mismatched"):
+        invalid = deepcopy(baseline)
+        if verdict == "missing":
+            invalid["audit_result"]["submitted_revision_review"]["revision_resolutions"] = []
+            invalid["audit_result"]["submitted_revision_review"]["reviewed_submission_identities"] = []
+        else:
+            invalid["audit_result"]["submitted_revision_review"]["revision_resolutions"][0][
+                "rationale"] = "Different audit rationale"
+        with pytest.raises(ValueError, match="exact recorded negative verdict"):
+            execution_recovery_plan(
+                invalid, repair_commit=COMMIT, repair_sha256=TREE,
+                kind=SUBMITTED_REVIEW_RECOVERY, baseline_values=baseline)
+
+
 def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):
     """Exercise the real prepared-state reducer, not just dictionary overlays."""
     import core.v9_orchestrator_graph as graph
