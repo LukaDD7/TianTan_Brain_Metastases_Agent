@@ -3381,57 +3381,20 @@ def node_pharmacy_review(state: MDTState, config: RunnableConfig = None):
                         "[Pharmacy] Unchanged upstream context; current mechanical checks "
                         + ("await exact-output clinical review." if awaiting else "are clear; current review reused.")
                     ))]}
-    receipts = state.get("evidence_receipts", [])
     recovered = []
     recovered_receipts = []
-    recovered_by_id = {}
-    if run_dir := (config or {}).get("configurable", {}).get("trace_run_dir"):
-        try:
-            from core.trace_recorder import get_sa_checkpointer
-            checkpointer = get_sa_checkpointer(PHARMACY_AGENT, run_dir)
-            run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
-            store = ReceiptStore(
-                current_context(), f"{run_id}/{PHARMACY_AGENT}", receipts,
-                db_path=persistent_receipt_db_path(
-                    run_dir, run_id, state.get("patient_input", "")),
-            )
-            current_context()["_receipt_store"] = store
-            checkpoint = checkpointer.get_tuple({"configurable": {
-                "thread_id": f"{run_id}/{PHARMACY_AGENT}"}})
-            if checkpoint:
-                recovered = _replay_checkpoint_read_receipts(
-                    store, current_context(),
-                    checkpoint.checkpoint.get("channel_values", {}).get("messages", []))
-            recovered_receipts = _receipt_delta(store, (store.get(rid) for rid in recovered))
-            recovered_by_id = {rid: store.get(rid) for rid in recovered}
-            if recovered or recovered_receipts:
-                print(f"  ↩ [Pharmacy] Recovered {len(recovered_receipts)} exact "
-                      "receipt(s) before revision routing.")
-        except DurableReceiptError:
-            raise
-        except Exception as exc:
-            print(f"  ⚠️ [Pharmacy] Exact receipt replay unavailable: {exc.__class__.__name__}")
+    try:
+        state, recovered_receipts, recovered = _recover_pharmacy_checkpoint_receipts(state, config)
+        if recovered or recovered_receipts:
+            print(f"  ↩ [Pharmacy] Recovered {len(recovered_receipts)} exact "
+                  "receipt(s) before revision routing.")
+    except DurableReceiptError:
+        raise
+    except Exception as exc:
+        print(f"  ⚠️ [Pharmacy] Exact receipt replay unavailable: {exc.__class__.__name__}")
     if recovered or recovered_receipts:
-        state = {**state, "evidence_receipts": [*receipts, *recovered_receipts]}
-        # Recompute physical admission only. The submitted clinical output and
-        # its independent task ledger remain immutable; unresolved claims must
-        # still go to the SA for evidence/claim repair, never silent relinking.
-        refreshed = []
-        for row in state.get("sa_outputs", []):
-            if row.get("agent") != PHARMACY_AGENT:
-                refreshed.append(row)
-                continue
-            findings = []
-            output = deepcopy(row.get("output") or {})
-            for _, claims in iter_claim_collections(output):
-                findings.extend(bind_claim_receipts(claims, [*receipts, *recovered_receipts], current_context()))
-            refreshed.append({**row, "output": output, "binding_findings": findings,
-                              "replayed_read_receipt_ids": list(recovered_by_id)})
-        state["sa_outputs"] = refreshed
-        state["workflow_validation"] = _current_pharmacy_findings(state)
-        outputs = _latest_sa_outputs(refreshed)
-        current_context()["_receipt_store"] = ReceiptStore(
-            current_context(), f"{run_id}/{PHARMACY_AGENT}", state["evidence_receipts"])
+        # Physical admission changed; the clinical submission remains unchanged.
+        outputs = _latest_sa_outputs(state["sa_outputs"])
     prior = next((r for r in outputs if r.get("agent") == PHARMACY_AGENT), None)
     pending_request = state.get("sa_revision_requests") or []
     if (recovered or recovered_receipts) and current_review(outputs, state.get("patient_input", "")) is not None:
@@ -3771,23 +3734,58 @@ def node_workflow_validation(state: MDTState):
             "messages": [SystemMessage(content="[Independent Workflow Validation] " + json.dumps(result, ensure_ascii=False))]}
 
 
-def _replay_checkpoint_read_receipts(store, context, messages):
-    """Recover exact local reads, without trusting model-authored provenance.
+def _replay_checkpoint_parent(replay_store, context, messages, calls,
+                              actual, parent_tools):
+    """Re-execute one uniquely identified parent call in the temporary store."""
+    from core.evidence_receipts import validate_receipt
+    from langchain_core.messages import ToolMessage
 
-    Replay each original request against the persisted run store. A successful
-    match must include the immutable result and both returned identities. The
-    read's parent receipt must already exist and validate; there is deliberately
-    no argument/serialization guessing or reconstruction of missing sources.
+    parent_id = actual.get("parent_receipt_id")
+    candidates = []
+    for message in messages:
+        if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+            continue
+        call = calls.get(message.tool_call_id) or {}
+        if call.get("name") != actual.get("origin_tool_name"):
+            continue
+        try:
+            envelope = json.loads(message.content)
+        except json.JSONDecodeError:
+            continue
+        if envelope.get("evidence_receipt_id") == parent_id:
+            candidates.append(call)
+    if len(candidates) != 1 or not parent_id:
+        raise ValueError("ambiguous_checkpoint_parent")
+    call = candidates[0]
+    with evidence_context({**context, "_receipt_store": replay_store}):
+        if parent_tools is None:
+            agent_name = replay_store.scope_id.rsplit("/", 1)[-1]
+            parent_tools = {
+                tool.name: tool for tool in get_sa_config(agent_name).get("tools", [])
+            }
+        tool = parent_tools[call["name"]]
+        tool.func(**(call.get("args") or {}))
+    parent = replay_store.get(parent_id)
+    if not validate_receipt(parent, context) or parent.get("tool_name") != call["name"]:
+        raise ValueError("checkpoint_parent_identity_changed")
+    return parent
+
+
+def _replay_checkpoint_read_receipts(store, context, messages, parent_tools=None):
+    """Recover exact executed reads and, when absent, their exact parent calls.
+
+    Both the replayed parent identity and the complete read result must match the
+    checkpoint. Temporary mismatches are never admitted to the run store.
     """
     from core.evidence_receipts import _fetch_v1, validate_receipt
     from langchain_core.messages import ToolMessage
     from skills.evidence_reliability.scripts.handoff import receipt_handle
 
     calls = {
-        call["id"]: call.get("args") or {}
+        call["id"]: call
         for message in messages
         for call in (getattr(message, "tool_calls", None) or [])
-        if call.get("name") == "fetch_evidence_receipt" and call.get("id")
+        if call.get("id")
     }
     replay_store = ReceiptStore(
         context, store.scope_id,
@@ -3814,7 +3812,14 @@ def _replay_checkpoint_read_receipts(store, context, messages):
                 store._admit_replayed_read(existing, context)
                 recovered.append(existing["receipt_id"])
                 continue
-            args = calls[message.tool_call_id]
+            args = calls[message.tool_call_id].get("args") or {}
+            recovered_parent = None
+            parent = replay_store.get(actual.get("parent_receipt_id"))
+            if not validate_receipt(parent, context):
+                if parent is not None:
+                    continue
+                recovered_parent = _replay_checkpoint_parent(
+                    replay_store, context, messages, calls, actual, parent_tools)
             replayed = json.loads(_fetch_v1(
                 replay_store, context, args["receipt_id"], args.get("offset", 0),
                 args.get("max_chars", 12000), args.get("section", "")))
@@ -3827,9 +3832,56 @@ def _replay_checkpoint_read_receipts(store, context, messages):
                      if key not in {"evidence_handle", "receipt_handle", "evidence_receipt_id"}}
                 == {key: value for key, value in replayed.items()
                     if key not in {"evidence_handle", "receipt_handle", "evidence_receipt_id"}}):
+            if recovered_parent is not None:
+                store._admit_replayed_source(recovered_parent, context)
             store._admit_replayed_read(replay_store.get(replayed["evidence_receipt_id"]), context)
             recovered.append(replayed["evidence_receipt_id"])
     return list(dict.fromkeys(recovered))
+
+
+def _rebind_pharmacy_output_receipts(state, receipts, recovered=()):
+    refreshed = []
+    for row in state.get("sa_outputs", []):
+        if row.get("agent") != PHARMACY_AGENT:
+            refreshed.append(row)
+            continue
+        findings = []
+        output = deepcopy(row.get("output") or {})
+        for _, claims in iter_claim_collections(output):
+            findings.extend(bind_claim_receipts(claims, receipts, current_context()))
+        refreshed.append({**row, "output": output, "binding_findings": findings,
+                          "replayed_read_receipt_ids": list(recovered)})
+    rebound = {**state, "sa_outputs": refreshed}
+    rebound["workflow_validation"] = _current_pharmacy_findings(rebound, receipts)
+    return rebound
+
+
+def _recover_pharmacy_checkpoint_receipts(state, config):
+    receipts = state.get("evidence_receipts", [])
+    run_dir = (config or {}).get("configurable", {}).get("trace_run_dir")
+    if not run_dir:
+        return state, [], []
+    from core.trace_recorder import get_sa_checkpointer
+
+    run_id = (config or {}).get("configurable", {}).get("thread_id", "unknown")
+    store = ReceiptStore(
+        current_context(), f"{run_id}/{PHARMACY_AGENT}", receipts,
+        db_path=persistent_receipt_db_path(run_dir, run_id, state.get("patient_input", "")))
+    current_context()["_receipt_store"] = store
+    checkpoint = get_sa_checkpointer(PHARMACY_AGENT, run_dir).get_tuple({"configurable": {
+        "thread_id": f"{run_id}/{PHARMACY_AGENT}"}})
+    recovered = _replay_checkpoint_read_receipts(
+        store, current_context(),
+        checkpoint.checkpoint.get("channel_values", {}).get("messages", [])) if checkpoint else []
+    delta = _receipt_delta(store, (store.get(receipt_id) for receipt_id in recovered))
+    if not recovered and not delta:
+        return state, [], []
+    rebound = _rebind_pharmacy_output_receipts(
+        {**state, "evidence_receipts": [*receipts, *delta]},
+        [*receipts, *delta], recovered)
+    current_context()["_receipt_store"] = ReceiptStore(
+        current_context(), f"{run_id}/{PHARMACY_AGENT}", rebound["evidence_receipts"])
+    return rebound, delta, recovered
 
 
 def _receipt_delta(store, admitted):
@@ -10511,6 +10563,10 @@ if __name__ == "__main__":
             saved = dict(state.values)
             try:
                 with evidence_context(run_contract_context):
+                    saved, recovered_receipts, recovered = _recover_pharmacy_checkpoint_receipts(
+                        saved, config)
+                    if not recovered and not recovered_receipts:
+                        raise ValueError("No exact checkpoint receipts were recovered")
                     latest = _latest_sa_outputs(saved.get("sa_outputs") or [])
                     refreshed = {**saved, "workflow_validation": _current_pharmacy_findings(saved)}
                     pending_tasks = prepare_tasks(refreshed, latest)
@@ -10520,33 +10576,18 @@ if __name__ == "__main__":
                     saved, repair_commit=args.resume_execution_repair_commit,
                     repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
                     baseline_values=baseline, prepared_tasks=pending_tasks)
-                app.update_state(config, update, as_node="node_submitted_revision_review")
-                print("↪ Rebound exact saved pharmacy reads; no additional generation was authorized.")
+                pharmacy = next((row for row in latest if row.get("agent") == PHARMACY_AGENT), None)
+                if pharmacy is not None:
+                    update["sa_outputs"] = [pharmacy]
+                if recovered_receipts:
+                    update["evidence_receipts"] = recovered_receipts
+                app.update_state(config, update, as_node="node_workflow_validation")
+                print(f"↪ Rebound {len(recovered)} exact saved pharmacy read(s); no additional generation was authorized.")
             except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                 parser.error(f"Physical pharmacy replay refused: {exc}")
         if recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:
                 parser.error("A completed physical replay requires --resume-execution-repair-commit with a full reviewed commit SHA.")
-            if state.next and state.next not in {("node_pharmacy_review",), ("node_orchestrator_failure_arbitration",), ("node_evidence_audit",), ("node_gate_1",), ("node_gate_2",), ("node_gate_3",), ("node_orchestrator_review",), ("node_citation_verify",), ("node_inline_citation_audit",)}:
-                parser.error("A completed physical replay can only resume its pharmacy destination.")
-            if not state.next or (state.values.get("failure_arbitration_decision") or {}).get("action") == "stop":
-                # The physical projection invalidated the stale exhausted-stop
-                # decision. Recompute the actual current destination before any
-                # LLM generation; no clinical task is closed by this routing.
-                saved = dict(state.values)
-                with evidence_context(run_contract_context):
-                    latest = _latest_sa_outputs(saved.get("sa_outputs") or [])
-                    refreshed = {**saved, "workflow_validation": _current_pharmacy_findings(saved)}
-                    pending_tasks = prepare_tasks(refreshed, latest)
-                    baseline = {**refreshed,
-                                "sa_revision_tasks": evaluate_tasks(pending_tasks, latest)}
-                update = physical_rebind_execution_recovery(
-                    saved, repair_commit=args.resume_execution_repair_commit,
-                    repair_sha256=recovery_sha256(args.resume_execution_repair_commit),
-                    baseline_values=baseline, prepared_tasks=pending_tasks,
-                    route_refresh=True)
-                app.update_state(config, update, as_node="node_submitted_revision_review")
-                state = app.get_state(config)
             print("↩ Resuming the existing physical replay; no additional generation was authorized.")
         if recovery and recovery.get("status") == "pending" and not recovery.get("physical_rebind_count"):
             if not args.resume_execution_repair_commit:

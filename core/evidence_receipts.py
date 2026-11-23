@@ -134,6 +134,13 @@ class ReceiptStore:
     def is_persisted(self, receipt_id):
         return receipt_id in self._persisted_ids
 
+    def _admit_replayed_source(self, row, context):
+        if (not validate_receipt(row, context)
+                or row.get("scope_id") != self.scope_id
+                or row.get("tool_name") == "fetch_evidence_receipt"):
+            raise ValueError("invalid_replayed_source_receipt")
+        return self._admit_replayed_row(row)
+
     def _admit_replayed_read(self, row, context):
         if (not validate_receipt(row, context)
                 or row.get("scope_id") != self.scope_id
@@ -145,11 +152,14 @@ class ReceiptStore:
             raise ValueError("invalid_replayed_read_parent") from exc
         if not validate_receipt(self.get(parent_id), context):
             raise ValueError("missing_replayed_read_parent")
+        return self._admit_replayed_row(row)
+
+    def _admit_replayed_row(self, row):
         with self._lock:
             existing = self._rows.get(row["receipt_id"])
             if existing is not None:
                 if existing != row:
-                    raise ValueError("conflicting_replayed_read_receipt")
+                    raise ValueError("conflicting_replayed_receipt")
                 return deepcopy(existing)
             self._write_durable(row)
             self._rows[row["receipt_id"]] = deepcopy(row)

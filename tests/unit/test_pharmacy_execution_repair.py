@@ -68,6 +68,105 @@ def test_exact_checkpoint_read_replay_is_idempotent_and_deduplicated():
     assert _receipt_delta(resumed, [resumed.get(recovered[0])])[0]["receipt_id"] == recovered[0]
 
 
+def _messages_with_parent(store, context):
+    source = next(row for row in store.rows() if row["tool_name"] == "pharmacy_label_lookup")
+    parent_call = {"id": "source-1", "name": "pharmacy_label_lookup",
+                   "args": {"drug_name": "synthetic"}}
+    parent = ToolMessage(content=canonical_json({
+        "status": "success", "evidence_receipt_id": source["receipt_id"],
+        "evidence_handle": source["receipt_id"], "body_chars": 100,
+    }), name="pharmacy_label_lookup", tool_call_id="source-1")
+    return [AIMessage(content="", tool_calls=[parent_call]), parent,
+            *_read_messages(store, context)]
+
+
+def _parent_tool(context, calls, result=None):
+    from core.evidence_policy import current_context
+    from core.evidence_receipts import call_with_receipt
+
+    def pharmacy_label_lookup(drug_name):
+        calls.append(drug_name)
+        return canonical_json(result or {
+            "status": "success", "retrieval_status": "content_available",
+            "safety_sections": {"warnings_precautions": "synthetic label warning"},
+        })
+
+    def execute(**kwargs):
+        return call_with_receipt(pharmacy_label_lookup, current_context(), (), kwargs)
+
+    return SimpleNamespace(name="pharmacy_label_lookup", func=execute)
+
+
+def test_missing_checkpoint_parent_is_reexecuted_exactly_once_without_a_model(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    original, context = _store()
+    messages = _messages_with_parent(original, context)
+    source = next(row for row in original.rows() if row["tool_name"] == "pharmacy_label_lookup")
+    resumed = ReceiptStore(context, original.scope_id)
+    calls = []
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: (_ for _ in ()).throw(
+        AssertionError("physical replay must not invoke a clinical model")))
+
+    recovered = _replay_checkpoint_read_receipts(
+        resumed, context, messages,
+        {"pharmacy_label_lookup": _parent_tool(context, calls)})
+
+    assert len(recovered) == 1
+    assert calls == ["synthetic"]
+    assert {row["receipt_id"] for row in resumed.new_rows()} == {
+        source["receipt_id"], recovered[0]}
+    assert _replay_checkpoint_read_receipts(
+        resumed, context, messages,
+        {"pharmacy_label_lookup": _parent_tool(context, calls)}) == recovered
+    assert calls == ["synthetic"]
+
+
+@pytest.mark.parametrize("change", ["parent", "read_id", "read_handle", "read_body"])
+def test_parent_or_read_identity_and_body_changes_are_not_admitted(change):
+    original, context = _store()
+    messages = _messages_with_parent(original, context)
+    resumed = ReceiptStore(context, original.scope_id)
+    calls = []
+    result = None
+    if change == "parent":
+        result = {"status": "success", "retrieval_status": "content_available",
+                  "safety_sections": {"warnings_precautions": "changed source"}}
+    elif change == "read_id":
+        actual = json.loads(messages[-1].content)
+        actual["evidence_receipt_id"] = "er_changed"
+        messages[-1].content = canonical_json(actual)
+    elif change == "read_handle":
+        actual = json.loads(messages[-1].content)
+        actual["evidence_handle"] = "Echanged"
+        messages[-1].content = canonical_json(actual)
+    else:
+        actual = json.loads(messages[-1].content)
+        actual["text"] = "changed read"
+        messages[-1].content = canonical_json(actual)
+
+    assert _replay_checkpoint_read_receipts(
+        resumed, context, messages,
+        {"pharmacy_label_lookup": _parent_tool(context, calls, result)}) == []
+    assert resumed.new_rows() == []
+
+
+def test_later_same_argument_parent_cannot_substitute_for_missing_attempt():
+    original, context = _store()
+    messages = _messages_with_parent(original, context)
+    later = original.record("pharmacy_label_lookup", {"drug_name": "synthetic"}, {
+        "status": "success", "retrieval_status": "content_available",
+        "safety_sections": {"warnings_precautions": "later source attempt"},
+    })
+    resumed = ReceiptStore(context, original.scope_id, [later])
+    calls = []
+
+    assert _replay_checkpoint_read_receipts(
+        resumed, context, messages,
+        {"pharmacy_label_lookup": _parent_tool(context, calls)}) == []
+    assert calls == []
+    assert [row["receipt_id"] for row in resumed.rows()] == [later["receipt_id"]]
+
+
 def test_checkpoint_read_replay_recovers_earlier_attempt_when_later_attempt_is_persisted():
     store, context = _store()
     first_messages = _read_messages(store, context)

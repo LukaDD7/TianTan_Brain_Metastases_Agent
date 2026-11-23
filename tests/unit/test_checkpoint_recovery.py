@@ -411,20 +411,49 @@ def test_consumed_recovery_rebinds_same_output_without_another_generation():
     assert update["pharmacy_execution_recovery"]["extra_revision_budget"] == 1
     assert "sa_revision_count" not in update
     rebound = update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]
-    assert rebound["status"] == "unresolved"
-    assert rebound["mechanical_failures"] == ["Claim lacks a valid executed read/source binding: ph_35"]
+    assert rebound["status"] == "awaiting_clinical_review"
+    assert rebound["mechanical_failures"] == []
+    assert rebound["current_workflow_finding_present"] is False
     assert consume_execution_recovery(
         {**active, **update}, PHARMACY_REVISION_RECOVERY) == {}
-    with pytest.raises(ValueError, match="already been consumed"):
+    with pytest.raises(ValueError, match="already been consumed|cannot replace"):
         physical_rebind_execution_recovery(
             {**active, **update}, repair_commit=COMMIT, repair_sha256=TREE,
             baseline_values=baseline, prepared_tasks=prepared)
+
+    mechanical = deepcopy(active)
+    key = f"{OWNER}:binding_ph_35"
+    mechanical["sa_revision_tasks"][key].update(
+        closure_policy="mechanical_absence", clinical_review=None,
+        current_workflow_finding_present=True)
+    mechanical["sa_outputs"][0]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_35", "claim": "Recovered synthetic claim",
+        "evidence_handle": "Eexact-replayed-read"}]
+    mechanical_baseline = {**deepcopy(baseline), "sa_outputs": mechanical["sa_outputs"],
+                           "workflow_validation": {"findings": []}}
+    rebound_update = physical_rebind_execution_recovery(
+        mechanical, repair_commit=COMMIT, repair_sha256=TREE,
+        baseline_values=mechanical_baseline, prepared_tasks=prepared)
+    assert rebound_update["sa_revision_tasks"][key]["status"] == "awaiting_clinical_review"
+    assert rebound_update["sa_revision_tasks"][key]["mechanical_failures"] == []
+    assert rebound_update["pharmacy_execution_recovery"]["physical_rebind_count"] == 1
+    import core.v9_orchestrator_graph as graph
+    stable = {**mechanical, **rebound_update,
+              "run_contract_context": {"pharmacy_review_v1": True,
+                                       "pharmacy_execution_mode": "stable_v1"}}
+    assert graph._stable_pharmacy_revision_exhausted(stable) is True
+
     tampered = deepcopy(prepared)
-    tampered[f"{OWNER}:binding_ph_22"].update(status="unresolved",
-        checked_output_id="ph/another-generation", checked_revision=999)
+    tampered[f"{OWNER}:binding_ph_22"].update(status="awaiting_clinical_review",
+        checked_output_id="ph/another-generation", checked_revision=999,
+        baseline_output_id="ph/3", baseline_revision=3)
+    invalid_source = deepcopy(active)
+    invalid_source["sa_outputs"][0]["binding_findings"] = [{
+        "claim_id": "ph_22", "reason": "missing_execution_handle",
+        "recovery": "Read exact evidence", "source_handle": None}]
     with pytest.raises(ValueError, match="another pharmacy generation|auto-resolve"):
         physical_rebind_execution_recovery(
-            active, repair_commit=COMMIT, repair_sha256=TREE,
+            invalid_source, repair_commit=COMMIT, repair_sha256=TREE,
             baseline_values=baseline, prepared_tasks=tampered)
 
 
@@ -456,6 +485,59 @@ def test_physical_replay_does_not_bypass_terminal_stop_or_incomplete_audit():
                      "failure_stage": "report_execution", "action": "stop"},
                  "report_execution_receipt": {"status": "incomplete"}}
     assert route_after_failure_arbitration(no_report) == END
+
+
+@pytest.mark.parametrize("destination,awaiting", [
+    ("node_submitted_revision_review", True),
+    ("node_orchestrator_sa_preflight_review", False),
+])
+def test_physical_rebind_checkpoint_reopens_at_its_legal_destination(
+        tmp_path, destination, awaiting):
+    from langgraph.graph import END, START, StateGraph
+    import core.v9_orchestrator_graph as graph
+    from core.trace_recorder import make_sqlite_checkpointer
+    from core.v9_state import MDTState
+
+    builder = StateGraph(MDTState)
+    builder.add_node("setup", lambda state: {})
+    for name in ("node_workflow_validation", "node_submitted_revision_review",
+                 "node_orchestrator_sa_preflight_review",
+                 "node_orchestrator_failure_arbitration", "node_cross_validate"):
+        builder.add_node(name, lambda state: {})
+    builder.add_edge(START, "setup")
+    builder.add_edge("setup", "node_workflow_validation")
+    builder.add_conditional_edges(
+        "node_workflow_validation", graph.route_after_workflow_validation,
+        {"node_submitted_revision_review": "node_submitted_revision_review",
+         "node_orchestrator_sa_preflight_review": "node_orchestrator_sa_preflight_review",
+         "node_orchestrator_failure_arbitration": "node_orchestrator_failure_arbitration"})
+    builder.add_edge("node_submitted_revision_review", END)
+    builder.add_edge("node_orchestrator_failure_arbitration", END)
+    builder.add_edge("node_orchestrator_sa_preflight_review", "node_cross_validate")
+    builder.add_edge("node_cross_validate", END)
+    db_path = str(tmp_path / "physical_resume.db")
+    config = {"configurable": {"thread_id": "physical-resume"}}
+    app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path),
+                          interrupt_before=["node_cross_validate"])
+    app.invoke({}, config)
+    values = checkpoint()
+    for task in values["sa_revision_tasks"].values():
+        task["status"] = "resolved"
+    if awaiting:
+        values["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
+            status="awaiting_clinical_review", checked_output_id="ph/3", checked_revision=3,
+            clinical_review=None)
+    app.update_state(config, values, as_node="node_workflow_validation")
+
+    resumed_app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path),
+                                  interrupt_before=["node_cross_validate"])
+    resumed = resumed_app.get_state(config)
+    assert resumed.next == (destination,)
+    if not awaiting:
+        list(resumed_app.stream(None, config))
+        downstream = builder.compile(
+            checkpointer=make_sqlite_checkpointer(db_path)).get_state(config)
+        assert downstream.next == ("node_cross_validate",)
 
 
 def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_sa(monkeypatch):
