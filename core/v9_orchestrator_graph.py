@@ -2309,7 +2309,22 @@ def _stable_pharmacy_revision_exhausted(state: MDTState) -> bool:
     if prior is None:
         return False
     revision = prior.get("source_revision", 0)
-    return (isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1)
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        return False
+    recovery = state.get("pharmacy_execution_recovery") or {}
+    recovery_open = (
+        revision == 1
+        and recovery.get("kind") == PHARMACY_REVISION_RECOVERY
+        and recovery.get("attempt") == 1 and recovery.get("max_attempts") == 1
+        and recovery.get("extra_revision_budget") == 1
+        and recovery.get("clinical_approval") is False
+        and bool(recovery.get("pending_task_identities"))
+        and not recovery.get("physical_rebind_count")
+        and (recovery.get("status") == "pending"
+             or (recovery.get("status") == "consumed"
+                 and recovery.get("consumed_by") == "node_prepare_sa_revisions"))
+    )
+    return not recovery_open
 
 
 def _stable_pharmacy_stop_required(state: MDTState) -> bool:
@@ -10605,7 +10620,8 @@ if __name__ == "__main__":
                     if not request:
                         raise ValueError("No current unresolved pharmacy finding authorizes a revision recovery.")
                     update = execution_recovery_plan(
-                        baseline, kind=PHARMACY_REVISION_RECOVERY,
+                        {**baseline, "sa_revision_tasks": pending_tasks},
+                        kind=PHARMACY_REVISION_RECOVERY,
                         # Compare against the actual pending projection handed
                         # to pharmacy; current binding findings must not vanish.
                         prepared_tasks=pending_tasks, **recovery_args,

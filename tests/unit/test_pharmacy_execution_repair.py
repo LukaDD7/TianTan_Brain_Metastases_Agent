@@ -1993,6 +1993,67 @@ def test_stable_negative_rev1_stops_without_second_send_or_local_patch(monkeypat
     assert graph.route_after_failure_arbitration({**state, **result}) == graph.END
 
 
+def test_stable_rev1_only_reviewed_recovery_can_buy_one_more_revision():
+    import core.v9_orchestrator_graph as graph
+    from core.checkpoint_recovery import PHARMACY_REVISION_RECOVERY
+    from tests.unit.test_local_pharmacy_patch import fixture
+    context, _, _, record = fixture()
+    context["pharmacy_execution_mode"] = "stable_v1"
+    record.update(source_revision=1, output_id="synthetic/pharmacy/1")
+    key = f"{PHARMACY_AGENT}:binding_ph_1"
+    task = {
+        "owner": PHARMACY_AGENT, "finding_id": "binding_ph_1", "target_field": "ph_1",
+        "status": "unresolved", "baseline_output_id": record["output_id"],
+        "baseline_revision": 0, "checked_output_id": record["output_id"], "checked_revision": 1,
+        "clinical_review": {"status": "unresolved", "rationale": "Exact source remains unread",
+                            "checked_output_id": record["output_id"], "checked_revision": 1},
+        "description": "Evidence identity remains invalid",
+        "required_action": "Repair the evidence binding or withdraw the claim",
+        "acceptance_checks": [{"kind": "bound_claims", "path": "", "claim_ids": ["ph_1"]}],
+        "closure_policy": "mechanical_absence", "current_workflow_finding_present": True,
+    }
+    request = {
+        "agent": PHARMACY_AGENT, "finding_id": "pharmacy_current_findings",
+        "reason": "Reviewed recovery repairs the current finding", "severity": "clinical_audit",
+    }
+    state = _stable({
+        "patient_input": "synthetic", "run_contract_context": context,
+        "sa_outputs": [record], "sa_revision_tasks": {key: task},
+        "sa_revision_requests": [request], "workflow_validation": {"findings": []},
+        "sa_revision_count": 0, "sa_base_revision_count": 1,
+    })
+    pending = prepare_tasks(state, [record])
+    row = pending[key]
+    assert row["status"] == "pending"
+    state.update({
+        "sa_revision_tasks": pending,
+        "pharmacy_execution_recovery": {
+            "version": "1.0.0", "kind": PHARMACY_REVISION_RECOVERY,
+            "reviewed_repair_commit": "a" * 40, "reviewed_repair_sha256": "b" * 40,
+            "source_output_identities": [{
+                "owner": PHARMACY_AGENT, "output_id": record["output_id"], "source_revision": 1,
+            }],
+            "pending_task_identities": [{field: row.get(field) for field in (
+                "owner", "finding_id", "checked_output_id", "checked_revision",
+                "baseline_output_id", "baseline_revision", "attempts",
+            )}],
+            "attempt": 1, "max_attempts": 1, "status": "pending",
+            "clinical_approval": False, "extra_revision_budget": 1,
+            "prior_sa_revision_count": 1,
+        },
+    })
+    state.update(graph.node_prepare_sa_revisions(state))
+    assert state["pharmacy_execution_recovery"]["status"] == "consumed"
+    sends = graph.dispatch_sa_revisions(state)
+    assert len(sends) == 1 and sends[0].arg["source_revision"] == 2
+
+    state["sa_outputs"] = [*state["sa_outputs"], {
+        **record, "source_revision": 2, "output_id": "synthetic/pharmacy/2",
+    }]
+    assert graph._stable_pharmacy_revision_exhausted(state) is True
+    assert graph.dispatch_sa_revisions(state) == graph.END
+
+
 def test_stable_rev1_awaiting_output_still_gets_independent_review():
     import core.v9_orchestrator_graph as graph
     record = _pharmacy_record()

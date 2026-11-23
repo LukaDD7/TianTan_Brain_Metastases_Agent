@@ -183,12 +183,14 @@ def prepare_tasks(state, latest):
     # bound to its rejected generation and never receives the later Output for
     # exact independent review. Awaiting submissions and blocked tasks retain
     # their identities; a clear resolved mechanical finding may only rebind to review.
+    aggregate_repair_keys = set()
     for req in requests:
         if req.get("finding_id") != "pharmacy_current_findings":
             continue
         for task in open_tasks(ledger, req.get("agent")):
             if task.get("status") != "unresolved":
                 continue
+            aggregate_repair_keys.add(task["owner"] + ":" + task["finding_id"])
             additions.append({
                 "agent": task["owner"], "finding_id": task["finding_id"],
                 "reason": task.get("description"),
@@ -339,7 +341,8 @@ def prepare_tasks(state, latest):
                        "description": req.get("description") or req.get("reason", ""),
                        "acceptance_checks": checks,
                        "closure_policy": req.get("closure_policy") or prior.get("closure_policy") or "clinical_review",
-                       "status": ("unresolved" if prior.get("status") == "unresolved"
+                       "status": ("unresolved" if key not in aggregate_repair_keys
+                                  and prior.get("status") == "unresolved"
                                   and prior.get("closure_policy") == "mechanical_absence"
                                   and prior.get("current_workflow_finding_present") else "pending"),
                        "baseline_output_id": baseline_output_id,

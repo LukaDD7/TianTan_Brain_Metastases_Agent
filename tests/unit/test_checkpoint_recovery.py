@@ -464,7 +464,8 @@ def test_terminal_recovery_reducer_matches_the_pending_marker_and_stops_before_s
     saved = checkpoint()
     old = deepcopy(saved["sa_revision_tasks"][f"{OWNER}:resolved_old"])
     saved["sa_revision_tasks"][f"{OWNER}:binding_ph_22"].update(
-        checked_output_id="ph/3", checked_revision=3)
+        checked_output_id="ph/3", checked_revision=3,
+        closure_policy="mechanical_absence", current_workflow_finding_present=True)
     latest = deepcopy(saved["sa_outputs"])
     latest[0]["output"]["pharmacy_citations"] = [{
         "claim_id": "ph_35", "claim": "Current citation with an invalid binding"}]
