@@ -1043,18 +1043,6 @@ def _schema_repair_failure_diagnostic(exc):
     return diagnostic
 
 
-def _pending_tool_calls(messages):
-    pending = {}
-    for message in messages or []:
-        for call in getattr(message, "tool_calls", None) or []:
-            if call.get("id"):
-                pending[call["id"]] = call.get("name", "")
-        call_id = getattr(message, "tool_call_id", None)
-        if call_id:
-            pending.pop(call_id, None)
-    return set(pending)
-
-
 def _bounded_completion_checkpoint(messages, recent_messages=None):
     projected = project_clinical_history(messages if recent_messages is None else recent_messages)
     recent = []
@@ -1650,7 +1638,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                 _dup_threshold = 3
                 _loop_aborted = False
                 _stopped_early = False
-                _pending_tool_call_ids: set[str] = set()
+                _loop_stop_output_ids = None
                 # If a previous attempt of this same call_specialist already
                 # progressed the checkpoint, resume rather than re-adding the
                 # HumanMessage. Otherwise pass the full stream_input.
@@ -1669,20 +1657,56 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         events = agent_instance.stream(
                             actual_input,
                             config=sa_thread_config,
-                            stream_mode="values",
+                            stream_mode=["values", "updates"],
                         )
-                        for _event in events:
-                            _last_state = _event
+                        for _stream_event in events:
+                            if (isinstance(_stream_event, tuple) and len(_stream_event) == 2
+                                    and _stream_event[0] in {"values", "updates"}):
+                                _stream_mode, _event = _stream_event
+                            else:
+                                _stream_mode, _event = "values", _stream_event
                             _thread_has_progressed = True
-                            _steps += 1
 
-                            # Loop detection: only consecutive model batches with
-                            # no new non-Output call count as stalled retrieval.
-                            latest_msgs = _event.get("messages") or []
+                            if _stream_mode == "values":
+                                _last_state = _event
+                                _steps += 1
+                                if _steps >= SA_MAX_STEPS * 4:
+                                    # The model-call middleware owns the real 40-call
+                                    # budget. This values/event ceiling is only a final
+                                    # guard for a broken or bypassed agent factory.
+                                    print(f"  ⚠️ [{agent_name}] Values-stream fallback limit reached.")
+                                    _stopped_early = True
+                                    break
+                                if _loop_stop_output_ids:
+                                    acknowledged_ids = {
+                                        str(getattr(message, "tool_call_id", ""))
+                                        for message in (_event.get("messages") or [])
+                                    }
+                                    if _loop_stop_output_ids <= acknowledged_ids:
+                                        _stopped_early = True
+                                        break
+                                continue
+
+                            if _loop_stop_output_ids:
+                                if isinstance(_event, dict) and "model" in _event:
+                                    _stopped_early = True
+                                    break
+                                continue
+
+                            if not isinstance(_event, dict):
+                                continue
+                            model_update = _event.get("model")
+                            if not isinstance(model_update, dict):
+                                continue
+                            latest_msgs = model_update.get("messages") or []
+
+                            # Count completed model-node updates, not values snapshots.
                             if latest_msgs:
-                                last_msg = latest_msgs[-1]
-                                tool_calls = getattr(last_msg, "tool_calls", None) or []
-                                _pending_tool_call_ids = _pending_tool_calls(latest_msgs)
+                                last_tool_msg = next((
+                                    message for message in reversed(latest_msgs)
+                                    if getattr(message, "tool_calls", None)
+                                ), None)
+                                tool_calls = getattr(last_tool_msg, "tool_calls", None) or []
                                 batch_calls = []
                                 for tc in tool_calls:
                                     name = tc.get("name", "")
@@ -1706,21 +1730,19 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                         if preview not in _duplicate_tool_previews:
                                             _duplicate_tool_previews.append(preview)
 
-                            if _pending_tool_call_ids:
-                                # Values-stream snapshots can precede the tool node.
-                                # Never close a values iterator with Output pending;
-                                # it discards its validated ToolMessage and can leave
-                                # the checkpoint waiting for an unfinished tool.
-                                continue
-
                             if _duplicate_only_rounds >= _dup_threshold:
+                                output_call_ids = {
+                                    str(tc["id"]) for tc in tool_calls
+                                    if "Output" in tc.get("name", "") and tc.get("id")
+                                }
                                 print(
                                     f"  ⚠️ [{agent_name}] Tool-call loop detected "
                                     f"({_duplicate_only_rounds} consecutive duplicate-only rounds ≥ "
-                                    f"{_dup_threshold}; {_dup_calls} total duplicates); aborting stream."
+                                    f"{_dup_threshold}; {_dup_calls} total duplicates); "
+                                    + ("waiting for Output tool confirmation." if output_call_ids
+                                       else "aborting stream.")
                                 )
                                 _loop_aborted = True
-                                _stopped_early = True
                                 execution_stop = {
                                     "kind": "ToolCallLoopDetected",
                                     "reason": (
@@ -1729,13 +1751,9 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                                         "complete from executed evidence without more retrieval."
                                     ),
                                 }
-                                break
-
-                            if _steps >= SA_MAX_STEPS * 4:
-                                # The model-call middleware owns the real 40-call
-                                # budget. This values/event ceiling is only a final
-                                # guard for a broken or bypassed agent factory.
-                                print(f"  ⚠️ [{agent_name}] Values-stream fallback limit reached.")
+                                if output_call_ids:
+                                    _loop_stop_output_ids = output_call_ids
+                                    continue
                                 _stopped_early = True
                                 break
                     except SpecialistExecutionControlFlow as exc:

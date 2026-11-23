@@ -23,26 +23,17 @@ class FakeAgent:
         self.pending_only = False
 
     def stream(self, *args, **kwargs):
-        yield {"messages": self.output_messages}
-        yield {"messages": [*self.output_messages,
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q1", "args": {"query": "same"}}])]}
-        yield {"messages": [*self.output_messages,
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q1", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q1"),
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q2", "args": {"query": "same"}}])]}
-        yield {"messages": [*self.output_messages,
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q1", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q1"),
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q2", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q2"),
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q3", "args": {"query": "same"}}])]}
-        yield {"messages": [*self.output_messages,
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q1", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q1"),
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q2", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q2"),
-                            AIMessage(content="", tool_calls=[{"name": "search_evidence", "id": "q3", "args": {"query": "same"}}]),
-                            ToolMessage(content="result", tool_call_id="q3")]}
+        messages = [*self.output_messages]
+        yield {"messages": messages}
+        for index in range(4):
+            model_message = AIMessage(content="", tool_calls=[{
+                "name": "search_evidence", "id": f"q{index}", "args": {"query": "same"},
+            }])
+            messages.append(model_message)
+            yield ("updates", {"model": {"messages": [model_message]}})
+            yield {"messages": messages}
+            messages.append(ToolMessage(content="result", tool_call_id=f"q{index}"))
+            yield {"messages": messages}
 
     def get_state(self, config):
         if not self.preexisting:
@@ -105,41 +96,87 @@ def test_pending_output_stream_finishes_tool_before_guard_decision(monkeypatch):
     assert record["status"] == "success"
 
 
-def test_parallel_tool_results_reconcile_all_pending_call_ids():
-    from core.v9_orchestrator_graph import _pending_tool_calls
-    calls = [
-        {"name": "search_evidence", "id": "parallel-1", "args": {"query": "same"}},
-        {"name": "search_evidence", "id": "parallel-2", "args": {"query": "same"}},
-    ]
-    messages = [AIMessage(content="", tool_calls=calls)]
-    messages.append(ToolMessage(content="first", tool_call_id="parallel-1"))
-    assert _pending_tool_calls(messages) == {"parallel-2"}
-    messages.append(ToolMessage(content="second", tool_call_id="parallel-2"))
-    assert _pending_tool_calls(messages) == set()
-
-
-def test_parallel_calls_cannot_disable_duplicate_loop_guard(monkeypatch):
+@pytest.mark.parametrize("call_id", ["q1", ""])
+def test_repeated_pending_tool_snapshots_are_not_duplicate_model_rounds(monkeypatch, call_id):
     import core.v9_orchestrator_graph as graph
+    output_call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "complete"}}
+
+    class PendingSnapshotAgent:
+        def __init__(self):
+            self.messages = []
+
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": self.messages})
+
+        def stream(self, *args, **kwargs):
+            pending = AIMessage(content="", tool_calls=[{
+                "name": "search_evidence", "id": call_id, "args": {"query": "same"},
+            }])
+            self.messages = [pending]
+            yield ("updates", {"model": {"messages": [pending]}})
+            for index in range(4):
+                self.messages = [SystemMessage(content=f"compaction {index}"), *self.messages]
+                yield {"messages": self.messages}
+            self.messages = [*self.messages, ToolMessage(content="result", tool_call_id=call_id)]
+            yield {"messages": self.messages}
+            self.messages = [*self.messages, AIMessage(content="", tool_calls=[output_call])]
+            yield {"messages": self.messages}
+            self.messages = [*self.messages, ToolMessage(
+                content="Output accepted", tool_call_id=output_call["id"])]
+            yield {"messages": self.messages}
+
+    agent = PendingSnapshotAgent()
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: agent)
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["execution_stop"] is None
+    assert record["output"] == {"assessment": "complete"}
+    assert record["extraction_method"] == "tool_calls"
+
+
+@pytest.mark.parametrize("id_mode", ["ids", "missing", "mixed"])
+def test_parallel_calls_cannot_disable_duplicate_loop_guard(monkeypatch, id_mode):
+    import core.v9_orchestrator_graph as graph
+
+    def make_calls(prefix):
+        if id_mode == "missing":
+            ids = ["", ""]
+        elif id_mode == "mixed":
+            ids = [f"{prefix}-1", ""]
+        else:
+            ids = [f"{prefix}-1", f"{prefix}-2"]
+        return [
+            {"name": "search_evidence", "id": call_id, "args": {"query": "same"}}
+            for call_id in ids
+        ]
 
     class ParallelLoopAgent:
         def __init__(self):
             self.messages = []
 
         def stream(self, *args, **kwargs):
-            calls = [
-                {"name": "search_evidence", "id": "parallel-1", "args": {"query": "same"}},
-                {"name": "search_evidence", "id": "parallel-2", "args": {"query": "same"}},
-            ]
-            self.messages.append(AIMessage(content="", tool_calls=calls))
+            calls = make_calls("parallel")
+            model_message = AIMessage(content="", tool_calls=calls)
+            self.messages.append(model_message)
+            yield ("updates", {"model": {"messages": [model_message]}})
             yield {"messages": self.messages}
             for call in calls:
                 self.messages.append(ToolMessage(content="result", tool_call_id=call["id"]))
             yield {"messages": self.messages}
             for index in range(6):
-                call = {"name": "search_evidence", "id": f"duplicate-{index}", "args": {"query": "same"}}
-                self.messages.append(AIMessage(content="", tool_calls=[call]))
+                calls = make_calls(f"duplicate-{index}")
+                model_message = AIMessage(content="", tool_calls=calls)
+                self.messages.append(model_message)
+                yield ("updates", {"model": {"messages": [model_message]}})
+                self.messages = [model_message]
                 yield {"messages": self.messages}
-                self.messages.append(ToolMessage(content="result", tool_call_id=call["id"]))
+                for call in calls:
+                    self.messages.append(ToolMessage(content="result", tool_call_id=call["id"]))
                 yield {"messages": self.messages}
 
         def get_state(self, config):
@@ -158,6 +195,54 @@ def test_parallel_calls_cannot_disable_duplicate_loop_guard(monkeypatch):
     assert len(model.call.calls) == 1
 
 
+@pytest.mark.parametrize("output_acknowledgement", ["Output accepted", "Error: schema mismatch"])
+def test_loop_guard_waits_for_same_batch_output_confirmation(monkeypatch, output_acknowledgement):
+    import core.v9_orchestrator_graph as graph
+    output_call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "original"}}
+
+    class OutputLoopAgent:
+        def __init__(self):
+            self.messages = []
+
+        def stream(self, *args, **kwargs):
+            for index in range(4):
+                calls = [{
+                    "name": "search_evidence", "id": f"q{index}", "args": {"query": "same"},
+                }]
+                if index == 3:
+                    calls.append(output_call)
+                model_message = AIMessage(content="", tool_calls=calls)
+                self.messages.append(model_message)
+                yield ("updates", {"model": {"messages": [model_message]}})
+                yield {"messages": self.messages}
+                for call in calls:
+                    content = output_acknowledgement if call is output_call else "result"
+                    self.messages.append(ToolMessage(content=content, tool_call_id=call["id"]))
+                yield {"messages": self.messages}
+
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": self.messages})
+
+    agent = OutputLoopAgent()
+    model = FallbackModel({"assessment": "fallback"})
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: agent)
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": model, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["execution_stop"]["kind"] == "ToolCallLoopDetected"
+    assert isinstance(agent.messages[-1], ToolMessage)
+    if output_acknowledgement == "Output accepted":
+        assert record["output"] == {"assessment": "original"}
+        assert record["extraction_method"] == "tool_calls"
+        assert len(model.call.calls) == 0
+    else:
+        assert record["output"] == {"assessment": "fallback"}
+        assert record["extraction_method"] == "direct_structured_completion"
+        assert len(model.call.calls) == 1
+
+
 def test_early_stop_preserves_confirmed_output_from_final_checkpoint(monkeypatch):
     import core.v9_orchestrator_graph as graph
     call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "new"}}
@@ -170,6 +255,7 @@ def test_early_stop_preserves_confirmed_output_from_final_checkpoint(monkeypatch
         "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
     })
     record = call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    assert record["execution_stop"]["kind"] == "ToolCallLoopDetected"
     assert record["output"] == {"assessment": "new"}
     assert record["status"] == "success"
     assert record["extraction_method"] == "tool_calls"
