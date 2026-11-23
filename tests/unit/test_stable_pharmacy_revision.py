@@ -12,7 +12,7 @@ from core.stable_pharmacy_revision import (
     pharmacy_recovery_output_schema,
     project_full_pharmacy_revision,
     revision_scope,
-    stable_revision_prompt,
+    stable_pharmacy_revision_schema, stable_revision_prompt,
 )
 from core.schema_repair import SchemaRepairEnvelope
 from schemas.pharmacy import PharmacyAssessment
@@ -750,6 +750,28 @@ def test_recovery_schema_requires_exactly_the_task_authorized_assessment_fields(
         schema.model_validate({"pharmacy_assessment": {"evidence_obligations": []}})
 
 
+def test_stable_schema_requires_authorized_fields_and_rejects_note_only():
+    _, _, _, record = fixture()
+    task = _task("fact_checks.prior_toxicity")
+    schema = stable_pharmacy_revision_schema([task], record["output"])
+    assert schema.__name__ == StablePharmacyRevisionOutput.__name__
+    assert schema.model_fields["fact_checks"].is_required()
+    assert schema.model_fields["pharmacy_citations"].is_required()
+    assert not schema.model_fields["limitations"].is_required()
+    with pytest.raises(ValueError, match="fact_checks"):
+        schema.model_validate({
+            "revision_note": "Narrate the repair without submitting the authorized fact.",
+            "withdraw_claim_ids": [],
+        })
+    with pytest.raises(ValueError, match="fact_checks"):
+        schema.model_validate({
+            "revision_note": "Required keys are present but null.",
+            "fact_checks": None,
+            "pharmacy_citations": [],
+            "withdraw_claim_ids": [],
+        })
+
+
 def test_agent_facing_pharmacy_draft_preserves_final_contract_and_validators():
     _, _, _, record = fixture()
     payload = deepcopy(record["output"])
@@ -1384,7 +1406,10 @@ def test_call_specialist_executes_patch_schema_then_merges(monkeypatch, tmp_path
         }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
 
     output_record = result["sa_outputs"][0]
-    assert captured["response_format"].schema is StablePharmacyRevisionOutput
+    revision_schema = captured["response_format"].schema
+    assert revision_schema.__name__ == StablePharmacyRevisionOutput.__name__
+    assert revision_schema.model_fields["pharmacy_citations"].is_required()
+    assert not revision_schema.model_fields["fact_checks"].is_required()
     assert output_record["status"] == "success"
     assert output_record["stable_revision"]["changed_fields"] == ["pharmacy_citations"]
     assert output_record["output"]["pharmacy_citations"][0]["evidence_handle"] == receipt_handle(read)

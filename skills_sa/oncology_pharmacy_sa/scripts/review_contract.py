@@ -7,6 +7,7 @@ import re
 
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest, validate_receipt
+from core.pharmacy_execution_ledger import execution_body_present
 from skills.evidence_reliability.scripts.handoff import envelope, receipt_handle
 from schemas.pharmacy import PharmacyAssessment, WorkflowReviewFinding, WorkflowValidation
 
@@ -299,6 +300,45 @@ def _contains_patient_quote(quote, patient):
     return bool(normalized) and normalized in _normalize_patient_whitespace(patient)
 
 
+def resolve_patient_record_quote(quote, patient):
+    if not isinstance(quote, str) or not isinstance(patient, str):
+        return None
+    quote_without_whitespace = "".join(quote.split())
+    if not quote_without_whitespace:
+        return None
+    if quote in patient:
+        return quote
+    patient_chars = []
+    patient_offsets = []
+    for offset, char in enumerate(patient):
+        if not char.isspace():
+            patient_chars.append(char)
+            patient_offsets.append(offset)
+    patient_without_whitespace = "".join(patient_chars)
+    matches = []
+    start = patient_without_whitespace.find(quote_without_whitespace)
+    while start >= 0:
+        matches.append(start)
+        start = patient_without_whitespace.find(quote_without_whitespace, start + 1)
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    end = start + len(quote_without_whitespace)
+    return patient[patient_offsets[start]:patient_offsets[end - 1] + 1]
+
+
+def canonicalize_pharmacy_fact_quotes(output, patient):
+    canonicalized = deepcopy(output)
+    assessment = canonicalized.get("pharmacy_assessment") or {}
+    for fact in assessment.get("fact_checks") or []:
+        if not isinstance(fact, dict):
+            continue
+        resolved = resolve_patient_record_quote(fact.get("source_quote"), patient)
+        if resolved is not None:
+            fact["source_quote"] = resolved
+    return canonicalized
+
+
 def finding(kind, owner, location, description, instruction, *, closure_policy="mechanical_absence"):
     return WorkflowReviewFinding(finding_id="wv_" + digest([kind, location, description])[:16],
                                  kind=kind, owner=owner, location=location,
@@ -363,22 +403,27 @@ def _has_non_drug_hold_monitoring_label(task):
     return label == "non_drug_hold_monitoring" or label in legacy_labels
 
 
-def _hold_has_only_non_drug_placeholders(selected):
+def _hold_has_non_drug_placeholder(selected):
     from skills.evidence_reliability.scripts.identity import drug_key, route_key
     unknown_routes = {"", "unknown", "未知", "不详", "未明确", "未记录", "n/a", "none"}
     administration_fields = (
-        "dose_value", "dose_basis", "dose_unit", "administration_days", "cycle", "evidence_ids",
+        "dose_value", "dose_basis", "dose_unit", "administration_days", "evidence_ids",
     )
     for option in selected:
+        has_placeholder = False
         for component in option.get("components") or []:
             if not isinstance(component, dict) or not component.get("drug_name"):
                 return False
-            if (component.get("component_kind", "drug") != "non_drug_placeholder"
-                    or component.get("status") != "held"
+            if component.get("component_kind", "drug") != "non_drug_placeholder":
+                continue
+            if (component.get("status") != "held"
                     or route_key(component.get("route")) not in unknown_routes
                     or any(component.get(field) for field in administration_fields)
                     or drug_key(component["drug_name"])[1]):
                 return False
+            has_placeholder = True
+        if not has_placeholder:
+            return False
     return True
 
 
@@ -398,8 +443,8 @@ def _is_non_drug_hold_monitoring(task, outputs):
     selected = [option for option in options if isinstance(option, dict)
                 and option.get("option_id") in option_ids]
     return (len(selected) == len(set(option_ids))
-            and all(option.get("action") == "hold" for option in selected)
-            and _hold_has_only_non_drug_placeholders(selected))
+            and all(option.get("action") in {"hold", "contingent"} for option in selected)
+            and _hold_has_non_drug_placeholder(selected))
 
 
 def _target_names(value):
@@ -550,7 +595,26 @@ def _execution_receipt_matches(task, row, outputs):
     target_keys = {drug_key(target)[0] for target in _obligation_target_names(task)} - {""}
     if row.get("tool_name") == "drug_interaction_skill":
         query_keys = {drug_key(args.get(key))[0] for key in ("drug_a", "drug_b")} - {""}
-        return task.purpose == "interaction" and len(query_keys) == 2 and query_keys <= target_keys
+        if task.purpose != "interaction" or len(query_keys) != 2:
+            return False
+        if not task.regimen_components and task.canonical_drug:
+            external_key = drug_key(task.canonical_drug)[0]
+            primary = next((row for row in outputs
+                            if row.get("agent") == "primary-oncology-specialist"
+                            and valid_clinical_output(row)), {})
+            options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get(
+                "systemic_options") or []
+            selected_ids = set(task.option_ids or [])
+            option_keys = {
+                drug_key(component.get("drug_name"))[0]
+                for option in options if option.get("option_id") in selected_ids
+                for component in option.get("components") or []
+                if isinstance(component, dict) and component.get("drug_name")
+                and component.get("component_kind", "drug") == "drug"
+            } - {""}
+            return (external_key in query_keys and bool(query_keys & option_keys)
+                    and query_keys <= {external_key} | option_keys)
+        return query_keys <= target_keys
     if row.get("tool_name") not in {"drug_label_lookup_skill", "pharmacy_label_lookup"}:
         return False
     query_name = str(args.get("drug_name") or "").strip()
@@ -580,6 +644,13 @@ def _execution_body(row):
     except (ValueError, TypeError, KeyError):
         return {}
     return body if isinstance(body, dict) else {}
+
+
+def _execution_attempt_failed(row, body):
+    status = body.get("status")
+    if status in {"error", "no_hits", "metadata_only"}:
+        return True
+    return status in {"success", "partial"} and not execution_body_present(row, body)
 
 
 def _execution_components_covered(task, identity_rows, outputs):
@@ -790,9 +861,16 @@ def validate_review(patient, outputs, receipts, context):
             findings.append(finding("citation_display", PHARMACY_AGENT, "findings." + row.finding_id,
                                     "药学问题引用了跨专科重复、无法确定来源的claim ID",
                                     "使用当前上游唯一claim ID；有歧义时披露限制，不猜测来源。"))
+    from core.specialist_output_hydration import _is_informative_patient_quote
     for claim in output.get("pharmacy_citations", []):
         rid = claim.get("evidence_receipt_id")
-        patient_observation = claim.get("evidence_level") == "N/A" and not claim.get("tool_name")
+        patient_observation = (
+            claim.get("evidence_level") == "N/A"
+            and claim.get("claim_type") == "patient_observation"
+            and not (claim.get("evidence_handle") or claim.get("evidence_receipt_id"))
+            and claim.get("tool_name") in {None, "", "patient_record"}
+            and _is_informative_patient_quote(claim, patient)
+        )
         if not patient_observation and not validate_receipt(table.get(rid), context):
             findings.append(finding("missing_evidence", PHARMACY_AGENT, "pharmacy_citations." + str(claim.get("claim_id")),
                                     "外部药学声明没有有效真实工具回执", "引用实际返回的receipt ID，或明确尚未取得依据，不自报verified。"))
@@ -842,19 +920,21 @@ def validate_review(patient, outputs, receipts, context):
                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
                                         "策略阻断声明没有相应策略或执行回执", "按真实返回标记未命中/失败/部分正文；不能把查询失败归因为策略禁止。"))
         if task.status == "attempted_failed":
-            failed = relevant and all(
-                body.get("status") in {"error", "no_hits", "metadata_only"}
-                for body in execution_bodies)
+            failed = (relevant and any(
+                _execution_attempt_failed(row, body)
+                for row, body in zip(identity_rows, execution_bodies)) and all(
+                body.get("status") == "blocked_by_policy" or _execution_attempt_failed(row, body)
+                for row, body in zip(identity_rows, execution_bodies)))
             if not failed:
                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                        "失败状态未关联完整、相关且真实的失败执行回执",
-                                        "链接当前药学专科实际执行的同药物/途径失败回执；不能用其他药物、其他工具或正文回执替代。"))
+                                        "未成功取证状态未关联完整、相关且真实的无正文、失败或策略阻断回执",
+                                        "链接当前药学专科实际执行的同药物/途径无正文、失败或策略阻断回执；不能用其他药物、其他工具或正文回执替代。"))
         if task.status == "partial_content":
             partial = relevant and any(
-                body.get("retrieval_status") in {"partial_content", "content_available"}
-                or (body.get("status") in {"success", "partial"} and any(
-                    body.get(key) for key in ("safety_sections", "hits", "text", "articles", "trials")))
-                for body in partial_bodies)
+                execution_body_present(row, body) and (
+                    body.get("retrieval_status") in {"partial_content", "content_available"}
+                    or body.get("status") in {"success", "partial"})
+                for row, body in zip(rows, partial_bodies))
             if not partial:
                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
                                         "部分正文状态未关联完整、相关且真实的执行回执",

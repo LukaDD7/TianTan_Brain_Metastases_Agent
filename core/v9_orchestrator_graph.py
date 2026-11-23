@@ -43,7 +43,8 @@ from core.stable_pharmacy_revision import (
     StablePharmacyRevisionOutput, apply_stable_pharmacy_revision,
     pharmacy_recovery_output_schema, project_full_pharmacy_revision,
     restore_recovery_obligation_identities, revision_scope,
-    stable_revision_prompt, validate_stable_pharmacy_prior_output,
+    stable_pharmacy_revision_schema, stable_revision_prompt,
+    validate_stable_pharmacy_prior_output,
 )
 from core.schema_utils import make_tool_strategy
 from core.checkpoint_recovery import (
@@ -93,7 +94,8 @@ from core.clinical_sa_middleware import (
     project_stage1_output_for_downstream,
 )
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
-    PHARMACY_AGENT, source_context as pharmacy_source_context, validate_review, current_review,
+    PHARMACY_AGENT, canonicalize_pharmacy_fact_quotes,
+    source_context as pharmacy_source_context, validate_review, current_review,
 )
 
 from langgraph.graph import StateGraph, START, END
@@ -1418,7 +1420,9 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             try:
                 sa_config = {**get_sa_config(agent_name, resolve_model=True)}
                 if _stable_pharmacy_bounded_revision(state):
-                    sa_config["response_format"] = make_tool_strategy(StablePharmacyRevisionOutput)
+                    sa_config["response_format"] = make_tool_strategy(
+                        stable_pharmacy_revision_schema(
+                            state.get("revision_tasks"), state.get("prior_output")))
                     sa_config["system_prompt"] += stable_revision_prompt(
                         state.get("revision_tasks"), state.get("prior_output"))
                 elif _stable_pharmacy_agent(state):
@@ -1829,7 +1833,8 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                     latest_rejected = rejected_output_attempts(recovery_messages, response_schema.__name__)[-1]
                     completion_reason = clinical_completion_required(
                         latest_rejected["arguments"], response_schema)
-                    stable_contract_completion = response_schema is StablePharmacyRevisionOutput
+                    stable_contract_completion = (
+                        getattr(response_schema, "__name__", "") == "StablePharmacyRevisionOutput")
                     requires_clinical_completion = bool(
                         completion_reason or stable_contract_completion)
                     direct_recovery_kind = ("clinical_completion" if requires_clinical_completion
@@ -1897,7 +1902,7 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
                         if direct_recovery_error is not None or not confirmed_structured_outputs(recovery_messages):
                             rejected_context = schema_repair_checkpoint_context(
                                 recovery_messages, schema.__name__)
-                        if schema is StablePharmacyRevisionOutput:
+                        if getattr(schema, "__name__", "") == "StablePharmacyRevisionOutput":
                             direct_recovery_attempted = True
                             direct_recovery_kind = "clinical_completion"
                         if rejected_context is not None:
@@ -2175,6 +2180,9 @@ def call_specialist(state: AgentCallState, config: RunnableConfig = None):
             error_type = "PharmacyContractValidationError"
             error_message = str(exc)
             schema_recovery_available = False
+
+    if agent_name == PHARMACY_AGENT and status == "success" and isinstance(final_output, dict):
+        final_output = canonicalize_pharmacy_fact_quotes(final_output, patient_input)
 
     if ((state.get("run_contract_context") or current_context()).get("systemic_contract_v2")
             and agent_name == "primary-oncology-specialist"

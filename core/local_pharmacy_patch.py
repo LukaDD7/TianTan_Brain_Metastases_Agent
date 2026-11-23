@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import bind_claim_receipts, _fetch_v1
 from skills.evidence_reliability.scripts.handoff import receipt_handle
+from skills_sa.oncology_pharmacy_sa.scripts.review_contract import resolve_patient_record_quote
 
 
 class PharmacyEvidencePatch(BaseModel):
@@ -218,7 +219,7 @@ def _disclosure_elements(value):
 
 
 def require_complete_withdrawal_disclosure(
-        output, claim_id, *, require_explicit_next_step=False):
+        output, claim_id, *, require_explicit_next_step=False, require_reason=True):
     """Mechanical visibility of withdrawal rationale, never automatic approval."""
     from core.revision_context import iter_claim_collections, submitted_clinical_observation
     projection = submitted_clinical_observation(output)
@@ -236,7 +237,7 @@ def require_complete_withdrawal_disclosure(
         disclosure = element if isinstance(element, str) else json.dumps(element, ensure_ascii=False)
         if not _claim_id_withdrawn(disclosure, claim_id):
             continue
-        if not _claim_scoped_marker(
+        if require_reason and not _claim_scoped_marker(
                 disclosure, claim_id, WITHDRAWAL_REASON_MARKERS, _reason_negated):
             continue
         if not _claim_scoped_marker(
@@ -411,8 +412,10 @@ def apply_pharmacy_evidence_patch(record, task, patch, patient_input, receipts, 
     else:
         fact = _fact_target(output, task["target_field"].split(".", 1)[1])
         quote = patch.get("source_quote")
-        if quote is not None and (not isinstance(quote, str) or quote not in patient_input):
-            raise ValueError("Source quote must be a verbatim continuous patient-record substring")
+        if quote is not None:
+            quote = resolve_patient_record_quote(quote, patient_input)
+            if quote is None:
+                raise ValueError("Source quote must be a verbatim continuous patient-record substring")
         fact["source_quote"] = quote
     findings = []
     for field, claims in output.items():

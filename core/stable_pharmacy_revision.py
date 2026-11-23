@@ -1,7 +1,8 @@
 """Task-scoped pharmacy revisions merged deterministically into the prior Output."""
 from copy import deepcopy
+from functools import lru_cache
 import json
-from typing import Literal, Optional
+from typing import Literal, Optional, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
@@ -70,6 +71,13 @@ def pharmacy_recovery_output_schema(tasks, prior_output=None):
     )
 
 
+def _require_unique_obligation_ids(self):
+    ids = [row.obligation_id for row in self.evidence_obligations or []]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate stable pharmacy evidence obligation IDs are not allowed")
+    return self
+
+
 def _require_stable_clinical_change(self):
     metadata_fields = {"revision_note", "withdraw_claim_ids", "withdrawal_disclosure"}
     if not self.withdraw_claim_ids and all(
@@ -84,6 +92,8 @@ StablePharmacyRevisionOutput = create_model(
     "StablePharmacyRevisionOutput",
     __config__=ConfigDict(extra="ignore"),
     __validators__={
+        "require_unique_obligation_ids": model_validator(mode="after")(
+            _require_unique_obligation_ids),
         "require_clinical_change": model_validator(mode="after")(
             _require_stable_clinical_change),
     },
@@ -101,6 +111,23 @@ StablePharmacyRevisionOutput = create_model(
     findings=(Optional[list[ReviewFinding]], None),
     limitations=(Optional[str], None),
 )
+
+
+def stable_pharmacy_revision_schema(tasks, prior_output=None):
+    scope = revision_scope(tasks, prior_output)
+    required = {}
+    for name in sorted(scope):
+        if name not in StablePharmacyRevisionOutput.model_fields:
+            continue
+        annotation = StablePharmacyRevisionOutput.model_fields[name].annotation
+        if get_origin(annotation) is Union:
+            annotation = next(arg for arg in get_args(annotation) if arg is not type(None))
+        required[name] = (annotation, Field(...))
+    return create_model(
+        "StablePharmacyRevisionOutput",
+        __base__=StablePharmacyRevisionOutput,
+        **required,
+    )
 
 
 _ASSESSMENT_FIELDS = {
@@ -210,6 +237,47 @@ def _public_scope(scope):
     }
 
 
+def restore_recovery_obligation_identities(output, prior_output):
+    restored = deepcopy(output)
+    assessment = restored.get("pharmacy_assessment") or {}
+    candidate = assessment.get("evidence_obligations")
+    prior = ((prior_output or {}).get("pharmacy_assessment") or {}).get(
+        "evidence_obligations") or []
+    if not isinstance(candidate, list) or not candidate or len(candidate) > len(prior):
+        return restored
+    ids = [row.get("obligation_id") for row in candidate]
+    if len(ids) == len(set(ids)):
+        return restored
+
+    def signature(row):
+        return tuple(json.dumps(row.get(field), ensure_ascii=False, sort_keys=True)
+                     for field in ("option_ids", "drug_or_regimen", "purpose"))
+
+    prior_signatures = [signature(row) for row in prior]
+    candidate_signatures = [signature(row) for row in candidate]
+
+    @lru_cache(maxsize=None)
+    def alignments(candidate_index, prior_start):
+        if candidate_index == len(candidate):
+            return ((),)
+        matches = []
+        for prior_index in range(prior_start, len(prior)):
+            if candidate_signatures[candidate_index] != prior_signatures[prior_index]:
+                continue
+            for suffix in alignments(candidate_index + 1, prior_index + 1):
+                matches.append((prior_index, *suffix))
+                if len(matches) == 2:
+                    return tuple(matches)
+        return tuple(matches)
+
+    aligned = alignments(0, 0)
+    if len(aligned) != 1:
+        return restored
+    for row, prior_index in zip(candidate, aligned[0]):
+        row["obligation_id"] = prior[prior_index]["obligation_id"]
+    return restored
+
+
 def project_full_pharmacy_revision(output, prior_output, tasks):
     """Project a complete recovery Output onto the authorized StablePatch fields."""
     if not isinstance(output, dict) or not isinstance(output.get("pharmacy_assessment"), dict):
@@ -272,8 +340,11 @@ def stable_revision_prompt(tasks, prior_output=None):
         "medication_reconciliation, monitoring_and_reassessment and limitations replace that whole "
         "field only when authorized. Do not rewrite reasoning or execution hashes. A source-context "
         "repair requires an actual clinical-field submission after reviewing the current sources; "
-        "a revision_note alone is not a clinical revision. For evidence_support_matrix and "
-        "evidence_obligations, submit only the clinical draft fields in the schema. After schema "
+        "a revision_note alone is not a clinical revision. Preserve each existing obligation_id "
+        "exactly once; never replace several distinct IDs with a shared prefix. Set drug_or_regimen "
+        "to the exact current source component drug_name, without translating or normalizing it. "
+        "For evidence_support_matrix and evidence_obligations, submit only the clinical draft "
+        "fields in the schema. After schema "
         "repair, Python derives component names, execution status, drug identity, regimen components, "
         "required sections, jurisdiction and receipt_ids from source options and actual execution "
         "receipts; do not copy or invent those mechanical fields. New clinical claims require newly "

@@ -9,6 +9,10 @@ from core.local_pharmacy_patch import (
     apply_pharmacy_evidence_patch, eligible_pharmacy_patch_task, pharmacy_patch_prompt,
 )
 from skills.evidence_reliability.scripts.handoff import receipt_handle
+from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+    _contains_patient_quote, canonicalize_pharmacy_fact_quotes,
+    resolve_patient_record_quote,
+)
 
 
 def fixture():
@@ -83,6 +87,64 @@ def test_quote_patch_is_verbatim_and_does_not_rewrite_assessment():
     with pytest.raises(ValueError, match="verbatim"):
         apply_pharmacy_evidence_patch(record, task, {"source_quote": "invented"},
                                       "actual patient medication text", store.rows(), context)
+
+
+@pytest.mark.parametrize("source_quote", [
+    "替莫唑胺240mg",
+    "替莫唑胺 240mg",
+])
+def test_quote_patch_restores_only_unique_whitespace_identity(source_quote):
+    context, store, _, record = fixture()
+    task = {"finding_id": "wv_quote", "target_field": "fact_checks.current_medications",
+            "acceptance_checks": []}
+    patient = "卡瑞利珠单抗200mg d1 q3w+替莫唑胺\u00a0240mg d1-5 q4w。"
+    updated = apply_pharmacy_evidence_patch(
+        record, task, {"source_quote": source_quote}, patient, store.rows(), context)
+    fact = updated["output"]["pharmacy_assessment"]["fact_checks"][-1]
+    assert fact["source_quote"] == "替莫唑胺\u00a0240mg"
+    assert fact["assessment"] == record["output"]["pharmacy_assessment"][
+        "fact_checks"][-1]["assessment"]
+
+
+@pytest.mark.parametrize("patient,source_quote", [
+    ("替莫唑胺 240mg；替莫唑胺\u00a0240mg", "替莫唑胺240mg"),
+    ("替莫唑胺\u00a0240mg", "替莫唑胺300mg"),
+    ("替莫唑胺\u00a0240mg", "   "),
+    ("actual patient medication text", ""),
+    ("actual patient medication text", " "),
+])
+def test_quote_patch_rejects_ambiguous_empty_or_semantic_changes(patient, source_quote):
+    context, store, _, record = fixture()
+    task = {"finding_id": "wv_quote", "target_field": "fact_checks.current_medications",
+            "acceptance_checks": []}
+    assert resolve_patient_record_quote(source_quote, patient) is None
+    with pytest.raises(ValueError, match="verbatim"):
+        apply_pharmacy_evidence_patch(
+            record, task, {"source_quote": source_quote}, patient, store.rows(), context)
+
+
+def test_case17_quote_canonicalization_preserves_source_and_clinical_fields():
+    original = {
+        "pharmacy_assessment": {
+            "fact_checks": [{
+                "parameter": "current_medications",
+                "source_quote": "卡瑞利珠单抗200mg d1 q3w+替莫唑胺240mg d1-5 q4w。",
+                "assessment": "Do not rewrite this clinical assessment.",
+            }],
+            "limitations": "Unchanged limitation.",
+        },
+    }
+    patient = "预处理。卡瑞利珠单抗200mg d1 q3w+替莫唑胺\u00a0240mg d1-5 q4w。后续。"
+    canonicalized = canonicalize_pharmacy_fact_quotes(original, patient)
+    fact = canonicalized["pharmacy_assessment"]["fact_checks"][0]
+    assert fact["source_quote"] == "卡瑞利珠单抗200mg d1 q3w+替莫唑胺\u00a0240mg d1-5 q4w。"
+    assert _contains_patient_quote(fact["source_quote"], patient)
+    assert "".join(fact["source_quote"].split()) == "".join(
+        original["pharmacy_assessment"]["fact_checks"][0]["source_quote"].split())
+    assert canonicalized["pharmacy_assessment"]["limitations"] == original[
+        "pharmacy_assessment"]["limitations"]
+    assert original["pharmacy_assessment"]["fact_checks"][0]["source_quote"].endswith(
+        "替莫唑胺240mg d1-5 q4w。")
 
 
 def test_live_local_patch_node_uses_single_small_prompt_and_exact_submission(monkeypatch):
