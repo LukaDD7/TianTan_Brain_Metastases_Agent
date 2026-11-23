@@ -203,6 +203,7 @@ from schemas.v6_expert_schemas import (
     RadiationOutput,
     MolecularOutput,
     AuditorOutput,
+    specialist_output_draft_schema,
 )
 
 
@@ -250,6 +251,11 @@ def _build_sa_config(
     instead of calling the correct Python tools.
     """
     skills_path = os.path.join(_SKILLS_BASE, skills_subdir)
+    if name in {
+            "imaging-specialist", "primary-oncology-specialist",
+            "neurosurgery-specialist", "radiation-oncology-specialist",
+            "molecular-pathology-specialist"}:
+        response_schema = specialist_output_draft_schema(response_schema)
     config: Dict[str, Any] = {
         "name": name,
         "description": description,
@@ -384,7 +390,7 @@ def _register_all() -> None:
                 "node_citation_verify (pure Python, deterministic) BEFORE this SA runs. "
                 "This SA judges EBM level correctness and support consistency from the "
                 "verified=True/False flags already set on each citation. Reads search_evidence "
-                "results to spot-check. MUST compute EGR and output AuditorOutput JSON."
+                "results to spot-check. Returns per-claim judgments; Python computes EGR/SCR."
             ),
             _load_skill_md_prompt("evidence_auditor_sa"),
             AuditorOutput,
@@ -444,22 +450,26 @@ def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, 
                 "Use the complete rules above; no read_file or host filesystem access is needed."
             )
     if context.get("pharmacy_review_v1"):
-        config["tools"] = [*config.get("tools", []), lc_tool(dedup(scoped_receipt_reader))]
         if agent_name == "evidence-auditor":
             config["response_format"] = make_tool_strategy(ClinicalAuditorOutput)
         config["system_prompt"] += (
-            "\nExecution receipts are authoritative. Evidence tools return evidence_receipt_id; "
-            "use that ID on external CitedClaims. Read existing run receipts with fetch_evidence_receipt "
+            "\nExecution receipts are authoritative. Copy the tool-returned evidence_handle "
+            "to each external CitedClaim. Read existing run receipts with fetch_evidence_receipt "
             "and continuation_offset; do not invent receipt IDs or self-verify execution. "
             "Exact read windows are cached. After the first window, use only the disclosed next_read; "
             "overlapping offsets return non_contiguous_receipt_read. The evidence workset preserves "
             "actual citation handles, so do not reread a window just to assemble a citation. "
             "Submitted coverage is not independent validation. Clinical audit is separate."
         )
-    if context.get('evidence_handoff_version'):
-        config['tools'] = [*config.get('tools', []), lc_tool(list_run_receipts)]
+    if context.get("pharmacy_review_v1") or context.get("_receipt_store") is not None:
+        config["tools"] = [
+            *config.get("tools", []), lc_tool(dedup(scoped_receipt_reader)),
+        ]
+    if context.get("evidence_handoff_version") or context.get("_receipt_store") is not None:
+        config["tools"] = [*config.get("tools", []), lc_tool(list_run_receipts)]
     if context.get("systemic_contract_v2") and agent_name == "primary-oncology-specialist":
-        config["response_format"] = make_tool_strategy(PrimaryOncologyOutputV2)
+        config["response_format"] = make_tool_strategy(
+            specialist_output_draft_schema(PrimaryOncologyOutputV2))
         config["system_prompt"] = _load_skill_md_prompt("primary_oncology_sa/v2")
         config["description"] = "Evaluate complete systemic regimens, prior failures, conditional options, implementation safety and reassessment with auditable evidence."
         if context.get("pharmacy_review_v1"):
@@ -468,16 +478,20 @@ def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, 
                 "You remain responsible for disease strategy, prior failures and comparative benefit. "
                 "Provide complete candidate options, record facts and evidence; implementation conditions "
                 "are proposals pending pharmacy review, not an independent pharmacy clearance. "
-                "Preserve execution-returned evidence_receipt_id on every external claim."
+                "Preserve the exact execution-returned evidence_handle on every external claim."
             )
-    if context:
+    if context or context.get("_receipt_store") is not None:
         from langchain_core.tools import StructuredTool
         tools = []
         for tool in config.get("tools", []):
             func = getattr(tool, "func", None)
             if func is not None:
+                original = getattr(func, "_dedup_original", None)
+                bound = bind_evidence_tool(original or func, context)
+                if original is not None:
+                    bound = dedup(bound, name=tool.name)
                 tools.append(StructuredTool.from_function(
-                    func=bind_evidence_tool(func, context), name=tool.name,
+                    func=bound, name=tool.name,
                     description=tool.description, args_schema=tool.args_schema,
                     response_format=getattr(tool,'response_format','content')))
             else:
@@ -498,7 +512,7 @@ def get_sa_config(agent_name: str, *, resolve_model: bool = False) -> Dict[str, 
             "cns_exposure_assessment. Unknown exposure requires null category, NEVER none. "
             "Legacy cns_penetrance_level must be null. Every conditional/unresolved slot needs an actionable decision_gap. "
             "Use actual patient dates, never claim historical CBC is current. "
-            "Use claim_id and source_provenance for hash-pinned page-block evidence."
+            "Use stable claim_id values and exact evidence_handle values; Python restores source_provenance."
         )
     config["system_prompt"] += "\n" + temporal_context(context)
     return config

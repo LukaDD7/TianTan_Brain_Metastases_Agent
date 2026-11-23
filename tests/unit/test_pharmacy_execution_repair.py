@@ -109,7 +109,7 @@ def test_checkpoint_read_replay_recovers_earlier_attempt_when_later_attempt_is_p
                         resumed.rows(), {**context, "_receipt_store": resumed}) is None
 
 
-def test_specialist_returns_receipt_from_final_checkpoint_exactly_once(monkeypatch):
+def test_specialist_returns_receipt_from_final_checkpoint_exactly_once(monkeypatch, tmp_path):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
 
@@ -141,7 +141,7 @@ def test_specialist_returns_receipt_from_final_checkpoint_exactly_once(monkeypat
             "agent_name": PHARMACY_AGENT, "patient_input": "synthetic",
             "evidence_receipts": [source], "run_contract_context": context,
             "review_context_sha256": "a" * 64, "review_option_ids": [],
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
 
     assert agent.reads >= 2, "Replay must use the actual final SA checkpoint, not captured locals"
     returned = record["evidence_receipts"]
@@ -227,6 +227,40 @@ def _state():
                 "location": "fact_checks.neutrophils", "description": "Non-exact quote",
                 "repair_instruction": "Use an exact patient-record substring",
             }]}}
+
+
+def test_current_pharmacy_binding_and_workflow_receipt_findings_deduplicate():
+    state = _state()
+    state["workflow_validation"] = {"findings": [{
+        "finding_id": "wv_receipt", "owner": PHARMACY_AGENT,
+        "kind": "missing_evidence", "location": "pharmacy_citations.ph_01",
+        "description": "外部药学声明没有有效真实工具回执",
+        "repair_instruction": "Read an actual receipt",
+    }]}
+    request = _current_pharmacy_repair_request(state)
+    assert "1 unresolved structural, receipt or patient-fact finding(s)" in request["reason"]
+
+
+def test_pharmacy_durable_receipt_conflict_cannot_fall_through_to_generation(
+        monkeypatch, tmp_path):
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_policy import evidence_context
+    from core.evidence_receipts import DurableReceiptError
+
+    context = _context()
+    monkeypatch.setattr(graph, "current_review", lambda *args: None)
+    monkeypatch.setattr(graph, "pharmacy_source_context", lambda *args, **kwargs: {
+        "source_context_sha256": "a" * 64, "source_option_ids": []})
+    monkeypatch.setattr(graph, "ReceiptStore", lambda *args, **kwargs: (_ for _ in ()).throw(
+        DurableReceiptError("conflicting_durable_receipt")))
+    monkeypatch.setattr(graph, "call_specialist", lambda *args: (_ for _ in ()).throw(
+        AssertionError("A receipt identity conflict must stop before generation")))
+    with evidence_context(context), pytest.raises(DurableReceiptError, match="conflicting"):
+        graph.node_pharmacy_review({
+            "patient_input": "synthetic", "sa_outputs": [_pharmacy_record()],
+            "evidence_receipts": [], "run_contract_context": context,
+            "sa_revision_tasks": {}, "workflow_validation": {"findings": []},
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
 
 
 def test_incomplete_report_audit_does_not_starve_pharmacy_source_repair():
@@ -366,7 +400,7 @@ def test_quality_repair_cannot_overwrite_an_awaiting_exact_output_review():
     assert graph.dispatch_sa_revisions(state) == "node_submitted_revision_review"
 
 
-def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(monkeypatch):
+def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(monkeypatch, tmp_path):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
     store, context = _store()
@@ -409,7 +443,7 @@ def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(m
             "patient_input": "synthetic", "sa_outputs": [record],
             "evidence_receipts": source_receipts, "run_contract_context": context,
             "sa_revision_tasks": {}, "workflow_validation": {"findings": []},
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
     assert [row["receipt_id"] for row in result["evidence_receipts"]] == [
         read["receipt_id"], new_read["receipt_id"],
     ]
@@ -420,7 +454,7 @@ def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(m
     assert result["sa_revision_requests"], "Recovered receipts do not approve remaining clinical findings"
 
 
-def test_checkpoint_recovery_completes_exact_review_graph_without_second_generation(monkeypatch):
+def test_checkpoint_recovery_completes_exact_review_graph_without_second_generation(monkeypatch, tmp_path):
     """Exercise the actual conditional edges and append/merge state reducers."""
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
@@ -546,7 +580,7 @@ def test_checkpoint_recovery_completes_exact_review_graph_without_second_generat
                                   {"node_pharmacy_review": "pharmacy",
                                    "node_prepare_quality_repair": "quality", END: END})
     app = builder.compile()
-    config = {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}}
+    config = {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}}
     with evidence_context(context):
         result = app.invoke({
             "patient_input": "synthetic", "sa_outputs": [original],
@@ -646,14 +680,23 @@ def test_matrix_gap_is_an_unresolved_current_mechanical_task():
     assert observed[f"{PHARMACY_AGENT}:matrix"]["target_field"] == "pharmacy_assessment.evidence_support_matrix"
 
 
-def test_recovered_current_receipts_replace_stale_workflow_projection(monkeypatch):
+@pytest.mark.parametrize("checkpoint_available", [True, False])
+def test_recovered_current_receipts_replace_stale_workflow_projection(
+        monkeypatch, tmp_path, checkpoint_available):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
     store, context = _store()
     source = next(row for row in store.rows() if row["tool_name"] == "pharmacy_label_lookup")
     messages = _read_messages(store, context)
     read = next(row for row in store.rows() if row["tool_name"] == "fetch_evidence_receipt")
-    checkpoint = SimpleNamespace(checkpoint={"channel_values": {"messages": messages}})
+    checkpoint = (SimpleNamespace(checkpoint={"channel_values": {"messages": messages}})
+                  if checkpoint_available else None)
+    if not checkpoint_available:
+        from core.evidence_receipts import ReceiptStore, persistent_receipt_db_path
+        durable = ReceiptStore(context, f"synthetic/{PHARMACY_AGENT}", db_path=(
+            persistent_receipt_db_path(tmp_path, "synthetic", "synthetic")))
+        durable._write_durable(source)
+        durable._write_durable(read)
     monkeypatch.setattr("core.trace_recorder.get_sa_checkpointer",
                         lambda *args: SimpleNamespace(get_tuple=lambda config: checkpoint))
     record = _pharmacy_record()
@@ -690,7 +733,7 @@ def test_recovered_current_receipts_replace_stale_workflow_projection(monkeypatc
                 "location": "pharmacy_citations.ph_01", "description": "Old receipt projection",
                 "repair_instruction": "Old instruction",
             }]},
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
     assert read["receipt_id"] in observed[0]
     assert result["workflow_validation"]["findings"] == []
     assert result["sa_revision_requests"] == []
@@ -701,7 +744,7 @@ def test_recovered_current_receipts_replace_stale_workflow_projection(monkeypatc
 @pytest.mark.parametrize("read_already_persisted", [False, True])
 @pytest.mark.parametrize("stale_request", [False, True])
 def test_recovered_current_submission_replaces_stale_repair_with_exact_review(
-        monkeypatch, read_already_persisted, stale_request):
+        monkeypatch, tmp_path, read_already_persisted, stale_request):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
     from core.revision_tracking import apply_audit_resolutions, prepare_tasks
@@ -736,7 +779,7 @@ def test_recovered_current_submission_replaces_stale_repair_with_exact_review(
             "run_contract_context": context, "sa_revision_tasks": ledger,
             "sa_revision_requests": [request] if stale_request else [],
             "workflow_validation": {"findings": []},
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
     task = result["sa_revision_tasks"][f"{PHARMACY_AGENT}:binding_ph_01"]
     assert task["status"] == "awaiting_clinical_review"
     assert task["checked_output_id"] == record["output_id"]
@@ -757,12 +800,12 @@ def test_recovered_current_submission_replaces_stale_repair_with_exact_review(
             "evidence_receipts": [source, read], "run_contract_context": context,
             "sa_revision_tasks": resolved_tasks, "sa_revision_requests": [],
             "workflow_validation": {"findings": []},
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
     assert reused["sa_revision_tasks"][f"{PHARMACY_AGENT}:binding_ph_01"]["status"] == "resolved"
     assert reused["sa_revision_requests"] == []
     assert reused.get("evidence_receipts", []) == []
 
-def test_current_matrix_gap_still_authorizes_bounded_repair_after_receipt_recovery(monkeypatch):
+def test_current_matrix_gap_still_authorizes_bounded_repair_after_receipt_recovery(monkeypatch, tmp_path):
     import core.v9_orchestrator_graph as graph
     from core.evidence_policy import evidence_context
     store, context = _store()
@@ -797,7 +840,7 @@ def test_current_matrix_gap_still_authorizes_bounded_repair_after_receipt_recove
             "patient_input": "synthetic", "sa_outputs": [record],
             "evidence_receipts": [source], "run_contract_context": context,
             "sa_revision_tasks": {}, "workflow_validation": {"findings": []},
-        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": "synthetic"}})
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
     assert len(submissions) == 1
     matrix = result["sa_revision_tasks"][f"{PHARMACY_AGENT}:matrix"]
     assert [check["kind"] for check in matrix["acceptance_checks"]] == ["matrix_option_coverage"]
@@ -1161,7 +1204,10 @@ def test_invalid_current_pharmacy_review_is_never_reused(monkeypatch, defect):
                 "identity": {"canonical_name": "carboplatin", "active_ingredients": ["CARBOPLATIN"]}}))
         receipts = [row]
         rows[0]["output"]["systemic_assessment"]["systemic_options"][0].update(
-            action="hold", components=[])
+            action="hold", components=[{
+                "drug_name": "暂缓系统治疗（o1）", "component_kind": "non_drug_placeholder",
+                "route": None, "status": "held",
+            }])
         p = pharmacy_output(rows)
         p["pharmacy_assessment"]["evidence_support_matrix"] = [{
             "clinical_question": "synthetic", "option_ids": ["o1"], "component_names": [],
@@ -1462,6 +1508,7 @@ def test_local_patch_output_does_not_consume_deferred_full_pharmacy_revision():
         "sa_revision_dispatch": {
             "authorized": True, "revision_count": 2, "base_revision_count": 2,
             "reviewed_revision_count": 0, "preflight_revision_count": 0,
+            "request_sha256": graph._sa_revision_requests_digest([request]),
             "requests": [request],
         },
         "sa_revision_tasks": {"oncology-pharmacy-specialist:wv_ph_identity": {
@@ -1573,6 +1620,8 @@ def test_second_negative_arbitration_cannot_release_deferred_pharmacy(
             "action": "revise_sa", "failure_stage": "clinical_source_repair",
         },
     }
+    state["sa_revision_dispatch"]["request_sha256"] = graph._sa_revision_requests_digest(
+        state["sa_revision_dispatch"]["requests"])
     if not pharmacy_remainder_live:
         pharmacy = next(row for row in latest if row["agent"] == PHARMACY_AGENT)
         pharmacy_key = f"{PHARMACY_AGENT}:wv_ph_identity"
@@ -1959,6 +2008,72 @@ def test_stable_rev1_awaiting_output_still_gets_independent_review():
         }},
     })
     assert graph.dispatch_sa_revisions(state) == "node_submitted_revision_review"
+
+
+def test_stable_rev0_formal_failure_retains_its_only_revision_after_upstream_repairs(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    record = {
+        "agent": PHARMACY_AGENT, "status": "failed", "source_revision": 0,
+        "output_id": "synthetic/pharmacy/0", "extraction_method": "error",
+        "error_type": "PharmacyContractValidationError",
+        "error_message": "external_interaction_medication_not_reconciled:P-04",
+        "schema_recovery_available": False, "formal_repair_attempted": True, "output": {},
+    }
+    state = _stable({
+        "patient_input": "synthetic", "sa_outputs": [record], "sa_revision_tasks": {},
+        "sa_revision_requests": [], "sa_revision_count": 2,
+        "sa_base_revision_count": graph.SA_REVISION_BUDGET,
+        "sa_reviewed_revision_count": 0, "sa_schema_recovery_count": 0,
+        "final_report": None, "report_execution_receipt": {"status": "incomplete"},
+        "stage_1_agents": [], "stage_2_agents": [PHARMACY_AGENT],
+    })
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: pytest.fail(
+        "a formal pharmacy error must use its deterministic revision path"))
+
+    result = graph.node_orchestrator_failure_arbitration(state)
+    assert result["failure_arbitration_decision"]["action"] == "revise_sa"
+    assert [row["agent"] for row in result["sa_revision_requests"]] == [PHARMACY_AGENT]
+
+    state.update(result)
+    state.update(graph.node_prepare_sa_revisions(state))
+    sends = graph.dispatch_sa_revisions(state)
+    assert len(sends) == 1
+    assert sends[0].arg["agent_name"] == PHARMACY_AGENT
+    assert sends[0].arg["source_revision"] == 1
+
+
+def test_stable_pharmacy_special_authorization_defers_behind_blocked_upstream(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    primary = {
+        "agent": "primary-oncology-specialist", "status": "failed", "source_revision": 0,
+        "output_id": "synthetic/primary/0", "extraction_method": "error",
+        "error_type": "SystemicContractValidationError", "error_message": "invalid source",
+        "schema_recovery_available": False, "formal_repair_attempted": True, "output": {},
+    }
+    pharmacy = {
+        "agent": PHARMACY_AGENT, "status": "failed", "source_revision": 0,
+        "output_id": "synthetic/pharmacy/0", "extraction_method": "error",
+        "error_type": "PharmacyContractValidationError", "error_message": "invalid pharmacy",
+        "schema_recovery_available": False, "formal_repair_attempted": True, "output": {},
+    }
+    state = _stable({
+        "patient_input": "synthetic", "sa_outputs": [primary, pharmacy], "sa_revision_tasks": {},
+        "sa_revision_requests": [], "sa_revision_count": 2,
+        "sa_base_revision_count": graph.SA_REVISION_BUDGET,
+        "sa_reviewed_revision_count": 0, "sa_schema_recovery_count": 0,
+        "final_report": None, "report_execution_receipt": {"status": "incomplete"},
+        "stage_1_agents": [], "stage_2_agents": [PHARMACY_AGENT],
+    })
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: pytest.fail(
+        "mixed formal errors must remain on deterministic routing"))
+
+    state.update(graph.node_orchestrator_failure_arbitration(state))
+
+    assert state["failure_arbitration_decision"]["action"] == "stop"
+    assert state["sa_revision_requests"] == []
+    assert state["sa_revision_count"] == 2
+    assert state["sa_base_revision_count"] == graph.SA_REVISION_BUDGET
+    assert graph.dispatch_sa_revisions(state) == graph.END
 
 
 def test_stable_rev1_formal_failure_cannot_buy_schema_recovery(monkeypatch):
@@ -2376,7 +2491,8 @@ def test_stable_direct_upstream_requests_obey_rev1_freeze_without_marker(
 
     prepared = graph.node_prepare_sa_revisions(routed)
     marker = prepared["sa_revision_dispatch"]
-    assert marker["request_sha256"] == graph._sa_revision_requests_digest(marker["requests"])
+    assert marker["request_sha256"] == graph._sa_revision_requests_digest(
+        marker["requests"], marker["target_source_revisions"])
     dispatched = {**routed, **prepared}
     if pharmacy_revision == 1:
         assert prepared["sa_revision_count"] == 1
@@ -2891,7 +3007,8 @@ def test_resume_authorizes_new_upstream_without_recharging_deferred_pharmacy(mod
     assert prepared["sa_revision_requests"] == expected_requests
     marker = prepared["sa_revision_dispatch"]
     assert marker["requests"] == expected_requests
-    assert marker["request_sha256"] == graph._sa_revision_requests_digest(expected_requests)
+    assert marker["request_sha256"] == graph._sa_revision_requests_digest(
+        expected_requests, marker["target_source_revisions"])
     state.update(prepared)
     sends = graph.dispatch_sa_revisions(state)
     assert [send.arg["agent_name"] for send in sends] == ["primary-oncology-specialist"]
@@ -2921,7 +3038,8 @@ def test_resume_authorizes_new_upstream_without_recharging_deferred_pharmacy(mod
     assert resumed.get("sa_revision_count", state["sa_revision_count"]) == 2
     assert resumed.get("sa_base_revision_count", state["sa_base_revision_count"]) == 2
     assert resumed["sa_revision_dispatch"]["request_sha256"] == \
-        graph._sa_revision_requests_digest([pharmacy_request])
+        graph._sa_revision_requests_digest(
+            [pharmacy_request], resumed["sa_revision_dispatch"]["target_source_revisions"])
     pharmacy_sends = graph.dispatch_sa_revisions({**state, **resumed})
     assert [send.arg["agent_name"] for send in pharmacy_sends] == [PHARMACY_AGENT]
     assert pharmacy_sends[0].arg["source_revision"] == 1

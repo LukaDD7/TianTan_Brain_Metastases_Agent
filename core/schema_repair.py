@@ -396,6 +396,15 @@ def repair_specialist_output(repaired, rejected, schema, *, projected=False, pro
         known_citation_ids = citation_claim_ids(rejected)
 
         def merge(repair_value, original_value, path=()):
+            nested_citation = (len(path) >= 3
+                               and path[0] in {"drug_safety_disclosures", "clinical_trial_options"}
+                               and path[2] == "citation")
+            if nested_citation:
+                if repair_value != original_value:
+                    raise SchemaContractValidationError(
+                        "Schema repair cannot rewrite clinical citations at "
+                        + ".".join(str(part) for part in path))
+                return deepcopy(original_value)
             if isinstance(repair_value, list) and not isinstance(original_value, list):
                 raise SchemaContractValidationError(
                     "Schema repair cannot add, remove, or replace a clinical list at "
@@ -476,14 +485,16 @@ def repair_specialist_output(repaired, rejected, schema, *, projected=False, pro
             return deepcopy(repair_value)
 
         for key, value in rejected.items():
-            is_citations = key.endswith("_citations") or key == "citations"
+            is_citations = (key.endswith("_citations") or key in {
+                "citations", "surgical_rationale"})
             if is_citations or key not in candidate or (
                     authoritative_keys is not None and key not in authoritative_keys):
                 candidate[key] = deepcopy(value)
             else:
                 candidate[key] = merge(candidate[key], value, (key,))
         for key in list(candidate):
-            is_citations = key.endswith("_citations") or key == "citations"
+            is_citations = (key.endswith("_citations") or key in {
+                "citations", "surgical_rationale"})
             if (key not in rejected and not is_citations
                     and (authoritative_keys is None or key in authoritative_keys)
                     and isinstance(candidate[key], (dict, list))):

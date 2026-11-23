@@ -295,8 +295,11 @@ def terminal_execution_reasons(vals):
             vals.get('citation_ref_postprocess_errors')
             or vals.get('inline_citation_audit_status') == 'fatal_structure_issue'):
         reasons.append('fatal_claim_lineage_or_citation_structure')
-    if ((vals.get('run_contract_context') or {}).get('evidence_handoff_version')
-            and vals.get('final_report') and audit.get('audit_execution_status') != 'complete'):
+    if vals.get('final_report') and (
+            (audit.get('audit_execution_status') is not None
+             and audit.get('audit_execution_status') != 'complete')
+            or ((vals.get('run_contract_context') or {}).get('evidence_handoff_version')
+                and audit.get('audit_execution_status') != 'complete')):
         reasons.append('current_report_audit_incomplete')
     if vals.get('final_report') and not reasons and vals.get('gate_3_passed') is not True:
         if not (audit.get('audit_execution_status') == 'complete'
@@ -337,6 +340,10 @@ def artifact_checks_passed(report_checks, vals):
         and not vals.get('citation_ref_postprocess_errors')
         and vals.get('inline_citation_audit_status') != 'fatal_structure_issue'
     )
+
+
+def terminal_exit_code(terminal_artifacts):
+    return 0 if terminal_artifacts.get('published') is True else 2
 
 
 def write_terminal_artifacts(trace_dir, thread_id, vals, *, latest_checkpoint_id=None,

@@ -623,3 +623,107 @@ def test_surgical_binding_review_sees_only_the_requested_rationale_claim():
     assert _task_source_projection(output, task) == {"surgical_rationale": [{
         "claim_id": "NS-C1", "claim": "目标手术判断", "evidence_handle": "read-target",
     }]}
+
+
+@pytest.mark.parametrize("request_finding_id", ["pharmacy_current_findings", "wv_receipt"])
+def test_duplicate_pharmacy_receipt_workflow_task_is_merged_into_binding_task(request_finding_id):
+    owner = "oncology-pharmacy-specialist"
+    binding_key = f"{owner}:binding_ph_1"
+    workflow_key = f"{owner}:wv_receipt"
+    record = {
+        "agent": owner, "source_revision": 1, "output_id": "ph/1",
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"pharmacy_citations": [{"claim_id": "ph_1", "evidence_handle": "missing"}]},
+        "binding_findings": [{
+            "claim_id": "ph_1", "reason": "unknown_or_ambiguous_run_handle",
+            "recovery": "Read an actual receipt", "source_handle": "missing",
+        }],
+    }
+    ledger = {
+        binding_key: {
+            "owner": owner, "finding_id": "binding_ph_1", "status": "unresolved",
+            "target_field": "ph_1", "baseline_revision": 0, "attempts": 1,
+            "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["ph_1"]}],
+        },
+        workflow_key: {
+            "owner": owner, "finding_id": "wv_receipt", "status": "unresolved",
+            "target_field": "pharmacy_citations.ph_1", "baseline_revision": 0,
+            "attempts": 1, "acceptance_checks": [],
+            "description": "外部药学声明没有有效真实工具回执",
+            "closure_policy": "mechanical_absence",
+        },
+    }
+    finding = {
+        "owner": owner, "finding_id": "wv_receipt", "kind": "missing_evidence",
+        "location": "pharmacy_citations.ph_1",
+        "description": "外部药学声明没有有效真实工具回执",
+        "repair_instruction": "引用实际回执", "closure_policy": "mechanical_absence",
+    }
+    request = {"agent": owner, "finding_id": request_finding_id}
+    if request_finding_id == "wv_receipt":
+        request.update(target_field="pharmacy_citations.ph_1",
+                       description="外部药学声明没有有效真实工具回执")
+    prepared = prepare_tasks({
+        "sa_revision_tasks": ledger,
+        "sa_revision_requests": [request],
+        "workflow_validation": {"findings": [finding]},
+    }, [record])
+    assert prepared[workflow_key] is None
+    assert prepared[binding_key]["status"] == "pending"
+    assert [row["finding_id"] for row in open_tasks(prepared)] == ["binding_ph_1"]
+
+
+def test_new_duplicate_receipt_finding_does_not_create_second_task():
+    owner = "oncology-pharmacy-specialist"
+    record = {
+        "agent": owner, "source_revision": 0, "output_id": "ph/0",
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"pharmacy_citations": [{"claim_id": "ph_1", "evidence_handle": "missing"}]},
+        "binding_findings": [{
+            "claim_id": "ph_1", "reason": "unknown_or_ambiguous_run_handle",
+            "recovery": "Read an actual receipt", "source_handle": "missing",
+        }],
+    }
+    finding = {
+        "owner": owner, "finding_id": "wv_receipt", "kind": "missing_evidence",
+        "location": "pharmacy_citations.ph_1",
+        "description": "外部药学声明没有有效真实工具回执",
+        "repair_instruction": "引用实际回执", "closure_policy": "mechanical_absence",
+    }
+    prepared = prepare_tasks({
+        "sa_revision_requests": [{"agent": owner, "finding_id": "pharmacy_current_findings"}],
+        "workflow_validation": {"findings": [finding]},
+    }, [record])
+    assert set(prepared) == {f"{owner}:binding_ph_1"}
+
+
+def test_duplicate_receipt_matching_is_scoped_to_pharmacy_claim_owner():
+    owner = "oncology-pharmacy-specialist"
+    other = "primary-oncology-specialist"
+    pharmacy = {
+        "agent": owner, "source_revision": 0, "output_id": "ph/0",
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"pharmacy_citations": [{"claim_id": "shared", "evidence_handle": "missing"}]},
+        "binding_findings": [],
+    }
+    upstream = {
+        "agent": other, "source_revision": 0, "output_id": "onc/0",
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"oncology_citations": [{"claim_id": "shared", "evidence_handle": "missing"}]},
+        "binding_findings": [{
+            "claim_id": "shared", "reason": "unknown_or_ambiguous_run_handle",
+            "recovery": "Read an actual receipt", "source_handle": "missing",
+        }],
+    }
+    finding = {
+        "owner": owner, "finding_id": "wv_receipt", "kind": "missing_evidence",
+        "location": "pharmacy_citations.shared",
+        "description": "外部药学声明没有有效真实工具回执",
+        "repair_instruction": "引用实际回执", "closure_policy": "mechanical_absence",
+    }
+    prepared = prepare_tasks({
+        "sa_revision_requests": [{"agent": owner, "finding_id": "wv_receipt"}],
+        "workflow_validation": {"findings": [finding]},
+    }, [pharmacy, upstream])
+    assert prepared[f"{owner}:wv_receipt"] is not None
+    assert f"{owner}:binding_shared" not in prepared

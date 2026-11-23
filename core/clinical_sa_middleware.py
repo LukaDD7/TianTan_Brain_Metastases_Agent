@@ -394,6 +394,8 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
     """Project all executed sources and failed handoffs without replaying evidence bodies."""
     sources = {}
     execution_attempts = []
+    seen_read_handles = set()
+    seen_attempts = set()
     for message in messages:
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
@@ -409,10 +411,17 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
             and isinstance(data.get("text"), str) and data.get("offset") is not None
         )
         if not successful_read:
-            execution_attempts.append({
+            attempt = {
                 key: deepcopy(data[key]) for key in _EXECUTION_ATTEMPT_KEYS if key in data
-            })
+            }
+            attempt_key = json.dumps(attempt, sort_keys=True, ensure_ascii=False, default=str)
+            if attempt_key not in seen_attempts:
+                seen_attempts.add(attempt_key)
+                execution_attempts.append(attempt)
             continue
+        if data["evidence_handle"] in seen_read_handles:
+            continue
+        seen_read_handles.add(data["evidence_handle"])
         handle = (data.get("continuation_handle") or data.get("resolved_source_handle")
                   or data.get("parent_receipt_id"))
         if not handle:

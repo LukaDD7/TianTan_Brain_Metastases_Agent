@@ -2,6 +2,7 @@ import os
 import sys
 import math
 import hashlib
+import socket
 # 引入 LangChain 的封装，因为 DeepAgents 需要 LangChain 对象，而不是纯 OpenAI client
 from langchain_openai import ChatOpenAI, AzureChatOpenAI
 from openai import OpenAI, AzureOpenAI # 保留原生 Client 给 VLM 用
@@ -11,10 +12,15 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import config
 import httpx
 
+import asyncio
+import contextvars
 import threading
 import time
 from functools import lru_cache
 from langchain_core.callbacks import BaseCallbackHandler
+
+_async_transport_loop = contextvars.ContextVar("mdt_async_transport_loop", default=None)
+_transport_run_id = contextvars.ContextVar("mdt_transport_run_id", default=None)
 
 class LLMStallTimeout(TimeoutError):
     """A bounded provider-request watchdog expired before any transport activity."""
@@ -24,7 +30,13 @@ def retryable_transport_error(exc):
     """Typed transport classification; clinical text cannot mint a retry."""
     from openai import APIConnectionError, APITimeoutError, RateLimitError, InternalServerError
     return isinstance(exc, (LLMStallTimeout, APIConnectionError, APITimeoutError,
-                            RateLimitError, InternalServerError))
+                            RateLimitError, InternalServerError, httpx.TransportError))
+
+
+def stalled_transport_error(exc):
+    from openai import APIConnectionError, APITimeoutError
+    return isinstance(exc, (LLMStallTimeout, APIConnectionError,
+                            APITimeoutError, httpx.TransportError))
 
 
 class LLMTransportRetryBudget:
@@ -47,52 +59,79 @@ def _is_retryable_transport_error(exc):
 
 
 class _RequestRecoveryMixin:
-    """Bounded recovery for a watchdog-closed non-streaming request."""
+    """Serialize each model's public requests and bound stalled calls."""
+
+    def model_post_init(self, context, /):
+        super().model_post_init(context)
+        object.__setattr__(self, "_request_lock", threading.RLock())
+        object.__setattr__(self, "_async_request_lock", asyncio.Lock())
+
+    def generate(self, *args, **kwargs):
+        with self._request_lock:
+            return super().generate(*args, **kwargs)
+
+    def stream(self, *args, **kwargs):
+        with self._request_lock:
+            yield from super().stream(*args, **kwargs)
+
+    async def agenerate(self, *args, **kwargs):
+        token = _async_transport_loop.set(asyncio.get_running_loop())
+        try:
+            async with self._async_request_lock:
+                return await super().agenerate(*args, **kwargs)
+        finally:
+            _async_transport_loop.reset(token)
+
+    async def astream(self, *args, **kwargs):
+        token = _async_transport_loop.set(asyncio.get_running_loop())
+        try:
+            async with self._async_request_lock:
+                inner = super().astream(*args, **kwargs)
+                try:
+                    async for chunk in inner:
+                        yield chunk
+                finally:
+                    await inner.aclose()
+        finally:
+            _async_transport_loop.reset(token)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         # A stalled socket can bypass the SDK's usual retry exception classes.
         # Only that case gets an extra bounded retry. Preserve the SDK's native
         # network/status retries and all non-transport exception behavior.
-        # Only a repeated no-progress stall earns one retry. A large request
-        # cannot repeatedly resend the same payload across provider layers.
-        request_chars = sum(len(str(getattr(message, "content", "") or ""))
-                            for message in messages)
-        large_request = request_chars > 60000
-        budget = LLMTransportRetryBudget(
-            large_request=large_request, max_retries=self.max_retries or 0)
-        while True:
-            try:
-                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
-            except Exception as exc:
-                if not budget.allow(exc):
-                    raise
-                attempt = budget.attempts
-                attempts = budget.max_retries
-                # BaseChatModel.generate owns the sole terminal error callback.
-                # Calling it here too would finish the watchdog before its typed
-                # timeout reaches that outer boundary and would double notifications.
-                if attempt >= attempts or not _is_retryable_transport_error(exc):
-                    raise
-                for handler in self.callbacks or []:
-                    if (isinstance(handler, LLMRequestWatchdogCallback)
-                            and handler.consume_model_replacement(self)):
-                        self._replace_stalled_http_client()
-                delay = 2 ** attempt
-                print(
-                    f"  ⏳ provider transport {type(exc).__name__}; "
-                    f"retry {attempt + 1}/{attempts} after {delay:g}s.", flush=True)
-                time.sleep(delay)
+        with self._request_lock:
+            request_chars = sum(len(str(getattr(message, "content", "") or ""))
+                                for message in messages)
+            large_request = request_chars > 60000
+            budget = LLMTransportRetryBudget(
+                large_request=large_request, max_retries=self.max_retries or 0)
+            while True:
+                try:
+                    return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                except Exception as exc:
+                    if not budget.allow(exc):
+                        raise
+                    attempt = budget.attempts
+                    attempts = budget.max_retries
+                    # BaseChatModel.generate owns the sole terminal error callback.
+                    # Calling it here too would finish the watchdog before its typed
+                    # timeout reaches that outer boundary and would double notifications.
+                    if attempt >= attempts or not _is_retryable_transport_error(exc):
+                        raise
+                    delay = 2 ** attempt
+                    print(
+                        f"  ⏳ provider transport {type(exc).__name__}; "
+                        f"retry {attempt + 1}/{attempts} after {delay:g}s.", flush=True)
+                    time.sleep(delay)
 
         raise AssertionError("bounded provider retry exhausted without a result")
 
-    def _replace_stalled_http_client(self):
-        """Replace a watchdog-closed HTTP client, not a closed connection."""
-        timeout = getattr(
-            self.http_client, "_mdt_read_timeout", self.request_timeout or 300)
-        replacement = _bounded_http_client(timeout, max_connections=1)
-        replacement._mdt_read_timeout = timeout
-        self.http_client = replacement
-        self.root_client._client = replacement
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        # The lock stays held until the stream is consumed. A queued request must
+        # never mistake another request's healthy connection for its own stall.
+        with self._request_lock:
+            yield from super()._stream(
+                messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
 class BoyueChatOpenAI(_RequestRecoveryMixin, ChatOpenAI):
@@ -117,9 +156,51 @@ class OpenAIRequestRecoveryChatOpenAI(_RequestRecoveryMixin, ChatOpenAI):
     """Apply request bounds to a non-Azure OpenAI-compatible specialist."""
 
 
+def _shutdown_connection_socket(connection):
+    inner = getattr(connection, "_connection", None)
+    stream = getattr(inner, "_network_stream", None)
+    sock = getattr(stream, "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+async def _close_async_connection(connection, pool=None):
+    _shutdown_connection_socket(connection)
+    await connection.aclose()
+    if pool is not None:
+        await _reassign_pending_async_requests(pool)
+
+
+def _reassign_pending_requests(pool):
+    assign = getattr(pool, "_assign_requests_to_connections", None)
+    lock = getattr(pool, "_optional_thread_lock", None)
+    close = getattr(pool, "_close_connections", None)
+    if assign is None or lock is None or close is None:
+        return
+    if any(not hasattr(connection, "is_closed")
+           for connection in getattr(pool, "_connections", [])):
+        return
+    with lock:
+        closing = assign()
+    close(closing)
+
+
+async def _reassign_pending_async_requests(pool):
+    assign = getattr(pool, "_assign_requests_to_connections", None)
+    lock = getattr(pool, "_optional_thread_lock", None)
+    close = getattr(pool, "_close_connections", None)
+    if assign is None or lock is None or close is None:
+        return
+    with lock:
+        closing = assign()
+    await close(closing)
+
+
 class _RequestStallWatchdog:
     """Stop one inactive HTTP/1.1 request without waiting for its pool lock."""
-
     def __init__(self, idle_seconds: float, close_transport):
         self._idle_seconds = idle_seconds
         self._close_transport = close_transport
@@ -175,13 +256,11 @@ class _RequestStallWatchdog:
                     continue
                 try:
                     self._close_transport()
-                    self._finished = True
-                    return
                 except Exception as exc:
                     print(
                         f"  ⚠️ [{self._agent}] watchdog could not close the transport: "
                         f"{type(exc).__name__}", flush=True)
-                    self._note_activity()
+                self._note_activity()
 
 
 class LLMRequestWatchdogCallback(BaseCallbackHandler):
@@ -200,12 +279,59 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         self._agents = {}
         self._closing_run_ids = set()
         self._terminal_run_ids = set()
-        self._closed_model_ids = set()
+        self._run_loops = {}
         self._observations = {}
         self._lock = threading.RLock()
         # LangChain otherwise logs and swallows exceptions from error callbacks.
         # The typed stall must reach the graph's bounded transport recovery.
         self.raise_error = True
+        self._install_transport_activity_hooks()
+
+    def _install_transport_activity_hooks(self):
+        clients = [(getattr(getattr(self._model, "root_client", None), "_client", None), False)]
+        async_root = getattr(self._model, "root_async_client", None)
+        clients.append((getattr(async_root, "_client", None), True))
+        for client, asynchronous in clients:
+            hooks = getattr(client, "event_hooks", None)
+            if hooks is None:
+                continue
+            if asynchronous:
+                async def on_request(request):
+                    self._note_async_transport_activity()
+
+                async def on_response(response):
+                    self._note_async_transport_activity()
+            else:
+                def on_request(request):
+                    self._note_transport_activity()
+
+                def on_response(response):
+                    self._note_transport_activity()
+            hooks["request"].append(on_request)
+            hooks["response"].append(on_response)
+
+    def _note_transport_activity(self):
+        self._refresh_transport_run(_transport_run_id.get())
+
+    def _note_async_transport_activity(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._lock:
+            candidates = [candidate for candidate, run_loop in self._run_loops.items()
+                          if run_loop is loop and candidate in self._watchdogs]
+        if len(candidates) == 1:
+            self._refresh_transport_run(candidates[0])
+
+    def _refresh_transport_run(self, run_id):
+        if run_id is None:
+            return
+        with self._lock:
+            watchdog = self._watchdogs.get(run_id)
+            self._closed_run_ids.discard(run_id)
+        if watchdog is not None:
+            watchdog.active()
 
     def _watchdog(self, run_id):
         with self._lock:
@@ -218,60 +344,57 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
 
     def _close_transport(self, run_id):
         with self._lock:
-            self._closed_model_ids.discard(id(self._model))
             if run_id in self._closing_run_ids or run_id not in self._watchdogs:
                 return
-            self._closed_run_ids.add(run_id)
+            previously_closed = run_id in self._closed_run_ids
             self._closing_run_ids.add(run_id)
-            self._closed_model_ids.add(id(self._model))
+            loop = self._run_loops.get(run_id)
         try:
-            client = self._model.root_client._client
+            root_client = self._model.root_async_client if loop is not None else self._model.root_client
+            client = root_client._client
+            # Requests on one model and transport are serialized, so its pool
+            # belongs to this run. SDK-internal retries keep the same watchdog.
+            pool = getattr(client._transport, "_pool", None)
+            connections = list(getattr(pool, "_connections", []) or [])
+            if not connections:
+                if previously_closed:
+                    return
+                raise RuntimeError("inactive request has no closable HTTP connection")
+            with self._lock:
+                self._closed_run_ids.add(run_id)
             print(
                 f"  ⏳ [{self._agent_name_for_run(run_id)}] no provider transport activity for "
                 f"{self._idle_seconds:g}s; closing the HTTP/1.1 connection.", flush=True)
-            if self._model.streaming:
-                # In streaming mode the callback runs after a received chunk, while
-                # the request owns the pool connection. Interrupt its socket only;
-                # the SDK stream then unwinds and the graph can resume its checkpoint.
-                pool = getattr(client._transport, "_pool", None)
-                if pool is None:
-                    raise RuntimeError("streaming watchdog requires an HTTP/1.1 connection pool")
-                connections = list(getattr(pool, "_connections", []) or [])
-                if not connections:
-                    raise RuntimeError("inactive stream has no closable HTTP connection")
-                for connection in connections:
-                    # httpcore HTTP/1.1 close is unilateral. Pool/client close
-                    # would instead wait for the active request's lock.
-                    connection.close()
-            else:
-                # Non-streaming LangChain parses the full response before returning.
-                # Its HTTPX response has been released even if provider generation is
-                # still ongoing. Swap the entire SDK transport; a new request can never
-                # reuse the old in-flight connection. One-connection clients prevent
-                # disruption of a concurrent specialist sharing this model instance.
-                client._state = httpx._client.ClientState.CLOSED
-                self._model._replace_stalled_http_client()
+            for connection in connections:
+                if loop is None:
+                    _shutdown_connection_socket(connection)
+                    is_idle = getattr(connection, "is_idle", None)
+                    if is_idle is None or is_idle():
+                        connection.close()
+                else:
+                    future = asyncio.run_coroutine_threadsafe(
+                        _close_async_connection(connection, pool), loop)
+                    try:
+                        future.result(timeout=5)
+                    except BaseException:
+                        future.cancel()
+                        raise
+            if loop is None:
+                _reassign_pending_requests(pool)
         except Exception:
             with self._lock:
-                # Keep the registration so the watchdog's next attempt is real.
-                self._closed_run_ids.discard(run_id)
-                self._closed_model_ids.discard(id(self._model))
+                if not previously_closed:
+                    self._closed_run_ids.discard(run_id)
             raise
-        else:
-            with self._lock:
-                self._watchdogs.pop(run_id, None)
         finally:
             with self._lock:
                 self._closing_run_ids.discard(run_id)
                 if run_id in self._terminal_run_ids:
-                    # A terminal callback cannot arrive twice. If it overlapped
-                    # a failed close, cancel now instead of retrying against a
-                    # later request that reuses this model's transport.
                     self._terminal_run_ids.discard(run_id)
                     watchdog = self._watchdogs.pop(run_id, None)
                     self._agents.pop(run_id, None)
+                    self._run_loops.pop(run_id, None)
                     self._closed_run_ids.discard(run_id)
-                    self._closed_model_ids.discard(id(self._model))
                 else:
                     watchdog = None
             if watchdog is not None:
@@ -280,19 +403,15 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
     def _take(self, run_id):
         with self._lock:
             if run_id in self._closing_run_ids:
-                # Keep the timeout marker while transport replacement is in
+                # Keep the timeout marker while transport closure is in
                 # progress. on_llm_error must still raise the typed exception.
                 self._terminal_run_ids.add(run_id)
                 return None
             self._terminal_run_ids.discard(run_id)
             self._agents.pop(run_id, None)
+            self._run_loops.pop(run_id, None)
             self._closed_run_ids.discard(run_id)
             return self._watchdogs.pop(run_id, None)
-
-    def consume_model_replacement(self, model):
-        """Coordinate replacement before the first retry enters the SDK."""
-        with self._lock:
-            return self._closed_model_ids.pop(id(model), None)
 
     def _agent_name_for_run(self, run_id):
         with self._lock:
@@ -305,6 +424,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                    or metadata.get("run_name") or kwargs.get("run_name") or "unknown")
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        _transport_run_id.set(run_id)
         agent = self._agent_name(kwargs)
         # DeepAgents owns its inner model turns; the outer graph's fallback
         # helper cannot see them. Keep only numeric telemetry, scoped through
@@ -338,6 +458,11 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         with self._lock:
             self._agents[run_id] = agent
             self._closed_run_ids.discard(run_id)
+            loop = _async_transport_loop.get()
+            if loop is None:
+                self._run_loops.pop(run_id, None)
+            else:
+                self._run_loops[run_id] = loop
         self._watchdog(run_id).start(agent)
 
     def on_llm_new_token(self, token, *, run_id, **kwargs):
@@ -386,7 +511,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         with self._lock:
             if timed_out and self.raise_error:
                 self._closed_run_ids.discard(run_id)
-        if timed_out and self.raise_error:
+        if timed_out and self.raise_error and stalled_transport_error(error):
             raise LLMStallTimeout(
                 f"No provider transport activity for {self._idle_seconds:g}s; "
                 "the inactive request was closed") from error

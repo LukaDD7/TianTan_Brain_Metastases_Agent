@@ -25,7 +25,6 @@ from core.revision_tracking import (
     live_task_ledger, open_tasks, reconcile_mechanical_resolution, valid_binding_findings,
 )
 from core.clinical_output_admission import valid_clinical_output
-from core.local_pharmacy_patch import require_complete_withdrawal_disclosure
 
 
 SUBMITTED_REVIEW_EXECUTION_RETRY_BUDGET = 1
@@ -255,6 +254,34 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
         # join this exact review. Unknown/invalid observations change neither.
         review_ledger = evaluate_tasks(
             review_ledger, list(latest.values()), fresh_workflow_validation or {})
+    deterministic_resolutions = []
+    deterministic_tasks = []
+    for task in open_tasks(review_ledger):
+        record = latest.get(task.get("owner")) or {}
+        is_binding = str(task.get("finding_id") or "").startswith("binding_")
+        observed = (valid_clinical_output(record)
+                    and valid_binding_findings(record) is not None) if is_binding else (
+                        task.get("owner") == "oncology-pharmacy-specialist"
+                        and pharmacy_valid and fresh_workflow_validation is not None)
+        if (observed and is_binding
+                and task.get("status") == "awaiting_clinical_review"
+                and task.get("closure_policy") == "mechanical_absence"
+                and task.get("current_workflow_finding_present") is False
+                and not task.get("mechanical_failures")
+                and not task.get("withdrawn_claim_ids")
+                and not task.get("legacy_withdrawal_reconciliation")):
+            deterministic_resolutions.append({
+                **_submission_identity(task),
+                "status": "resolved",
+                "rationale": (
+                    "Deterministic mechanical closure: the exact current valid Output no longer "
+                    f"contains finding {task.get('finding_id')}."
+                ),
+                "resolution_source": "deterministic_mechanical_absence",
+            })
+            deterministic_tasks.append(deepcopy(task))
+    if deterministic_resolutions:
+        review_ledger = apply_audit_resolutions(review_ledger, deterministic_resolutions)
     tasks = [task for task in open_tasks(review_ledger)
              if task.get("status") == "awaiting_clinical_review"]
     legacy_review_identities = {
@@ -277,10 +304,10 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
             task["current_workflow_finding_present"] = True
             review_ledger[f"{task['owner']}:{task['finding_id']}"] = deepcopy(task)
     result = {
-        "status": "not_required" if not tasks else "incomplete",
+        "status": ("complete" if deterministic_resolutions else "not_required") if not tasks else "incomplete",
         "expected_task_identities": [(task["owner"], task["finding_id"]) for task in tasks],
-        "reviewed_submission_identities": _reviewed_submission_identities(tasks),
-        "revision_resolutions": [],
+        "reviewed_submission_identities": _reviewed_submission_identities(deterministic_tasks),
+        "revision_resolutions": deepcopy(deterministic_resolutions),
         "audit_request_receipts": [],
         "errors": [],
         **({"workflow_validation": fresh_workflow_validation}
@@ -292,36 +319,6 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
     if not tasks:
         return result
 
-    # A withdrawn claim no longer exists as an active citation. Do not reject
-    # the exact Output for lacking that claim; do require visible withdrawal
-    # disclosure before the independent reviewer can judge the task.
-    disclosure_errors = []
-    for task in tasks:
-        withdrawn = task.get("withdrawn_claim_ids") or []
-        if not withdrawn:
-            continue
-        output = (latest.get(task.get("owner")) or {}).get("output") or {}
-        try:
-            incomplete = [claim_id for claim_id in withdrawn
-                          if not require_complete_withdrawal_disclosure(output, claim_id)["complete"]]
-        except (TypeError, ValueError) as exc:
-            result["errors"].append(f"Withdrawal disclosure projection failed: {exc}")
-            result["reviewed_submission_identities"] = []
-            return result
-        if incomplete:
-            key = f"{task['owner']}:{task['finding_id']}"
-            disclosure_errors.append(f"withdrawal_disclosure_required: {key}")
-            task["status"] = "unresolved"
-            task["mechanical_failures"] = list(task.get("mechanical_failures") or []) + [
-                "withdrawal_disclosure_required: " + claim_id for claim_id in incomplete]
-            review_ledger[key] = deepcopy(task)
-    if disclosure_errors:
-        result["errors"].extend(disclosure_errors)
-        result["status"] = "not_required"
-        result["reviewed_submission_identities"] = []
-        result["sa_revision_tasks"] = review_ledger
-        result["_mechanical_reconciled_sa_revision_tasks"] = deepcopy(review_ledger)
-        return result
     try:
         batches = revision_review_input(
             list(latest.values()), tasks,
@@ -419,8 +416,9 @@ def review_submitted_revisions(state, *, auditor_config, invoke,
             result["errors"].append(f"Submitted-revision review incomplete for {expected}: {receipt['error']}")
 
     result["expected_task_identities"] = [(task["owner"], task["finding_id"]) for task in tasks]
-    result["reviewed_submission_identities"] = _reviewed_submission_identities(reviewed_tasks)
-    if complete and len(result["revision_resolutions"]) == len(tasks) and [
+    result["reviewed_submission_identities"] = _reviewed_submission_identities(
+        [*deterministic_tasks, *reviewed_tasks])
+    if complete and len(result["revision_resolutions"]) == len(deterministic_tasks) + len(tasks) and [
             submitted_review_identity(task) for task in reviewed_tasks] == [
             submitted_review_identity(task) for task in tasks]:
         result["sa_revision_tasks"] = apply_audit_resolutions(

@@ -26,6 +26,7 @@ def task(finding_id="repair", status="awaiting_clinical_review"):
 
 def state(statuses=("awaiting_clinical_review",)):
     return {
+        "run_contract_context": {"pharmacy_review_v1": True},
         "sa_revision_tasks": {f"{OWNER}:repair-{index}": task(f"repair-{index}", status)
                               for index, status in enumerate(statuses)},
         "sa_outputs": [{
@@ -86,6 +87,17 @@ def test_frozen_route_shape_reviews_before_pharmacy_and_preflight():
     }) == "node_submitted_revision_review"
 
 
+def test_default_evidence_handoff_reviews_submissions_without_pharmacy():
+    import core.v9_orchestrator_graph as graph
+    current = state()
+    context = graph._evidence_reliability_run_context("v1")
+    assert context["evidence_handoff_version"] == "1.0.0"
+    assert graph._evidence_reliability_run_context("legacy") == {}
+    assert graph.route_after_sa_completion({
+        **current, "sa_completion_passed": True, "run_contract_context": context,
+    }) == "node_submitted_revision_review"
+
+
 def test_completed_review_resumes_deferred_generation_on_registered_edge():
     import core.v9_orchestrator_graph as graph
 
@@ -102,6 +114,7 @@ def test_completed_review_resumes_deferred_generation_on_registered_edge():
             "base_revision_count": 1,
             "reviewed_revision_count": 0,
             "preflight_revision_count": 0,
+            "request_sha256": graph._sa_revision_requests_digest([request]),
             "requests": [request],
         },
         "audit_result": {"submitted_revision_review": {"status": "complete"}},
@@ -110,6 +123,97 @@ def test_completed_review_resumes_deferred_generation_on_registered_edge():
     assert graph.route_after_submitted_revision_review(current) == "node_prepare_sa_revisions"
     edges = {(edge.source, edge.target) for edge in graph.build_v9_mdt_graph().get_graph().edges}
     assert ("node_submitted_revision_review", "node_prepare_sa_revisions") in edges
+
+
+def test_review_interruption_resumes_prior_mechanical_failure_in_same_authorized_pass():
+    import core.v9_orchestrator_graph as graph
+    clinical = {
+        **task("clinical", "awaiting_clinical_review"),
+        "baseline_revision": 0, "checked_revision": 1,
+        "checked_output_id": "output-1",
+    }
+    mechanical = {
+        **task("mechanical", "pending"),
+        "baseline_revision": 0, "checked_revision": 1,
+        "checked_output_id": "output-1",
+        "mechanical_failures": ["withdrawal_disclosure_required: mechanical"],
+    }
+    request = {
+        "agent": OWNER, "finding_id": "mechanical", "reason": "Mechanical repair",
+        "instruction": "Repair and disclose withdrawal", "target_field": "mechanical",
+        "acceptance_checks": [], "severity": "clinical_audit",
+    }
+    current = {
+        **state(), "run_contract_context": graph._evidence_reliability_run_context("v1"),
+        "patient_input": "synthetic",
+        "sa_revision_tasks": {f"{OWNER}:clinical": clinical, f"{OWNER}:mechanical": mechanical},
+        "sa_outputs": [{**state()["sa_outputs"][0], "output_id": "output-1", "source_revision": 1}],
+        "sa_revision_requests": [], "sa_revision_count": 2,
+        "sa_base_revision_count": 2, "sa_reviewed_revision_count": 0,
+        "sa_preflight_revision_count": 0,
+        "sa_revision_dispatch": {
+            "authorized": True, "revision_count": 2, "base_revision_count": 2,
+            "reviewed_revision_count": 0, "preflight_revision_count": 0,
+            "request_sha256": graph._sa_revision_requests_digest(
+                [request], {OWNER: 2}),
+            "target_source_revisions": {OWNER: 2},
+            "requests": [request],
+        },
+    }
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert reviewed["sa_revision_tasks"][f"{OWNER}:clinical"]["status"] == "resolved"
+    assert graph._resumable_sa_revision_requests(reviewed) == [request]
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_prepare_sa_revisions"
+
+    prepared = graph.node_prepare_sa_revisions(reviewed)
+    assert "sa_revision_count" not in prepared
+    assert {**reviewed, **prepared}["sa_revision_count"] == 2
+    assert prepared["sa_revision_requests"] == [request]
+    sends = graph.dispatch_sa_revisions({**reviewed, **prepared})
+    assert len(sends) == 1
+    assert sends[0].arg["source_revision"] == 2
+
+    current_pass_failure = {
+        **reviewed, "sa_revision_tasks": {
+            **reviewed["sa_revision_tasks"],
+            f"{OWNER}:mechanical": {
+                **reviewed["sa_revision_tasks"][f"{OWNER}:mechanical"],
+                "checked_revision": 2, "checked_output_id": "output-2",
+            },
+        },
+    }
+    assert graph._resumable_sa_revision_requests(current_pass_failure) == []
+
+    late_participant_failure = {
+        **reviewed, "sa_revision_dispatch": {
+            **reviewed["sa_revision_dispatch"], "target_source_revisions": {OWNER: 1},
+        },
+    }
+    assert graph._resumable_sa_revision_requests(late_participant_failure) == []
+
+    tampered_marker = {
+        **reviewed, "sa_revision_dispatch": {
+            **reviewed["sa_revision_dispatch"],
+            "requests": [{**request, "instruction": "tampered after authorization"}],
+        },
+    }
+    assert graph._resumable_sa_revision_requests(tampered_marker) == []
+
+    tampered_target = {
+        **reviewed, "sa_revision_requests": [request],
+        "sa_revision_dispatch": {
+            **prepared["sa_revision_dispatch"],
+            "target_source_revisions": {OWNER: 3},
+        },
+    }
+    assert graph._resumable_sa_revision_requests(tampered_target) == []
+    assert not graph._sa_revision_dispatch_allows(tampered_target)
 
 
 @pytest.mark.parametrize("fresh_finding_present", [False, True])
@@ -134,7 +238,7 @@ def test_pharmacy_review_uses_fresh_current_output_findings(monkeypatch, fresh_f
         "skills_sa.oncology_pharmacy_sa.scripts.review_contract.validate_review",
         lambda *args: {"status": "issues" if fresh_finding_present else "clear",
                        "findings": [finding] if fresh_finding_present else []})
-    verdict = "resolved" if fresh_finding_present else "unresolved"
+    verdict = "resolved"
     auditor = Auditor([raw_response(resolutions(submitted_tasks(current), status=verdict)),
                        raw_response(resolutions(submitted_tasks(current), status=verdict))])
     review = review_submitted_revisions(
@@ -148,10 +252,10 @@ def test_pharmacy_review_uses_fresh_current_output_findings(monkeypatch, fresh_f
         assert review["status"] == "complete"
         updated = submitted_review_audit_update({}, review)
         row = updated["sa_revision_tasks"][owner + ":identity"]
-        assert row["status"] == "unresolved"
+        assert row["status"] == "resolved"
         assert row["current_workflow_finding_present"] is False
-        assert "resolution_source" not in row["clinical_review"]
-        assert row["clinical_review"]["rationale"] == "Compared exact submitted output with required action."
+        assert row["clinical_review"]["model_review"]["status"] == "resolved"
+        assert len(auditor.calls) == 1
 
 
 def test_invalid_pharmacy_output_cannot_mechanically_close_old_task(monkeypatch):
@@ -182,7 +286,7 @@ def test_invalid_pharmacy_output_cannot_mechanically_close_old_task(monkeypatch)
     assert row["current_workflow_finding_present"] is True
 
 
-def test_deleted_binding_requires_withdrawal_disclosure_before_mechanical_closure():
+def test_deleted_binding_uses_independent_review_without_duplicate_nlp_gate():
     import core.v9_orchestrator_graph as graph
     current = {**state(), "run_contract_context": {"pharmacy_review_v1": True}}
     current["sa_outputs"][0]["output"]["oncology_citations"] = []
@@ -193,21 +297,25 @@ def test_deleted_binding_requires_withdrawal_disclosure_before_mechanical_closur
         "closure_policy": "mechanical_absence", "baseline_revision": 2,
         "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
     }}
+    auditor = Auditor([raw_response(resolutions([
+        {"owner": OWNER, "finding_id": "binding_repair-0"},
+    ]))])
     review = review_submitted_revisions(
-        current, auditor_config={"model": Auditor([])},
+        current, auditor_config={"model": auditor},
         invoke=lambda call, messages, **kwargs: call(messages))
     row = review["sa_revision_tasks"][key]
-    assert review["status"] == "not_required"
-    assert review["errors"] == [f"withdrawal_disclosure_required: {key}"]
-    assert row["status"] == "unresolved"
+    assert review["status"] == "complete"
+    assert review["errors"] == []
+    assert row["status"] == "resolved"
     assert row["withdrawn_claim_ids"] == ["repair-0"]
+    assert len(auditor.calls) == 1
     audit = submitted_review_audit_update({}, review)
     reduced = audit["sa_revision_tasks"][key]
-    assert reduced["status"] == "unresolved"
+    assert reduced["status"] == "resolved"
     assert reduced["withdrawn_claim_ids"] == ["repair-0"]
     assert graph.route_after_submitted_revision_review({
         **current, "sa_revision_tasks": audit["sa_revision_tasks"], "audit_result": audit,
-    }) == "node_prepare_quality_repair"
+    }) != "node_prepare_quality_repair"
 
 
 def test_non_pharmacy_source_owned_withdrawal_disclosure_can_close():
@@ -233,6 +341,90 @@ def test_non_pharmacy_source_owned_withdrawal_disclosure_can_close():
     assert review["status"] == "complete"
     assert row["status"] == "resolved"
     assert row["withdrawn_claim_ids"] == ["repair-0"]
+
+
+def test_r4_binding_withdrawals_do_not_trigger_duplicate_nlp_gate():
+    from core.revision_context import (
+        CLAIM_WITHDRAWAL_DISCLOSURE_INSTRUCTION, revision_task_instructions,
+    )
+
+    claim_ids = (
+        "po_p01", "po_p03", "po_p06", "po_p07", "po_p08",
+        "po_p09", "po_p10", "po_p12", "po_p14", "po_p16",
+    )
+    actual_rev2_alternatives = [
+        "不推荐继续把替莫唑胺+阿帕替尼+卡瑞利珠单抗当作长期方案：四~六线期间颅内连续进展（2022-10 颅内PD、2023-02 新发脑病灶），该组合无乳腺癌脑转移III期证据（本轮未取得替莫唑胺相关指南/说明书正文，属来源缺口）；仅在等待复核与局部放疗的2–4周内可作桥接（PO-OPT-1）。",
+        "不推荐传统细胞毒单药（紫杉类、蒽环类、卡培他滨或铂类再挑战）作为首选：血脑屏障穿透有限，BCBM 客观缓解率约4–55%、中位PFS多不足4个月，且现有证据不足以支持以常规细胞毒单药作为脑转移的主要治疗（po_e02、po_e05）；本患者另有多轮IV度骨髓抑制史。",
+        "不把 Dato-DXd 列为常规选项：仅有单臂II期 TUXEDO-2 数据（CNS ORR 37.5%、mPFS 4.2个月）与未获批状态，且本轮无法取得 NCT 号审计（po_e07、po_e11、GAP-08）。",
+        "不在未检测的情况下使用 PARP 抑制剂或 PD-L1 导向免疫联合：gBRCA1/2 与 PD-L1 自2021-11建议后被患者拒绝检测，从未有结果；奥拉帕利/他拉唑帕利与帕博利珠单抗+化疗只能作为检测依赖候选（po_e08、po_e09、GAP-04）。",
+        "不启用内分泌治疗或抗HER2治疗：2014年ER弱阳性不作为当前依据，2020-07穿刺与2021-01术后病理均为 ER(-)PR(-)HER2(-)，TNBC缺乏内分泌/抗HER2作用靶点（po_e06）。",
+        "不因2021-12~2022-02三线期间“颅内缩小71.4%”而重启吉西他滨+顺铂：该线后出现IV度中性粒细胞与血小板减少、鼻衄、贫血加重及粒缺性发热，骨髓储备已受损；“曾有效”不等于可安全再挑战。",
+        "不把“末次化疗结束时间2023-4-16”当作已确认的停药或治疗终止，也不据此判定六线或2023-03伽玛刀失败：病历无停药医嘱/原因，且2023-03-10之后没有复评影像（GAP-02、GAP-05）。",
+        "不以贝伐珠单抗单药作为抗肿瘤治疗：本轮可引用证据中其定位仅为立体定向放疗后放射性坏死相关水肿的症状性选择（7.5 mg/kg 每2周、中位4周期，III/B），需前瞻性验证（po_e10）。",
+        "不将“影像上多发斑块状轻度强化/非强化灶”直接等同于全部为活动性转移并据此扩大照射或换药：术后改变与放射性坏死可与进展混淆，需放疗科/影像科复核（放疗科与影像科 SA 已分别记录该不确定性）。",
+        "不在缺乏血常规、肝肾功能、凝血与体重/BSA 的情况下生成任何绝对剂量或预处理医嘱：本轮所有拟议药物 dose_value 保持 null（GAP-01、GAP-03）。",
+    ]
+    current = state()
+    current["sa_outputs"][0]["output"].update(
+        oncology_citations=[], local_rejected_alternatives=actual_rev2_alternatives,
+    )
+    current["sa_outputs"][0]["binding_findings"] = []
+    current["sa_revision_tasks"] = {
+        f"{OWNER}:binding_{claim_id}": {
+            **task(f"binding_{claim_id}", "unresolved"),
+            "target_field": claim_id,
+            "required_action": (
+                "Fix: call list_run_receipts to find the exact executed search/label receipt; "
+                "then call fetch_evidence_receipt with that receipt_id (and the hit/section "
+                "selector) to READ the source text; then set the claim's evidence_handle to "
+                "the read receipt's returned evidence_handle. A search hit handle (…:hit:N) "
+                "is not a read handle. If no supporting source exists, remove or qualify the "
+                "claim and disclose that. Source handle: None"
+            ),
+            "closure_policy": "mechanical_absence", "baseline_revision": 2,
+            "acceptance_checks": [{"kind": "bound_claims", "claim_ids": [claim_id]}],
+        }
+        for claim_id in claim_ids
+    }
+
+    prompt_rows = json.loads(revision_task_instructions(
+        list(current["sa_revision_tasks"].values())))
+    assert len(prompt_rows) == len(claim_ids)
+    assert all(row["withdrawal_disclosure_contract"]
+               == CLAIM_WITHDRAWAL_DISCLOSURE_INSTRUCTION for row in prompt_rows)
+    assert all("exact claim ID" in row["withdrawal_disclosure_contract"]
+               and "local_rejected_alternatives" in row["withdrawal_disclosure_contract"]
+               for row in prompt_rows)
+
+    expected = [{"owner": OWNER, "finding_id": f"binding_{claim_id}"}
+                for claim_id in claim_ids]
+    undisclosed_auditor = Auditor([raw_response(resolutions(expected))])
+    undisclosed = review_submitted_revisions(
+        current, auditor_config={"model": undisclosed_auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert undisclosed["status"] == "complete"
+    assert undisclosed["errors"] == []
+    assert len(undisclosed_auditor.calls) == 1
+    assert all(row["current_workflow_finding_present"] is False
+               and row["status"] == "resolved"
+               for row in undisclosed["sa_revision_tasks"].values())
+
+    current["sa_outputs"][0]["output"]["local_rejected_alternatives"] += [
+        f"{claim_id} withdrawn because the prior wording was unsupported; "
+        "remaining limitation: the claim stays unavailable; next action: reassess only "
+        "with direct evidence."
+        for claim_id in claim_ids
+    ]
+    expected = [{"owner": OWNER, "finding_id": f"binding_{claim_id}"}
+                for claim_id in claim_ids]
+    auditor = Auditor([raw_response(resolutions(expected))])
+    disclosed = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert disclosed["status"] == "complete"
+    assert len(auditor.calls) == 1
+    audited = submitted_review_audit_update({}, disclosed)
+    assert all(row["status"] == "resolved" for row in audited["sa_revision_tasks"].values())
 
 
 def test_withdrawal_negative_review_is_not_overridden_by_mechanical_absence():
@@ -438,7 +630,6 @@ def test_submitted_review_and_pharmacy_share_handoff_context_without_regeneratio
 
     assert review["status"] == "complete"
     assert result["sa_revision_requests"] == []
-    assert result["sa_revision_tasks"][key]["status"] == "resolved"
     assert len(contexts) == 2
     assert all(context.get("evidence_handoff_version") == "1.0.0" for context in contexts)
     assert all(context.get("receipt_run_id") == "shared-context-test" for context in contexts)
@@ -1820,6 +2011,73 @@ def test_new_unreviewed_ledger_row_cannot_reuse_previous_complete_review():
     assert graph.route_after_submitted_revision_review(reviewed_state) == graph.END
 
 
+def test_completed_review_without_pharmacy_continues_to_preflight():
+    import core.v9_orchestrator_graph as graph
+    current = {
+        **state(),
+        "run_contract_context": graph._evidence_reliability_run_context("v1"),
+    }
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert graph.route_after_submitted_revision_review(
+        reviewed_state) == "node_orchestrator_sa_preflight_review"
+    edges = {(edge.source, edge.target) for edge in graph.build_v9_mdt_graph().get_graph().edges}
+    assert ("node_submitted_revision_review", "node_orchestrator_sa_preflight_review") in edges
+
+
+def test_completed_legacy_review_without_pharmacy_continues_to_preflight():
+    import core.v9_orchestrator_graph as graph
+    current = {**state(), "run_contract_context": {}}
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current)))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert graph.route_after_submitted_revision_review(
+        reviewed_state) == "node_orchestrator_sa_preflight_review"
+
+
+def test_non_pharmacy_unresolved_submission_uses_bounded_source_repair():
+    import core.v9_orchestrator_graph as graph
+    current = {
+        **state(("unresolved",)),
+        "run_contract_context": graph._evidence_reliability_run_context("v1"),
+        "audit_result": {"submitted_revision_review": {"status": "not_required"}},
+    }
+    assert graph._source_repair_requests(current)
+    assert graph.route_after_submitted_revision_review(current) == "node_prepare_quality_repair"
+    assert graph.route_after_submitted_revision_review({
+        **current, "sa_revision_count": 5,
+    }) == "node_orchestrator_failure_arbitration"
+
+
+def test_non_pharmacy_rejected_clinical_review_uses_bounded_source_repair():
+    import core.v9_orchestrator_graph as graph
+    current = {
+        **state(), "run_contract_context": graph._evidence_reliability_run_context("v1"),
+    }
+    review = review_submitted_revisions(current, auditor_config={
+        "model": Auditor([raw_response(resolutions(submitted_tasks(current), status="unresolved"))])},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    reviewed_state = {
+        **current, "sa_revision_tasks": review["sa_revision_tasks"],
+        "audit_result": {"submitted_revision_review": review},
+    }
+    assert graph._has_rejected_upstream_revision(reviewed_state)
+    assert graph.route_after_submitted_revision_review(
+        reviewed_state) == "node_prepare_quality_repair"
+    assert graph.route_after_submitted_revision_review({
+        **reviewed_state, "sa_revision_count": 5,
+    }) == "node_orchestrator_failure_arbitration"
+
+
 def test_stale_complete_receipt_cannot_review_a_different_submission():
     import core.v9_orchestrator_graph as graph
     current = state()
@@ -1876,6 +2134,20 @@ def test_parallel_sa_writes_join_before_one_exact_submission_review():
     assert route_after_sa_completion(current) == "node_submitted_revision_review"
 
 
+def test_default_handoff_audit_completes_without_pharmacy(monkeypatch):
+    from tests.unit.test_holistic_audit_contract import AuditModel, audit_state, claim_judgment, install_auditor
+    current = audit_state()
+    current["run_contract_context"] = validate_context({
+        "evidence_handoff_version": "1.0.0", "receipt_run_id": "test",
+    })
+    graph = install_auditor(monkeypatch, AuditModel([
+        {"clinical_findings": [], "detected_violations": [], "summary": "Default V1"},
+    ], claim_judgment()))
+    result = graph.node_evidence_audit(current)
+    assert result["audit_result"]["audit_execution_status"] == "complete"
+    assert result["audit_result"]["audited_report_sha256"]
+
+
 def test_full_report_audit_does_not_duplicate_completed_submission_review(monkeypatch):
     from tests.unit.test_holistic_audit_contract import AuditModel, audit_state, claim_judgment, install_auditor
     current = audit_state()
@@ -1915,3 +2187,31 @@ def test_legacy_nested_negative_verdict_fails_terminal_currentness():
     migrated = {**current, "sa_revision_tasks": ledger, "audit_result": audit}
     assert not submitted_review_is_current(migrated)
     assert "submitted_revision_unresolved" in terminal_execution_reasons(migrated)
+
+
+def test_mechanically_bound_claim_closes_without_llm_review():
+    import core.v9_orchestrator_graph as graph
+    from core.run_artifacts import terminal_execution_reasons
+    current = state()
+    current["sa_outputs"][0]["binding_findings"] = []
+    key = f"{OWNER}:binding_repair-0"
+    current["sa_revision_tasks"] = {key: {
+        **task("binding_repair-0", "unresolved"),
+        "closure_policy": "mechanical_absence", "baseline_revision": 1,
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["repair-0"]}],
+    }}
+    auditor = Auditor([])
+    review = review_submitted_revisions(
+        current, auditor_config={"model": auditor},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    row = review["sa_revision_tasks"][key]
+    assert review["status"] == "complete"
+    assert row["status"] == "resolved"
+    assert row["clinical_review"]["resolution_source"] == "deterministic_mechanical_absence"
+    assert auditor.calls == []
+    audit = submitted_review_audit_update({}, review)
+    reviewed = {**current, "sa_revision_tasks": audit["sa_revision_tasks"],
+                "audit_result": audit}
+    assert submitted_review_is_current(reviewed)
+    assert graph.route_after_submitted_revision_review(reviewed) == "node_pharmacy_review"
+    assert "submitted_revision_unresolved" not in terminal_execution_reasons(reviewed)

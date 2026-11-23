@@ -1,11 +1,13 @@
 """Transport configuration is checked on real SDK clients without API calls."""
 import json
+import asyncio
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+import httpx
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
@@ -140,16 +142,15 @@ def test_specialist_watchdog_closes_an_inactive_request_and_types_timeout(azure)
     client = llm_factory.get_subagent_client_langchain()
     watchdog = next(h for h in client.callbacks if isinstance(h, llm_factory.LLMRequestWatchdogCallback))
     run_id = uuid.uuid4()
+    closed = threading.Event()
+    pool = client.root_client._client._transport._pool
+    pool._connections.append(SimpleNamespace(close=closed.set))
     watchdog.on_chat_model_start({}, [], run_id=run_id, metadata={"langgraph_node": "test"})
-    # The production callback closes this same request's SDK transport. In the
-    # test, invoke the terminal callback once closure has actually happened.
-    import time
-    deadline = time.monotonic() + 2
-    while not watchdog._closed_run_ids and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert run_id in watchdog._closed_run_ids
+    assert closed.wait(timeout=2)
     with pytest.raises(llm_factory.LLMStallTimeout):
-        watchdog.on_llm_error(RuntimeError("socket closed"), run_id=run_id)
+        watchdog.on_llm_error(httpx.ReadError("socket closed"), run_id=run_id)
+    assert not watchdog._watchdogs
+    client.root_client.close()
 
 
 def test_watchdog_wall_clock_expires_after_macos_sleep(monkeypatch):
@@ -182,6 +183,56 @@ def test_watchdog_wall_clock_rollback_cannot_extend_timeout(monkeypatch):
         watchdog.finish()
 
 
+def test_async_transport_hooks_refresh_actual_request_watchdog(monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.dumps({
+                "id": "local-async-hooks", "object": "chat.completion", "created": 1,
+                "model": "synthetic", "choices": [{"index": 0, "message": {
+                    "role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    activity = []
+    original_active = llm_factory._RequestStallWatchdog.active
+    def active(watchdog):
+        activity.append(watchdog)
+        return original_active(watchdog)
+    monkeypatch.setattr(llm_factory._RequestStallWatchdog, "active", active)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key",
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        request_timeout=10, max_retries=0)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 30)
+    client.callbacks = [watchdog]
+    try:
+        async def call():
+            try:
+                return await client.ainvoke("synthetic")
+            finally:
+                await client.root_async_client.close()
+        response = asyncio.run(call())
+        assert response.content == "ok"
+        assert len(activity) >= 2, "async request and response hooks must refresh the real run watchdog"
+    finally:
+        client.root_client.close()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
 def test_failed_transport_close_remains_registered_for_a_real_retry():
     closed_connections = []
     pool = SimpleNamespace(_connections=[])
@@ -204,8 +255,10 @@ def test_failed_transport_close_remains_registered_for_a_real_retry():
         pool._connections.append(SimpleNamespace(close=lambda: closed_connections.append(True)))
         callback._close_transport(run_id)
         assert closed_connections == [True]
-        assert run_id not in callback._watchdogs
+        assert run_id in callback._watchdogs
         assert run_id in callback._closed_run_ids
+        callback.on_llm_end(ChatResult(generations=[]), run_id=run_id)
+        assert run_id not in callback._watchdogs
     finally:
         watchdog.finish()
 
@@ -226,7 +279,6 @@ def test_terminal_during_failed_close_cancels_watchdog(terminal, streaming):
     model = SimpleNamespace(
         streaming=streaming,
         root_client=SimpleNamespace(_client=client),
-        _replace_stalled_http_client=fail_close,
     )
     callback = llm_factory.LLMRequestWatchdogCallback(model, 30)
     run_id = uuid.uuid4()
@@ -246,7 +298,7 @@ def test_terminal_during_failed_close_cancels_watchdog(terminal, streaming):
         assert entered.wait(timeout=1)
         if terminal == "error":
             with pytest.raises(llm_factory.LLMStallTimeout):
-                callback.on_llm_error(RuntimeError("provider ended"), run_id=run_id)
+                callback.on_llm_error(httpx.ReadError("provider ended"), run_id=run_id)
         else:
             callback.on_llm_end(ChatResult(generations=[]), run_id=run_id)
         release.set()
@@ -259,7 +311,6 @@ def test_terminal_during_failed_close_cancels_watchdog(terminal, streaming):
         assert run_id not in callback._closing_run_ids
         assert run_id not in callback._terminal_run_ids
         assert run_id not in callback._closed_run_ids
-        assert not callback._closed_model_ids
     finally:
         release.set()
         closer.join(timeout=2)
@@ -296,12 +347,14 @@ def test_terminal_error_during_transport_close_retains_typed_timeout():
     # not turn an actual watchdog expiry into an untyped provider/socket error.
     watchdog.on_llm_end(ChatResult(generations=[]), run_id=run_id)
     with pytest.raises(llm_factory.LLMStallTimeout):
-        watchdog.on_llm_error(RuntimeError("socket closed"), run_id=run_id)
+        watchdog.on_llm_error(httpx.ReadError("socket closed"), run_id=run_id)
     client.root_client.close()
 
 
-def test_watchdog_wakes_real_socket_and_retries_on_a_fresh_connection():
-    """No provider call: a controlled local HTTP server stalls its first request."""
+@pytest.mark.parametrize("stalled_requests", [1, 2])
+@pytest.mark.parametrize("async_api", [False, True])
+def test_watchdog_wakes_real_socket_and_retries_on_a_fresh_connection(stalled_requests, async_api):
+    """No provider call: controlled local HTTP requests stall before succeeding."""
     received = []
     release_first = threading.Event()
 
@@ -311,7 +364,7 @@ def test_watchdog_wakes_real_socket_and_retries_on_a_fresh_connection():
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             received.append(self.path)
-            if len(received) == 1:
+            if len(received) <= stalled_requests:
                 release_first.wait(timeout=10)
                 self.close_connection = True
                 return
@@ -339,26 +392,231 @@ def test_watchdog_wakes_real_socket_and_retries_on_a_fresh_connection():
             model="synthetic", api_key="synthetic-key",
             base_url=f"http://127.0.0.1:{server.server_port}/v1",
             http_client=llm_factory._bounded_http_client(10, max_connections=1),
-            max_retries=1)
+            request_timeout=10,
+            max_retries=stalled_requests)
         watchdog = llm_factory.LLMRequestWatchdogCallback(client, 0.1)
         client.callbacks = [watchdog]
-        old_http_client = client.root_client._client
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(llm_factory.time, "sleep", lambda _: None)
         try:
-            response = client.invoke("synthetic")
+            import time
+            started = time.monotonic()
+            if async_api:
+                async def call():
+                    try:
+                        return await client.ainvoke("synthetic")
+                    finally:
+                        await client.root_async_client.close()
+                response = asyncio.run(call())
+            else:
+                response = client.invoke("synthetic")
+            elapsed = time.monotonic() - started
         finally:
             monkeypatch.undo()
         assert response.content == "recovered"
-        assert len(received) == 2
-        assert client.root_client._client is not old_http_client
-        assert old_http_client.is_closed
+        assert elapsed < 5, "watchdog must interrupt the active socket, not wait for its read timeout"
+        assert len(received) == stalled_requests + 1
         assert not client.root_client.is_closed()
         assert not watchdog._watchdogs
     finally:
         if client is not None:
             client.root_client.close()
         release_first.set()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_http_error_after_a_stall_keeps_its_original_type():
+    from openai import BadRequestError
+    received = []
+    release_first = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            received.append(self.path)
+            if len(received) == 1:
+                release_first.wait(timeout=10)
+                self.close_connection = True
+                return
+            payload = json.dumps({"error": {
+                "message": "invalid synthetic request", "type": "invalid_request_error",
+            }}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key",
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        http_client=llm_factory._bounded_http_client(10, max_connections=1),
+        request_timeout=10, max_retries=1)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 0.1)
+    client.callbacks = [watchdog]
+    try:
+        import time
+        started = time.monotonic()
+        with pytest.raises(BadRequestError):
+            client.invoke("synthetic")
+        assert time.monotonic() - started < 5
+        assert len(received) == 2
+        assert not watchdog._watchdogs
+    finally:
+        client.root_client.close()
+        release_first.set()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_queued_request_cannot_close_another_requests_healthy_stream():
+    first_started = threading.Event()
+    request_count = 0
+    count_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            nonlocal request_count
+            self.rfile.read(int(self.headers["Content-Length"]))
+            with count_lock:
+                request_count += 1
+                index = request_count
+            if index == 1:
+                first_started.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            pieces = ["first", "-", "ok"] if index == 1 else ["second-ok"]
+            for piece in pieces:
+                payload = json.dumps({
+                    "id": f"local-{index}", "object": "chat.completion.chunk", "created": 1,
+                    "model": "synthetic", "choices": [{"index": 0, "delta": {
+                        "role": "assistant", "content": piece,
+                    }, "finish_reason": None}],
+                }).encode()
+                self.wfile.write(b"data: " + payload + b"\n\n")
+                self.wfile.flush()
+                if index == 1:
+                    import time
+                    time.sleep(0.05)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key", streaming=True,
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        http_client=llm_factory._bounded_http_client(10, max_connections=1),
+        max_retries=0)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 0.1)
+    client.callbacks = [watchdog]
+    results = {}
+    errors = []
+
+    def run(name, prompt):
+        try:
+            results[name] = "".join(chunk.content for chunk in client.stream(prompt))
+        except Exception as exc:
+            errors.append((name, exc))
+
+    try:
+        first = threading.Thread(target=run, args=("first", "first"))
+        second = threading.Thread(target=run, args=("second", "second"))
+        first.start()
+        assert first_started.wait(timeout=2)
+        second.start()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        assert not first.is_alive() and not second.is_alive()
+        assert not errors
+        assert results == {"first": "first-ok", "second": "second-ok"}
+        assert request_count == 2
+        assert not watchdog._watchdogs
+    finally:
+        client.root_client.close()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_async_stream_aclose_finishes_inner_transport_before_returning():
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for index in range(20):
+                    payload = json.dumps({
+                        "id": "local-stream", "object": "chat.completion.chunk", "created": 1,
+                        "model": "synthetic", "choices": [{"index": 0, "delta": {
+                            "role": "assistant", "content": f"chunk-{index}",
+                        }, "finish_reason": None}],
+                    }).encode()
+                    self.wfile.write(b"data: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    import time
+                    time.sleep(0.02)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = llm_factory.BoyueChatOpenAI(
+        model="synthetic", api_key="synthetic-key", streaming=True,
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        request_timeout=10, max_retries=0)
+    watchdog = llm_factory.LLMRequestWatchdogCallback(client, 1)
+    client.callbacks = [watchdog]
+
+    async def call():
+        try:
+            stream = client.astream("synthetic")
+            first = await stream.__anext__()
+            assert first.content == "chunk-0"
+            pool = client.root_async_client._client._transport._pool
+            assert pool._connections
+            await stream.aclose()
+            assert not watchdog._watchdogs
+            assert not watchdog._run_loops
+            assert not pool._connections
+        finally:
+            await client.root_async_client.close()
+
+    try:
+        asyncio.run(call())
+    finally:
+        client.root_client.close()
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=2)
@@ -404,19 +662,20 @@ def test_execution_only_repair_modules_are_fingerprinted_and_allowlisted():
     from core.execution_resume import EXECUTION_ONLY_RESUME_SOURCES
     from pathlib import Path
     expected = {"core/schema_repair.py", "core/schema_recovery.py",
-                "core/audit_reuse.py", "core/harness_observability.py"}
+                "core/audit_reuse.py", "core/harness_observability.py",
+                "core/revision_review.py", "core/evidence_receipts.py"}
     assert {*expected, "core/local_pharmacy_patch.py"} <= set(
         build_fingerprint(Path(__file__).resolve().parents[2]))
     assert expected <= EXECUTION_ONLY_RESUME_SOURCES
     assert "core/local_pharmacy_patch.py" not in EXECUTION_ONLY_RESUME_SOURCES
 
 
-def test_pharmacy_hydration_modules_are_fingerprinted_without_resume_exemption():
+def test_output_hydration_modules_are_fingerprinted_without_resume_exemption():
     from core.evidence_policy import build_fingerprint
     from core.execution_resume import EXECUTION_ONLY_RESUME_SOURCES
     from pathlib import Path
     expected = {"core/stable_pharmacy_revision.py", "core/pharmacy_execution_ledger.py",
-                "core/pharmacy_output_hydration.py"}
+                "core/pharmacy_output_hydration.py", "core/specialist_output_hydration.py"}
     assert expected <= set(build_fingerprint(Path(__file__).resolve().parents[2]))
     assert expected.isdisjoint(EXECUTION_ONLY_RESUME_SOURCES)
 

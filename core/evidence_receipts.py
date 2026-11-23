@@ -5,7 +5,9 @@ from copy import deepcopy
 import hashlib
 import inspect
 import json
+import sqlite3
 from functools import wraps
+from pathlib import Path
 from threading import RLock
 
 
@@ -17,20 +19,97 @@ def digest(value):
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
+def persistent_receipt_db_path(run_dir, run_id, patient_input):
+    if not run_dir:
+        return None
+    identity = digest({
+        "run_id": run_id,
+        "patient_sha256": hashlib.sha256(patient_input.encode("utf-8")).hexdigest(),
+    })
+    return Path(run_dir) / "receipt_stores" / f"{identity}.db"
+
+
 def policy_identity(context):
     return digest({key: context.get(key) for key in (
         "evidence_policy", "manifest_hashes", "clinical_as_of", "knowledge_cutoff")})
 
 
+class DurableReceiptError(ValueError):
+    """A persisted receipt conflicts with, or fails, its execution identity."""
+
+
 class ReceiptStore:
-    def __init__(self, context, scope_id, existing=()):
+    def __init__(self, context, scope_id, existing=(), db_path=None):
         self.context_id = policy_identity(context)
         self.scope_id = scope_id
+        self.db_path = str(db_path) if db_path else None
         self.versioned_attempts = bool(context.get("evidence_handoff_version"))
         self._lock = RLock()
         self._rows = {r["receipt_id"]: deepcopy(r) for r in existing}
         self._persisted_ids = frozenset(self._rows)
         self._new = {}
+        if self.db_path:
+            for row in self._load_durable(context):
+                receipt_id = row["receipt_id"]
+                current = self._rows.get(receipt_id)
+                if current is not None and current != row:
+                    raise DurableReceiptError("conflicting_durable_receipt")
+                if current is None:
+                    self._rows[receipt_id] = row
+                    self._new[receipt_id] = deepcopy(row)
+
+    def _connect(self):
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.execute("PRAGMA synchronous=FULL")
+        return connection
+
+    def _load_durable(self, context):
+        path = Path(self.db_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = self._connect()
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS receipts ("
+                "receipt_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, payload_json TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS receipts_scope_idx ON receipts(scope_id)"
+            )
+            rows = connection.execute(
+                "SELECT payload_json FROM receipts WHERE scope_id=? ORDER BY rowid",
+                (self.scope_id,),
+            ).fetchall()
+            connection.commit()
+        finally:
+            connection.close()
+        durable = []
+        for (payload,) in rows:
+            row = json.loads(payload)
+            if not validate_receipt(row, context) or row.get("scope_id") != self.scope_id:
+                raise DurableReceiptError("invalid_durable_receipt")
+            durable.append(row)
+        return durable
+
+    def _write_durable(self, row):
+        if not self.db_path:
+            return
+        payload = canonical_json(row)
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO receipts(receipt_id, scope_id, payload_json) VALUES (?, ?, ?)",
+                    (row["receipt_id"], self.scope_id, payload),
+                )
+                stored = connection.execute(
+                    "SELECT scope_id, payload_json FROM receipts WHERE receipt_id=?",
+                    (row["receipt_id"],),
+                ).fetchone()
+            if stored != (self.scope_id, payload):
+                raise DurableReceiptError("conflicting_durable_receipt")
+        finally:
+            connection.close()
 
     def record(self, name, arguments, result):
         body = result if isinstance(result, str) else canonical_json(result)
@@ -42,6 +121,7 @@ class ReceiptStore:
                 row['attempt_ordinal'] = 1 + sum(r.get('scope_id') == self.scope_id and r.get('tool_name') == name
                     and r.get('tool_args_json') == row['tool_args_json'] for r in self._rows.values())
             row["receipt_id"] = "er_" + digest(row)
+            self._write_durable(row)
             self._rows[row["receipt_id"]] = row
             self._new[row["receipt_id"]] = row
         return deepcopy(row)
@@ -71,6 +151,7 @@ class ReceiptStore:
                 if existing != row:
                     raise ValueError("conflicting_replayed_read_receipt")
                 return deepcopy(existing)
+            self._write_durable(row)
             self._rows[row["receipt_id"]] = deepcopy(row)
             self._new[row["receipt_id"]] = deepcopy(row)
         return deepcopy(row)
@@ -98,7 +179,7 @@ def validate_receipt(row, context):
 def call_with_receipt(func, context, args, kwargs):
     """Capture full actual arguments and result, then expose only its identifier."""
     store = context.get("_receipt_store")
-    from skills.evidence_reliability.scripts.handoff import enabled, successful, envelope
+    from skills.evidence_reliability.scripts.handoff import enabled, positive_evidence, envelope
     if enabled(context) and func.__name__ in {'fetch_evidence_receipt','list_run_receipts'}:
         return func(*args, **kwargs)
     if store is not None and enabled(context) and func.__name__ != 'fetch_evidence_receipt':
@@ -107,7 +188,7 @@ def call_with_receipt(func, context, args, kwargs):
         prior = [r for r in store.rows() if r['scope_id'] == store.scope_id
                  and r['tool_name'] == func.__name__ and r['tool_args_json'] == key
                  and validate_receipt(r, context)]
-        good = next((r for r in reversed(prior) if successful(r)), None)
+        good = next((r for r in reversed(prior) if positive_evidence(r)), None)
         if good is not None or len(prior) >= 2:
             return canonical_json(envelope(good or prior[-1], context, reused=True))
         # v1 uses actual receipts as the cache, with at most two attempts for failures.
@@ -140,6 +221,7 @@ def record_result(func, context, args, kwargs, result):
         value = {"raw_text": str(result)}
     if isinstance(value, dict):
         value["evidence_receipt_id"] = row["receipt_id"]
+        value["evidence_handle"] = row["receipt_id"]
         return json.dumps(value, ensure_ascii=False) if isinstance(result, str) else value
     return result
 
@@ -167,7 +249,9 @@ def fetch_evidence_receipt(receipt_id: str, offset: int = 0, max_chars: int = 12
             return json.dumps({"status": "error", "reason": "section_not_in_receipt", "receipt_id": receipt_id,
                                "available_sections": sorted(sections) if isinstance(sections, dict) else []})
         body = sections[section]
-    return json.dumps({"status": "success", "receipt_id": receipt_id, "tool_name": row["tool_name"],
+    return json.dumps({"status": "success", "receipt_id": receipt_id,
+                       "evidence_receipt_id": receipt_id, "evidence_handle": receipt_id,
+                       "receipt_handle": receipt_id, "tool_name": row["tool_name"],
                        "tool_args_json": row["tool_args_json"], "result_sha256": row["result_sha256"],
                        "selected_section": section or None,
                        "available_sections": sorted(sections) if isinstance(sections, dict) else [],
@@ -189,7 +273,24 @@ def bind_claim_receipts(claims, rows, context):
             if error:
                 errors.append(error)
             continue
-        rid = claim.get("evidence_receipt_id")
+        from skills.evidence_reliability.scripts.binding import (
+            _error, _source_contract, is_patient_record_claim,
+        )
+        store = context.get("_receipt_store")
+        owner = store.scope_id.rsplit("/", 1)[-1] if store else claim.get("source_agent", "unknown")
+        if not claim.get("claim_id"):
+            claim["claim_id"] = "cl_" + hashlib.sha256(json.dumps(
+                [owner, claim.get("claim"), claim.get("citation")], ensure_ascii=False,
+            ).encode()).hexdigest()[:16]
+        if is_patient_record_claim(claim):
+            continue
+        claim["verified"] = False
+        receipt_id = claim.get("evidence_receipt_id")
+        evidence_handle = claim.get("evidence_handle")
+        if receipt_id and evidence_handle and receipt_id != evidence_handle:
+            errors.append(_error(claim, owner, "conflicting_execution_handles"))
+            continue
+        rid = receipt_id or evidence_handle
         if not rid and claim.get("tool_name"):
             # Legacy-shaped claims may omit the handle. Recover only a unique,
             # exact executed call after applying the real function defaults.
@@ -207,7 +308,6 @@ def bind_claim_receipts(claims, rows, context):
                     normalized = _normalize_replay_tool_args(claim["tool_name"], args)
                     bound = inspect.signature(fn).bind(**normalized)
                     bound.apply_defaults()
-                    store = context.get("_receipt_store")
                     scope = store.scope_id if store else None
                     def recorded_arguments(row):
                         try:
@@ -221,27 +321,73 @@ def bind_claim_receipts(claims, rows, context):
                                and validate_receipt(r, context)
                                and recorded_arguments(r) == canonical_json(dict(bound.arguments))]
                     if len(matches) == 1:
-                        rid = claim["evidence_receipt_id"] = matches[0]["receipt_id"]
+                        rid = matches[0]["receipt_id"]
                 except (TypeError, ValueError):
                     rid = None
         if not rid:
+            errors.append(_error(claim, owner, "missing_execution_handle"))
             continue
         row = table.get(rid)
         if not validate_receipt(row, context):
-            claim["verified"] = False
-            errors.append(f"{claim.get('claim_id')}: invalid evidence_receipt_id")
+            errors.append(_error(claim, owner, "unknown_or_invalid_run_handle"))
             continue
-        claim["tool_name"] = row["tool_name"]
-        claim["tool_args"] = json.loads(row["tool_args_json"])
-        claim["tool_args_json"] = row["tool_args_json"]
-        claim["verified"] = False
+        if store and row.get("scope_id") != store.scope_id:
+            errors.append(_error(claim, owner, "claim_handle_owned_by_another_specialist"))
+            continue
+        if row["tool_name"] == "fetch_evidence_receipt":
+            from skills.evidence_reliability.scripts.handoff import (
+                body_of, positive_evidence, resolve_handle,
+            )
+            try:
+                parent_row, _ = resolve_handle(
+                    rows, body_of(row).get("parent_receipt_id") or "", context)
+            except (ValueError, TypeError, KeyError):
+                parent_row = None
+            if parent_row is None:
+                errors.append(_error(
+                    claim, owner, "parent_receipt_has_no_successful_evidence"))
+                continue
+            parent_body = body_of(parent_row)
+            read = body_of(row)
+            partial_section = (
+                parent_body.get("status") == "partial"
+                and parent_body.get("retrieval_status") == "partial_content"
+                and read.get("source_kind") == "label_section"
+                and read.get("source_selector", "").startswith("section:")
+            )
+            if not positive_evidence(parent_row) and not partial_section:
+                errors.append(_error(
+                    claim, owner, "parent_receipt_has_no_successful_evidence"))
+                continue
+        from nodes.node_citation_verify.scripts.verify_citations import (
+            _is_json_tool_success, _is_search_evidence_hit,
+        )
+        if row["tool_name"] in {"search_evidence", "fetch_evidence_passage", "list_evidence_corpora"}:
+            successful_evidence = _is_search_evidence_hit(row["result_json"])
+        else:
+            successful_evidence = _is_json_tool_success(
+                row["result_json"], tool_name=row["tool_name"])
+        claim.update(
+            evidence_receipt_id=row["receipt_id"],
+            evidence_handle=row["receipt_id"],
+            tool_name=row["tool_name"],
+            tool_args=json.loads(row["tool_args_json"]),
+            tool_args_json=row["tool_args_json"],
+        )
+        source_contract = _source_contract(row, rows, context)
+        if claim.get("citation_type") is None and source_contract:
+            claim["citation_type"] = source_contract[0]
+        if claim.get("verification_method") is None and source_contract:
+            claim["verification_method"] = source_contract[1]
+        if not successful_evidence:
+            errors.append(_error(claim, owner, "receipt_has_no_successful_evidence_body"))
     return errors
 
 
 def list_run_receipts(tool_name: str = '', drug_name: str = '', status: str = '', max_results: int = 20) -> str:
     """List current-run receipt handles; filter by tool, canonical drug or actual status."""
     from core.evidence_policy import current_context
-    from skills.evidence_reliability.scripts.handoff import envelope, body_of
+    from skills.evidence_reliability.scripts.handoff import envelope, body_of, enabled
     from skills.evidence_reliability.scripts.identity import drug_key
     context = current_context(); store = context.get('_receipt_store'); hits = []
     for row in store.rows() if store else []:
@@ -254,14 +400,27 @@ def list_run_receipts(tool_name: str = '', drug_name: str = '', status: str = ''
             name = (body.get('identity') or {}).get('canonical_name') or body.get('canonical_drug_name')
             if not name or drug_key(drug_name)[0] != drug_key(name)[0]:
                 continue
-        hits.append(envelope(row, context))
+        if enabled(context):
+            hits.append(envelope(row, context))
+        else:
+            hits.append({
+                "receipt_handle": row["receipt_id"],
+                "evidence_receipt_id": row["receipt_id"],
+                "evidence_handle": row["receipt_id"],
+                "tool_name": row["tool_name"],
+                "status": body.get("status"),
+                "retrieval_status": body.get("retrieval_status"),
+                "available_sections": sorted(body.get("safety_sections") or {}),
+                "identity": body.get("identity"),
+                "body_chars": len(row["result_json"]),
+            })
     limit = min(50, max(1, max_results))
     # Directory never returns the stored bodies or all search previews.
-    keys = {'receipt_handle','evidence_receipt_id','tool_name','status','retrieval_status',
+    keys = {'receipt_handle','evidence_receipt_id','evidence_handle','tool_name','status','retrieval_status',
             'available_sections','section_handles','identity','body_chars'}
     visible = [{k:v for k,v in h.items() if k in keys} for h in hits[-limit:]]
     for h in visible:
-        if 'identity' in h:
+        if isinstance(h.get('identity'), dict):
             h['identity'] = {k:v for k,v in h['identity'].items() if k in {'canonical_name','route','jurisdiction','source_version'}}
     while len(canonical_json(visible)) > 7000 and len(visible) > 1:
         visible.pop(0)
@@ -320,7 +479,8 @@ def _fetch_v1(store, context, value, offset, max_chars, section):
               'read_required':offset+size<len(text),
               'source_is_excerpt':bool(source and source.get('truncated')),
               'continuation_handle':receipt_handle(row)+(':'+selector if selector else ''),
-              'read_instruction':'Continue with continuation_handle and continuation_offset; cite evidence_handle for only this returned text.',
+              'read_instruction':('To continue, copy next_read.tool_name and next_read.args exactly; '
+                                       'do not reuse the old offset or section. Cite evidence_handle only for this returned text.'),
               'clinical_approval':False}
     if result['read_required']:
         result['next_read'] = {'tool_name':'fetch_evidence_receipt','args':{

@@ -3,7 +3,7 @@ from copy import deepcopy
 
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest
-from core.revision_context import iter_claim_collections
+from core.specialist_output_hydration import iter_specialist_claim_collections
 from skills.evidence_reliability.scripts.binding import is_patient_record_claim
 
 
@@ -35,6 +35,9 @@ _BINDING_REASONS = {
     'unknown_or_ambiguous_run_handle':
         'The cited run/owner handle does not resolve to exactly one receipt in this run; cite the '
         'receipt\'s exact handle from list_run_receipts instead.',
+    'conflicting_execution_handles':
+        'evidence_receipt_id and evidence_handle disagree; use the single exact handle returned by '
+        'the executed read in this specialist scope for both fields.',
     'receipt_has_no_successful_evidence_body':
         'The cited receipt did not return a successful evidence body; it cannot license a claim.',
     'unknown_passage_handle':
@@ -154,9 +157,20 @@ def prepare_tasks(state, latest):
             task["closure_policy"] = "mechanical_absence"
         _reopen_contradictory_mechanical_closure(task)
     records = {r["agent"]: r for r in latest}
+    binding_claims = {
+        (record.get("agent"), str(row.get("claim_id")))
+        for record in latest
+        for row in valid_binding_findings(record) or []
+        if isinstance(row, dict) and row.get("claim_id")
+    }
+    for key, task in list(ledger.items()):
+        if duplicate_receipt_workflow_finding(task, binding_claims):
+            ledger.pop(key, None)
+            deleted.add(key)
     requests = state.get("sa_revision_requests") or []
     agents = {r.get("agent") for r in requests}
-    additions = list(requests)
+    additions = [request for request in requests
+                 if not duplicate_receipt_workflow_finding(request, binding_claims)]
     resolved_mechanical_observations = {
         key: _mechanical_observation(task, records.get(task.get("owner"), {}),
                                      state.get("workflow_validation") or {})
@@ -199,6 +213,8 @@ def prepare_tasks(state, latest):
     # this owner has an existing open task (receipt recovery/reuse path).
     agents.update(task.get("owner") for task in open_tasks(ledger))
     for row in (state.get("workflow_validation") or {}).get("findings", []):
+        if duplicate_receipt_workflow_finding(row, binding_claims):
+            continue
         if row.get("owner") in agents:
             additions.append({**row, "agent": row["owner"], "reason": row["description"],
                               "instruction": row["repair_instruction"], "target_field": row["location"],
@@ -350,6 +366,20 @@ def _references_id(value, claim_id):
     if isinstance(value, list):
         return any(_references_id(v, claim_id) for v in value)
     return value == claim_id
+
+
+def duplicate_receipt_workflow_finding(row, binding_claims):
+    owner = row.get("owner") or row.get("agent")
+    if owner != "oncology-pharmacy-specialist":
+        return False
+    target = str(row.get("target_field") or row.get("location") or "")
+    if not target.startswith("pharmacy_citations."):
+        return False
+    claim_id = target.removeprefix("pharmacy_citations.")
+    return (owner, claim_id) in binding_claims and (
+        row.get("kind") == "missing_evidence"
+        or row.get("description") == "外部药学声明没有有效真实工具回执"
+    )
 
 
 def valid_binding_findings(record):
@@ -519,7 +549,7 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import matrix_gaps
                 failures.extend(matrix_gaps(latest, value or []))
             elif kind == "bound_claims":
-                claims = {c.get("claim_id"): c for _, rows in iter_claim_collections(output)
+                claims = {c.get("claim_id"): c for _, rows in iter_specialist_claim_collections(output)
                           for c in rows if isinstance(c, dict)}
                 failed_ids = {f.get("claim_id") for f in valid_binding_findings(record) or []}
                 for cid in check.get("claim_ids", []):
@@ -581,7 +611,7 @@ def source_repair_requests(findings, citations, latest):
     source_claims = {
         (r.get("agent"), c.get("claim_id")): c for r in latest
         if valid_clinical_output(r)
-        for _, values in iter_claim_collections(r["output"])
+        for _, values in iter_specialist_claim_collections(r["output"])
         for c in values if isinstance(c, dict) and c.get("claim_id")}
     by_id = {c.get("claim_id"): c for c in citations if c.get("claim_id")}
     requests = []

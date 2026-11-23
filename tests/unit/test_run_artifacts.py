@@ -8,9 +8,16 @@ from core.run_artifacts import (
     report_source_is_current,
     source_output_identities,
     terminal_execution_reasons,
+    terminal_exit_code,
     write_execution_checks,
     write_terminal_artifacts,
 )
+
+
+def test_terminal_process_succeeds_only_when_a_current_report_is_published():
+    assert terminal_exit_code({'published': True}) == 0
+    assert terminal_exit_code({'published': False}) == 2
+    assert terminal_exit_code({}) == 2
 
 
 def test_missing_parsed_final_report_gets_bounded_unresolved_receipt(tmp_path):
