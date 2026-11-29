@@ -87,3 +87,35 @@ def test_schema_and_source_errors_share_one_retry_and_preserve_rejected_candidat
     records = json.loads((result.run_dir / "generation_candidates.internal.json").read_text())
     rejected = [item for item in records if item["stage"] == "synthesize"]
     assert len(rejected) == 2 and all(item["status"] == "rejected" and item["error"] for item in rejected)
+
+
+@pytest.mark.parametrize("correct_retry", [True, False])
+def test_prepare_catalog_ids_share_structure_retry_and_never_guess_alias(tmp_path, correct_retry):
+    from mdt_v10.fakes import FakeEvidenceProvider
+    class Catalog(FakeEvidenceProvider):
+        def catalog(self, *, timeout_seconds):
+            return [{"corpus_id": "synthetic_guideline", "title": "Synthetic source"}]
+    class InvalidCorpus(FakeLLMProvider):
+        def __init__(self):
+            super().__init__()
+            self.prompts = []
+        def complete(self, **kwargs):
+            response = super().complete(**kwargs)
+            if kwargs["stage"] != "prepare":
+                return response
+            self.prompts.append(kwargs["prompt"])
+            value = response.value.model_dump(mode="json")
+            value["queries"][0]["corpus_ids"] = ["synthetic_guideline" if correct_retry and len(self.prompts) == 2 else "synthetic_guideline_p005"]
+            return ProviderResponse(value=value, usage=response.usage)
+    provider, evidence = InvalidCorpus(), Catalog()
+    result = run_case(tmp_path, llm=provider, evidence=evidence)
+    assert len(provider.prompts) == 2
+    assert "unknown corpus IDs" in provider.prompts[1]
+    prepared = json.loads((result.run_dir / "preparation.json").read_text())
+    if correct_retry:
+        assert prepared["queries"][0]["corpus_ids"] == ["synthetic_guideline"]
+        assert not prepared["degraded"] and evidence.queries
+    else:
+        assert prepared["degraded"] and prepared["queries"] == []
+        assert "synthetic_guideline_p005" in prepared["preparation_error"]
+        assert evidence.queries == []

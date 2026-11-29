@@ -143,6 +143,13 @@ def _prepare(
                 unknown = set(item.source_ids) - valid_sources
                 if unknown:
                     raise DraftValidationError(f"prepare returned unknown source IDs: {sorted(unknown)}")
+            known_corpora = {item["corpus_id"] for item in available_guidelines or []}
+            unknown_corpora = {cid for query in output.queries for cid in query.corpus_ids} - known_corpora
+            if unknown_corpora:
+                raise DraftValidationError(
+                    f"prepare returned unknown corpus IDs: {sorted(unknown_corpora)}; "
+                    "use exact corpus_id values from available_guidelines, or omit corpus_ids"
+                )
             return output
         output = llm.generate(
             stage="prepare", response_model=PreparationDraft, prompt=prompt, validate_output=validate_sources
