@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Protocol
 
@@ -13,6 +14,7 @@ from .models import (
     RetrievalFailure,
     RetrievalQuery,
     RetrievalResult,
+    RetrievalStep,
     RunConfig,
 )
 
@@ -81,50 +83,68 @@ def retrieve_once(
     unique = []
     duplicated_queries = 0
     for query in queries[:5]:
-        normalized = " ".join(query.query.casefold().split())
+        key = query.model_dump(exclude={"intent"})
+        key["query"] = " ".join(query.query.casefold().split())
+        normalized = json.dumps(key, sort_keys=True)
         if normalized in seen_queries:
             duplicated_queries += 1
             continue
         seen_queries.add(normalized)
         unique.append(query)
 
-    # All local questions run first so an external timeout cannot consume their budget.
-    for local_pass in (True, False):
+    def batches():
+        scheduled = getattr(provider, "retrieve_scheduled", None)
+        if scheduled:
+            yield from scheduled(unique, budget=request_budget, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
+            return
+        # Synthetic/simple providers retain their single counted-operation contract.
         for query in unique:
-            source_types = [kind for kind in query.source_types if (kind == "guideline") == local_pass]
-            if not source_types:
-                continue
-            planned = query.model_copy(update={"source_types": source_types})
+            start = len(request_budget.tool_operations)
             try:
                 batch = provider.retrieve(
-                    planned, budget=request_budget,
+                    query, budget=request_budget,
                     clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
                 )
             except Exception as exc:
                 kind = "budget_exhausted" if isinstance(exc, BudgetExhausted) else "source_error"
                 batch = RetrievalBatch(failures=[RetrievalFailure(query=query.query, kind=kind, error=f"{type(exc).__name__}: {exc}")])
-            for failure in batch.failures:
-                gaps.append(_gap_for_query(query.query, failure.error))
-                failures.append(failure)
-            if not batch.candidates and not batch.failures:
-                gaps.append(_gap_for_query(query.query, "未读取到可登记原文"))
-            for candidate in batch.candidates:
-                if knowledge_cutoff:
-                    from .dates import latest_date
-                    published = latest_date(candidate.publication_date)
-                    if published is None or published > latest_date(knowledge_cutoff):
-                        failure = RetrievalFailure(
-                            query=query.query, kind="time_boundary",
-                            error="source excluded: publication date unknown or beyond knowledge_cutoff",
-                        )
-                        failures.append(failure)
-                        gaps.append(_gap_for_query(query.query, failure.error))
-                        continue
-                registry.register(candidate)
+            yield RetrievalStep(
+                query=query.query, source_type=query.source_types[0], phase="baseline" if "guideline" in query.source_types else "external",
+                planned_tool_calls=1, status="failed" if batch.failures else "completed" if batch.candidates else "no_results",
+                reason="; ".join(f.error for f in batch.failures) or None,
+                tool_operation_indices=list(range(start, len(request_budget.tool_operations))),
+            ), batch
+
+    plan = []
+    for step, batch in batches():
+        for failure in batch.failures:
+            gaps.append(_gap_for_query(step.query, failure.error))
+            failures.append(failure)
+        if not batch.candidates and not batch.failures and step.status != "skipped":
+            gaps.append(_gap_for_query(step.query, "未读取到可登记原文"))
+        for candidate in batch.candidates:
+            if knowledge_cutoff:
+                from .dates import latest_date
+                published = latest_date(candidate.publication_date)
+                if published is None or published > latest_date(knowledge_cutoff):
+                    failure = RetrievalFailure(
+                        query=step.query, kind="time_boundary",
+                        error="source excluded: publication date unknown or beyond knowledge_cutoff",
+                    )
+                    failures.append(failure)
+                    gaps.append(_gap_for_query(step.query, failure.error))
+                    step.status, step.reason = "partial", failure.error
+                    continue
+            item = registry.register(candidate)
+            if item.id not in step.evidence_ids:
+                step.evidence_ids.append(item.id)
+        plan.append(step)
 
     return RetrievalResult(
         evidence=registry.items, gaps=gaps, failures=failures,
         tool_calls=len(request_budget.tool_operations),
         deduplicated_queries=duplicated_queries,
         deduplicated_sources=registry.duplicated_sources,
+        deduplicated_reads=getattr(provider, "deduplicated_reads", 0),
+        plan=plan,
     )

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import http
 from .llm import BudgetExhausted, RequestBudget
-from .models import EvidenceCandidate, RetrievalBatch, RetrievalFailure, RetrievalQuery
+from .models import EvidenceCandidate, RetrievalBatch, RetrievalFailure, RetrievalQuery, RetrievalStep
 
 
 @dataclass(frozen=True)
@@ -185,15 +185,120 @@ class LocalGuidelines:
             excerpt=text[hit.start:hit.end], publication_date=metadata.get("published_at"),
         )
 
+    def passage_key(self, hit: LocalPassage):
+        metadata, _ = self._documents[hit.corpus_id]
+        return metadata["text_sha256"], hit.start, hit.end
+
 
 class LiveEvidenceProvider:
     def __init__(self, manifest: Path, *, external_tools=()):
         self.local = LocalGuidelines(manifest)
         self.external_tools = set(external_tools)
         self.seen_public_requests: set[str] = set()
+        self.public_responses = {}
+        self.deduplicated_reads = 0
 
     def catalog(self, *, timeout_seconds: float):
         return self.local.catalog(timeout_seconds=timeout_seconds)
+
+    @staticmethod
+    def _attempt(query, name, function):
+        result = RetrievalBatch()
+        try:
+            result.candidates.extend(function())
+            if not result.candidates:
+                result.failures.append(RetrievalFailure(query=query.query, kind="no_results", error=f"{name}: no readable evidence"))
+        except Exception as exc:
+            kind = "source_error"
+            if isinstance(exc, BudgetExhausted):
+                kind = "budget_exhausted"
+            elif isinstance(exc, TimeoutError):
+                kind = "timeout"
+            elif isinstance(exc, http.HTTPRequestError):
+                kind = "no_results" if name == "label" and exc.status_code == 404 else "network_error"
+            elif isinstance(exc, PermissionError):
+                kind = "privacy_denied"
+            result.failures.append(RetrievalFailure(query=query.query, kind=kind, error=f"{name}: {type(exc).__name__}: {exc}"))
+        return result
+
+    def retrieve_scheduled(self, queries, *, budget, clinical_as_of=None, knowledge_cutoff=None):
+        """One base read per question, then planned external work, then spare reads.
+
+        The fixed ordering reserves external capacity without fixed per-service
+        quotas. Empty/disabled/cached operations automatically leave it for later
+        tasks. All real operations still use the same RequestBudget.
+        """
+        self.seen_public_requests.clear()
+        self.public_responses.clear()
+        self.deduplicated_reads = 0
+        hits_by_query, read_cache, external_cache = {}, {}, {}
+
+        def read(hit):
+            key = self.local.passage_key(hit)
+            if key not in read_cache:
+                read_cache[key] = budget.run_tool("local_guideline_read", lambda timeout: self.local.read(hit, timeout_seconds=timeout))
+            else:
+                self.deduplicated_reads += 1
+            return read_cache[key]
+
+        def baseline(index, query):
+            hits = budget.run_tool("local_guideline_search", lambda timeout: self.local.search(query.query, timeout_seconds=timeout, corpus_ids=query.corpus_ids))
+            hits_by_query[index] = hits
+            if hits:
+                yield read(hits[0])
+
+        def step(query, source_type, phase, planned_calls, function):
+            start = len(budget.tool_operations)
+            batch = function()
+            indices = list(range(start, len(budget.tool_operations)))
+            reason = "; ".join(f.error for f in batch.failures) or None
+            if phase == "supplement" and batch.failures and all(f.kind == "budget_exhausted" for f in batch.failures):
+                # Optional extra reads do not imply the base question failed.
+                batch.failures = []
+                status = "skipped"
+            elif batch.candidates:
+                status = "partial" if batch.failures else "completed" if indices else "reused"
+            elif any(f.kind != "no_results" for f in batch.failures):
+                status = "failed" if indices else "skipped"
+            else:
+                status = "no_results"
+            if status == "reused":
+                reason = "already read in this run; no additional tool operation"
+            return RetrievalStep(query=query.query, source_type=source_type, phase=phase,
+                                 planned_tool_calls=planned_calls, status=status, reason=reason,
+                                 tool_operation_indices=indices), batch
+
+        local_queries = [(i, q) for i, q in enumerate(queries) if "guideline" in q.source_types]
+        for index, query in local_queries:
+            yield step(query, "guideline", "baseline", 2,
+                       lambda index=index, query=query: self._attempt(query, "local", lambda: baseline(index, query)))
+
+        for query in queries:
+            for source_type in ("paper", "label", "database"):
+                if source_type not in query.source_types:
+                    continue
+                planned = query.model_copy(update={"source_types": [source_type]})
+                parameters = (sorted(set(query.external_terms)) if source_type == "paper" else query.label_drug
+                              if source_type == "label" else query.molecular.model_dump() if query.molecular else None)
+                key = json.dumps([source_type, parameters, knowledge_cutoff], sort_keys=True)
+
+                def external(planned=planned, key=key):
+                    if key not in external_cache:
+                        external_cache[key] = self.retrieve(planned, budget=budget, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
+                    batch = external_cache[key].model_copy(deep=True)
+                    for failure in batch.failures:
+                        failure.query = planned.query
+                    return batch
+
+                yield step(query, source_type, "external", 2 if source_type == "paper" else 1, external)
+
+        # Round-robin supplementary reads: one question cannot consume every spare.
+        for rank in (1, 2):
+            for index, query in local_queries:
+                hits = hits_by_query.get(index, [])
+                if len(hits) > rank:
+                    yield step(query, "guideline", "supplement", 1,
+                               lambda query=query, hit=hits[rank]: self._attempt(query, "local", lambda: [read(hit)]))
 
     def retrieve(self, query: RetrievalQuery, *, budget: RequestBudget,
                  clinical_as_of=None, knowledge_cutoff=None) -> RetrievalBatch:
@@ -206,22 +311,12 @@ class LiveEvidenceProvider:
             if name != "local" and name not in self.external_tools:
                 result.failures.append(RetrievalFailure(query=query.query, kind="unavailable", error=f"{name} not enabled"))
                 continue
-            try:
-                previous_count = len(result.candidates)
-                result.candidates.extend(adapter(query, budget, knowledge_cutoff))
-                if len(result.candidates) == previous_count:
-                    result.failures.append(RetrievalFailure(query=query.query, kind="no_results", error=f"{name}: no readable evidence"))
-            except Exception as exc:
-                kind = "source_error"
-                if isinstance(exc, BudgetExhausted):
-                    kind = "budget_exhausted"
-                elif isinstance(exc, TimeoutError):
-                    kind = "timeout"
-                elif isinstance(exc, http.HTTPRequestError):
-                    kind = "no_results" if name == "label" and exc.status_code == 404 else "network_error"
-                elif isinstance(exc, PermissionError):
-                    kind = "privacy_denied"
-                result.failures.append(RetrievalFailure(query=query.query, kind=kind, error=f"{name}: {type(exc).__name__}: {exc}"))
+            if name == "oncokb" and not os.environ.get("ONCOKB_API_KEY"):
+                result.failures.append(RetrievalFailure(query=query.query, kind="unavailable", error="OncoKB credential unavailable; no request sent"))
+                continue
+            batch = self._attempt(query, name, lambda: adapter(query, budget, knowledge_cutoff))
+            result.candidates.extend(batch.candidates)
+            result.failures.extend(batch.failures)
         return result
 
     def _local(self, query, budget, cutoff):
@@ -231,15 +326,21 @@ class LiveEvidenceProvider:
 
     def _public_get(self, operation, url, params, budget, headers=None):
         key = json.dumps([url, params], sort_keys=True)
+        if key in self.public_responses:
+            if operation in {"pubmed_abstract_read", "openfda_label_read", "oncokb_annotate"}:
+                self.deduplicated_reads += 1
+            return self.public_responses[key]
         if key in self.seen_public_requests:
             return None
         self.seen_public_requests.add(key)
         is_ncbi = url.startswith("https://eutils.ncbi.nlm.nih.gov/")
-        return budget.run_tool(operation, lambda timeout: http.request(
+        response = budget.run_tool(operation, lambda timeout: http.request(
             "POST" if is_ncbi else "GET", url,
             **({"data": params} if is_ncbi else {"params": params}),
             headers=headers, timeout_seconds=timeout,
         ))
+        self.public_responses[key] = response
+        return response
 
     def _pubmed(self, query, budget, cutoff):
         # These terms are closed schema enums, never patient strings or the free query.

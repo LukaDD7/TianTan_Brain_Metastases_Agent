@@ -94,7 +94,7 @@ def test_unchanged_revision_cannot_clear_material_findings(tmp_path):
     )
 
 
-def test_inline_evidence_must_be_bound_in_the_same_section(tmp_path):
+def test_inline_known_evidence_without_structural_binding_is_minor_representation(tmp_path):
     def add_orphan_reference(value):
         value["sections"][0]["content"] += " E0001"
 
@@ -104,9 +104,13 @@ def test_inline_evidence_must_be_bound_in_the_same_section(tmp_path):
         config=RunConfig(allow_revision=False),
     )
 
-    assert result.exit_code == 2
-    assert result.report is not None and not result.report.decision_report_available
-    assert "对应结构字段" in (result.run_dir / "review.json").read_text()
+    assert result.exit_code == 0
+    assert result.report is not None and result.report.decision_report_available
+    assert result.metadata.review_status == "reviewed_with_minor_findings"
+    findings = json.loads((result.run_dir / "review.json").read_text())["deterministic_findings"]
+    assert findings[0]["category"] == "representation" and findings[0]["severity"] == "minor"
+    assert result.report.sections[0].evidence_ids == []
+    assert "E0001（未作结构化关联）" in (result.run_dir / "report.md").read_text()
 
 
 def test_unknown_id_in_limitations_blocks_full_publication(tmp_path):

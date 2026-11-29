@@ -164,6 +164,17 @@ class ToolCallRecord(StrictModel):
     error: str | None = None
 
 
+class RetrievalStep(StrictModel):
+    query: str
+    source_type: Literal["guideline", "paper", "label", "database"]
+    phase: Literal["baseline", "external", "supplement"]
+    planned_tool_calls: int = Field(ge=0)
+    status: Literal["completed", "partial", "reused", "no_results", "failed", "skipped"]
+    reason: str | None = None
+    tool_operation_indices: list[int] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
 class RetrievalResult(StrictModel):
     evidence: list[EvidenceItem] = Field(default_factory=list)
     gaps: list[DecisionGap] = Field(default_factory=list)
@@ -171,6 +182,8 @@ class RetrievalResult(StrictModel):
     tool_calls: int = 0
     deduplicated_queries: int = 0
     deduplicated_sources: int = 0
+    deduplicated_reads: int = 0
+    plan: list[RetrievalStep] = Field(default_factory=list)
 
 
 class ParameterDraft(StrictModel):
@@ -267,7 +280,7 @@ ReviewStatus = Literal[
 class Report(StrictModel):
     run_id: str
     title: str
-    generation_mode: Literal["full", "facts_only", "restricted"]
+    generation_mode: Literal["full", "facts_only", "restricted", "research_draft"]
     restricted_reason: str | None = None
     clinical_as_of: str | None = None
     knowledge_cutoff: str | None = None
@@ -276,6 +289,8 @@ class Report(StrictModel):
     decision_report_available: bool
     clinical_approval: Literal[False] = False
     research_notice: str = "AI 辅助研究报告，仅供医生审阅；不构成自动医嘱或临床批准。"
+    source_draft_sha256: str | None = None
+    default_decision_report_available: bool | None = None
     facts: list[PatientFact] = Field(default_factory=list)
     warning_signals: list[WarningSignal] = Field(default_factory=list)
     actions: list[Action] = Field(default_factory=list)
@@ -295,6 +310,7 @@ class ReviewFinding(StrictModel):
         "clinical_safety",
         "omission",
         "contradiction",
+        "representation",
     ]
     target: str = Field(min_length=1)
     description: str = Field(min_length=1)
@@ -381,6 +397,14 @@ class StageRecord(StrictModel):
     detail: str | None = None
 
 
+class CitationNormalization(StrictModel):
+    stage: Literal["synthesize", "revise"]
+    target: str
+    field: str
+    removed_ids: list[str]
+    operation: Literal["remove_redundant_inline_marker"] = "remove_redundant_inline_marker"
+
+
 class RunMetadata(StrictModel):
     run_id: str
     input_sha256: str
@@ -403,6 +427,11 @@ class RunMetadata(StrictModel):
     revision_attempted: bool = False
     errors: list[str] = Field(default_factory=list)
     report_sha256: str | None = None
+    draft_evaluable: bool = False
+    selected_draft_sha256: str | None = None
+    draft_review_available: bool = False
+    draft_review_sha256: str | None = None
+    citation_normalizations: list[CitationNormalization] = Field(default_factory=list)
 
 
 class RunResult(StrictModel):

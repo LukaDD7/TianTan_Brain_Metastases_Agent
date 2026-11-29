@@ -5,7 +5,7 @@
 要求：
 - Prepare 的 facts 是可纠错的参考。必须核对全部原始 P spans，可补充遗漏、修正错误或删除错误事实；只允许写原文支持的患者事实。facts 的 F ID 在本稿中唯一，actions/sections 引用本稿的 F ID。
 - action 只引用现有 F 与 E ID；具体参数必须在 parameters 中给出真实 E ID 和适用条件，否则留空。区分历史治疗记录与当前推荐，正文与结构化 actions 保持一致；当前推荐的具体参数集中在 parameters。
-- 正文出现的 P/F/E/A ID 必须同时绑定在当前 section/action 的对应结构字段；不要在 limitations/gaps 中写引用 ID。
+- evidence_ids、fact_ids、patient_fact_ids、action_ids 等结构字段是引用关联的唯一权威。正常正文使用可读名称与临床解释，不要求重复写 P/F/E/A ID；Renderer 会依据结构字段展示引用。不得依靠正文里的 ID 代替结构化关联，也不为展示引用另造临床内容。
 - 使用发表日期晚于 clinical_as_of 的证据时，必须在对应 action 和 section 的 evidence_time_context 说明历史可用性和时间适用范围。
 - 综合影像、原发肿瘤、分子、神经外科、放疗、系统治疗和药学安全；不模拟医生投票或真实共识。
 - 区分报告中的影像变化、临床解释和正式疗效评价；承认已有比较影像，不因缺少原图而删除变化事实。

@@ -89,7 +89,8 @@ def test_budget_counts_search_and_each_read_and_preserves_already_read_evidence(
     assert result.tool_calls == 2
     assert [call.operation for call in budget.tool_operations] == ["local_guideline_search", "local_guideline_read"]
     assert len(result.evidence) == 1
-    assert result.failures[0].kind == "budget_exhausted"
+    assert not result.failures
+    assert any(step.phase == "supplement" and step.status == "skipped" and "budget exhausted" in step.reason for step in result.plan)
     assert "#L" in result.evidence[0].locator
 
 

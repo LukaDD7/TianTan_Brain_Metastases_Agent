@@ -69,9 +69,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"review_status: {result.metadata.review_status}")
     print(f"decision_report_available: {result.metadata.decision_report_available}")
     print("clinical_approval: false")
+    print(f"draft_evaluable: {result.metadata.draft_evaluable}; draft_review_available: {result.metadata.draft_review_available}")
     print(f"model_requests: {len(result.metadata.model_calls)}; tool_calls: {result.metadata.tool_calls}")
     if result.report is not None:
         print(f"report: {result.run_dir / 'report.md'}")
+    if result.metadata.draft_review_available:
+        print(f"research draft: {result.run_dir / 'draft_review.html'}")
     return result.exit_code
 
 

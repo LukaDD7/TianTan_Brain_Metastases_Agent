@@ -17,3 +17,5 @@
 repairable_with_current_sources 仅判断当前材料是否足以支持正向纠错，不控制修订轮数。若需要补证据，说明必须撤回的主张及仍需回答的临床问题；撤回后仍遗漏必要诊疗讨论的情况也应指出。不要把原文记载曾获取组织/完成检查推断成材料今天一定可用。
 
 检查部分读取窗口（paragraph_coverage=partial）是否包含足够的上下文；不能因已读窗口未出现限制，就推断整份来源没有限制。
+
+结构化 evidence_ids、fact_ids、patient_fact_ids、action_ids 是引用的唯一权威；Renderer 据此展示引用，正文不要求重复 ID。单纯正文与结构字段的重复表示不同步属于 representation/minor，不应当作重大临床错误；不要因此重复要求正文补写 ID。不存在的 ID 必须指出；有效证据不支持主张或不适用于患者仍按 evidence/applicability/clinical_safety 判断实质问题。

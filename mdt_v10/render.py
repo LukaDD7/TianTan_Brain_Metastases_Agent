@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import re
 
 from .models import Action, Report
@@ -30,46 +31,69 @@ def _labels(report: Report) -> dict[str, str]:
     labels = {
         item.id: f"[P{int(item.id[1:])}]" for item in report.patient_sources
     }
-    labels.update({item.id: f"[{index}]" for index, item in enumerate(report.evidence, 1)})
+    labels.update({item.id: f"[{index}]" for index, item in enumerate(report.evidence, 1)
+                   if hashlib.sha256(item.excerpt.encode("utf-8")).hexdigest() == item.content_sha256})
     labels.update({item.id: f"[A{int(item.id[1:])}]" for item in report.actions})
     labels.update({item.id: f"[F{int(item.id[1:])}]" for item in report.facts})
     return labels
 
 
-def _replace_ids(text: str, labels: dict[str, str]) -> str:
+def _reference(identifier: str, labels: dict[str, str]) -> str:
+    return labels.get(identifier, f"【无效引用：{identifier}】")
+
+
+def _references(identifiers, labels) -> str:
+    return ", ".join(_reference(identifier, labels) for identifier in identifiers)
+
+
+def _replace_ids(text: str, labels: dict[str, str], allowed=()) -> str:
     return re.sub(
         r"(?<![A-Z0-9])([PEFA]\d{4})(?![A-Z0-9])",
-        lambda match: labels.get(match.group(1), match.group(1)),
+        lambda match: (_reference(match.group(1), labels) if match.group(1) not in labels or match.group(1) in allowed
+                       else match.group(1) + "（未作结构化关联）"),
         text,
     )
 
 
-def _action_lines(action: Action, labels: dict[str, str]) -> list[str]:
+def _patient_ids(report, fact_ids):
+    return {sid for fact in report.facts if fact.id in fact_ids for sid in fact.source_ids}
+
+
+def _section_bindings(section, labels):
+    return [(label, _references(ids, labels)) for label, ids in (
+        ("关联事实", section.fact_ids), ("关联行动", section.action_ids), ("外部证据", section.evidence_ids),
+    ) if ids]
+
+
+def _action_lines(action: Action, labels: dict[str, str], source_ids=()) -> list[str]:
+    allowed = set(action.patient_fact_ids + action.evidence_ids) | {action.id} | set(source_ids)
+    allowed.update(eid for parameter in action.parameters for eid in parameter.evidence_ids)
     lines = [
-        f"#### {labels[action.id]} {_replace_ids(action.intervention, labels)}",
+        f"#### {_reference(action.id, labels)} {_replace_ids(action.intervention, labels, allowed)}",
         "",
         f"- 领域/意图/紧急度：{action.domain} / {action.intent} / {action.urgency}",
-        f"- 理由：{_replace_ids(action.rationale, labels)}",
-        f"- 患者事实：{', '.join(labels.get(item, item) for item in action.patient_fact_ids) or '无'}",
-        f"- 外部证据：{', '.join(labels.get(item, item) for item in action.evidence_ids) or '无'}",
+        f"- 理由：{_replace_ids(action.rationale, labels, allowed)}",
+        f"- 患者事实：{_references(action.patient_fact_ids, labels) or '无'}",
+        f"- 外部证据：{_references(action.evidence_ids, labels) or '无'}",
     ]
     for parameter in action.parameters:
-        unit = f" {_replace_ids(parameter.unit, labels)}" if parameter.unit else ""
+        scope = set(parameter.evidence_ids) | set(source_ids)
+        unit = f" {_replace_ids(parameter.unit, labels, scope)}" if parameter.unit else ""
         lines.append(
-            f"- 参数：{_replace_ids(parameter.name, labels)}={_replace_ids(parameter.value, labels)}{unit}；"
-            f"条件：{_replace_ids('；'.join(parameter.conditions), labels) or '见行动前提/限制'}；"
-            f"证据：{', '.join(labels.get(item, item) for item in parameter.evidence_ids) or '无'}"
+            f"- 参数：{_replace_ids(parameter.name, labels, scope)}={_replace_ids(parameter.value, labels, scope)}{unit}；"
+            f"条件：{_replace_ids('；'.join(parameter.conditions), labels, scope) or '见行动前提/限制'}；"
+            f"证据：{_references(parameter.evidence_ids, labels) or '无'}"
         )
     if action.evidence_time_context:
         lines.append(
-            f"- 证据时间适用性：{_replace_ids(action.evidence_time_context, labels)}"
+            f"- 证据时间适用性：{_replace_ids(action.evidence_time_context, labels, allowed)}"
         )
     if action.prerequisites:
         lines.append(
-            f"- 执行前提：{_replace_ids('；'.join(action.prerequisites), labels)}"
+            f"- 执行前提：{_replace_ids('；'.join(action.prerequisites), labels, allowed)}"
         )
     if action.limitations:
-        lines.append(f"- 限制：{_replace_ids('；'.join(action.limitations), labels)}")
+        lines.append(f"- 限制：{_replace_ids('；'.join(action.limitations), labels, allowed)}")
     return lines
 
 
@@ -89,53 +113,54 @@ def render_markdown(report: Report) -> str:
     ]
     if report.restricted_reason:
         lines.append(f"- 受限原因：{report.restricted_reason}")
+    if report.generation_mode == "research_draft":
+        lines.append("- 草稿可评价性：结构有效，供本地授权科研评价；不表示临床可用")
+        lines.append(f"- 默认决策报告可用：{'是' if report.default_decision_report_available else '否'}；本科研稿不可直接执行")
+    if report.source_draft_sha256:
+        lines.append(f"- 对应草稿 SHA-256：{report.source_draft_sha256}")
     lines.append("")
 
     for section in sorted(
         report.sections, key=lambda item: list(SECTION_TITLES).index(item.key)
     ):
+        allowed = set(section.fact_ids + section.action_ids + section.evidence_ids) | _patient_ids(report, section.fact_ids)
         lines.extend(
             [
                 f"## {SECTION_TITLES[section.key]}",
                 "",
                 f"**章节状态：{STATUS_LABELS[section.status]}**",
                 "",
-                _replace_ids(section.content, labels),
+                _replace_ids(section.content, labels, allowed),
                 "",
             ]
         )
         if section.evidence_time_context:
             lines.extend(
                 [
-                    f"证据时间适用性：{_replace_ids(section.evidence_time_context, labels)}",
+                    f"证据时间适用性：{_replace_ids(section.evidence_time_context, labels, allowed)}",
                     "",
                 ]
             )
-        if section.action_ids:
-            lines.extend(
-                [
-                    f"关联行动：{', '.join(labels.get(item, item) for item in section.action_ids)}",
-                    "",
-                ]
-            )
+        for label, references in _section_bindings(section, labels):
+            lines.extend([f"{label}：{references}", ""])
         if section.key == "executive_summary" and report.warning_signals:
             lines.extend(["### 待人工核实的危险提示", ""])
             for warning in report.warning_signals:
-                sources = ", ".join(labels.get(item, item) for item in warning.source_ids)
-                lines.append(f"- {_replace_ids(warning.statement, labels)}（{sources}）")
+                sources = _references(warning.source_ids, labels)
+                lines.append(f"- {_replace_ids(warning.statement, labels, warning.source_ids)}（{sources}）")
             lines.append("")
         if section.key == "patient_course" and report.facts:
             lines.append("### 患者事实索引")
             lines.append("")
             for fact in report.facts:
-                sources = ", ".join(labels.get(item, item) for item in fact.source_ids)
-                lines.append(f"- {_replace_ids(fact.statement, labels)}（{fact.status}；{sources}）")
+                sources = _references(fact.source_ids, labels)
+                lines.append(f"- {_reference(fact.id, labels)} {_replace_ids(fact.statement, labels, [fact.id, *fact.source_ids])}（{fact.status}；{sources}）")
             lines.append("")
         if section.key == "mdt_decision" and report.actions:
             lines.append("### 结构化诊疗行动")
             lines.append("")
             for action in report.actions:
-                lines.extend(_action_lines(action, labels))
+                lines.extend(_action_lines(action, labels, _patient_ids(report, action.patient_fact_ids)))
                 lines.append("")
         if section.key == "followup_testing" and report.gaps:
             lines.append("### 决策缺口")
@@ -143,24 +168,24 @@ def render_markdown(report: Report) -> str:
             for gap in report.gaps:
                 lines.extend(
                     [
-                        f"- 缺失：{gap.missing}",
-                        f"  - 负责人：{gap.responsible_role}",
-                        f"  - 影响：{gap.decision_affected}",
-                        f"  - 补齐后：{gap.if_available}",
+                        f"- 缺失：{_replace_ids(gap.missing, labels)}",
+                        f"  - 负责人：{_replace_ids(gap.responsible_role, labels)}",
+                        f"  - 影响：{_replace_ids(gap.decision_affected, labels)}",
+                        f"  - 补齐后：{_replace_ids(gap.if_available, labels)}",
                     ]
                 )
             lines.append("")
         if section.key == "evidence_limitations":
             if report.limitations:
                 lines.extend(["### 限制", ""])
-                lines.extend(f"- {item}" for item in report.limitations)
+                lines.extend(f"- {_replace_ids(item, labels)}" for item in report.limitations)
                 lines.append("")
             if report.evidence:
-                lines.extend(["### 实际使用的外部证据", ""])
+                lines.extend(["### 外部证据原文", ""])
                 for item in report.evidence:
                     lines.extend(
                         [
-                            f"- {labels[item.id]} {item.title}（{item.source_type}；{item.locator}）",
+                            f"- {_reference(item.id, labels)} {item.title}（{item.source_type}；{item.locator}）",
                             f"  - 原文：{item.excerpt}",
                             f"  - 发表日期：{item.publication_date or '未提供'}；SHA-256：{item.content_sha256}",
                         ]
@@ -195,48 +220,57 @@ def render_html(report: Report) -> str:
     ]
     if report.restricted_reason:
         parts.append(f"<p><strong>受限原因：</strong>{html.escape(report.restricted_reason)}</p>")
+    if report.generation_mode == "research_draft":
+        parts.append('<p class="notice"><strong>草稿可评价性：结构有效，仅供本地授权科研评价；不表示临床可用。</strong></p>')
+        parts.append(f"<p>默认决策报告可用：{'是' if report.default_decision_report_available else '否'}；本科研稿不可直接执行。</p>")
+    if report.source_draft_sha256:
+        parts.append(f"<p>对应草稿 SHA-256：<code>{html.escape(report.source_draft_sha256)}</code></p>")
 
     for section in sorted(
         report.sections, key=lambda item: list(SECTION_TITLES).index(item.key)
     ):
+        allowed = set(section.fact_ids + section.action_ids + section.evidence_ids) | _patient_ids(report, section.fact_ids)
         parts.extend(
             [
                 "<section>",
                 f"<h2>{SECTION_TITLES[section.key]}</h2>",
                 f"<p><strong>章节状态：{STATUS_LABELS[section.status]}</strong></p>",
-                f"<p>{html.escape(_replace_ids(section.content, labels)).replace(chr(10), '<br>')}</p>",
+                f"<p>{html.escape(_replace_ids(section.content, labels, allowed)).replace(chr(10), '<br>')}</p>",
             ]
         )
         if section.evidence_time_context:
             parts.append(
-                f"<p>证据时间适用性：{html.escape(_replace_ids(section.evidence_time_context, labels))}</p>"
+                f"<p>证据时间适用性：{html.escape(_replace_ids(section.evidence_time_context, labels, allowed))}</p>"
             )
+        for label, references in _section_bindings(section, labels):
+            parts.append(f"<p>{label}：{html.escape(references)}</p>")
         if section.key == "executive_summary" and report.warning_signals:
             parts.append("<h3>待人工核实的危险提示</h3><ul>")
             for warning in report.warning_signals:
-                sources = ", ".join(labels.get(item, item) for item in warning.source_ids)
+                sources = _references(warning.source_ids, labels)
                 parts.append(
-                    f"<li>{html.escape(_replace_ids(warning.statement, labels))}（{html.escape(sources)}）</li>"
+                    f"<li>{html.escape(_replace_ids(warning.statement, labels, warning.source_ids))}（{html.escape(sources)}）</li>"
                 )
             parts.append("</ul>")
         if section.key == "patient_course" and report.facts:
             parts.append("<h3>患者事实索引</h3><ul>")
             for fact in report.facts:
-                sources = ", ".join(labels.get(item, item) for item in fact.source_ids)
+                sources = _references(fact.source_ids, labels)
                 parts.append(
-                    f"<li>{html.escape(_replace_ids(fact.statement, labels))}（{fact.status}；{html.escape(sources)}）</li>"
+                    f"<li>{_reference(fact.id, labels)} {html.escape(_replace_ids(fact.statement, labels, [fact.id, *fact.source_ids]))}（{fact.status}；{html.escape(sources)}）</li>"
                 )
             parts.append("</ul>")
         if section.key == "mdt_decision" and report.actions:
             parts.append("<h3>结构化诊疗行动</h3>")
             for action in report.actions:
+                action_lines = _action_lines(action, labels, _patient_ids(report, action.patient_fact_ids))
                 parts.append('<div class="action">')
                 parts.append(
-                    f"<h4>{labels[action.id]} {html.escape(_replace_ids(action.intervention, labels))}</h4>"
+                    f"<h4>{html.escape(action_lines[0].removeprefix('#### '))}</h4>"
                 )
                 parts.extend(
                     f"<p>{html.escape(line)}</p>"
-                    for line in _action_lines(action, labels)
+                    for line in action_lines
                     if line and not line.startswith("#")
                 )
                 parts.append("</div>")
@@ -245,21 +279,21 @@ def render_html(report: Report) -> str:
             for gap in report.gaps:
                 parts.append(
                     "<li>"
-                    f"缺失：{html.escape(gap.missing)}；负责人：{html.escape(gap.responsible_role)}；"
-                    f"影响：{html.escape(gap.decision_affected)}；补齐后：{html.escape(gap.if_available)}"
+                    f"缺失：{html.escape(_replace_ids(gap.missing, labels))}；负责人：{html.escape(_replace_ids(gap.responsible_role, labels))}；"
+                    f"影响：{html.escape(_replace_ids(gap.decision_affected, labels))}；补齐后：{html.escape(_replace_ids(gap.if_available, labels))}"
                     "</li>"
                 )
             parts.append("</ul>")
         if section.key == "evidence_limitations":
             if report.limitations:
                 parts.append("<h3>限制</h3><ul>")
-                parts.extend(f"<li>{html.escape(item)}</li>" for item in report.limitations)
+                parts.extend(f"<li>{html.escape(_replace_ids(item, labels))}</li>" for item in report.limitations)
                 parts.append("</ul>")
             if report.evidence:
-                parts.append("<h3>实际使用的外部证据</h3><ul>")
+                parts.append("<h3>外部证据原文</h3><ul>")
                 for item in report.evidence:
                     parts.append(
-                        f"<li>{labels[item.id]} {html.escape(item.title)}；{html.escape(item.locator)}"
+                        f"<li>{_reference(item.id, labels)} {html.escape(item.title)}；{html.escape(item.locator)}"
                         f"；发表日期：{html.escape(item.publication_date or '未提供')}"
                         f"<blockquote>{html.escape(item.excerpt)}</blockquote>"
                         f"<code>{item.content_sha256}</code></li>"

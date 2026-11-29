@@ -36,6 +36,7 @@ from .review import (
     assess,
     draft_digest,
     hydrate_draft,
+    normalize_citations,
     review_status,
 )
 
@@ -347,6 +348,7 @@ def _full_report(
         generation_mode="full",
         clinical_as_of=clinical_as_of,
         knowledge_cutoff=knowledge_cutoff,
+        source_draft_sha256=draft_digest(draft),
         execution_status=execution_status,
         review_status=status,
         decision_report_available=status
@@ -362,6 +364,23 @@ def _full_report(
         ],
         patient_sources=[item for item in spans if item.id in source_ids],
         evidence=_used_evidence(draft, retrieval),
+    )
+
+
+def _research_draft_report(draft: ClinicalDraft, report: Report, spans, evidence) -> Report:
+    """Local evaluation view of the selected draft, independent of publication."""
+    return Report(
+        run_id=report.run_id, title="AI 研究草稿（本地授权科研评价）",
+        generation_mode="research_draft",
+        clinical_as_of=report.clinical_as_of, knowledge_cutoff=report.knowledge_cutoff,
+        execution_status=report.execution_status, review_status=report.review_status,
+        decision_report_available=False,
+        default_decision_report_available=report.decision_report_available,
+        research_notice="AI 研究草稿，仅供本地授权科研评价。未获临床批准，不可直接执行；自动审核 findings 单独保存在 review.json。",
+        source_draft_sha256=draft_digest(draft),
+        facts=draft.facts, warning_signals=draft.warning_signals,
+        actions=draft.actions, gaps=draft.gaps, sections=draft.sections,
+        limitations=draft.limitations, patient_sources=spans, evidence=evidence,
     )
 
 
@@ -542,6 +561,7 @@ def run_mdt(
     revision_candidate: ClinicalDraft | None = None
     revision_assessment: ReviewAssessment | None = None
     revision_attempted = False
+    normalizations = []
     errors: list[str] = []
 
     try:
@@ -590,6 +610,8 @@ def run_mdt(
     stages.append(stage)
     if draft is not None:
         draft = _attach_run_context(draft, prepared, retrieval)
+        draft, changes = normalize_citations(draft, stage="synthesize")
+        normalizations.extend(changes)
 
     if draft is not None:
         initial_draft = draft
@@ -619,6 +641,8 @@ def run_mdt(
             stages.append(revision_stage)
             if candidate is not None:
                 candidate = _attach_run_context(candidate, prepared, retrieval)
+                candidate, changes = normalize_citations(candidate, stage="revise")
+                normalizations.extend(changes)
                 revision_candidate = candidate
                 if draft_digest(candidate) == draft_digest(draft):
                     stages.append(
@@ -664,6 +688,8 @@ def run_mdt(
 
     errors.extend(_operational_errors(prepared, retrieval, stages, assessment))
     if draft is not None and assessment is not None:
+        if assessment.draft_sha256 != draft_digest(draft):
+            raise RuntimeError("selected report does not match its reviewed draft hash")
         report = _full_report(
             run_id=run_id,
             clinical_as_of=clinical_as_of,
@@ -688,8 +714,6 @@ def run_mdt(
                 reason="存在未解决的重大/严重问题，或修订后审阅仍未闭合",
                 errors=errors,
             )
-        elif assessment.draft_sha256 != draft_digest(draft):
-            raise RuntimeError("selected report does not match its reviewed draft hash")
     else:
         report = _restricted_report(
             run_id=run_id,
@@ -725,6 +749,9 @@ def run_mdt(
         revision_attempted=revision_attempted,
         errors=list(dict.fromkeys(errors)),
         report_sha256=_report_digest(report),
+        draft_evaluable=draft is not None,
+        selected_draft_sha256=draft_digest(draft) if draft is not None else None,
+        citation_normalizations=normalizations,
     )
 
     try:
@@ -754,14 +781,23 @@ def run_mdt(
         atomic_write_text(run_dir / "report.md", render_markdown(report))
         atomic_write_text(run_dir / "report.html", render_html(report))
         _write_json(run_dir / "report.json", report)
+        if draft is not None:
+            evaluation_html = render_html(_research_draft_report(draft, report, spans, retrieval.evidence))
+            atomic_write_text(run_dir / "draft_review.html", evaluation_html)
+            metadata.draft_review_available = True
+            metadata.draft_review_sha256 = hashlib.sha256(evaluation_html.encode("utf-8")).hexdigest()
+        metadata.finished_at = _utc_now()
+        metadata.wall_time_seconds = time.monotonic() - started_clock
         _write_json(run_dir / "run.json", metadata)
     except OSError as exc:
         metadata.execution_status = "failed"
         metadata.decision_report_available = False
         metadata.report_sha256 = None
+        metadata.draft_review_available = False
+        metadata.draft_review_sha256 = None
         metadata.errors.append(f"write: {type(exc).__name__}: {exc}")
         metadata.finished_at = _utc_now()
-        for name in ("run.json", "report.json", "report.md", "report.html"):
+        for name in ("run.json", "report.json", "report.md", "report.html", "draft_review.html"):
             try:
                 (run_dir / name).unlink(missing_ok=True)
             except OSError:

@@ -10,6 +10,7 @@ from .dates import latest_date
 from .models import (
     Action,
     ClinicalDraft,
+    CitationNormalization,
     EvidenceItem,
     PatientFact,
     ReportDraft,
@@ -126,10 +127,74 @@ def _finding(
     )
 
 
+def _text_scopes(draft: ClinicalDraft):
+    """Text fields and their explicit structural references; never infer links."""
+    facts = {fact.id: fact for fact in draft.facts}
+    for fact in draft.facts:
+        yield fact.id, fact, "statement", set(fact.source_ids) | {fact.id}
+    for warning in draft.warning_signals:
+        yield "executive_summary", warning, "statement", set(warning.source_ids)
+    for section in draft.sections:
+        sources = {sid for fid in section.fact_ids for sid in facts[fid].source_ids}
+        allowed = set(section.fact_ids + section.action_ids + section.evidence_ids) | sources
+        for field in ("content", "evidence_time_context"):
+            yield section.key, section, field, allowed
+    for action in draft.actions:
+        sources = {sid for fid in action.patient_fact_ids for sid in facts[fid].source_ids}
+        allowed = set(action.patient_fact_ids + action.evidence_ids) | sources | {action.id}
+        allowed.update(eid for parameter in action.parameters for eid in parameter.evidence_ids)
+        for field in ("intervention", "rationale", "prerequisites", "limitations", "evidence_time_context"):
+            yield action.id, action, field, allowed
+        for parameter in action.parameters:
+            for field in ("name", "value", "unit", "conditions"):
+                yield action.id, parameter, field, set(parameter.evidence_ids) | sources
+    yield "evidence_limitations", draft, "limitations", set()
+    for gap in draft.gaps:
+        for field in ("missing", "responsible_role", "decision_affected", "if_available"):
+            yield "followup_testing", gap, field, set()
+
+
+# Only standalone citation markers already duplicated in structured fields are
+# removed. Bare IDs embedded in clinical prose retain their meaning and are not
+# used to add an evidence association.
+_MARKER_CONTENT = r"[PEFA]\d{4}(?:\s*[,，、;；/]\s*[PEFA]\d{4})*"
+INLINE_MARKER = re.compile(
+    r"\[\s*" + _MARKER_CONTENT + r"\s*\]|\(\s*" + _MARKER_CONTENT + r"\s*\)|（\s*" + _MARKER_CONTENT + r"\s*）"
+)
+
+
+def normalize_citations(draft: ClinicalDraft, *, stage: str):
+    normalized = draft.model_copy(deep=True)
+    changes = []
+    for target, owner, field, allowed in _text_scopes(normalized):
+        value = getattr(owner, field)
+        values = value if isinstance(value, list) else [value]
+        updated = []
+        for index, text in enumerate(values):
+            removed = []
+            def remove(match):
+                ids = INLINE_ID.findall(match.group())
+                if ids and set(ids) <= allowed:
+                    removed.extend(ids)
+                    return ""
+                return match.group()
+            cleaned = INLINE_MARKER.sub(remove, text) if text else text
+            if removed and cleaned.strip():
+                changes.append(CitationNormalization(stage=stage, target=target,
+                    field=f"{field}[{index}]" if isinstance(value, list) else field,
+                    removed_ids=list(dict.fromkeys(removed))))
+                updated.append(cleaned)
+            else:
+                updated.append(text)
+        setattr(owner, field, updated if isinstance(value, list) else updated[0])
+    return normalized, changes
+
+
 def deterministic_findings(
     draft: ClinicalDraft,
     evidence: list[EvidenceItem],
     clinical_as_of: str | None = None,
+    patient_spans: list[SourceSpan] | None = None,
 ) -> list[ReviewFinding]:
     findings: list[ReviewFinding] = []
     facts_by_id = {item.id: item for item in draft.facts}
@@ -141,6 +206,7 @@ def deterministic_findings(
         for item in [*draft.facts, *draft.warning_signals]
         for source in item.source_ids
     }
+    patient_ids.update(span.id for span in patient_spans or [])
     all_known_ids = fact_ids | set(evidence_by_id) | action_ids | patient_ids
     as_of_date = latest_date(clinical_as_of)
 
@@ -241,83 +307,26 @@ def deterministic_findings(
                     )
                 )
 
-    scoped_text: list[tuple[str, str, set[str]]] = []
-    for fact in draft.facts:
-        scoped_text.append((fact.id, fact.statement, set(fact.source_ids)))
-    for warning in draft.warning_signals:
-        scoped_text.append((warning.id, warning.statement, set(warning.source_ids)))
-    for section in draft.sections:
-        section_sources = {
-            source
-            for fact_id in section.fact_ids
-            for source in facts_by_id[fact_id].source_ids
-        }
-        scoped_text.append(
-            (
-                section.key,
-                section.content,
-                set(section.fact_ids)
-                | set(section.action_ids)
-                | set(section.evidence_ids)
-                | section_sources,
-            )
-        )
-        scoped_text.append(
-            (section.key, section.evidence_time_context or "", set(section.evidence_ids))
-        )
-    for action in draft.actions:
-        action_sources = {
-            source
-            for fact_id in action.patient_fact_ids
-            for source in facts_by_id[fact_id].source_ids
-        }
-        allowed = (
-            set(action.patient_fact_ids)
-            | {
-                *action.evidence_ids,
-                *(eid for parameter in action.parameters for eid in parameter.evidence_ids),
-            }
-            | action_sources
-        )
-        for text in [
-            action.intervention,
-            action.rationale,
-            *action.prerequisites,
-            *action.limitations,
-            action.evidence_time_context or "",
-        ]:
-            scoped_text.append((action.id, text, allowed))
-        for parameter in action.parameters:
-            for text in [parameter.name, parameter.value, parameter.unit or "", *parameter.conditions]:
-                scoped_text.append(
-                    (action.id, text, set(parameter.evidence_ids) | action_sources)
-                )
-    for index, text in enumerate(draft.limitations, start=1):
-        scoped_text.append((f"limitations[{index}]", text, set()))
-    for gap in draft.gaps:
-        for text in [gap.missing, gap.responsible_role, gap.decision_affected, gap.if_available]:
-            scoped_text.append(("decision_gap", text, set()))
-
-    for target, text, allowed in scoped_text:
-        cited = set(INLINE_ID.findall(text))
-        misplaced = sorted(cited - allowed)
-        if misplaced:
-            unknown = set(misplaced) - all_known_ids
-            findings.append(
-                _finding(
-                    severity="major",
-                    category="evidence",
-                    target=target,
-                    description=(
-                        f"正文包含未登记 ID：{', '.join(sorted(unknown))}"
-                        if unknown
-                        else f"正文引用未绑定到对应结构字段：{', '.join(misplaced)}"
-                    ),
-                    required_change="删除该 ID，或在同一结构字段中显式绑定；不得按词面自动补挂来源",
-                    repairable=not unknown,
-                    supporting_ids=misplaced,
-                )
-            )
+    for target, owner, field, allowed in _text_scopes(draft):
+        value = getattr(owner, field)
+        for text in value if isinstance(value, list) else [value or ""]:
+            cited = set(INLINE_ID.findall(text))
+            unknown = sorted(cited - all_known_ids)
+            unbound = sorted((cited - allowed) & all_known_ids)
+            if unknown:
+                findings.append(_finding(
+                    severity="major", category="evidence", target=target,
+                    description=f"正文包含未登记 ID：{', '.join(unknown)}",
+                    required_change="删除不存在的引用；不得将其显示为真实来源", repairable=False,
+                    supporting_ids=unknown,
+                ))
+            if unbound:
+                findings.append(_finding(
+                    severity="minor", category="representation", target=target,
+                    description=f"正文提到已登记 ID，但未在对应结构字段关联：{', '.join(unbound)}",
+                    required_change="引用由结构字段与 Renderer 展示；如需关联，应由模型依据证据语义填写结构字段，不按词面自动补挂",
+                    repairable=True, supporting_ids=unbound,
+                ))
 
     return findings
 
@@ -344,7 +353,7 @@ def assess(
     knowledge_cutoff: str | None = None,
     prior_material_findings: list[ReviewFinding] | None = None,
 ) -> ReviewAssessment:
-    deterministic = deterministic_findings(draft, evidence, clinical_as_of)
+    deterministic = deterministic_findings(draft, evidence, clinical_as_of, spans)
     digest = draft_digest(draft)
     if not context_complete:
         return ReviewAssessment(
