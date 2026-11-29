@@ -4,7 +4,7 @@
 > **更新**: 2026-06-03
 > **宣言**: *"Separating Latent Judgment from Deterministic Logic."*
 
-本 worktree 是 `v9-langgraph-refactor` 分支。当前目标是把脑转移 MDT Agent 稳定迁移到 **LangGraph 状态机**：临床判断由 SA 与 Orchestrator 完成，证据回放、结构校验、引用回填、状态合并和安全兜底由确定性 Python 完成。
+本 worktree 是 `v9-langgraph-refactor` 分支。当前目标是把脑转移 MDT Agent 稳定迁移到 **LangGraph 状态机**：临床判断由 SA 与 Orchestrator 完成，保存回执校验、结构校验、引用回填、状态合并和安全兜底由确定性 Python 完成。
 
 核心架构标准是 **Thin Harness, Fat Skills**：runtime 不应把临床工作流藏在代码里；Skill 必须告诉 Agent 如何查阅指南、OncoKB、PubMed、药品标签、本地证据库，如何失败修复，如何写可审计的 `CitedClaim`。
 
@@ -57,8 +57,8 @@
 - **机制**: 每个专科 SA 的 system prompt 来自 `skills_sa/*_sa/SKILL.md`，不再来自 `agents/*_prompt.py`。
 - **原则**: SA Skill 必须足够厚，包含任务流程、工具参数、查询失败修复、证据密度要求、CitedClaim 输出规范。
 - **请求视图**: `core/clinical_sa_middleware.py::create_clinical_agent` 使用专科专用 `create_agent` 组装，不注册 TODO、通用 subagent、shell 或写文件工具，也不注入对应通用系统提示；imaging 仅保留只读影像文件能力，非 imaging 的 `read_file` 只允许框架 run-local 临时产物。模型可见性与 ToolNode 执行层共用专科边界，evidence policy 继续兜底。
-- **历史投影**: 最近 12 条消息保持原样；更早且带 evidence/receipt handle 的工具结果使用确定性紧凑投影，保留来源、句柄和 `next_read`。该投影只改变当次模型请求，不修改 checkpoint、原始消息、图像、结构化 Output 或物理 receipts；它在唯一 summarizer 的阈值计算之前执行，不新增第二个 LLM summarizer。同步和异步模型/工具路径都必须实现。
-- **Stage 1→2 交接**: 原始病历与上游临床评估分别通过 `patient_input`、`clinical_context` 传递。v1 下上游输出保留完整临床字段和 claim，但长 `source_core_summary` 仅以带 evidence handle 的预览进入下游模型，replay 参数和冗余 provenance 不进入该视图；下游引用省略文本前必须执行预览携带的 `read_request`，恢复原 offset、窗口和 section。原始 SA output 和最终 citation 数据不修改。
+- **历史投影**: 最近 12 条消息保持原样；更早且带 evidence/receipt handle 的工具结果使用确定性紧凑投影，保留来源、句柄和 `next_read`。框架 `/conversation_history/`、`/large_tool_results/` 的旧 `read_file` 结果是例外：最新一个含已返回读取的 AIMessage 同批结果保留全文，其余旧批次即使位于最近 12 条内也使用带原读取参数的紧凑预览，避免重复重建历史；并行同批结果不得在模型首次看到前被裁成预览。该投影只改变当次模型请求，不修改 checkpoint、原始消息、图像、结构化 Output 或物理 receipts；只有正文被该投影省略的精确 receipt 读取可重放缓存正文，且这类恢复不计入重复循环轮数，正文仍可见的相同调用继续抑制并计入循环守卫。它在唯一 summarizer 的阈值计算之前执行，不新增第二个 LLM summarizer。同步和异步模型/工具路径都必须实现。
+- **Stage 1→2 交接**: 原始病历与上游临床评估分别通过 `patient_input`、`clinical_context` 传递。v1 下上游输出保留完整临床字段和 claim，但长 `source_core_summary` 仅以带 evidence handle 的预览进入下游模型，执行参数和冗余 provenance 不进入该视图；下游引用省略文本前必须执行预览携带的 `read_request`，恢复原 offset、窗口和 section。原始 SA output 和最终 citation 数据不修改。
 
 ### 3.4 Orchestrator Review
 
@@ -72,10 +72,11 @@
 - **输入端**: Python 将上游 SA 正引用映射为 `[REF-X]`，并在 Orchestrator context 中提供 REF 到完整 citation 的对照。
 - **推理端**: Orchestrator 可以在正文和 `treatment_options.evidence_citation_ids` 中使用 `[REF-X]`，不需要手工复制长 provenance。
 - **输出端**: Python 后处理必须把 `[REF-X]` 替换为可读 citation label，并把上游 SA 的 `tool_name`、`tool_args_json`、`source_core_summary`、`source_agent`、`evidence_level` 深拷贝回最终 `claim_citations`。
-- **Claim 交接**: REF map 是完整 claim 的唯一模型输入副本，SA Output 内嵌 citation 只保留 `claim_id/citation_ref`。模型默认逐字复制 source claim，仅在审计或临床综合确有需要时写单来源 derived claim；模型只需提供 REF、claim、evidence level。
+- **SA 引用草稿**: 五个临床 SA 的模型-facing `CitedClaimDraft` 只要求临床主张、真实 evidence handle、来源摘要、证据等级和审计类别；`verified/source_agent/tool_args/source_provenance/propagation_path` 等执行字段不暴露给模型。`core/specialist_output_hydration.py` 在提交边界恢复完整 `CitedClaim` 并用最终 schema 复验，Output 工具名称保持不变。患者事实必须显式使用 `claim_type="patient_observation"`，且只有在来源摘要为原始病历中具有临床信息量的原文子串时才标记为 `patient_record`，孤立词语、标点或外部来源标签不符合要求，否则按未绑定外部证据处理；其他证据等级只要没有执行来源也统一规范为 `unknown`，不得被文本启发式重新分类，REF 恢复不得把无执行来源声明改成 `N/A`，也不得覆盖 `unknown`；保存的空检索或失败回执不能再用模型摘要回填为有效正向证据；声明了 evidence handle 或 receipt ID 的引用必须先通过执行回执绑定，不能被患者事实分支豁免。默认与 pharmacy 模式都为这些 SA 记录并绑定真实执行回执；CLI 默认 `--evidence-reliability v1` 时启用 handoff v1，不再要求同时开启 pharmacy。无 pharmacy 的默认路径也会先独立审查已提交的 SA 修订，再进入 preflight；机械、临床和 SCR 源修复同样不依赖 pharmacy 标志。所有新运行保存源码 fingerprint，hydration 改动不能未经审查透明 resume。
+- **Claim 交接**: REF map 是完整 claim 的唯一模型输入副本，SA Output 内嵌 citation 只保留 `claim_id/citation_ref`。模型默认逐字复制 source claim；审计给出精确 `replace` 时，模型只需保留目标 REF 并修订可见临床正文，Python 确定性绑定模型所见旧 claim（超长时使用带明确截断标记的投影），按规范化 REF、完整旧文 hash 与来源代次应用审核替换，preserved retry 必须使用 receipt 中完整 revision baseline 复核截断投影身份，模型不复制旧文或生成替换文本，截断投影不得直接进入终稿；目标 REF 完全缺失仍是结构失败。只有其他审计或临床综合确有需要时才写单来源 derived claim。模型只需提供 REF、claim、evidence level。
 - **血缘**: Python 自动记录 `source_output_id/source_revision`、`claim_origin` 和 `derived_from_claim_ids`，审核指标分别统计 verbatim/derived 的支持失败。缺失代次、重复 active claim ID、claim/evidence level 内嵌额外 REF 属于结构失败，不能进入语义审核、warning admission 或终稿发布。
 - **不变量**: 最终 JSON 不应保留只有 `[REF-X]` 的临时 citation；最终 Markdown 正文不应残留 `[REF-X]`。
-- **审计**: Inline citation audit 检查正文可见引用是否能在最终 `claim_citations` 中找到可回放 provenance。
+- **审计**: Inline citation audit 检查正文可见引用是否能在最终 `claim_citations` 中找到有效执行回执和 provenance。`node_citation_verify` 只校验保存回执，不实时重跑工具；claim 语义审核按 claim、证据与患者记录指纹复用，报告级审核独立检查当前行文和临床安全。
 
 ### 3.6 Disease-Specific Prognosis
 
@@ -134,7 +135,7 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 - V9 runtime 走 `skills/molecular_evidence_tools/scripts/api_tools.py::oncokb_query_skill`，base URL 为 `https://www.oncokb.org/api/v1`。
 - Mutation 查询核心参数是 `hugoSymbol`、`alteration`、`tumorType`；`tumorType` 应使用临床肿瘤类型或 OncoTree code/name/main type。
 - `nsclc_oncogene`、`cns_general`、`colorectal` 等是本地 `search_evidence` 的 `tumor_context`，不是 OncoKB `tumorType`。
-- Agent-facing schema 固定为 `oncokb_query_skill(gene, alteration, tumor_type)`；`gene` 对应官方 `hugoSymbol`，`tumor_type` 对应 `tumorType`。endpoint、变异类型推断、常见 alias 和候选写法回退由实现内部完成；旧修复参数只供历史 citation replay。
+- Agent-facing schema 固定为 `oncokb_query_skill(gene, alteration, tumor_type)`；`gene` 对应官方 `hugoSymbol`，`tumor_type` 对应 `tumorType`。endpoint、变异类型推断、常见 alias 和候选写法回退由实现内部完成；旧修复参数只供冻结历史实现使用。
 - 如果返回 success 但无 level/therapy options，Agent 必须查看 `attempted_queries`，至多使用更准确的病历变异原文或本病例肿瘤类型补查一次；空结果不能解释为没有治疗证据。
 
 ### 5.4 Clinical Evidence Retrieval 使用约定
@@ -144,9 +145,9 @@ Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent �
 - `search_evidence` 是受控 `grep`，不再按 `intent=pk_data/trial_efficacy/gene_variant` 拦截到 PubMed/OncoKB；指南里可以查基因、用药、PK、trial 或安全相关文字。
 - `fetch_evidence_passage` 是受控 `sed -n`，每次最多返回 100 行物理文本，用于扩展上下文和生成可审计引用。
 - `fetch_evidence_receipt(receipt_id, offset=0, max_chars=12000, section="")` 的公开默认值、实际窗口和 `next_read` 必须一致；显式传更小窗口仍然允许。分页增大不放宽引用约束：应读完的章节仍须连续覆盖，超长章节只可引用实际读取窗口。
-- `drug_interaction_skill` 对 Agent 只暴露必填 `drug_a/drug_b`；`perioperative_safety_skill` 只暴露必填 `drug_name` 和可选 `procedure_type`；旧参数别名仅保留在原始 replay 函数。
+- `drug_interaction_skill` 对 Agent 只暴露必填 `drug_a/drug_b`；`perioperative_safety_skill` 只暴露必填 `drug_name` 和可选 `procedure_type`；旧参数别名仅保留在原始工具函数中。
 - 按 SWE-agent ACI 思路，`search_evidence` 如果命中超过 50 个唯一窗口，会返回 `stop.reason="too_many_hits"`；这不是失败，Agent 应缩窄 query 或换更具体的 corpus。
-- 不要恢复按 `tumor_context` 自动推断 corpus 的新逻辑；旧调用形态只为 citation replay 和兼容测试保留。
+- 不要恢复按 `tumor_context` 自动推断 corpus 的新逻辑；旧调用形态只为兼容测试保留。
 
 ## 6. Legacy 边界
 

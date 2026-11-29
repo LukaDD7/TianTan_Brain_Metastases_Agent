@@ -353,6 +353,15 @@ def test_final_artifact_requires_current_submitted_source_review(tmp_path):
         'final_report': '{"synthetic": "current report"}',
         'gate_1_passed': True, 'gate_2_passed': True, 'gate_3_passed': True,
         'report_execution_receipt': {'status': 'complete'},
+        'sa_outputs': [{'agent': identity['owner'], 'output_id': 'new', 'source_revision': 2,
+                        'status': 'success', 'extraction_method': 'structured_response',
+                        'output': {'reasoning': 'Synthetic primary oncology assessment',
+                                   'primary_tumor_type': 'synthetic', 'histology': None,
+                                   'systemic_control_status': 'unknown',
+                                   'has_targetable_mutation': False,
+                                   'cns_penetrance_level': 'unknown',
+                                   'recommended_systemic_drug': None, 'oncology_citations': [],
+                                   'local_rejected_alternatives': []}}],
         'sa_revision_tasks': {'primary-oncology-specialist:f': {
             **identity, 'status': 'awaiting_clinical_review'}},
         'audit_result': {'audit_execution_status': 'complete', 'audited_report_sha256': 'current',
@@ -602,6 +611,15 @@ def _stable_limitation_values(verdict):
         'systemic_contract_warnings': [disclosure],
     })
     return vals, disclosure
+
+
+def test_stable_closed_limitation_routes_instead_of_ending_without_report():
+    from core.v9_orchestrator_graph import route_after_submitted_revision_review
+
+    for verdict in ("resolved", "blocked"):
+        vals, _ = _stable_limitation_values(verdict)
+        vals["final_report"] = None
+        assert route_after_submitted_revision_review(vals) == "node_pharmacy_review"
 
 
 def test_stable_resolved_and_blocked_limitations_require_visible_disclosure():

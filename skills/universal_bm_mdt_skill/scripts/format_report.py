@@ -104,7 +104,7 @@ def _audit_display_metrics(
     gate_1_passed: Optional[bool],
     gate_1_metrics: Optional[Dict[str, Any]],
     egr_score: Optional[float],
-) -> tuple[Any, Any, bool]:
+) -> tuple[Any, Any, Any, bool]:
     audit_result = audit_result or {}
     gate_1_metrics = gate_1_metrics or {}
 
@@ -121,9 +121,14 @@ def _audit_display_metrics(
             else bool(audit_result.get("pass_threshold"))
         )
 
+    patient_fact_traceability = (
+        gate_1_metrics.get("patient_fact_traceability_rate") if gate_1_metrics
+        else audit_result.get("patient_fact_traceability_rate")
+    )
+
     # A failed gate is not an evidence score. If the audit did not supply a
     # metric, its result is unavailable rather than zero successful claims.
-    return audit_egr, audit_scr, audit_status_passed
+    return audit_egr, audit_scr, patient_fact_traceability, audit_status_passed
 
 
 def _html_workflow_status_banner(report: Dict[str, Any]) -> str:
@@ -408,7 +413,12 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
     assessment = report.get("systemic_assessment")
     if not isinstance(assessment, dict):
         return []
-    heading = "肿瘤内科方案草稿与条件（药学另审）" if report.get("payload_version") in {"3.0.0", "3.1.0"} else "系统治疗方案与实施条件（结构化）"
+    pharmacy_reviewed = (
+        report.get("payload_version") == "3.0.0"
+        or report.get("contract_id") == "TTBM-MDT-PHARMACY"
+        or isinstance(report.get("pharmacy_assessment"), dict)
+    )
+    heading = "肿瘤内科方案草稿与条件（药学另审）" if pharmacy_reviewed else "系统治疗方案与实施条件（结构化）"
     lines = [f"### {heading}", ""]
     citations = {c.get("claim_id"): c.get("citation", "") for c in report.get("claim_citations", []) if c.get("claim_id")}
     def evidence(ids):
@@ -424,8 +434,12 @@ def _render_systemic_contract(report: Dict[str, Any]) -> List[str]:
         lines.append(f"- 处方身份待确认：{current['identity_uncertainty']}")
     for episode in assessment.get("treatment_history", []):
         date_span = f"{episode.get('start_date') or ''}—{episode.get('end_date') or ''}"
-        if episode.get('end_date_basis') == 'last_recorded_administration':
-            date_span += "（后者为末次记录给药，非确证停药）"
+        if (episode.get('end_date_basis') == 'last_recorded_administration'
+                and episode.get('end_date_is_confirmed_permanent_stop') is False):
+            date_span += "（后者为末次记录给药，非确证永久停药）"
+        elif (episode.get('end_date_basis') == 'observed'
+                and episode.get('end_date_is_confirmed_permanent_stop') is True):
+            date_span += "（后者为已确证永久停药日期）"
         line_number = episode.get('line_number')
         line_certainty = episode.get('line_certainty') or 'unknown'
         line_text = (f"{line_number} 线" if line_certainty == 'exact' and line_number is not None
@@ -842,6 +856,7 @@ def generate_markdown_report(
     """
 
     sa_outputs = _latest_sa_outputs(sa_outputs)
+    audit_result = audit_result or {}
 
     # 1. Weave citations into individual modules if the LLM forgot to insert inline tags
     claim_citations = report_dict.get("claim_citations", [])
@@ -908,13 +923,21 @@ def generate_markdown_report(
     # but builds the premium, academic, numbered report for clinicians!
     processed_dict, unique_citations = academic_format_report(report_dict)
 
-    audit_egr, audit_scr, audit_status_passed = _audit_display_metrics(
+    audit_egr, audit_scr, audit_patient_fact_traceability, audit_status_passed = _audit_display_metrics(
         audit_result,
         gate_1_passed,
         gate_1_metrics,
         egr_score,
     )
     audit_status_text = "✅ **审计通过 (AUDIT PASSED)**" if audit_status_passed else "⚠️ **审计未完全通过 (AUDIT WARNING/FAILED)**"
+    metric_details = gate_1_metrics or audit_result.get("_python_metrics") or {}
+    audit_complete = audit_result.get("audit_execution_status") == "complete"
+    egr_na_text = ("无外部证据 claim，EGR 不适用" if audit_complete
+                   and metric_details.get("external_count") == 0
+                   else "逐 claim 审计未完成，不可临床解释")
+    patient_na_text = ("无患者观察，患者记录溯源率不适用" if audit_complete
+                       and metric_details.get("patient_fact_count") == 0
+                       else "审计未完成或旧运行未保存该指标")
     generated_date = date.today().isoformat()
     metadata = report_dict.get("report_metadata") or {}
     completion_status = str(metadata.get("completion_status") or "")
@@ -1093,7 +1116,8 @@ def generate_markdown_report(
         f"## Module 5: 证据质量评估 (Evidence Grounding Audit)",
         f"",
         f"{audit_intro}",
-        f"- **证据扎根率 (EGR)**: `{float(audit_egr):.3f}` (EBM 物理可验证引用验证通过比例)" if audit_egr is not None else "- **证据扎根率 (EGR)**: `N/A` (逐 claim 审计未完成，不可临床解释)",
+        f"- **外部证据扎根率 (EGR)**: `{float(audit_egr):.3f}` (外部执行回执物理验证通过比例)" if audit_egr is not None else f"- **外部证据扎根率 (EGR)**: `N/A` ({egr_na_text})",
+        f"- **患者记录溯源率**: `{float(audit_patient_fact_traceability):.3f}` (患者观察具有有效病历原文绑定的比例)" if audit_patient_fact_traceability is not None else f"- **患者记录溯源率**: `N/A` ({patient_na_text})",
         f"- **支持一致率 (SCR)**: `{float(audit_scr):.3f}` (引用文本真实支撑声明的比例)" if audit_scr is not None else f"- **支持一致率 (SCR)**: `N/A` (审计器未返回该指标)",
         f"- **核销状态**: {audit_status_text}",
         f"",
@@ -1382,7 +1406,7 @@ def generate_html_report(
     patient = report.get("patient_summary") or {}
     imaging = report.get("imaging_assessment") or {}
     workflow_banner = _html_workflow_status_banner(report)
-    audit_egr, audit_scr, audit_status_passed = _audit_display_metrics(
+    audit_egr, audit_scr, audit_patient_fact_traceability, audit_status_passed = _audit_display_metrics(
         audit_result,
         gate_1_passed,
         gate_1_metrics,
@@ -1622,6 +1646,7 @@ def generate_html_report(
     <h2>Module 5: 证据质量评估</h2>
     {_html_kv_table([
         ('证据扎根率 EGR', f'{float(audit_egr):.3f}' if audit_egr is not None else 'N/A'),
+        ('患者记录溯源率', f'{float(audit_patient_fact_traceability):.3f}' if audit_patient_fact_traceability is not None else 'N/A'),
         ('支持一致率 SCR', f'{float(audit_scr):.3f}' if audit_scr is not None else 'N/A'),
         ('核销状态', '审计通过' if audit_status_passed else '审计警报/失败'),
     ])}

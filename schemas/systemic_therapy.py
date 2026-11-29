@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from typing import Literal
-import re
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -97,10 +96,14 @@ class TreatmentEpisode(BaseModel):
     end_date: str | None = None
     end_date_basis: Literal["observed", "inferred", "last_recorded_administration", "unknown"] = "unknown"
     end_date_fact_ref: str | None = None
+    end_date_is_confirmed_permanent_stop: bool | None = Field(
+        default=None,
+        description="False only for last_recorded_administration; true only for an observed confirmed permanent stop; otherwise null.")
     line_number: int | None = None
     line_certainty: Literal["exact", "approximate", "ambiguous", "unknown"]
     components: list[RegimenComponent]
-    response_by_compartment: str
+    response_by_compartment: str = Field(
+        description="Narrative compartment response; the structured end-date fields are authoritative for stop status.")
     change_reason: str | None = None
     toxicities: list[PatientFact] = Field(default_factory=list)
 
@@ -118,58 +121,19 @@ class TreatmentEpisode(BaseModel):
                 raise ValueError("last_recorded_administration is an end-date provenance only")
             if basis == "last_recorded_administration" and "last_recorded_administration:" not in (reference or ""):
                 raise ValueError("Last-administration date must have an explicit provenance marker and supporting quote")
-            if "last_recorded_administration:" in (reference or ""):
-                if basis != "last_recorded_administration":
-                    raise ValueError("last_recorded_administration marker must match its explicit basis")
-                response = getattr(self, "response_by_compartment", "")
-                records_last_dose = (
-                    "末次记录给药" in response
-                    or "last_recorded_administration" in response
-                    or "last-recorded administration" in response
-                    or ("末次给药" in response and ("时间锚点" in response or "日期" in response))
+            if "last_recorded_administration:" in (reference or "") and basis != "last_recorded_administration":
+                raise ValueError("last_recorded_administration marker must match its explicit basis")
+        if self.end_date_basis == "last_recorded_administration":
+            if self.end_date_is_confirmed_permanent_stop is not False:
+                raise ValueError(
+                    "Last-recorded administration requires end_date_is_confirmed_permanent_stop=false"
                 )
-                # Validate the two clinical distinctions, not a single literal
-                # translation. Case21 repeatedly wrote clinically explicit
-                # Chinese (e.g. "不是已确证的永久停药日期") and was rejected
-                # because only two exact English/Chinese spellings were allowed.
-                # Match subject-linked assertions about the recorded date, not
-                # conditionals ("若非..."), double negation, or unrelated "非".
-                stop_clauses = [
-                    clause.strip() for clause in re.split(r"[。；;\n]", response)
-                    if "永久停药" in clause or "永久停用" in clause
-                ]
-                explicit_denials = (
-                    r"(?:不是|不等于|不可作为|并非)(?:已?确证(?:的)?)?永久停(?:药|用)",
-                    r"(?:不是|不等于|不可作为|并非)确证停药",
-                    r"(?:未记载|未见记录|未明确|无法确认|未能确认)[^，,。；;]{0,12}永久停(?:药|用)",
-                    r"永久停(?:药|用)(?:日期|时间|日)?(?:尚未|未)(?:确证|明确|记录|证实)",
-                    r"永久停(?:药|用)(?:状态|情况)?(?:未知|不详|待确认|待核实)",
-                )
-                denies_confirmed_stop = any(
-                    not re.search(
-                        r"(?:^|[，,])(?:若|如果|假如|假设|倘若)|(?:^|[\s,])(?:if|when|whether)\b",
-                        clause, flags=re.IGNORECASE,
-                    )
-                    and not re.search(
-                        r"并非不|不是不|不等于不|不可作为不|"
-                        r"\b(?:not|incorrect|wrong|false)\b[^.?!;]{0,32}\bnot\b",
-                        clause, flags=re.IGNORECASE,
-                    )
-                    and (
-                        re.search(r"(?<![\w-])not a confirmed permanent stop(?![\w-])", clause, re.IGNORECASE)
-                        or re.search(r"(?<![\w-])not confirmed discontinuation(?![\w-])", clause, re.IGNORECASE)
-                        or any(re.search(pattern, clause) for pattern in explicit_denials)
-                    )
-                    for clause in stop_clauses + [
-                        clause.strip() for clause in re.split(r"[.!?；;\n]", response)
-                        if "not a confirmed permanent stop" in clause.lower()
-                        or "not confirmed discontinuation" in clause.lower()
-                    ]
-                )
-                if not (records_last_dose and denies_confirmed_stop):
-                    raise ValueError(
-                        "Explain that the last-recorded administration is not a confirmed permanent stop"
-                    )
+        elif self.end_date_is_confirmed_permanent_stop is False:
+            raise ValueError(
+                "end_date_is_confirmed_permanent_stop=false is only valid for last_recorded_administration"
+            )
+        elif self.end_date_is_confirmed_permanent_stop is True and self.end_date_basis != "observed":
+            raise ValueError("A confirmed permanent stop requires an observed end-date basis")
         return self
 
 

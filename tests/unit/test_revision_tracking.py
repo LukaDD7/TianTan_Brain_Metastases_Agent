@@ -348,6 +348,32 @@ def test_binding_observation_requires_explicit_field_and_computes_withdrawal():
     assert explicit[key]["attempts"] == 1
 
 
+def test_withdrawal_visibility_scan_does_not_inherit_reviewer_text_limit():
+    owner = "primary-oncology-specialist"
+    key = owner + ":binding_c"
+    ledger = {key: {
+        "owner": owner, "finding_id": "binding_c", "status": "awaiting_clinical_review",
+        "checked_revision": 1, "checked_output_id": "po/1", "attempts": 1,
+        "withdrawn_claim_ids": ["c"],
+        "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["c"]}],
+        "closure_policy": "independent_review",
+    }}
+    record = {
+        "agent": owner, "source_revision": 1, "output_id": "po/1",
+        "status": "success", "extraction_method": "structured_response",
+        "output": {
+            "oncology_citations": [],
+            "treatment_line_summary": "x" * 4001,
+            "local_rejected_alternatives": [
+                "c withdrawn because unsupported; remaining limitation: reassess with direct evidence",
+            ],
+        },
+    }
+    row = evaluate_tasks(ledger, [record], {"findings": []})[key]
+    assert row["status"] == "awaiting_clinical_review"
+    assert row["mechanical_failures"] == []
+
+
 def test_binding_absence_cannot_hide_residual_claim_reference():
     owner = "oncology-pharmacy-specialist"
     key = owner + ":binding_c"
@@ -514,6 +540,17 @@ def test_binding_task_carries_human_readable_reason():
     ledger = prepare_tasks({"sa_revision_requests": [{"agent": "primary-oncology-specialist",
                                                       "reason": "repair"}]}, [unknown])
     assert ledger["primary-oncology-specialist:binding_po_e12"]["description"] == "new_machine_code"
+
+    normalized = dict(prior)
+    normalized["binding_findings"] = [{
+        **prior["binding_findings"][0],
+        "reason": "normalization_metadata_is_not_clinical_evidence",
+    }]
+    ledger = prepare_tasks({"sa_revision_requests": [{"agent": "primary-oncology-specialist",
+                                                      "reason": "repair"}]}, [normalized])
+    description = ledger["primary-oncology-specialist:binding_po_e12"]["description"]
+    assert "Drug-name normalization is operational metadata" in description
+    assert "withdraw the unsupported claim" in description
 
 
 def test_legacy_negative_model_verdict_cannot_stay_mechanically_resolved():

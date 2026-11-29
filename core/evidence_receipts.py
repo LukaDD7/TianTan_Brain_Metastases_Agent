@@ -11,6 +11,9 @@ from pathlib import Path
 from threading import RLock
 
 
+_DURABLE_DB_LOCK = RLock()
+
+
 def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -48,6 +51,7 @@ class ReceiptStore:
         self._rows = {r["receipt_id"]: deepcopy(r) for r in existing}
         self._persisted_ids = frozenset(self._rows)
         self._new = {}
+        self._call_locks = {}
         if self.db_path:
             for row in self._load_durable(context):
                 receipt_id = row["receipt_id"]
@@ -57,6 +61,28 @@ class ReceiptStore:
                 if current is None:
                     self._rows[receipt_id] = row
                     self._new[receipt_id] = deepcopy(row)
+        self._call_index = {}
+        for row in self._rows.values():
+            self._index_call(row)
+
+    def _index_call(self, row):
+        key = (row.get("scope_id"), row.get("tool_name"), row.get("tool_args_json"))
+        self._call_index.setdefault(key, {})[row["receipt_id"]] = None
+
+    def call_lock(self, name, arguments_json):
+        """Serialize cache check, execution and persistence for one exact call.
+
+        Different arguments and different stores remain independent. Never hold
+        the store lock while executing a tool (receipt reads also need it).
+        """
+        with self._lock:
+            return self._call_locks.setdefault((name, arguments_json), RLock())
+
+    def call_rows(self, name, arguments_json):
+        """Copy only this scope's exact call attempts, in insertion order."""
+        with self._lock:
+            ids = self._call_index.get((self.scope_id, name, arguments_json), {})
+            return deepcopy([self._rows[rid] for rid in ids])
 
     def _connect(self):
         connection = sqlite3.connect(self.db_path, timeout=30)
@@ -66,23 +92,24 @@ class ReceiptStore:
     def _load_durable(self, context):
         path = Path(self.db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = self._connect()
-        try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS receipts ("
-                "receipt_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, payload_json TEXT NOT NULL)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS receipts_scope_idx ON receipts(scope_id)"
-            )
-            rows = connection.execute(
-                "SELECT payload_json FROM receipts WHERE scope_id=? ORDER BY rowid",
-                (self.scope_id,),
-            ).fetchall()
-            connection.commit()
-        finally:
-            connection.close()
+        with _DURABLE_DB_LOCK:
+            connection = self._connect()
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS receipts ("
+                    "receipt_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, payload_json TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS receipts_scope_idx ON receipts(scope_id)"
+                )
+                rows = connection.execute(
+                    "SELECT payload_json FROM receipts WHERE scope_id=? ORDER BY rowid",
+                    (self.scope_id,),
+                ).fetchall()
+                connection.commit()
+            finally:
+                connection.close()
         durable = []
         for (payload,) in rows:
             row = json.loads(payload)
@@ -95,21 +122,22 @@ class ReceiptStore:
         if not self.db_path:
             return
         payload = canonical_json(row)
-        connection = self._connect()
-        try:
-            with connection:
-                connection.execute(
-                    "INSERT OR IGNORE INTO receipts(receipt_id, scope_id, payload_json) VALUES (?, ?, ?)",
-                    (row["receipt_id"], self.scope_id, payload),
-                )
-                stored = connection.execute(
-                    "SELECT scope_id, payload_json FROM receipts WHERE receipt_id=?",
-                    (row["receipt_id"],),
-                ).fetchone()
-            if stored != (self.scope_id, payload):
-                raise DurableReceiptError("conflicting_durable_receipt")
-        finally:
-            connection.close()
+        with _DURABLE_DB_LOCK:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO receipts(receipt_id, scope_id, payload_json) VALUES (?, ?, ?)",
+                        (row["receipt_id"], self.scope_id, payload),
+                    )
+                    stored = connection.execute(
+                        "SELECT scope_id, payload_json FROM receipts WHERE receipt_id=?",
+                        (row["receipt_id"],),
+                    ).fetchone()
+                if stored != (self.scope_id, payload):
+                    raise DurableReceiptError("conflicting_durable_receipt")
+            finally:
+                connection.close()
 
     def record(self, name, arguments, result):
         body = result if isinstance(result, str) else canonical_json(result)
@@ -118,12 +146,13 @@ class ReceiptStore:
                "result_json": body, "result_sha256": hashlib.sha256(body.encode()).hexdigest()}
         with self._lock:
             if self.versioned_attempts:
-                row['attempt_ordinal'] = 1 + sum(r.get('scope_id') == self.scope_id and r.get('tool_name') == name
-                    and r.get('tool_args_json') == row['tool_args_json'] for r in self._rows.values())
+                row['attempt_ordinal'] = 1 + len(self._call_index.get(
+                    (self.scope_id, name, row['tool_args_json']), {}))
             row["receipt_id"] = "er_" + digest(row)
             self._write_durable(row)
             self._rows[row["receipt_id"]] = row
             self._new[row["receipt_id"]] = row
+            self._index_call(row)
         return deepcopy(row)
 
     def get(self, receipt_id):
@@ -164,6 +193,7 @@ class ReceiptStore:
             self._write_durable(row)
             self._rows[row["receipt_id"]] = deepcopy(row)
             self._new[row["receipt_id"]] = deepcopy(row)
+            self._index_call(row)
         return deepcopy(row)
 
     def rows(self):
@@ -188,16 +218,27 @@ def validate_receipt(row, context):
 
 def call_with_receipt(func, context, args, kwargs):
     """Capture full actual arguments and result, then expose only its identifier."""
+    from skills.evidence_reliability.scripts.handoff import enabled
+    store = context.get("_receipt_store")
+    if store is not None and enabled(context) and func.__name__ not in {
+        'fetch_evidence_receipt', 'list_run_receipts',
+    }:
+        bound = inspect.signature(func).bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = canonical_json(dict(bound.arguments))
+        with store.call_lock(func.__name__, key):
+            return _call_with_receipt(func, context, args, kwargs, key)
+    return _call_with_receipt(func, context, args, kwargs)
+
+
+def _call_with_receipt(func, context, args, kwargs, call_key=None):
     store = context.get("_receipt_store")
     from skills.evidence_reliability.scripts.handoff import enabled, positive_evidence, envelope
     if enabled(context) and func.__name__ in {'fetch_evidence_receipt','list_run_receipts'}:
         return func(*args, **kwargs)
     if store is not None and enabled(context) and func.__name__ != 'fetch_evidence_receipt':
-        bound = inspect.signature(func).bind(*args, **kwargs); bound.apply_defaults()
-        key = canonical_json(dict(bound.arguments))
-        prior = [r for r in store.rows() if r['scope_id'] == store.scope_id
-                 and r['tool_name'] == func.__name__ and r['tool_args_json'] == key
-                 and validate_receipt(r, context)]
+        prior = [r for r in store.call_rows(func.__name__, call_key)
+                 if validate_receipt(r, context)]
         good = next((r for r in reversed(prior) if positive_evidence(r)), None)
         if good is not None or len(prior) >= 2:
             return canonical_json(envelope(good or prior[-1], context, reused=True))
@@ -276,6 +317,13 @@ def bind_claim_receipts(claims, rows, context):
     table = {r.get("receipt_id"): r for r in rows}
     errors = []
     for claim in claims:
+        if not isinstance(claim, dict):
+            errors.append({
+                "claim_id": None, "owner": "unknown", "reason": "invalid_claim_row",
+                "source_handle": None,
+                "recovery": "Return each citation as a structured CitedClaim object; do not use null or scalar rows.",
+            })
+            continue
         from skills.evidence_reliability.scripts.handoff import enabled
         if enabled(context):
             from skills.evidence_reliability.scripts.binding import bind_one
@@ -301,39 +349,6 @@ def bind_claim_receipts(claims, rows, context):
             errors.append(_error(claim, owner, "conflicting_execution_handles"))
             continue
         rid = receipt_id or evidence_handle
-        if not rid and claim.get("tool_name"):
-            # Legacy-shaped claims may omit the handle. Recover only a unique,
-            # exact executed call after applying the real function defaults.
-            # This never creates evidence from the model's recollection alone.
-            from nodes.node_citation_verify.scripts.verify_citations import CITATION_TOOL_REGISTRY, _normalize_replay_tool_args
-            fn = CITATION_TOOL_REGISTRY.get(claim["tool_name"])
-            args = claim.get("tool_args")
-            if args is None:
-                try:
-                    args = json.loads(claim.get("tool_args_json") or "null")
-                except ValueError:
-                    args = None
-            if fn is not None and isinstance(args, dict):
-                try:
-                    normalized = _normalize_replay_tool_args(claim["tool_name"], args)
-                    bound = inspect.signature(fn).bind(**normalized)
-                    bound.apply_defaults()
-                    scope = store.scope_id if store else None
-                    def recorded_arguments(row):
-                        try:
-                            saved = inspect.signature(fn).bind(**json.loads(row['tool_args_json']))
-                            saved.apply_defaults()
-                            return canonical_json(dict(saved.arguments))
-                        except (ValueError, TypeError):
-                            return None
-                    matches = [r for r in rows if r.get("tool_name") == claim["tool_name"]
-                               and (not scope or r.get("scope_id") == scope)
-                               and validate_receipt(r, context)
-                               and recorded_arguments(r) == canonical_json(dict(bound.arguments))]
-                    if len(matches) == 1:
-                        rid = matches[0]["receipt_id"]
-                except (TypeError, ValueError):
-                    rid = None
         if not rid:
             errors.append(_error(claim, owner, "missing_execution_handle"))
             continue
@@ -344,9 +359,12 @@ def bind_claim_receipts(claims, rows, context):
         if store and row.get("scope_id") != store.scope_id:
             errors.append(_error(claim, owner, "claim_handle_owned_by_another_specialist"))
             continue
+        if row["tool_name"] == "normalize_drug_name_skill":
+            errors.append(_error(claim, owner, "normalization_metadata_is_not_clinical_evidence"))
+            continue
         if row["tool_name"] == "fetch_evidence_receipt":
             from skills.evidence_reliability.scripts.handoff import (
-                body_of, positive_evidence, resolve_handle,
+                body_of, read_parent_error, resolve_handle,
             )
             try:
                 parent_row, _ = resolve_handle(
@@ -357,17 +375,9 @@ def bind_claim_receipts(claims, rows, context):
                 errors.append(_error(
                     claim, owner, "parent_receipt_has_no_successful_evidence"))
                 continue
-            parent_body = body_of(parent_row)
-            read = body_of(row)
-            partial_section = (
-                parent_body.get("status") == "partial"
-                and parent_body.get("retrieval_status") == "partial_content"
-                and read.get("source_kind") == "label_section"
-                and read.get("source_selector", "").startswith("section:")
-            )
-            if not positive_evidence(parent_row) and not partial_section:
-                errors.append(_error(
-                    claim, owner, "parent_receipt_has_no_successful_evidence"))
+            reason = read_parent_error(parent_row, row)
+            if reason:
+                errors.append(_error(claim, owner, reason))
                 continue
         from nodes.node_citation_verify.scripts.verify_citations import (
             _is_json_tool_success, _is_search_evidence_hit,

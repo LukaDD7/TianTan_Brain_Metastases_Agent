@@ -56,21 +56,25 @@ def test_duplicate_persisted_receipt_rows_remain_one_logical_handle():
     assert claim['source_core_summary']=='WARN'
 
 
-def test_duplicate_receipts_do_not_hide_exact_tool_call_compatibility_recovery():
+def test_duplicate_receipts_do_not_authorize_missing_handle_recovery():
     ctx=context()
     row=ctx['_receipt_store'].record('cns_drug_db_skill',{'drug_name':'synthetic'},json.dumps({
         'status':'success','text':'actual local result'}))
     claim={'claim':'synthetic local fact','tool_name':'cns_drug_db_skill',
            'tool_args':{'drug_name':'synthetic'}}
 
-    assert bind_claim_receipts([claim],[row,dict(row)],ctx)==[]
-    assert claim['evidence_handle']==receipt_handle(row)
+    findings = bind_claim_receipts([claim],[row,dict(row)],ctx)
+    assert [finding['reason'] for finding in findings] == ['missing_execution_handle']
+    assert 'evidence_handle' not in claim
 
 
 def test_failed_label_receipt_directs_agent_to_disclosure_not_clinical_citation():
     ctx=context()
     row=ctx['_receipt_store'].record('pharmacy_label_lookup',{'drug_name':'unavailable'},json.dumps({
-        'status':'error','retrieval_status':'error','reason':'no_hits','safety_sections':{}}))
+        'status':'error','retrieval_status':'error','reason':'no_hits','safety_sections':{},
+        'attempts':[{'source':'DailyMed','request_ok':False,'error':'fixture network outage'}]}))
+    view=envelope(row,ctx)
+    assert view['attempts'][0]['error']=='fixture network outage'
 
     findings=bind_claim_receipts([{'claim':'No label was retrieved; no dose rule is asserted.',
                                    'evidence_handle':receipt_handle(row)}],[row],ctx)
@@ -78,6 +82,26 @@ def test_failed_label_receipt_directs_agent_to_disclosure_not_clinical_citation(
     assert findings[0]['reason']=='retrieval_failure_is_not_clinical_evidence'
     assert 'evidence_obligations' in findings[0]['recovery']
     assert 'remove this CitedClaim' in findings[0]['recovery']
+
+
+def test_failed_label_attempts_have_an_independent_transport_bound():
+    ctx = context()
+    attempts = [{
+        'source': 'DailyMed', 'query': 'q' * 900, 'request_ok': False,
+        'error': 'e' * 900, 'unexpected_bulk': 'x' * 10000,
+    } for _ in range(1000)]
+    row = ctx['_receipt_store'].record(
+        'pharmacy_label_lookup', {'drug_name': 'unavailable'}, json.dumps({
+            'status': 'error', 'retrieval_status': 'error', 'safety_sections': {},
+            'attempts': attempts,
+        }))
+    view = envelope(row, ctx)
+    assert len(view['attempts']) == 24
+    assert view['attempts_omitted'] == 976
+    assert len(view['attempts'][0]['error']) == 500
+    assert 'unexpected_bulk' not in json.dumps(view)
+    assert len(json.dumps(view)) < 40000
+    assert not view['read_required'] and 'next_read' not in view
 
 
 def test_failed_label_raw_read_cannot_be_verified_by_citation_replay():
@@ -112,6 +136,72 @@ def test_failed_label_raw_read_cannot_be_verified_by_citation_replay():
     assert claim['verification_warning'] == 'parent_receipt_has_no_successful_evidence'
 
 
+def test_successful_normalization_read_requires_withdrawal_not_repeated_source_repair():
+    from nodes.node_citation_verify.scripts.verify_citations import verify_citations
+    from skills.molecular_evidence_tools.scripts.api_tools import normalize_drug_name_skill
+
+    ctx = context()
+    parent = ctx['_receipt_store'].record(
+        'normalize_drug_name_skill', {'drug_name': '依沃西单抗'},
+        normalize_drug_name_skill('依沃西单抗'))
+    with evidence_context(ctx):
+        read = json.loads(fetch_evidence_receipt(receipt_handle(parent)))
+        claim = {
+            'claim_id': 'ph_ivi_identity',
+            'claim': '依沃西单抗的规范名为 ivonescimab，为 PD-1/VEGF-A 双特异性抗体。',
+            'citation': 'normalize_drug_name_skill（依沃西单抗）',
+            'evidence_handle': read['evidence_handle'],
+            'evidence_level': '工具命名规范化结果（非临床疗效证据）',
+        }
+        findings = bind_claim_receipts([claim], ctx['_receipt_store'].rows(), ctx)
+        updated, verified, failed, skipped = verify_citations(
+            [dict(claim)], evidence_receipts=ctx['_receipt_store'].rows())
+
+    reason = 'normalization_metadata_is_not_clinical_evidence'
+    assert findings[0]['reason'] == reason
+    assert 'withdraw_claim_ids' in findings[0]['recovery']
+    assert 'Do not read or query this receipt again' in findings[0]['recovery']
+    assert updated[0]['physical_replay_status'] == 'failed'
+    assert updated[0]['verification_warning'] == reason
+    assert (verified, failed, skipped) == (0, 1, 0)
+
+
+def test_direct_normalization_handle_cannot_bypass_read_parent_policy():
+    ctx = context()
+    parent = ctx['_receipt_store'].record(
+        'normalize_drug_name_skill', {'drug_name': '依沃西单抗'}, json.dumps({
+            'status': 'success', 'normalization_status': 'matched_alias',
+            'canonical_drug_name': 'ivonescimab',
+        }))
+
+    findings = bind_claim_receipts([{
+        'claim_id': 'ph_ivi_identity', 'claim': 'canonical name is ivonescimab',
+        'evidence_handle': receipt_handle(parent),
+    }], ctx['_receipt_store'].rows(), ctx)
+
+    assert [finding['reason'] for finding in findings] == [
+        'normalization_metadata_is_not_clinical_evidence']
+
+
+def test_legacy_direct_normalization_handle_is_also_not_clinical_evidence():
+    ctx = validate_context({'receipt_run_id': 'test'})
+    store = ReceiptStore(ctx, 'test/pharmacy')
+    ctx['_receipt_store'] = store
+    parent = store.record(
+        'normalize_drug_name_skill', {'drug_name': '依沃西单抗'}, json.dumps({
+            'status': 'success', 'normalization_status': 'matched_alias',
+            'canonical_drug_name': 'ivonescimab',
+        }))
+
+    findings = bind_claim_receipts([{
+        'claim_id': 'ph_ivi_identity', 'claim': 'canonical name is ivonescimab',
+        'evidence_handle': parent['receipt_id'],
+    }], store.rows(), ctx)
+
+    assert [finding['reason'] for finding in findings] == [
+        'normalization_metadata_is_not_clinical_evidence']
+
+
 def test_patient_observation_cannot_override_an_external_handle_binding_failure():
     from nodes.node_citation_verify.scripts.verify_citations import verify_citations
     ctx = context()
@@ -142,7 +232,7 @@ def test_success_reuse_and_bounded_failure_retry_do_not_cache_events_as_evidence
     def transport(query: str='x'):
         """Local deterministic transport exercise."""
         calls.append(query)
-        return json.dumps({'status':'success','text':'actual result'})
+        return json.dumps({'status':'success','hits':[{'text':'actual result'}]})
     bound=bind_evidence_tool(transport,ctx)
     # Use an allowed tool name, preserving the concrete local dependency.
     transport.__name__='search_evidence';bound=bind_evidence_tool(transport,ctx)
@@ -155,6 +245,52 @@ def test_success_reuse_and_bounded_failure_retry_do_not_cache_events_as_evidence
     failure.__name__='search_evidence';bound=bind_evidence_tool(failure,ctx)
     for _ in range(4):bound()
     assert calls.count('fail')==2
+
+
+@pytest.mark.parametrize(("tool_name", "empty_result", "recovered_result"), [
+    (
+        "search_evidence",
+        {"status": "success", "hits": []},
+        {"status": "success", "hits": [{"text": "recovered guideline hit"}]},
+    ),
+    (
+        "oncokb_query_skill",
+        {
+            "status": "success", "result_class": "no_oncokb_annotation",
+            "oncogenic": "Unknown", "therapy_options": [],
+        },
+        {
+            "status": "success", "result_class": "biological_annotation_only",
+            "oncogenic": "Unknown", "therapy_options": [],
+        },
+    ),
+])
+def test_restored_empty_receipt_does_not_block_a_real_recovery_query(
+        tool_name, empty_result, recovered_result):
+    ctx = context()
+    scope = ctx['_receipt_store'].scope_id
+    historical = ctx['_receipt_store'].record(
+        tool_name, {"query": "x"}, empty_result)
+    ctx['_receipt_store'] = ReceiptStore(
+        ctx, scope, existing=ctx['_receipt_store'].rows())
+    calls = []
+
+    def recovery(query: str = "x"):
+        calls.append(query)
+        return json.dumps(recovered_result)
+
+    recovery.__name__ = tool_name
+    bound = bind_evidence_tool(recovery, ctx)
+    with evidence_context(ctx):
+        result = json.loads(bound())
+
+    assert calls == ["x"]
+    assert result["reused"] is False
+    assert result["evidence_receipt_id"] != historical["receipt_id"]
+    if tool_name == "search_evidence":
+        assert result["hits"][0]["text"] == "recovered guideline hit"
+    else:
+        assert result["result_class"] == "biological_annotation_only"
 
 
 def test_handles_reject_tampering_ambiguous_hits_and_foreign_owner():
@@ -258,6 +394,68 @@ def test_contradictory_source_identity_fields_never_match(identity):
     assert reconcile_drug(target, {'identity': identity})['status'] != 'matched'
 
 
+def test_declared_salt_biosimilar_and_manufacturer_confirm_real_label_identities():
+    irinotecan = {'identity': {
+        'canonical_name': 'irinotecan', 'active_ingredients': ['IRINOTECAN HYDROCHLORIDE'],
+        'product': 'IRINOTECAN HYDROCHLORIDE INJECTION, SOLUTION [BLUEPOINT LABORATORIES]',
+        'route': 'intravenous', 'routes': ['INTRAVENOUS'],
+    }}
+    bevacizumab = {'identity': {
+        'canonical_name': 'bevacizumab', 'active_ingredients': ['BEVACIZUMAB'],
+        'product': 'VEGZELMA (BEVACIZUMAB-ADCD) INJECTION, SOLUTION [CELLTRION USA, INC.]',
+        'route': 'intravenous', 'routes': ['INTRAVENOUS'],
+    }}
+    assert reconcile_drug('irinotecan', irinotecan, 'iv')['status'] == 'matched'
+    assert reconcile_drug('bevacizumab', bevacizumab, 'iv')['status'] == 'matched'
+    assert reconcile_drug('irinotecan', irinotecan, 'oral')['status'] != 'matched'
+    assert reconcile_drug('bevacizumab', bevacizumab, 'oral')['status'] != 'matched'
+
+    for source, target, product in (
+            (irinotecan, 'irinotecan',
+             'IRINOTECAN HYDROCHLORIDE AND CISPLATIN INJECTION [BLUEPOINT LABORATORIES]'),
+            (irinotecan, 'irinotecan',
+             'IRINOTECAN HYDROCHLORIDE INJECTION [CISPLATIN LABORATORIES]'),
+            (bevacizumab, 'bevacizumab',
+             'VEGZELMA (BEVACIZUMAB-ADCD) AND CISPLATIN INJECTION [CELLTRION USA, INC.]'),
+            (bevacizumab, 'bevacizumab',
+             'VEGZELMA (BEVACIZUMAB-ADCD) INJECTION [NIVOLUMAB, INC.]'),
+            (bevacizumab, 'bevacizumab',
+             'UNREGISTERED (BEVACIZUMAB-ADCD) INJECTION [CELLTRION USA, INC.]')):
+        conflict = {'identity': {**source['identity'], 'product': product}}
+        assert reconcile_drug(target, conflict, 'iv')['status'] != 'matched'
+
+
+@pytest.mark.parametrize('target,product', [
+    ('temozolomide', 'TEMOZOLOMIDE CAPSULE [OPKO PHARMACEUTICALS, LLC]'),
+    ('capecitabine', 'CAPECITABINE (CAPECITABINE) TABLET, FILM COATED '
+                    '[NORTHSTAR RXLLC]'),
+    ('levothyroxine', 'LEVOTHYROXINE SODIUM TABLET '
+                      '[PREFERRED PHARMACEUTICALS, INC.]'),
+])
+def test_unlisted_manufacturer_does_not_override_matching_active_ingredient(target, product):
+    active = 'LEVOTHYROXINE SODIUM' if target == 'levothyroxine' else target.upper()
+    identity = {'canonical_name': target, 'active_ingredients': [active],
+                'product': product, 'route': 'oral'}
+    assert reconcile_drug(target, {'identity': identity}, 'oral')['status'] == 'matched'
+
+
+@pytest.mark.parametrize('manufacturer', ['某某纳武利尤单抗', '厂商nivolumab'])
+def test_embedded_other_drug_in_manufacturer_never_matches(manufacturer):
+    identity = {'canonical_name': 'levothyroxine', 'active_ingredients': ['LEVOTHYROXINE'],
+                'product': f'LEVOTHYROXINE [{manufacturer}]', 'route': 'oral'}
+    assert reconcile_drug('levothyroxine', {'identity': identity}, 'oral')['status'] != 'matched'
+
+
+@pytest.mark.parametrize('manufacturer', [
+    'ACME AND CO', 'ACME PLUS CO', 'ACME WITHOUT CO',
+    'SALIM TANG PHARMA', 'SALIM TAI PHARMA',
+])
+def test_manufacturer_language_is_not_product_combination_or_negation(manufacturer):
+    identity = {'canonical_name': 'levothyroxine', 'active_ingredients': ['LEVOTHYROXINE'],
+                'product': f'LEVOTHYROXINE [{manufacturer}]', 'route': 'oral'}
+    assert reconcile_drug('levothyroxine', {'identity': identity}, 'oral')['status'] == 'matched'
+
+
 def test_route_collection_matches_any_declared_route_regardless_of_order():
     result = {'identity': {'canonical_name': 'pemetrexed', 'active_ingredients': ['PEMETREXED'],
                            'routes': ['ORAL', 'INTRAVENOUS']}}
@@ -328,6 +526,10 @@ def test_source_declared_identity_does_not_require_a_local_alias():
                          'generic_names': ['DATOPOTAMAB DERUXTECAN'],
                          'routes': ['INTRAVENOUS']}}
     assert reconcile_drug('datopotamab deruxtecan', dato, 'intravenous')['status'] == 'matched'
+    tdxd = {'identity': {'canonical_name': 'trastuzumab deruxtecan',
+                         'generic_names': ['FAM-TRASTUZUMAB DERUXTECAN-NXKI'],
+                         'product': 'Enhertu', 'routes': ['INTRAVENOUS']}}
+    assert reconcile_drug('trastuzumab deruxtecan', tdxd, 'intravenous')['status'] == 'matched'
     query_echo = {'identity': {'canonical_name': 'datopotamab deruxtecan',
                                'route': 'intravenous'}}
     assert reconcile_drug('datopotamab deruxtecan', query_echo, 'iv')['status'] == 'needs_identity_review'
@@ -390,17 +592,19 @@ def test_read_handle_resolves_parent_for_continuation_and_another_section():
         second=json.loads(fetch_evidence_receipt(first['evidence_handle'],offset=first['continuation_offset']))
         warning=json.loads(fetch_evidence_receipt(first['evidence_handle'],section='warnings_precautions'))
     assert second['text']=='A'*12000 and second['offset']==12000
+    assert 'copy next_read.tool_name and next_read.args exactly' in first['read_instruction']
     assert warning['text']=='WARN' and warning['parent_receipt_id']==row['receipt_id']
 
 
-def test_unique_actual_call_args_recover_binding_but_missing_args_do_not_guess():
+def test_exact_actual_call_args_do_not_replace_an_explicit_execution_handle():
     import inspect
-    from nodes.node_citation_verify.scripts.verify_citations import CITATION_TOOL_REGISTRY
-    ctx=context();fn=CITATION_TOOL_REGISTRY['fetch_evidence_passage'];args=inspect.signature(fn).bind('synthetic',1,10);args.apply_defaults()
+    from skills.clinical_evidence_retrieval import fetch_evidence_passage
+    ctx=context();args=inspect.signature(fetch_evidence_passage).bind('synthetic',1,10);args.apply_defaults()
     row=ctx['_receipt_store'].record('fetch_evidence_passage',dict(args.arguments),json.dumps({'hits':[{'text':'actual visible text','provenance':{}}]}))
     c={'claim':'legacy exact args','tool_name':'fetch_evidence_passage','tool_args':{'corpus_id':'synthetic','start_line':1,'end_line':10}}
-    assert not bind_claim_receipts([c],[row],ctx) and c['evidence_receipt_id']==row['receipt_id']
-    assert bind_claim_receipts([{'claim':'not enough','tool_name':'fetch_evidence_passage'}],[row],ctx)
+    findings = bind_claim_receipts([c],[row],ctx)
+    assert [finding['reason'] for finding in findings] == ['missing_execution_handle']
+    assert 'evidence_receipt_id' not in c
 
 
 def test_label_section_window_binds_and_full_reads_still_aggregate():

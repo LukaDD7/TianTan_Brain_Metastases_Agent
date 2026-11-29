@@ -20,6 +20,7 @@ import json
 import sqlite3
 import sys
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ DEFAULT_AGENTS = [
     "molecular-pathology-specialist",
     "neurosurgery-specialist",
     "radiation-oncology-specialist",
+    "oncology-pharmacy-specialist",
     "evidence-auditor",
 ]
 
@@ -43,7 +45,7 @@ def _resolve_thread_id(db_path: Path, session: str, agent: str) -> str:
     """Resolve actual frozen-run IDs before applying the legacy prefix."""
     expected = f"/{agent}"
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             threads = [row[0] for row in conn.execute("select distinct thread_id from writes where thread_id like ?", (f"%{expected}",))]
     except sqlite3.OperationalError as exc:
         if "no such table: writes" not in str(exc):
@@ -57,8 +59,6 @@ def _resolve_thread_id(db_path: Path, session: str, agent: str) -> str:
     for candidate in candidates:
         if candidate in threads:
             return candidate
-    if len(threads) == 1:
-        return threads[0]
     raise ValueError(f"Could not resolve thread for {session}/{agent}; available: {sorted(threads)}")
 
 
@@ -105,9 +105,10 @@ def _message_to_record(message: Any) -> dict[str, Any]:
 
 
 def _load_rows(db_path: Path, thread_id: str) -> list[sqlite3.Row]:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn.execute(
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                check_same_thread=False)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
         """
         select rowid, checkpoint_id, task_id, idx, channel, type, value
         from writes
@@ -115,14 +116,14 @@ def _load_rows(db_path: Path, thread_id: str) -> list[sqlite3.Row]:
         order by rowid asc
         """,
         (thread_id,),
-    ).fetchall()
+        ).fetchall()
 
 
 def dump_agent(session: str, agent: str, trace_dir: Path) -> dict[str, Any]:
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     db_path = _db_path(trace_dir, agent)
-    thread_id = _resolve_thread_id(db_path, session, agent) if db_path.exists() else f"{session}/{agent}"
+    thread_id = f"{session}/{agent}"
     result: dict[str, Any] = {
         "agent": agent,
         "thread_id": thread_id,
@@ -139,8 +140,12 @@ def dump_agent(session: str, agent: str, trace_dir: Path) -> dict[str, Any]:
         return result
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
-        saver = SqliteSaver(conn)
+        thread_id = _resolve_thread_id(db_path, session, agent)
+        result["thread_id"] = thread_id
+        # Only the serializer is needed below; no connection is retained.
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                    check_same_thread=False)) as conn:
+            saver = SqliteSaver(conn)
         rows = _load_rows(db_path, thread_id)
         if not rows:
             result["errors"].append(f"no writes for resolved thread_id: {thread_id}")

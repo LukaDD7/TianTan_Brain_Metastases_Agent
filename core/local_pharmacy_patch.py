@@ -82,6 +82,10 @@ def _withdrawal_negated(clause):
     return bool(
         re.search(r"(?:没有|并非|不|未|没|非|无)(?:(?!撤回|删除|移除).){0,8}(?:撤回|删除|移除)", clause)
         or re.search(r"(?:not|no|never|n't)(?:(?!withdraw).){0,40}withdraw",
+                     clause, flags=re.IGNORECASE)
+        or re.search(r"\bwithdraw\w*\s+(?:(?:is|was|are|were)\s+)?(?:not|never)\b",
+                     clause, flags=re.IGNORECASE)
+        or re.search(r"\bwithdraw\w*\s*(?:status\s*)?[:=—–-]\s*(?:not|no|never)\b",
                      clause, flags=re.IGNORECASE))
 
 
@@ -94,11 +98,20 @@ def _withdrawal_pending(clause):
                      clause, flags=re.IGNORECASE))
 
 
+def _without_disclosure_container_labels(clause):
+    return re.sub(r"\blocal_rejected_alternatives\b", "", clause, flags=re.IGNORECASE)
+
+
 def _claim_id_withdrawn(disclosure, claim_id):
     clauses = [clause for clause in re.split(r"[,，。；;！？!?\n]+|但", disclosure) if clause]
     target_clauses = [clause for clause in clauses if _claim_id_mentioned(clause, claim_id)]
-    if any(any(marker in clause.casefold()
-               for marker in RETENTION_MARKERS + WITHDRAWAL_REJECTION_MARKERS)
+    question_negated = any(re.search(
+        re.escape(clause.rstrip()) + r"\s*\?\s*(?:no|not|never)\b",
+        disclosure, flags=re.IGNORECASE) for clause in target_clauses)
+    if question_negated or any(any(marker in clause.casefold()
+               for marker in RETENTION_MARKERS)
+           or any(marker in _without_disclosure_container_labels(clause).casefold()
+                  for marker in WITHDRAWAL_REJECTION_MARKERS)
            or _withdrawal_negated(clause) or _withdrawal_pending(clause)
            for clause in target_clauses):
         return False
@@ -115,8 +128,9 @@ def _claim_id_withdrawn(disclosure, claim_id):
     return any(
         any(marker in clause.casefold() for marker in WITHDRAWAL_ACTION_MARKERS)
         and any(marker in clause.casefold() for marker in COLLECTIVE_MARKERS)
-        and not any(marker in clause.casefold()
-                    for marker in COLLECTIVE_EXCLUSION_MARKERS + WITHDRAWAL_REJECTION_MARKERS)
+        and not any(marker in clause.casefold() for marker in COLLECTIVE_EXCLUSION_MARKERS)
+        and not any(marker in _without_disclosure_container_labels(clause).casefold()
+                    for marker in WITHDRAWAL_REJECTION_MARKERS)
         and not _withdrawal_negated(clause)
         and not _withdrawal_pending(clause)
         and not re.search(any_claim_id, clause)
@@ -218,11 +232,9 @@ def _disclosure_elements(value):
     return [value]
 
 
-def require_complete_withdrawal_disclosure(
-        output, claim_id, *, require_explicit_next_step=False, require_reason=True):
-    """Mechanical visibility of withdrawal rationale, never automatic approval."""
+def _withdrawal_disclosure_elements(output):
     from core.revision_context import iter_claim_collections, submitted_clinical_observation
-    projection = submitted_clinical_observation(output)
+    projection = submitted_clinical_observation(output, enforce_limits=False)
     claim_fields = {name for name, _ in iter_claim_collections(projection)}
     assessment = projection.get("pharmacy_assessment") or {}
     disclosures = []
@@ -233,7 +245,21 @@ def require_complete_withdrawal_disclosure(
         if name == "pharmacy_assessment" or name in claim_fields:
             continue
         disclosures.extend(_disclosure_elements(value))
-    for element in disclosures:
+    return disclosures
+
+
+def withdrawal_disclosure_visible(output, claim_id, *, elements=None):
+    """Check exact-ID visibility only; clinical adequacy remains review-owned."""
+    elements = _withdrawal_disclosure_elements(output) if elements is None else elements
+    return any(_claim_id_withdrawn(
+        element if isinstance(element, str) else json.dumps(element, ensure_ascii=False), claim_id)
+        for element in elements)
+
+
+def require_complete_withdrawal_disclosure(
+        output, claim_id, *, require_explicit_next_step=False, require_reason=True):
+    """Mechanical visibility of withdrawal rationale, never automatic approval."""
+    for element in _withdrawal_disclosure_elements(output):
         disclosure = element if isinstance(element, str) else json.dumps(element, ensure_ascii=False)
         if not _claim_id_withdrawn(disclosure, claim_id):
             continue
@@ -290,6 +316,11 @@ def eligible_pharmacy_patch_task(task, record):
         return None
     finding = str(task.get("finding_id") or "")
     target = str(task.get("target_field") or "")
+    task_text = " ".join(str(task.get(key) or "") for key in (
+        "description", "required_action", "mechanical_failures"))
+    if ("normalization_metadata_is_not_clinical_evidence" in task_text
+            or "Drug-name normalization is operational metadata" in task_text):
+        return None
     if finding.startswith("binding_") and target.startswith("ph_"):
         return "evidence_handle"
     if target.startswith("fact_checks.") and task.get("acceptance_checks") == []:

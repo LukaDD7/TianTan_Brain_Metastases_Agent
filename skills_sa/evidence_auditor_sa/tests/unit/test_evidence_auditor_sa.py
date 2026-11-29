@@ -297,11 +297,18 @@ class TestSKILLMdFrontmatter:
         content = _read_skill_md()
         assert "航道限制" in content
 
-    def test_skill_md_body_has_egr_threshold(self):
+    def test_skill_md_body_delegates_egr_threshold_to_python(self):
         content = _read_skill_md()
-        assert "0.85" in content, "SKILL.md must contain EGR threshold 0.85"
+        assert "EGR/SCR、阈值和任务机械状态由 Python" in content
+        assert "不要输出或推算总分" in content
 
     def test_skill_md_body_has_sampling_protocol(self):
         content = _read_skill_md()
         assert "抽检" in content or "sampling" in content.lower() or "Sampling" in content, \
             "SKILL.md must describe sampling protocol"
+
+    def test_skill_md_requires_narrative_stop_status_consistency_review(self):
+        content = _read_skill_md()
+        assert "end_date_is_confirmed_permanent_stop" in content
+        assert "response_by_compartment与change_reason" in content
+        assert "一致的末次给药说明不是缺陷" in content

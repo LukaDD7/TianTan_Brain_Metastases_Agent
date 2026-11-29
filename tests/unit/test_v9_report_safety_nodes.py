@@ -91,7 +91,6 @@ def test_stage_2_uses_compact_recoverable_upstream_model_view():
 
 
 def test_rejected_clinical_payload_never_reaches_downstream_review_or_safety():
-    from core.audit_identity import _source_audit_projection
     from core.revision_context import revision_source_context
     from core.v9_orchestrator_graph import _reconcile_systemic_source, node_gate_3
     from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_context
@@ -106,7 +105,6 @@ def test_rejected_clinical_payload_never_reaches_downstream_review_or_safety():
     assert not valid_clinical_output(rejected)
     assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(source_context([rejected]))
     assert "REJECTED_CLINICAL_SENTINEL" not in revision_source_context([rejected], "imaging-specialist")
-    assert "REJECTED_CLINICAL_SENTINEL" not in json.dumps(_source_audit_projection(rejected))
     report = {"systemic_assessment": rejected["output"]["systemic_assessment"],
               "cns_exposure_assessment": {}, "treatment_options": []}
     warnings = _reconcile_systemic_source(report, [rejected])
@@ -292,7 +290,7 @@ def test_contract_failure_feeds_exact_validation_error_into_targeted_revision():
     error = (
         "1 validation error for PrimaryOncologyOutputV2\n"
         "systemic_assessment.treatment_history.1\n"
-        "  Value error, Explain that the last-recorded administration is not a confirmed permanent stop"
+        "  Value error, Last-recorded administration requires end_date_is_confirmed_permanent_stop=false"
     )
     state = {
         "patient_input": "synthetic",
@@ -312,7 +310,7 @@ def test_contract_failure_feeds_exact_validation_error_into_targeted_revision():
     assert "systemic_assessment.treatment_history.1" in request["instruction"]
     assert "do not restart evidence searches" in request["instruction"]
     reason = dispatch_sa_revisions({**state, **out})[0].arg["revision_reason"]
-    assert "last-recorded administration is not a confirmed permanent stop" in reason
+    assert "end_date_is_confirmed_permanent_stop=false" in reason
     assert "do not restart evidence searches" in reason
     assert "systemic_assessment.treatment_history.1" in reason
     assert '"finding_id": "repair_' in reason
@@ -394,6 +392,97 @@ def test_audit_quality_metrics_keeps_detected_violations_as_veto(pass_threshold)
     assert metrics["has_detected_violations"] is True
     assert metrics["auditor_passed"] is False
     assert metrics["passed"] is False
+
+
+def test_legacy_tool_output_is_incomplete_audit_not_zero_evidence(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from core.v9_orchestrator_graph import node_evidence_audit, node_gate_1
+
+    class ToolReadingAgent:
+        def stream(self, *args, **kwargs):
+            yield {"messages": [AIMessage(content="  1701\tSTRUCTURED CITATIONS TO VERIFY")]}
+
+    monkeypatch.setattr("core.v9_orchestrator_graph._DEEPAGENTS_AVAILABLE", True)
+    monkeypatch.setattr("core.v9_orchestrator_graph.create_deep_agent",
+                        lambda **kwargs: ToolReadingAgent())
+    monkeypatch.setattr("core.v9_orchestrator_graph.get_sa_config",
+                        lambda *args, **kwargs: {"system_prompt": "audit"})
+    state = {
+        "run_contract_context": {}, "patient_input": "synthetic",
+        "final_report": json.dumps({"claim_citations": []}),
+        "sa_outputs": [], "sa_revision_tasks": {}, "messages": [],
+    }
+
+    audited = node_evidence_audit(state)
+
+    assert audited["audit_result"]["audit_execution_status"] == "incomplete"
+    assert audited["audit_result"]["audit_execution_error"]["reason"] == (
+        "legacy_auditor_did_not_return_structured_audit")
+    assert audited["egr_score"] is None
+    gated = node_gate_1({**state, **audited})
+    assert gated["gate_1_metrics"]["egr"] is None
+    assert "0.000" not in gated["messages"][0].content
+
+    from core.run_artifacts import terminal_execution_reasons
+    from core.v9_orchestrator_graph import route_after_gate_1
+    for revision_count in (0, 3):
+        assert route_after_gate_1({
+            **state, **audited, **gated, "revision_count": revision_count,
+        }) == "node_orchestrator_failure_arbitration"
+    assert "current_report_audit_incomplete" in terminal_execution_reasons({
+        **state, **audited, **gated, "gate_3_passed": True,
+    })
+
+
+@pytest.mark.parametrize("execution_status", ["failed", "error", "partial"])
+def test_legacy_explicit_audit_execution_failure_cannot_pass_with_perfect_scores(
+        monkeypatch, execution_status):
+    from langchain_core.messages import AIMessage
+    from core.run_artifacts import terminal_execution_reasons
+    from core.v9_orchestrator_graph import (
+        node_evidence_audit, node_gate_1, route_after_gate_1)
+
+    payload = {
+        "audit_execution_status": execution_status,
+        "evidence_grounding_rate": 1.0,
+        "support_consistency_rate": 1.0,
+        "pass_threshold": True,
+        "audit_findings": [{
+            "support_consistency": True, "physical_traceability": True,
+        }],
+    }
+
+    class DirectModel:
+        def invoke(self, messages):
+            return AIMessage(content=json.dumps(payload))
+
+    monkeypatch.setattr("core.v9_orchestrator_graph._DEEPAGENTS_AVAILABLE", False)
+    monkeypatch.setattr("core.v9_orchestrator_graph.get_sa_config", lambda *args, **kwargs: {
+        "model": DirectModel(), "system_prompt": "audit",
+    })
+    monkeypatch.setattr("core.safety_invariants.run_safety_check", lambda *args: {
+        "passed": True, "critical_violations": [], "major_violations": [],
+        "minor_violations": [], "summary": "rules passed",
+    })
+    state = {
+        "run_contract_context": {}, "patient_input": "synthetic",
+        "final_report": json.dumps({"claim_citations": []}),
+        "sa_outputs": [], "sa_revision_tasks": {}, "messages": [],
+    }
+
+    audited = node_evidence_audit(state)
+    assert audited["audit_result"]["audit_execution_status"] == execution_status
+    assert audited["audit_passed"] is False
+    gated = node_gate_1({**state, **audited})
+    assert gated["gate_1_passed"] is False
+    assert gated["gate_1_metrics"]["audit_execution_passed"] is False
+    for revision_count in (0, 3):
+        assert route_after_gate_1({
+            **state, **audited, **gated, "revision_count": revision_count,
+        }) == "node_orchestrator_failure_arbitration"
+    assert "current_report_audit_incomplete" in terminal_execution_reasons({
+        **state, **audited, **gated, "gate_3_passed": True,
+    })
 
 
 @pytest.mark.parametrize("violation_shape", ["object", "json_string"])

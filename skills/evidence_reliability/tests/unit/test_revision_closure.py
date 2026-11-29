@@ -295,6 +295,10 @@ def test_withdrawing_unsupported_claim_is_a_submission_but_dangling_links_fail()
     new={**old,'source_revision':1,'output_id':'new','extraction_method':'structured_response','binding_findings':[],
          'output':{'oncology_citations':[],'limitations':'Source unavailable; no positive recommendation.'}}
     checked=evaluate_tasks(ledger,[new]);task=checked[PO+':binding_c']
+    assert task['status']=='unresolved' and task['withdrawn_claim_ids']==['c']
+    new['output']['local_rejected_alternatives']=[
+        'c withdrawn because the prior wording was unsupported; reassess only with direct evidence']
+    checked=evaluate_tasks(ledger,[new]);task=checked[PO+':binding_c']
     assert task['status']=='awaiting_clinical_review' and task['withdrawn_claim_ids']==['c']
     new['output']['systemic_assessment']={'evidence_ids':['c']}
     assert evaluate_tasks(ledger,[new])[PO+':binding_c']['status']=='unresolved'

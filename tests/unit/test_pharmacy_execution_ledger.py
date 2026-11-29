@@ -278,3 +278,26 @@ def test_model_view_is_complete_compact_and_contains_no_source_body(r13_receipts
                 assert_no_body_key(child)
 
     assert_no_body_key(view)
+
+
+def test_cross_specialist_parent_is_an_attempt_only_with_a_pharmacy_read(r13_receipts):
+    store, context, parents = r13_receipts
+    original = parents["osimertinib"]
+    upstream_store = ReceiptStore(context, "r13/primary-oncology-specialist")
+    upstream = upstream_store.record(
+        original["tool_name"], json.loads(original["tool_args_json"]),
+        json.loads(original["result_json"]))
+    pharmacy = ReceiptStore(context, SCOPE, [upstream])
+
+    without_read = build_pharmacy_execution_ledger([upstream], context, SCOPE)
+    assert without_read["attempts"] == []
+
+    read_context = {**context, "_receipt_store": pharmacy}
+    reads = _read_windows(
+        pharmacy, read_context, upstream, "dosage_administration", 12000, 1)
+    ledger = build_pharmacy_execution_ledger(pharmacy.rows(), context, SCOPE)
+
+    assert [row["receipt_id"] for row in ledger["attempts"]] == [upstream["receipt_id"]]
+    assert ledger["attempts"][0]["read_receipt_ids"] == [reads[0]["evidence_receipt_id"]]
+    assert ledger["attempts"][0]["covered_ranges"] == {
+        "section:dosage_administration": [[0, len(DOSAGE_TEXT)]]}

@@ -31,6 +31,34 @@ def valid_clinical_output(record):
     )
 
 
+def valid_submitted_clinical_output(record):
+    """Validate the exact specialist contract before independent clinical closure."""
+    if not valid_clinical_output(record):
+        return False
+    from schemas.v6_expert_schemas import (
+        ImagingOutput, MolecularOutput, NeurosurgeryOutput, OncologyPharmacyOutput,
+        RadiationOutput, read_primary_oncology_output,
+    )
+    schemas = {
+        "imaging-specialist": ImagingOutput,
+        "neurosurgery-specialist": NeurosurgeryOutput,
+        "radiation-oncology-specialist": RadiationOutput,
+        "molecular-pathology-specialist": MolecularOutput,
+        "oncology-pharmacy-specialist": OncologyPharmacyOutput,
+    }
+    try:
+        if record.get("agent") == "primary-oncology-specialist":
+            read_primary_oncology_output(record["output"])
+        else:
+            schema = schemas.get(record.get("agent"))
+            if schema is None:
+                return False
+            schema.model_validate(record["output"])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def clinical_output_unavailability(record):
     """Execution metadata for a source that cannot supply a clinical payload."""
     if not isinstance(record, dict):

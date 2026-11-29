@@ -64,7 +64,7 @@ def test_bounded_claim_audit_preserves_holistic_clinical_and_safety_findings(mon
                         assert 'CURRENT FINAL REPORT' in text
                         parsed = holistic
                     else:
-                        assert 'CURRENT FINAL REPORT' in text and 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in text
+                        assert 'CURRENT FINAL REPORT' not in text and 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in text
                         parsed = {'audit_findings':[judgment('c',True)]}
                     if not include_raw:
                         return parsed
@@ -92,8 +92,8 @@ def test_bounded_claim_audit_preserves_holistic_clinical_and_safety_findings(mon
     human = request['messages'][1]
     assert human['content'].startswith('cutoff') or 'AUTHORITATIVE ACTIVE-CLAIM BATCH' in human['content']
     assert '"context_role": "active_claims"' in human['content']
-    assert 'CONTEXT 2: CURRENT FINAL REPORT' in human['content']
-    assert 'CONTEXT 3: PATIENT RECORD (facts only)' in human['content']
+    assert 'CURRENT FINAL REPORT' not in human['content']
+    assert 'CONTEXT 2: PATIENT RECORD (facts only)' in human['content']
     assert hashlib.sha256(human['content'].encode()).hexdigest()==human['content_sha256']
     assert audit['_python_metrics']['egr']==1
 
@@ -132,7 +132,7 @@ def test_same_report_transport_recovery_preserves_prior_judgments_and_budget(mon
                                   'revision_resolutions': [], 'summary': 'same report'}
                     else:
                         text = payload[-1].content
-                        marker = '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH (this is the final report claim subset) ===\n'
+                        marker = '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH ===\n'
                         import json as json_module
                         batch = json_module.loads(text.split(marker, 1)[1].split(
                             '\n\n=== CONTEXT 2:', 1)[0])

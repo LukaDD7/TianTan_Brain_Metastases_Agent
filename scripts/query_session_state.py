@@ -30,14 +30,29 @@ from core.v9_orchestrator_graph import build_v9_mdt_graph, infer_patient_identit
 def resolve_session_thread_id(db_path: str, session_id: str) -> str:
     """Resolve frozen-run IDs before applying the legacy session prefix."""
     expected = session_id if session_id.startswith("mdt_session_") else f"mdt_session_{session_id}"
-    with sqlite3.connect(f"file:{Path(db_path)}?mode=ro&immutable=1", uri=True) as conn:
+    # A live checkpointer commits into WAL; immutable readers silently miss it.
+    with contextlib.closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         threads = [row[0] for row in conn.execute("select distinct thread_id from checkpoints")]
     for candidate in (session_id, expected):
         if candidate in threads:
             return candidate
-    if len(threads) == 1:
-        return threads[0]
     raise ValueError(f"Could not resolve {session_id}; available threads: {sorted(threads)}")
+
+
+def read_session_snapshot(db_path: str, thread_id: str):
+    """Apply graph reducers/pending writes using a physically read-only saver."""
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    class ReadOnlySqliteSaver(SqliteSaver):
+        def setup(self):
+            # Inspection requires an existing schema; never initialize/migrate it.
+            pass
+
+    with contextlib.closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                                           uri=True, check_same_thread=False)) as conn:
+        app = build_v9_mdt_graph(db_path=None)
+        app.checkpointer = ReadOnlySqliteSaver(conn)
+        return app.get_state({"configurable": {"thread_id": thread_id}})
 
 
 def format_separator(title: str, char: str = "=", width: int = 80) -> str:
@@ -72,12 +87,8 @@ def query_and_print_session(session_id: str, db_path: str):
         print(f"❌ Error: Database file not found at {db_path}")
         sys.exit(1)
 
-    # Compile the graph with SQLite checkpointer
-    app = build_v9_mdt_graph(db_path=db_path)
-    config = {"configurable": {"thread_id": thread_id}}
-
     try:
-        state = app.get_state(config)
+        state = read_session_snapshot(db_path, thread_id)
     except Exception as e:
         print(f"❌ Error while fetching state from checkpointer: {e}")
         sys.exit(1)

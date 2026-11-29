@@ -35,6 +35,25 @@ def _object(value):
     return result if isinstance(result, dict) else {}
 
 
+def execution_body_present(row, body=None):
+    body = _object(row.get("result_json") if body is None else body)
+
+    def present(value):
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, list):
+            return any(present(item) for item in value)
+        if isinstance(value, dict):
+            return any(present(value.get(key)) for key in (
+                "text", "abstract", "content", "passage", "summary", "snippet"))
+        return False
+
+    if row.get("tool_name") in LABEL_TOOLS:
+        sections = body.get("safety_sections")
+        return isinstance(sections, dict) and any(present(text) for text in sections.values())
+    return any(present(body.get(key)) for key in ("text", "hits", "articles", "trials"))
+
+
 def _required_sections(args):
     requested = args.get("required_sections") or []
     if isinstance(requested, str):
@@ -129,17 +148,14 @@ def _merge_ranges(ranges):
 
 def build_pharmacy_execution_ledger(receipts, context, pharmacy_scope) -> dict:
     """Build mechanical execution facts without inferring clinical fulfilment."""
-    rows = []
-    seen = set()
+    available = {}
     for row in receipts or ():
-        if not isinstance(row, dict) or row.get("scope_id") != pharmacy_scope:
+        if not isinstance(row, dict) or not validate_receipt(row, context):
             continue
         receipt_id = row.get("receipt_id")
-        if (not isinstance(receipt_id, str) or receipt_id in seen
-                or not validate_receipt(row, context)):
-            continue
-        seen.add(receipt_id)
-        rows.append(row)
+        if isinstance(receipt_id, str):
+            available.setdefault(receipt_id, row)
+    rows = [row for row in available.values() if row.get("scope_id") == pharmacy_scope]
 
     attempts = []
     attempt_by_id = {}
@@ -164,6 +180,14 @@ def build_pharmacy_execution_ledger(receipts, context, pharmacy_scope) -> dict:
         reads.append(read)
         parent_id = read["parent_receipt_id"]
         parent = attempt_by_id.get(parent_id)
+        if parent is None and parent_id in available:
+            parent_row = available[parent_id]
+            if parent_row["tool_name"] != "fetch_evidence_receipt":
+                parent = _attempt(parent_row, _object(parent_row.get("result_json")),
+                                  _object(parent_row.get("tool_args_json")))
+                attempts.append(parent)
+                attempt_by_id[parent_id] = parent
+                parent_rows[parent_id] = parent_row
         if parent is not None:
             parent["read_receipt_ids"].append(row["receipt_id"])
         text = body.get("text")

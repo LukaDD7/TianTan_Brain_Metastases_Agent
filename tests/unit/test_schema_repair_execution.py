@@ -267,6 +267,46 @@ def test_new_rejected_output_after_admitted_revision_still_gets_direct_repair():
     assert context["tool_contract_error"] == "Error: new missing status"
 
 
+def test_formal_repair_freezes_surgical_and_molecular_nested_citations():
+    from typing import Literal
+    from core.schema_repair import repair_specialist_output
+
+    class ClinicalCitations(BaseModel):
+        status: Literal["valid"]
+        surgical_rationale: list[dict] = Field(default_factory=list)
+        drug_safety_disclosures: list[dict] = Field(default_factory=list)
+        clinical_trial_options: list[dict] = Field(default_factory=list)
+
+    citation = {"claim_id": "real", "claim": "original claim", "evidence_handle": "Ereal"}
+    rejected = {
+        "status": "invalid",
+        "surgical_rationale": [citation],
+        "drug_safety_disclosures": [{"drug_name": "synthetic", "citation": citation}],
+        "clinical_trial_options": [{"title": "synthetic", "citation": citation}],
+    }
+    repaired = {
+        "status": "valid",
+        "surgical_rationale": [{**citation, "claim": "rewritten", "evidence_handle": "Einvented"}],
+        "drug_safety_disclosures": rejected["drug_safety_disclosures"],
+        "clinical_trial_options": rejected["clinical_trial_options"],
+    }
+    merged = repair_specialist_output(repaired, rejected, ClinicalCitations)
+    assert merged["surgical_rationale"] == [citation]
+
+    for field in ("drug_safety_disclosures", "clinical_trial_options"):
+        candidate = {
+            "status": "valid", "surgical_rationale": [citation],
+            "drug_safety_disclosures": rejected["drug_safety_disclosures"],
+            "clinical_trial_options": rejected["clinical_trial_options"],
+        }
+        candidate[field] = [{**rejected[field][0], "citation": {
+            **citation, "claim": "rewritten during formal repair",
+            "evidence_handle": "Einvented",
+        }}]
+        with pytest.raises(SchemaContractValidationError, match="cannot rewrite clinical citations"):
+            repair_specialist_output(candidate, rejected, ClinicalCitations)
+
+
 def test_projected_direct_repair_restores_omitted_fields_and_original_citations(monkeypatch):
     from typing import Literal
     import core.v9_orchestrator_graph as graph
@@ -487,10 +527,37 @@ def test_report_node_refuses_failed_current_source_before_buying_a_model_call(mo
         raise AssertionError("an unavailable clinical source must block report execution")
 
     monkeypatch.setattr(graph, "get_brain_client_langchain", forbidden_llm)
+    import hashlib
+    source = {
+        "claim_id": "claim-a", "claim": "current audited claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    report_json = json.dumps({
+        "mdt_consensus": "latest audited wording [patient record]",
+        "claim_citations": [source],
+    })
     result = graph.node_orchestrator_review({
         "patient_input": "synthetic",
-        "final_report": json.dumps({"claim_citations": []}),
-        "report_execution_receipt": {"status": "complete"},
+        "final_report": report_json,
+        "source_evidence_pool": [source],
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audited_report_sha256": hashlib.sha256(report_json.encode()).hexdigest(),
+            "audit_findings": [{
+                "claim_id": "claim-a", "patient_applicability": "not_applicable",
+            }],
+        },
+        "report_execution_receipt": {
+            "status": "complete",
+            "previous_report_audit": {
+                "audit_execution_status": "complete",
+                "audited_report_sha256": "previous-report",
+                "audit_findings": [{"claim_id": "claim-a", "patient_applicability": "applicable"}],
+            },
+            "revision_baseline": {"mdt_consensus": "older wording [REF-1]"},
+        },
         "sa_outputs": [{
             "agent": "primary-oncology-specialist", "status": "failed",
             "error_type": "SystemicContractValidationError", "error_message": "invalid Output",
@@ -504,6 +571,12 @@ def test_report_node_refuses_failed_current_source_before_buying_a_model_call(mo
     assert result["report_execution_receipt"]["status"] == "incomplete"
     assert result["report_execution_receipt"]["error_kind"] == "unavailable_clinical_source"
     assert result["report_execution_receipt"]["retryable"] is False
+    assert result["report_execution_receipt"]["previous_report_audit"][
+        "audited_report_sha256"] == hashlib.sha256(report_json.encode()).hexdigest()
+    assert result["report_execution_receipt"]["previous_report_audit"][
+        "audit_findings"][0]["patient_applicability"] == "not_applicable"
+    assert result["report_execution_receipt"]["revision_baseline"]["mdt_consensus"] == (
+        "latest audited wording [REF-1]")
     assert "revision_count" not in result
 
 
@@ -662,8 +735,18 @@ def test_required_clinical_list_completion_bypasses_formal_patch(monkeypatch):
         status: Literal["valid"]
         pharmacy_assessment: dict
 
-    rejected = {"status": "bad", "pharmacy_assessment": {
+        from pydantic import field_validator
+
+        @field_validator("pharmacy_assessment")
+        @classmethod
+        def require_fact_checks(cls, value):
+            if not value.get("fact_checks"):
+                raise ValueError("fact_checks must cover seven parameters")
+            return value
+
+    rejected = {"status": "valid", "pharmacy_assessment": {
         "fact_checks": [], "clinical_marker": "preserve-rejected-clinical-context",
+        "option_reviews": [{"source_option_id": "o1"}],
     }}
     messages = [AIMessage(content="", tool_calls=[{
         "id": "out-clinical", "name": "OncologyPharmacyOutput", "args": rejected,
@@ -677,30 +760,41 @@ def test_required_clinical_list_completion_bypasses_formal_patch(monkeypatch):
             raise AssertionError("clinical completion must not resume DeepAgent")
 
     completed = {"status": "valid", "pharmacy_assessment": {"fact_checks": [
-        {"parameter": name} for name in ("current_medications", "neutrophils", "platelets",
-                                        "renal_function", "hepatic_function", "prior_toxicity",
-                                        "patient_preferences")]}}
+        {"parameter": name, "status": "missing", "assessment": "Not reported"}
+        for name in ("current_medications", "neutrophils", "platelets",
+                     "renal_function", "hepatic_function", "prior_toxicity",
+                     "patient_preferences")]}}
 
     prompts = []
 
     class Model:
         def with_structured_output(self, schema):
-            assert schema is OncologyPharmacyOutput, "formal SchemaRepairEnvelope must not be purchased"
+            from core.schema_repair import PharmacyFactChecksCompletion
+            assert schema is PharmacyFactChecksCompletion, (
+                "only the seven fact checks should be purchased")
             def invoke(messages):
                 prompts.append(messages[-1].content)
-                return OncologyPharmacyOutput.model_validate(completed)
+                return PharmacyFactChecksCompletion(
+                    fact_checks=completed["pharmacy_assessment"]["fact_checks"])
             return SimpleNamespace(invoke=invoke)
 
     monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
     monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
         "model": Model(), "system_prompt": "repair",
         "response_format": SimpleNamespace(schema=OncologyPharmacyOutput)})
-    record = graph.call_specialist({"agent_name": "imaging-specialist", "patient_input": "synthetic"})["sa_outputs"][0]
+    record = graph.call_specialist({"agent_name": graph.PHARMACY_AGENT, "patient_input": "synthetic"})["sa_outputs"][0]
     assert record["status"] == "success"
-    assert record["output"] == completed
+    assert record["output"]["status"] == "valid"
+    assert record["output"]["pharmacy_assessment"]["clinical_marker"] == (
+        "preserve-rejected-clinical-context")
+    assert len(record["output"]["pharmacy_assessment"]["fact_checks"]) == 7
+    for row, original in zip(record["output"]["pharmacy_assessment"]["fact_checks"],
+                             completed["pharmacy_assessment"]["fact_checks"]):
+        assert all(row[key] == value for key, value in original.items())
     assert record["formal_repair_attempted"] is False
     assert record["path"] == "deepagent+direct_structured_completion"
-    assert "preserve-rejected-clinical-context" in prompts[0]
+    assert "synthetic" in prompts[0]
+    assert "preserve-rejected-clinical-context" not in prompts[0]
 
 
 @pytest.mark.parametrize("error_kind", ["evidence", "option", "malformed_option", "missing_option"])
@@ -742,8 +836,8 @@ def test_direct_clinical_completion_formal_repair_boundaries(monkeypatch, error_
         "status": "bad",
         "pharmacy_assessment": {
             "code": "good",
-            "fact_checks": [],
-            "option_reviews": [{"source_option_id": "o1", "evidence_ids": ["ph_keep"]}],
+            "fact_checks": [{"parameter": name} for name in names],
+            "option_reviews": [],
         },
         "pharmacy_citations": [{"claim_id": "ph_keep"}],
     }
@@ -814,7 +908,7 @@ def test_direct_clinical_completion_formal_repair_boundaries(monkeypatch, error_
     elif error_kind == "missing_option":
         assert record["status"] == "failed"
         assert record["formal_repair_attempted"] is True
-        assert "monitoring_and_reassessment.0.option_ids" in record["error_message"]
+        assert "outside pharmacy_assessment" in record["error_message"]
         assert model_schemas == [OncologyPharmacyOutput, SchemaRepairEnvelope]
     else:
         assert record["status"] == "failed"
@@ -1082,7 +1176,8 @@ def test_invalid_completion_uses_scoped_formal_repair_without_rerunning_agent(
     })["sa_outputs"][0]
     assert record["status"] == "success"
     assert record["output"]["systemic_assessment"]["evidence_ids"] == []
-    assert record["output"]["pharmacy_citations"] == candidate["pharmacy_citations"]
+    assert record["output"]["pharmacy_citations"][0]["claim_id"] == "ph_004"
+    assert record["output"]["pharmacy_citations"][0]["source_core_summary"] == "S" * 130000
     assert record["extraction_method"] == "direct_structured_completion"
     assert model.schemas == [ReferenceOutput]
 
@@ -1127,6 +1222,75 @@ def test_r11_pharmacy_unknown_reference_pruning_preserves_every_valid_id_without
     assert repaired["reasoning"] == rejected["reasoning"]
     assert [row["claim_id"] for row in repaired["pharmacy_citations"]] == [
         "ph_pem_dose", "ph_pem_myelosupp", "ph_pem_ibuprofen"]
+
+
+def test_r3_pharmacy_reference_pruning_uses_real_upstream_ids_without_llm():
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+    from tests.unit.test_stable_pharmacy_revision import _hydratable_record
+
+    record, hydration = _hydratable_record()
+    rejected = record["output"]
+    assessment = rejected["pharmacy_assessment"]
+    assessment["evidence_support_matrix"][0]["evidence_ids"] = ["po_e05", "po_real", "ph_1"]
+    assessment["eligibility_and_safety"] = [{
+        "condition_id": "ES-1", "option_ids": ["o1"], "parameter": "synthetic safety",
+        "rule_statement": "synthetic", "patient_fact": {"statement": "synthetic"},
+        "prerequisite_action": "synthetic", "toxicity_adjustment_or_support": "synthetic",
+        "rule_evidence_ids": [
+            "po_e05", "po_real", "po_dup", "cl_surgical", "cl_nested", "cl_shared",
+            "cl_invalid", "ph_1",
+        ],
+    }]
+    assessment["monitoring_and_reassessment"] = [{
+        "option_ids": ["o1"], "monitoring": "synthetic", "continue_condition": "synthetic",
+        "hold_or_switch_trigger": "synthetic",
+        "evidence_ids": ["po_e05", "po_real", "ph_1"],
+    }]
+    assessment["findings"] = [{
+        "finding_id": "PHF-1", "kind": "missing_evidence", "owner": "python",
+        "location": "synthetic", "description": "synthetic", "repair_instruction": "synthetic",
+        "evidence_ids": [
+            "cl_251f4bc139293647", "po_real", "po_dup", "cl_surgical", "cl_nested",
+            "cl_shared", "cl_invalid", "ph_1",
+        ],
+    }]
+    upstream = [{
+        "agent": "primary-oncology-specialist", "output_id": "run/primary/0",
+        "source_revision": 0, "status": "success", "extraction_method": "tool_calls",
+        "output": {
+            "oncology_citations": [
+                {"claim_id": "po_real"}, {"claim_id": "cl_real"},
+                {"claim_id": "po_dup"}, {"claim_id": "po_dup"},
+                {"claim_id": "cl_shared"},
+            ],
+            "surgical_rationale": [{"claim_id": "cl_surgical"}],
+            "drug_safety_disclosures": [{"citation": {"claim_id": "cl_nested"}}],
+            "clinical_trial_options": [{"citation": {"claim_id": "cl_shared"}}],
+        },
+    }, {
+        "agent": "neurosurgery-specialist", "output_id": "run/neurosurgery/0",
+        "source_revision": 0, "status": "failed", "extraction_method": "error",
+        "output": {"surgical_rationale": [{"claim_id": "cl_invalid"}]},
+    }]
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(rejected, OncologyPharmacyOutput)
+
+    class Model:
+        def with_structured_output(self, schema):
+            raise AssertionError("Known upstream IDs must be preserved without an LLM repair")
+
+    repaired = graph._run_bounded_schema_repair(
+        Model(), "repair", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput,
+        captured.value, rejected_output=rejected, upstream_outputs=upstream)
+    assert repaired["pharmacy_assessment"]["evidence_support_matrix"][0][
+        "evidence_ids"] == ["ph_1"]
+    assert repaired["pharmacy_assessment"]["eligibility_and_safety"][0][
+        "rule_evidence_ids"] == ["po_real", "cl_surgical", "cl_nested", "ph_1"]
+    assert repaired["pharmacy_assessment"]["monitoring_and_reassessment"][0][
+        "evidence_ids"] == ["ph_1"]
+    assert repaired["pharmacy_assessment"]["findings"][0]["evidence_ids"] == [
+        "po_real", "cl_surgical", "cl_nested", "ph_1"]
 
 
 def test_current_schema_failure_builds_revision_task_without_clinical_arbitrator(monkeypatch):
@@ -1435,3 +1599,668 @@ def test_pharmacy_direct_schema_repair_has_only_one_correction():
             Model(), "repair", graph.PHARMACY_AGENT, [], PharmacyOutput, captured.value,
             rejected_output=rejected)
     assert len(prompts) == 1
+
+
+def _pharmacy_candidate_with_missing_dose_sources():
+    from copy import deepcopy
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import pharmacy_output
+
+    candidate = pharmacy_output()
+    candidate["pharmacy_assessment"]["medication_reconciliation"] = [{
+        "drug_name": "recorded drug one", "status": "historical",
+        "dose_value": 100, "dose_unit": "mg", "dose_basis": "patient_record",
+    }, {
+        "drug_name": "recorded drug two", "status": "stopped",
+        "dose_value": 200, "dose_unit": "mg", "dose_basis": "patient_record",
+    }]
+    candidate["pharmacy_citations"] = [{
+        "claim_id": "ph_existing", "claim": "existing evidence", "citation": "existing source",
+        "source_core_summary": "existing source excerpt", "evidence_level": "Drug label",
+    }]
+    return deepcopy(candidate)
+
+
+def test_nested_pharmacy_repair_projection_and_immutable_clinical_fields():
+    from copy import deepcopy
+    from core.schema_repair import project_rejected_output_for_repair, repair_specialist_output
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    rejected = _pharmacy_candidate_with_missing_dose_sources()
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(rejected, OncologyPharmacyOutput)
+    projection = project_rejected_output_for_repair(
+        rejected, captured.value.validation_error, OncologyPharmacyOutput)
+    assert projection["pharmacy_assessment"]["medication_reconciliation"] == (
+        rejected["pharmacy_assessment"]["medication_reconciliation"])
+    assert set(projection["pharmacy_assessment"]) == {"medication_reconciliation"}
+    assert "option_reviews" not in projection["pharmacy_assessment"]
+
+    repaired = deepcopy(projection)
+    for index, row in enumerate(repaired["pharmacy_assessment"]["medication_reconciliation"]):
+        row["fact_ref"] = f"patient-record/medications/{index}"
+    result = repair_specialist_output(
+        repaired, rejected, OncologyPharmacyOutput, projected=True, projection=projection,
+        repairable_paths=["pharmacy_assessment.medication_reconciliation"])
+    assert result["pharmacy_assessment"]["option_reviews"] == [
+        {**row, "evidence_ids": []}
+        for row in rejected["pharmacy_assessment"]["option_reviews"]]
+    assert result["pharmacy_assessment"]["eligibility_and_safety"] == []
+    assert result["pharmacy_assessment"]["monitoring_and_reassessment"] == []
+
+    for field in ("option_reviews", "eligibility_and_safety", "monitoring_and_reassessment"):
+        attacked = deepcopy(repaired)
+        attacked["pharmacy_assessment"][field] = [{"unexpected": "rewrite"}]
+        with pytest.raises(SchemaContractValidationError, match="outside pharmacy_assessment"):
+            repair_specialist_output(
+                attacked, rejected, OncologyPharmacyOutput, projected=True, projection=projection,
+                repairable_paths=["pharmacy_assessment.medication_reconciliation"])
+
+
+def test_error_candidate_uses_one_schema_repair_and_cannot_generate_citations(monkeypatch):
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    completed = _pharmacy_candidate_with_missing_dose_sources()
+    rejected = deepcopy(completed)
+    rejected["pharmacy_assessment"]["fact_checks"] = []
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "r40-output", "name": "OncologyPharmacyOutput", "args": rejected,
+        }]),
+        ToolMessage(content="Error: fact_checks require clinical completion", tool_call_id="r40-output"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("a completed candidate must not restart the clinical agent")
+
+    schemas = []
+    repair_prompts = []
+
+    class Model:
+        def with_structured_output(self, schema):
+            from core.schema_repair import PharmacyFactChecksCompletion
+            schemas.append(schema)
+            if schema is PharmacyFactChecksCompletion:
+                return SimpleNamespace(invoke=lambda messages: PharmacyFactChecksCompletion(
+                    fact_checks=completed["pharmacy_assessment"]["fact_checks"]))
+            assert schema is SchemaRepairEnvelope
+
+            def invoke(messages):
+                repair_prompts.append(messages[-1].content)
+                patch = deepcopy(completed["pharmacy_assessment"]["medication_reconciliation"])
+                for index, row in enumerate(patch):
+                    row["fact_ref"] = f"patient-record/medications/{index}"
+                return SchemaRepairEnvelope(output={
+                    "pharmacy_assessment": {"medication_reconciliation": patch},
+                    "pharmacy_citations": [{"claim_id": "ph_fabricated"}],
+                })
+            return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=OncologyPharmacyOutput),
+    })
+    record = graph.call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert record["path"] == "deepagent+direct_schema_repair"
+    assert record["extraction_method"] == "direct_structured_completion"
+    assert record["formal_repair_attempted"] is True
+    assert [row["claim_id"] for row in record["output"]["pharmacy_citations"]] == ["ph_existing"]
+    assert all(row[key] == value for row, original in zip(
+        record["output"]["pharmacy_citations"], completed["pharmacy_citations"])
+        for key, value in original.items())
+    from core.schema_repair import PharmacyFactChecksCompletion
+    assert schemas == [PharmacyFactChecksCompletion, SchemaRepairEnvelope]
+    assert len(repair_prompts) == 1
+    prompt = json.loads(repair_prompts[0].split("\n\n", 1)[1])
+    assert prompt["rejected_output_repairable_paths"] == [
+        "pharmacy_assessment.medication_reconciliation"]
+    assert set(prompt["rejected_output"]["pharmacy_assessment"]) == {
+        "medication_reconciliation"}
+
+
+def test_completed_candidate_repair_never_replaces_clinical_or_stable_completion():
+    import core.v9_orchestrator_graph as graph
+    from core.stable_pharmacy_revision import StablePharmacyRevisionOutput
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    class ForbiddenModel:
+        def with_structured_output(self, schema):
+            raise AssertionError("clinical or StablePatch completion must keep its dedicated path")
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    candidate["pharmacy_assessment"]["fact_checks"] = []
+    error = SchemaContractValidationError("fact_checks require clinical completion")
+    error.repair_candidate = candidate
+    assert graph._repair_completed_candidate(
+        ForbiddenModel(), "repair", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error) is None
+
+    stable_candidate = {"revision_note": "not a full pharmacy candidate"}
+    stable_error = SchemaContractValidationError("stable patch requires its dedicated completion")
+    stable_error.repair_candidate = stable_candidate
+    assert graph._repair_completed_candidate(
+        ForbiddenModel(), "repair", graph.PHARMACY_AGENT, [], StablePharmacyRevisionOutput,
+        stable_error) is None
+
+
+def test_unidentified_medication_rows_cannot_be_reordered_during_source_repair():
+    from copy import deepcopy
+    from core.schema_repair import project_rejected_output_for_repair, repair_specialist_output
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    rejected = _pharmacy_candidate_with_missing_dose_sources()
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(rejected, OncologyPharmacyOutput)
+    projection = project_rejected_output_for_repair(
+        rejected, captured.value.validation_error, OncologyPharmacyOutput)
+    repaired = deepcopy(projection)
+    rows = repaired["pharmacy_assessment"]["medication_reconciliation"]
+    for row in rows:
+        row["fact_ref"] = "patient-record/medications"
+    rows.reverse()
+    with pytest.raises(SchemaContractValidationError, match="reorder or mix"):
+        repair_specialist_output(
+            repaired, rejected, OncologyPharmacyOutput, projected=True, projection=projection,
+            repairable_paths=["pharmacy_assessment.medication_reconciliation"])
+
+
+def test_repair_transport_failure_retains_completed_candidate_for_diagnostics():
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    with pytest.raises(SchemaContractValidationError) as captured:
+        validate_specialist_output(candidate, OncologyPharmacyOutput)
+    error = captured.value
+    error.repair_candidate = candidate
+
+    class Model:
+        def with_structured_output(self, schema):
+            assert schema is SchemaRepairEnvelope
+            return SimpleNamespace(invoke=lambda messages: (_ for _ in ()).throw(
+                ConnectionError("synthetic transport loss")))
+
+    with pytest.raises(ConnectionError, match="synthetic transport loss") as transport:
+        graph._repair_completed_candidate(
+            Model(), "repair", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error)
+    assert transport.value.repair_candidate is candidate
+    diagnostic = graph._schema_repair_failure_diagnostic(transport.value)
+    assert diagnostic["candidate_sha256"]
+
+
+def test_full_rebuild_canonicalizes_invalid_prior_draft_obligation_ids():
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from core.pharmacy_output_hydration import (
+        reject_new_unattempted_obligations, validate_obligation_withdrawals,
+    )
+    from core.schema_repair import validate_specialist_output
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    prior = _pharmacy_candidate_with_missing_dose_sources()
+    for row in prior["pharmacy_assessment"]["medication_reconciliation"]:
+        row["fact_ref"] = "patient-record/medications"
+    prior["pharmacy_assessment"]["evidence_obligations"] = [{
+        "option_ids": ["o1"], "drug_or_regimen": "recorded drug one", "purpose": "safety",
+        "explanation": "existing draft obligation",
+    }]
+    candidate = deepcopy(prior)
+    candidate["pharmacy_assessment"]["evidence_obligations"][0].update({
+        "obligation_id": "P-01", "status": "attempted_failed",
+        "receipt_ids": ["receipt-existing"],
+    })
+    candidate = validate_specialist_output(candidate, OncologyPharmacyOutput)
+    canonical_prior = graph._canonicalize_pharmacy_revision_prior(prior)
+    assert prior["pharmacy_assessment"]["evidence_obligations"][0].get("obligation_id") is None
+    assert canonical_prior["pharmacy_assessment"]["evidence_obligations"][0][
+        "obligation_id"] == "P-01"
+    validate_obligation_withdrawals(
+        canonical_prior, candidate, authorized=True, upstream_outputs=[], source_options=[])
+    reject_new_unattempted_obligations(canonical_prior, candidate)
+    unchanged = deepcopy(prior)
+    assert graph._canonicalize_pharmacy_revision_prior(canonical_prior) == canonical_prior
+    assert prior == unchanged
+
+
+def test_pharmacy_candidate_completes_only_fact_checks_and_actual_source_option_reviews():
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import (
+        PharmacyEvidenceSupportMatrixCompletion, PharmacyFactChecksCompletion,
+        PharmacyOptionReviewsCompletion,
+    )
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    for row in candidate["pharmacy_assessment"]["medication_reconciliation"]:
+        row["fact_ref"] = "patient-record/medications"
+    original = deepcopy(candidate)
+    candidate["pharmacy_assessment"]["fact_checks"] = []
+    candidate["pharmacy_assessment"]["option_reviews"] = []
+    error = SchemaContractValidationError("incomplete clinical candidate")
+    error.repair_candidate = candidate
+    source_options = [
+        {"option_id": "o1", "title": "first actual upstream option", "rationale": "R" * 3000},
+        {"option_id": "o2", "title": "second actual upstream option", "limitations": "L" * 3000},
+    ]
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            def invoke(messages):
+                calls.append((schema, messages[-1].content))
+                if schema is PharmacyFactChecksCompletion:
+                    return PharmacyFactChecksCompletion(
+                        fact_checks=original["pharmacy_assessment"]["fact_checks"])
+                if schema is PharmacyOptionReviewsCompletion:
+                    return PharmacyOptionReviewsCompletion(option_reviews=[{
+                        "source_option_id": option_id, "status": "conditional",
+                        "assessment": "Reviewed against the supplied source option.",
+                        "limitations": "No additional evidence claimed.", "evidence_ids": [],
+                    } for option_id in ("o1", "o2")])
+                if schema is PharmacyEvidenceSupportMatrixCompletion:
+                    return PharmacyEvidenceSupportMatrixCompletion(evidence_support_matrix=[{
+                        "clinical_question": f"Evidence for {option_id}", "option_ids": [option_id],
+                        "evidence_ids": [], "support": "unsupported",
+                        "patient_applicability": "No additional evidence is available.",
+                        "limitations_and_next_step": "Review source evidence before use.",
+                    } for option_id in ("o1", "o2")])
+                raise AssertionError("targeted clinical completion must not regenerate the full Output")
+            return SimpleNamespace(invoke=invoke)
+
+    recovered, kind = graph._recover_completed_candidate(
+        Model(), "pharmacy", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error,
+        "original patient record", {"review_source_options": source_options})
+    assert kind == "clinical_completion"
+    assert [schema for schema, _ in calls] == [
+        PharmacyFactChecksCompletion, PharmacyOptionReviewsCompletion,
+        PharmacyEvidenceSupportMatrixCompletion]
+    assert "original patient record" in calls[0][1]
+    assert "second actual upstream option" in calls[1][1]
+    assert "ph_existing" in calls[2][1]
+    assert [row["source_option_id"] for row in recovered["pharmacy_assessment"][
+        "option_reviews"]] == ["o1", "o2"]
+    assert {option_id for row in recovered["pharmacy_assessment"]["evidence_support_matrix"]
+            for option_id in row["option_ids"]} == {"o1", "o2"}
+    normalized = OncologyPharmacyOutput.model_validate(original).model_dump()
+    for field, value in normalized["pharmacy_assessment"].items():
+        if field not in {"fact_checks", "option_reviews", "evidence_support_matrix"}:
+            assert recovered["pharmacy_assessment"][field] == value
+
+
+
+def _source_options_and_matrix():
+    source_options = [
+        {"option_id": "o1", "title": "first actual upstream option"},
+        {"option_id": "o2", "title": "second actual upstream option"},
+    ]
+    matrix = [{
+        "clinical_question": f"Evidence for {option_id}", "option_ids": [option_id],
+        "evidence_ids": [], "support": "unsupported",
+        "patient_applicability": "No additional evidence is available.",
+        "limitations_and_next_step": "Review source evidence before use.",
+    } for option_id in ("o1", "o2")]
+    return source_options, matrix
+
+
+def _completed_option_reviews():
+    from core.schema_repair import PharmacyOptionReviewsCompletion
+    return PharmacyOptionReviewsCompletion(option_reviews=[{
+        "source_option_id": option_id, "status": "conditional",
+        "assessment": "Reviewed against the supplied source option.",
+        "limitations": "No additional evidence claimed.", "evidence_ids": [],
+    } for option_id in ("o1", "o2")])
+
+
+def test_structurally_valid_partial_option_reviews_still_require_execution_coverage():
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import PharmacyOptionReviewsCompletion
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    for row in candidate["pharmacy_assessment"]["medication_reconciliation"]:
+        row["fact_ref"] = "patient-record/medications"
+    source_options, matrix = _source_options_and_matrix()
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = matrix
+    candidate["pharmacy_assessment"]["option_reviews"] = (
+        candidate["pharmacy_assessment"]["option_reviews"][:1])
+    error = SchemaContractValidationError("source option coverage changed")
+    error.repair_candidate = candidate
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            assert schema is PharmacyOptionReviewsCompletion
+            calls.append(schema)
+            return SimpleNamespace(invoke=lambda messages: _completed_option_reviews())
+
+    recovered, kind = graph._recover_completed_candidate(
+        Model(), "pharmacy", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error,
+        "patient", {"review_source_options": source_options})
+    assert kind == "clinical_completion"
+    assert calls == [PharmacyOptionReviewsCompletion]
+    assert {row["source_option_id"] for row in recovered["pharmacy_assessment"][
+        "option_reviews"]} == {"o1", "o2"}
+
+
+def test_unavailable_source_options_cannot_admit_partial_targeted_completion():
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    candidate["pharmacy_assessment"]["fact_checks"] = []
+    candidate["pharmacy_assessment"]["option_reviews"] = []
+    error = SchemaContractValidationError("incomplete clinical candidate")
+    error.repair_candidate = candidate
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            from core.schema_repair import PharmacyFactChecksCompletion
+            assert schema is PharmacyFactChecksCompletion
+            return SimpleNamespace(invoke=lambda messages: PharmacyFactChecksCompletion(
+                fact_checks=_pharmacy_candidate_with_missing_dose_sources()[
+                    "pharmacy_assessment"]["fact_checks"]))
+
+    assert graph._recover_completed_candidate(
+        Model(), "pharmacy", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error,
+        "patient", {}) is None
+
+
+def test_second_targeted_transport_error_retains_latest_completed_candidate():
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import PharmacyFactChecksCompletion
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    expected_facts = PharmacyFactChecksCompletion(
+        fact_checks=candidate["pharmacy_assessment"]["fact_checks"]).model_dump()["fact_checks"]
+    candidate["pharmacy_assessment"]["fact_checks"] = []
+    candidate["pharmacy_assessment"]["option_reviews"] = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            if schema is PharmacyFactChecksCompletion:
+                return SimpleNamespace(invoke=lambda messages: PharmacyFactChecksCompletion(
+                    fact_checks=expected_facts))
+            return SimpleNamespace(invoke=lambda messages: (_ for _ in ()).throw(
+                ConnectionError("option completion transport lost")))
+
+    with pytest.raises(ConnectionError, match="option completion transport lost") as captured:
+        graph._complete_targeted_pharmacy_fields(
+            Model(), "pharmacy", graph.PHARMACY_AGENT, OncologyPharmacyOutput,
+            "patient", {"review_source_options": _source_options_and_matrix()[0]}, candidate)
+    retained = captured.value.repair_candidate
+    assert retained["pharmacy_assessment"]["fact_checks"] == expected_facts
+    assert retained["pharmacy_assessment"]["option_reviews"] == []
+
+
+def test_full_clinical_completion_success_cannot_bypass_source_option_coverage():
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import PharmacyOptionReviewsCompletion
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    for row in candidate["pharmacy_assessment"]["medication_reconciliation"]:
+        row["fact_ref"] = "patient-record/medications"
+    source_options, matrix = _source_options_and_matrix()
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = matrix
+    candidate["pharmacy_assessment"]["option_reviews"] = (
+        candidate["pharmacy_assessment"]["option_reviews"][:1])
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            calls.append(schema)
+            if schema is OncologyPharmacyOutput:
+                return SimpleNamespace(invoke=lambda messages: OncologyPharmacyOutput.model_validate(
+                    candidate))
+            assert schema is PharmacyOptionReviewsCompletion
+            return SimpleNamespace(invoke=lambda messages: _completed_option_reviews())
+
+    recovered = graph._run_bounded_clinical_structured_completion(
+        Model(), "pharmacy", graph.PHARMACY_AGENT, OncologyPharmacyOutput, "patient",
+        {"review_source_options": source_options}, [], [], False, "", "",
+        {"pharmacy_assessment": "malformed"}, None)
+    assert calls == [OncologyPharmacyOutput, PharmacyOptionReviewsCompletion]
+    assert {row["source_option_id"] for row in recovered["pharmacy_assessment"][
+        "option_reviews"]} == {"o1", "o2"}
+
+
+def test_three_targeted_fields_leave_at_most_one_nested_schema_repair():
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import (
+        PharmacyEvidenceSupportMatrixCompletion, PharmacyFactChecksCompletion,
+        PharmacyOptionReviewsCompletion,
+    )
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    original = deepcopy(candidate)
+    candidate["pharmacy_assessment"]["fact_checks"] = []
+    candidate["pharmacy_assessment"]["option_reviews"] = []
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = []
+    source_options, matrix = _source_options_and_matrix()
+    error = SchemaContractValidationError("incomplete clinical candidate")
+    error.repair_candidate = candidate
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            calls.append(schema)
+            if schema is PharmacyFactChecksCompletion:
+                return SimpleNamespace(invoke=lambda messages: PharmacyFactChecksCompletion(
+                    fact_checks=original["pharmacy_assessment"]["fact_checks"]))
+            if schema is PharmacyOptionReviewsCompletion:
+                return SimpleNamespace(invoke=lambda messages: _completed_option_reviews())
+            if schema is PharmacyEvidenceSupportMatrixCompletion:
+                return SimpleNamespace(invoke=lambda messages: (
+                    PharmacyEvidenceSupportMatrixCompletion(evidence_support_matrix=matrix)))
+            assert schema is SchemaRepairEnvelope
+
+            def invoke(messages):
+                rows = deepcopy(original["pharmacy_assessment"]["medication_reconciliation"])
+                for index, row in enumerate(rows):
+                    row["fact_ref"] = f"patient-record/medications/{index}"
+                return SchemaRepairEnvelope(output={
+                    "pharmacy_assessment": {"medication_reconciliation": rows}})
+            return SimpleNamespace(invoke=invoke)
+
+    recovered, kind = graph._recover_completed_candidate(
+        Model(), "pharmacy", graph.PHARMACY_AGENT, [], OncologyPharmacyOutput, error,
+        "patient", {"review_source_options": source_options})
+    assert kind == "schema_repair"
+    assert calls == [
+        PharmacyFactChecksCompletion, PharmacyOptionReviewsCompletion,
+        PharmacyEvidenceSupportMatrixCompletion, SchemaRepairEnvelope]
+    assert all(row.get("fact_ref") for row in recovered["pharmacy_assessment"][
+        "medication_reconciliation"])
+
+
+def test_nested_schema_repair_cannot_bypass_actual_read_evidence(monkeypatch):
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    assessment = candidate["pharmacy_assessment"]
+    source_options, matrix = _source_options_and_matrix()
+    assessment["evidence_support_matrix"] = matrix
+    assessment["option_reviews"] = _completed_option_reviews().model_dump()["option_reviews"]
+    assessment["evidence_obligations"] = []
+    for row in assessment["evidence_support_matrix"]:
+        row["support"] = "uncertain"
+        row["evidence_ids"] = []
+    for field, key in (
+            ("option_reviews", "evidence_ids"),
+            ("eligibility_and_safety", "rule_evidence_ids"),
+            ("monitoring_and_reassessment", "evidence_ids"),
+            ("findings", "evidence_ids")):
+        for row in assessment.get(field) or []:
+            row[key] = []
+    error = SchemaContractValidationError("schema repair required")
+    error.repair_candidate = candidate
+    messages = [ToolMessage(content=json.dumps({
+        "status": "success", "evidence_handle": "E-pharmacy-read", "offset": 0,
+        "continuation_handle": "E-label:section:dosage_administration",
+        "text": "Actual label text", "next_read": None,
+    }), tool_call_id="read-1", name="fetch_evidence_receipt")]
+    monkeypatch.setattr(graph, "_complete_targeted_pharmacy_fields", lambda *args: candidate)
+
+    def reject_schema(*args):
+        raise SchemaContractValidationError("schema repair required")
+
+    monkeypatch.setattr(graph, "validate_specialist_output", reject_schema)
+    repaired = deepcopy(candidate)
+    repaired["reasoning"] = "latest repaired candidate"
+    monkeypatch.setattr(graph, "_repair_completed_candidate", lambda *args, **kwargs: repaired)
+    with pytest.raises(SchemaContractValidationError, match="used no actual read claims") as rejected:
+        graph._recover_completed_candidate(
+            object(), "pharmacy", graph.PHARMACY_AGENT, messages, OncologyPharmacyOutput,
+            error, "patient", {"review_source_options": source_options})
+    assert rejected.value.repair_candidate is repaired
+    assert rejected.value.schema_repair_attempted is True
+
+
+def test_initial_checkpoint_cannot_schema_repair_partial_option_coverage(monkeypatch):
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import (
+        PharmacyEvidenceSupportMatrixCompletion, PharmacyOptionReviewsCompletion,
+    )
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    candidate["pharmacy_assessment"]["medication_reconciliation"][1][
+        "fact_ref"] = "patient-record/medications/1"
+    source_options, matrix = _source_options_and_matrix()
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = matrix[:1]
+    candidate["pharmacy_assessment"]["option_reviews"] = (
+        candidate["pharmacy_assessment"]["option_reviews"][:1])
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "checkpoint-partial-options", "name": "OncologyPharmacyOutput",
+            "args": candidate,
+        }]),
+        ToolMessage(content="Error: deterministic checkpoint rejection",
+                    tool_call_id="checkpoint-partial-options"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("checkpoint recovery must not restart the clinical agent")
+
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            calls.append(schema)
+            if schema is PharmacyOptionReviewsCompletion:
+                return SimpleNamespace(invoke=lambda messages: _completed_option_reviews())
+            if schema is PharmacyEvidenceSupportMatrixCompletion:
+                return SimpleNamespace(invoke=lambda messages: (
+                    PharmacyEvidenceSupportMatrixCompletion(evidence_support_matrix=matrix)))
+            assert schema is SchemaRepairEnvelope
+
+            def invoke(messages):
+                rows = deepcopy(candidate["pharmacy_assessment"]["medication_reconciliation"])
+                for index, row in enumerate(rows):
+                    row["fact_ref"] = f"patient-record/medications/{index}"
+                return SchemaRepairEnvelope(output={"pharmacy_assessment": {
+                    "medication_reconciliation": rows}})
+            return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=OncologyPharmacyOutput)})
+    record = graph.call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "patient",
+        "review_source_options": source_options,
+    })["sa_outputs"][0]
+    assert record["status"] == "success"
+    assert calls == [
+        PharmacyOptionReviewsCompletion, PharmacyEvidenceSupportMatrixCompletion,
+        SchemaRepairEnvelope]
+    assert {row["source_option_id"] for row in record["output"]["pharmacy_assessment"][
+        "option_reviews"]} == {"o1", "o2"}
+    assert {option_id for row in record["output"]["pharmacy_assessment"][
+        "evidence_support_matrix"] for option_id in row["option_ids"]} == {"o1", "o2"}
+
+
+
+def test_schema_only_post_targeted_validation_retains_latest_rejected_candidate(monkeypatch):
+    from copy import deepcopy
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import (
+        PharmacyEvidenceSupportMatrixCompletion, PharmacyOptionReviewsCompletion,
+    )
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    candidate = _pharmacy_candidate_with_missing_dose_sources()
+    candidate["pharmacy_assessment"]["medication_reconciliation"][1][
+        "fact_ref"] = "patient-record/medications/1"
+    source_options, matrix = _source_options_and_matrix()
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = matrix[:1]
+    candidate["pharmacy_assessment"]["option_reviews"] = (
+        candidate["pharmacy_assessment"]["option_reviews"][:1])
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "id": "schema-only-latest-candidate", "name": "OncologyPharmacyOutput",
+            "args": candidate,
+        }]),
+        ToolMessage(content="Error: deterministic checkpoint rejection",
+                    tool_call_id="schema-only-latest-candidate"),
+    ]
+
+    class Agent:
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": messages})
+
+        def stream(self, *args, **kwargs):
+            raise AssertionError("schema-only recovery must not restart the clinical agent")
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            if schema is SchemaRepairEnvelope:
+                def invoke(messages):
+                    rows = deepcopy(candidate["pharmacy_assessment"]["medication_reconciliation"])
+                    for index, row in enumerate(rows):
+                        row["fact_ref"] = f"patient-record/medications/{index}"
+                    return SchemaRepairEnvelope(output={"pharmacy_assessment": {
+                        "medication_reconciliation": rows}})
+                return SimpleNamespace(invoke=invoke)
+            if schema is PharmacyOptionReviewsCompletion:
+                return SimpleNamespace(invoke=lambda messages: _completed_option_reviews())
+            assert schema is PharmacyEvidenceSupportMatrixCompletion
+            forged = deepcopy(matrix)
+            forged[0]["evidence_ids"] = ["ph_forged"]
+            return SimpleNamespace(invoke=lambda messages: (
+                PharmacyEvidenceSupportMatrixCompletion(evidence_support_matrix=forged)))
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: Agent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": Model(), "system_prompt": "repair",
+        "response_format": SimpleNamespace(schema=OncologyPharmacyOutput)})
+    record = graph.call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "patient",
+        "review_source_options": source_options,
+        "revision_tasks": [{"target_field": "structured_output"}],
+    })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    retained = record["output"]["pharmacy_assessment"]
+    assert {row["source_option_id"] for row in retained["option_reviews"]} == {"o1", "o2"}
+    assert len(retained["evidence_support_matrix"]) == 2
+    assert retained["evidence_support_matrix"][0]["evidence_ids"] == ["ph_forged"]
+    assert record["schema_repair_diagnostic"]["candidate_sha256"]

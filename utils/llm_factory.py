@@ -15,6 +15,7 @@ import httpx
 import asyncio
 import contextvars
 import threading
+from contextlib import nullcontext
 import time
 from functools import lru_cache
 from langchain_core.callbacks import BaseCallbackHandler
@@ -22,8 +23,119 @@ from langchain_core.callbacks import BaseCallbackHandler
 _async_transport_loop = contextvars.ContextVar("mdt_async_transport_loop", default=None)
 _transport_run_id = contextvars.ContextVar("mdt_transport_run_id", default=None)
 
+def _collect_openai_message_stream(model, request_payload, *, on_token=None, default_tool_name=None):
+    from langchain_core.exceptions import OutputParserException
+    from langchain_core.messages import AIMessage
+    from langchain_core.output_parsers.openai_tools import make_invalid_tool_call, parse_tool_call
+
+    payload = dict(request_payload)
+    payload["stream"] = True
+    payload["stream_options"] = {"include_usage": True}
+    content_parts = []
+    reasoning_parts = []
+    calls = {}
+    response_metadata = {}
+    usage_metadata = None
+    with model._request_lock:
+        stream = model.root_client.with_options(max_retries=0).chat.completions.create(**payload)
+        try:
+            for event in stream:
+                reported_activity = False
+                for key in ("id", "model", "system_fingerprint"):
+                    value = getattr(event, key, None)
+                    if value is not None:
+                        response_metadata[key] = value
+                        if key == "model":
+                            response_metadata["model_name"] = value
+                usage = getattr(event, "usage", None)
+                if usage is not None:
+                    raw_usage = (usage.model_dump(exclude_none=True) if hasattr(usage, "model_dump")
+                                 else {key: value for key, value in vars(usage).items()
+                                       if value is not None})
+                    response_metadata["token_usage"] = raw_usage
+                    usage_metadata = {
+                        "input_tokens": usage.prompt_tokens,
+                        "output_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens,
+                    }
+                for choice in getattr(event, "choices", None) or []:
+                    if getattr(choice, "finish_reason", None) is not None:
+                        response_metadata["finish_reason"] = choice.finish_reason
+                    delta = choice.delta
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                        if on_token is not None:
+                            on_token(reasoning)
+                            reported_activity = True
+                    if delta.content:
+                        content_parts.append(delta.content)
+                        if on_token is not None:
+                            on_token(delta.content)
+                            reported_activity = True
+                    for call in getattr(delta, "tool_calls", None) or []:
+                        index = call.index if call.index is not None else 0
+                        current = calls.setdefault(index, {"id": None, "name": None, "args": []})
+                        if call.id:
+                            current["id"] = call.id
+                        function = call.function
+                        if function is not None and function.name:
+                            current["name"] = function.name
+                        arguments = function.arguments if function is not None else None
+                        if arguments:
+                            current["args"].append(arguments)
+                        if on_token is not None:
+                            on_token(arguments or "")
+                            reported_activity = True
+                if on_token is not None and not reported_activity:
+                    on_token("")
+        finally:
+            stream.close()
+    raw_calls = []
+    parsed_tool_calls = []
+    invalid_tool_calls = []
+    for index, call in sorted(calls.items()):
+        arguments = "".join(call["args"])
+        name = call["name"] or default_tool_name
+        call_id = call["id"] or f"call_{index}"
+        raw_call = {
+            "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
+        raw_calls.append(raw_call)
+        try:
+            parsed_tool_calls.append(parse_tool_call(raw_call))
+        except OutputParserException as exc:
+            invalid_tool_calls.append(make_invalid_tool_call(raw_call, str(exc)))
+    additional_kwargs = {}
+    if raw_calls:
+        additional_kwargs["tool_calls"] = raw_calls
+    if reasoning_parts:
+        additional_kwargs["reasoning_content"] = "".join(reasoning_parts)
+    return AIMessage(
+        content="".join(content_parts), tool_calls=parsed_tool_calls,
+        invalid_tool_calls=invalid_tool_calls, additional_kwargs=additional_kwargs,
+        response_metadata=response_metadata, usage_metadata=usage_metadata)
+
+
+def invoke_structured_output_stream(model, schema, messages, *, request_payload=None):
+    """Collect one structured tool call without quadratic AIMessageChunk merges."""
+    from langchain_core.output_parsers.openai_tools import PydanticToolsParser
+
+    if request_payload is None:
+        bound = model.bind_tools([schema], tool_choice="any")
+        request_payload = model._get_request_payload(messages, **bound.kwargs)
+    raw = _collect_openai_message_stream(
+        model, request_payload, default_tool_name=schema.__name__)
+    try:
+        parsed = PydanticToolsParser(tools=[schema], first_tool_only=True).invoke(raw)
+    except Exception as exc:
+        return {"raw": raw, "parsed": None, "parsing_error": exc}
+    return {"raw": raw, "parsed": parsed, "parsing_error": None}
+
+
 class LLMStallTimeout(TimeoutError):
-    """A bounded provider-request watchdog expired before any transport activity."""
+    """A bounded provider-request watchdog expired after transport inactivity."""
 
 
 def retryable_transport_error(exc):
@@ -85,7 +197,10 @@ class _RequestRecoveryMixin:
     async def astream(self, *args, **kwargs):
         token = _async_transport_loop.set(asyncio.get_running_loop())
         try:
-            async with self._async_request_lock:
+            should_stream = self._should_stream(
+                async_api=True, **{**kwargs, "stream": True})
+            lock = self._async_request_lock if should_stream else nullcontext()
+            async with lock:
                 inner = super().astream(*args, **kwargs)
                 try:
                     async for chunk in inner:
@@ -107,6 +222,25 @@ class _RequestRecoveryMixin:
                 large_request=large_request, max_retries=self.max_retries or 0)
             while True:
                 try:
+                    if large_request and not self.streaming:
+                        payload = self._get_request_payload(messages, stop=stop, **kwargs)
+                        responses_api = getattr(self, "_use_responses_api", lambda request: False)
+                        if not responses_api(payload):
+                            from langchain_core.outputs import ChatGeneration, ChatResult
+
+                            def on_token(token):
+                                if run_manager is not None:
+                                    run_manager.on_llm_new_token(token)
+
+                            message = _collect_openai_message_stream(
+                                self, payload, on_token=on_token)
+                            return ChatResult(
+                                generations=[ChatGeneration(message=message)],
+                                llm_output={
+                                    "token_usage": message.response_metadata.get("token_usage", {}),
+                                    "model_name": message.response_metadata.get(
+                                        "model_name", self.model_name),
+                                })
                     return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
                 except Exception as exc:
                     if not budget.allow(exc):
@@ -160,43 +294,20 @@ def _shutdown_connection_socket(connection):
     inner = getattr(connection, "_connection", None)
     stream = getattr(inner, "_network_stream", None)
     sock = getattr(stream, "_sock", None)
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    if sock is None:
+        return False
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        return False
+    return True
 
 
-async def _close_async_connection(connection, pool=None):
-    _shutdown_connection_socket(connection)
-    await connection.aclose()
-    if pool is not None:
-        await _reassign_pending_async_requests(pool)
-
-
-def _reassign_pending_requests(pool):
-    assign = getattr(pool, "_assign_requests_to_connections", None)
-    lock = getattr(pool, "_optional_thread_lock", None)
-    close = getattr(pool, "_close_connections", None)
-    if assign is None or lock is None or close is None:
-        return
-    if any(not hasattr(connection, "is_closed")
-           for connection in getattr(pool, "_connections", [])):
-        return
-    with lock:
-        closing = assign()
-    close(closing)
-
-
-async def _reassign_pending_async_requests(pool):
-    assign = getattr(pool, "_assign_requests_to_connections", None)
-    lock = getattr(pool, "_optional_thread_lock", None)
-    close = getattr(pool, "_close_connections", None)
-    if assign is None or lock is None or close is None:
-        return
-    with lock:
-        closing = assign()
-    await close(closing)
+async def _close_async_connection(connection, force_close=False):
+    shutdown = not force_close and _shutdown_connection_socket(connection)
+    is_idle = getattr(connection, "is_idle", None)
+    if force_close or not shutdown or is_idle is None or is_idle():
+        await connection.aclose()
 
 
 class _RequestStallWatchdog:
@@ -241,8 +352,8 @@ class _RequestStallWatchdog:
         self._thread.join(timeout=5)
 
     def _watch(self):
-        with self._activity:
-            while True:
+        while True:
+            with self._activity:
                 if self._finished:
                     return
                 elapsed = max(
@@ -252,14 +363,16 @@ class _RequestStallWatchdog:
                 )
                 remaining = self._idle_seconds - elapsed
                 if remaining > 0:
-                    self._activity.wait(timeout=remaining)
+                    self._activity.wait(timeout=min(remaining, 1.0))
                     continue
-                try:
-                    self._close_transport()
-                except Exception as exc:
-                    print(
-                        f"  ⚠️ [{self._agent}] watchdog could not close the transport: "
-                        f"{type(exc).__name__}", flush=True)
+                agent = self._agent
+            try:
+                self._close_transport()
+            except Exception as exc:
+                print(
+                    f"  ⚠️ [{agent}] watchdog could not close the transport: "
+                    f"{type(exc).__name__}", flush=True)
+            with self._activity:
                 self._note_activity()
 
 
@@ -278,6 +391,8 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
         self._closed_run_ids = set()
         self._agents = {}
         self._closing_run_ids = set()
+        self._request_generations = {}
+        self._closing_generations = {}
         self._terminal_run_ids = set()
         self._run_loops = {}
         self._observations = {}
@@ -297,23 +412,23 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                 continue
             if asynchronous:
                 async def on_request(request):
-                    self._note_async_transport_activity()
+                    self._note_async_transport_activity(new_request=True)
 
                 async def on_response(response):
                     self._note_async_transport_activity()
             else:
                 def on_request(request):
-                    self._note_transport_activity()
+                    self._note_transport_activity(new_request=True)
 
                 def on_response(response):
                     self._note_transport_activity()
             hooks["request"].append(on_request)
             hooks["response"].append(on_response)
 
-    def _note_transport_activity(self):
-        self._refresh_transport_run(_transport_run_id.get())
+    def _note_transport_activity(self, new_request=False):
+        self._refresh_transport_run(_transport_run_id.get(), new_request=new_request)
 
-    def _note_async_transport_activity(self):
+    def _note_async_transport_activity(self, new_request=False):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -322,14 +437,16 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
             candidates = [candidate for candidate, run_loop in self._run_loops.items()
                           if run_loop is loop and candidate in self._watchdogs]
         if len(candidates) == 1:
-            self._refresh_transport_run(candidates[0])
+            self._refresh_transport_run(candidates[0], new_request=new_request)
 
-    def _refresh_transport_run(self, run_id):
+    def _refresh_transport_run(self, run_id, new_request=False):
         if run_id is None:
             return
         with self._lock:
             watchdog = self._watchdogs.get(run_id)
-            self._closed_run_ids.discard(run_id)
+            if new_request:
+                self._request_generations[run_id] = self._request_generations.get(run_id, 0) + 1
+                self._closed_run_ids.discard(run_id)
         if watchdog is not None:
             watchdog.active()
 
@@ -348,52 +465,54 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
                 return
             previously_closed = run_id in self._closed_run_ids
             self._closing_run_ids.add(run_id)
+            self._closing_generations[run_id] = self._request_generations.get(run_id, 0)
             loop = self._run_loops.get(run_id)
         try:
             root_client = self._model.root_async_client if loop is not None else self._model.root_client
             client = root_client._client
-            # Requests on one model and transport are serialized, so its pool
-            # belongs to this run. SDK-internal retries keep the same watchdog.
-            pool = getattr(client._transport, "_pool", None)
-            connections = list(getattr(pool, "_connections", []) or [])
+            # Requests on one model are serialized. Environment proxies mount
+            # additional pools, so include those belonging to the same client.
+            transports = [client._transport, *getattr(client, "_mounts", {}).values()]
+            connections = []
+            for transport in transports:
+                pool = getattr(transport, "_pool", None) if transport is not None else None
+                connections.extend(getattr(pool, "_connections", []) or [])
             if not connections:
                 if previously_closed:
                     return
                 raise RuntimeError("inactive request has no closable HTTP connection")
             with self._lock:
+                if (self._closing_generations.get(run_id)
+                        != self._request_generations.get(run_id, 0)):
+                    return
                 self._closed_run_ids.add(run_id)
             print(
                 f"  ⏳ [{self._agent_name_for_run(run_id)}] no provider transport activity for "
                 f"{self._idle_seconds:g}s; closing the HTTP/1.1 connection.", flush=True)
             for connection in connections:
                 if loop is None:
-                    _shutdown_connection_socket(connection)
+                    shutdown = not previously_closed and _shutdown_connection_socket(connection)
                     is_idle = getattr(connection, "is_idle", None)
-                    if is_idle is None or is_idle():
+                    if previously_closed or not shutdown or is_idle is None or is_idle():
                         connection.close()
                 else:
                     future = asyncio.run_coroutine_threadsafe(
-                        _close_async_connection(connection, pool), loop)
+                        _close_async_connection(connection, force_close=previously_closed), loop)
                     try:
                         future.result(timeout=5)
                     except BaseException:
                         future.cancel()
                         raise
-            if loop is None:
-                _reassign_pending_requests(pool)
-        except Exception:
-            with self._lock:
-                if not previously_closed:
-                    self._closed_run_ids.discard(run_id)
-            raise
         finally:
             with self._lock:
                 self._closing_run_ids.discard(run_id)
+                self._closing_generations.pop(run_id, None)
                 if run_id in self._terminal_run_ids:
                     self._terminal_run_ids.discard(run_id)
                     watchdog = self._watchdogs.pop(run_id, None)
                     self._agents.pop(run_id, None)
                     self._run_loops.pop(run_id, None)
+                    self._request_generations.pop(run_id, None)
                     self._closed_run_ids.discard(run_id)
                 else:
                     watchdog = None
@@ -402,16 +521,30 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
 
     def _take(self, run_id):
         with self._lock:
-            if run_id in self._closing_run_ids:
-                # Keep the timeout marker while transport closure is in
-                # progress. on_llm_error must still raise the typed exception.
+            generation = self._request_generations.get(run_id, 0)
+            closing_current = (
+                run_id in self._closing_run_ids
+                and self._closing_generations.get(run_id, generation) == generation)
+            expired = run_id in self._closed_run_ids or closing_current
+            if closing_current:
                 self._terminal_run_ids.add(run_id)
-                return None
+                return None, expired
             self._terminal_run_ids.discard(run_id)
             self._agents.pop(run_id, None)
             self._run_loops.pop(run_id, None)
+            self._request_generations.pop(run_id, None)
             self._closed_run_ids.discard(run_id)
-            return self._watchdogs.pop(run_id, None)
+            return self._watchdogs.pop(run_id, None), expired
+
+    def _finish_watchdog(self, run_id, watchdog):
+        if watchdog is None:
+            return
+        with self._lock:
+            close_in_progress = run_id in self._closing_run_ids
+        if close_in_progress:
+            watchdog.cancel()
+        else:
+            watchdog.finish()
 
     def _agent_name_for_run(self, run_id):
         with self._lock:
@@ -457,6 +590,7 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
             pass
         with self._lock:
             self._agents[run_id] = agent
+            self._request_generations[run_id] = 0
             self._closed_run_ids.discard(run_id)
             loop = _async_transport_loop.get()
             if loop is None:
@@ -501,28 +635,25 @@ class LLMRequestWatchdogCallback(BaseCallbackHandler):
             pass
 
     def on_llm_error(self, error, *, run_id, **kwargs):
+        watchdog, timed_out = self._take(run_id)
         self._observe_terminal("error", type(error).__name__, run_id=run_id)
-        with self._lock:
-            # Preserve expiry even if transport closure is still unwinding.
-            timed_out = run_id in self._closed_run_ids
-        watchdog = self._take(run_id)
-        if watchdog is not None:
-            watchdog.finish()
-        with self._lock:
-            if timed_out and self.raise_error:
-                self._closed_run_ids.discard(run_id)
+        self._finish_watchdog(run_id, watchdog)
         if timed_out and self.raise_error and stalled_transport_error(error):
             raise LLMStallTimeout(
                 f"No provider transport activity for {self._idle_seconds:g}s; "
                 "the inactive request was closed") from error
 
     def on_llm_end(self, response, *, run_id, **kwargs):
-        self._observe_terminal("complete", response=response, run_id=run_id)
-        watchdog = self._take(run_id)
-        if watchdog is not None:
-            watchdog.finish()
-        with self._lock:
-            self._agents.pop(run_id, None)
+        watchdog, timed_out = self._take(run_id)
+        self._observe_terminal(
+            "error" if timed_out else "complete",
+            error_type="LLMStallTimeout" if timed_out else None,
+            response=response, run_id=run_id)
+        self._finish_watchdog(run_id, watchdog)
+        if timed_out and self.raise_error:
+            raise LLMStallTimeout(
+                f"No provider transport activity for {self._idle_seconds:g}s; "
+                "the inactive request was closed")
 
 
 class RetryMonitorCallback(BaseCallbackHandler):

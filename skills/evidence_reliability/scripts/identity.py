@@ -123,30 +123,29 @@ def reconcile_drug(target: str, result: dict, expected_route: str = '') -> dict:
     basis = 'declared_active_ingredients' if active else 'canonical_name_and_product_title'
     generic_match = len(generic_names) == 1 and _identity_name_key(generic_names[0])[0] == wanted
     raw_product = re.sub(r'\s+', ' ', str(identity.get('product') or '')).strip().casefold()
-    combination_or_negation = re.search(
-        r'[/+;]|\b(?:and|plus|with|combination|combo|not|no|without)\b|联合|不含|不是', raw_product)
-    manufacturer = re.search(
-        r'\s*\[([^\[\]]*\b(?:pharmaceuticals?|pharma|laboratories|laboratory|llc)\b[^\[\]]*)\]\s*$',
-        raw_product)
+    manufacturer = re.search(r'\s*\[([^\[\]]+)\]\s*$', raw_product)
     manufacturer_conflict = False
     product = raw_product
     if manufacturer:
-        company_terms = {
-            'pharmaceutical', 'pharmaceuticals', 'pharma', 'laboratories', 'laboratory',
-            'inc', 'ltd', 'limited', 'corp', 'corporation', 'company', 'co', 'llc', 'lp',
-            'biotech', 'biotechnology', 'biosciences', 'therapeutics', 'healthcare',
-            'holdings', 'group',
-        }
-        company_name = ' '.join(
-            term for term in re.findall(r'[^\W_]+', manufacturer.group(1), flags=re.UNICODE)
-            if term not in company_terms)
-        known_manufacturers = {
-            'sagent', 'astrazeneca', 'merck sharp dohme', 'genentech', 'pfizer',
-            'hospira', 'bristol myers squibb', 'novartis', 'sandoz', 'fresenius kabi',
-            'baxter', 'amgen', 'janssen', 'accord', 'teva', 'mylan', 'viatris',
-        }
-        manufacturer_conflict = company_name not in known_manufacturers
+        from skills.molecular_evidence_tools.scripts.api_tools import drug_name_quote_protected_terms
+        company_name = manufacturer.group(1).casefold()
+        for name in drug_name_quote_protected_terms():
+            pattern = re.escape(str(name).casefold()).replace(r'\ ', r'\s+')
+            if not re.search(r'(?<![a-z0-9])' + pattern + r'(?![a-z0-9])', company_name):
+                continue
+            key, recognized = _identity_name_key(name)
+            if recognized and key != wanted:
+                manufacturer_conflict = True
+                break
         product = raw_product[:manufacturer.start()]
+    combination_or_negation = re.search(
+        r'[/+;]|\b(?:and|plus|with|combination|combo|not|no|without)\b|联合|不含|不是', product)
+    for declared_name in declared_names:
+        declared_key, _ = _identity_name_key(declared_name)
+        if declared_key == wanted:
+            product = re.sub(
+                r'(?<![a-z0-9])' + re.escape(str(declared_name).strip().casefold())
+                + r'(?![a-z0-9])', wanted, product)
     product_name_match = re.search(
         r'(?<![a-z0-9])' + re.escape(wanted) + r'(?![a-z0-9])', product) if wanted else None
     outside_target = (product[:product_name_match.start()] + ' ' + product[product_name_match.end():]
@@ -159,7 +158,7 @@ def reconcile_drug(target: str, result: dict, expected_route: str = '') -> dict:
     unsupported_title_terms = unsupported_terms(outside_target)
     brand_group = re.compile(
         r'(?<![a-z0-9])([a-z][a-z0-9]*)\s*\(\s*' + re.escape(wanted)
-        + r'(?:\s+disodium)?\s*\)(?![a-z0-9])')
+        + r'(?:\s+disodium|-[a-z]{4})?\s*\)(?![a-z0-9])')
     brand_matches = list(brand_group.finditer(product)) if active or generic_match else []
     brand_conflict = any(
         not recognized or key != wanted

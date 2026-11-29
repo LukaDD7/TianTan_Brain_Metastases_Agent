@@ -25,8 +25,8 @@ Output:
   NeurosurgeryOutput (schemas/v6_expert_schemas.py lines 238–268)
     surgical_urgency: "emergency" | "elective" | "not_recommended"
     surgical_goal: "decompression" | "resection" | "biopsy" | "none"
-    surgical_rationale: List[CitedClaim]   # NCCN-grounded, self-verified
-    anesthesia_risk_asa: int               # 1–6
+    surgical_rationale: List[CitedClaim]   # Evidence-grounded; execution metadata is hydrated by Python
+    anesthesia_risk_asa: int | null        # ASA I-IV as 1-4; null when not clinically supportable
     bleeding_risk_concern: bool
     medication_holding: List[str]          # From perioperative_safety_skill
     local_rejected_alternatives: List[str]

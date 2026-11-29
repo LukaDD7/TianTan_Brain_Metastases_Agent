@@ -2,19 +2,23 @@
 """Run V9 graph over leakage-controlled field-packet inputs.
 
 The script defaults to dry-run so batch evaluation cannot accidentally consume
-API budget. Use --execute to run cases serially and write per-case logs under
-workspace/traces/batch_runs/.
+API budget. Use --execute to run cases serially and write per-case logs and
+isolated graph artifacts under workspace/traces/batch_runs/.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -66,9 +70,49 @@ def _load_existing_summary(run_dir: Path) -> dict:
     if not summary_path.exists():
         return {"cases": []}
     try:
-        return json.loads(summary_path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"cases": []}
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if (not isinstance(summary, dict) or not isinstance(summary.get("cases"), list)
+                or any(not isinstance(row, dict) or not isinstance(row.get("case_file"), str)
+                       or not row["case_file"] for row in summary["cases"])):
+            raise ValueError("summary must contain a cases list with case_file identities")
+        if any(row.get("returncode") is not None and type(row["returncode"]) is not int
+               for row in summary["cases"]):
+            raise ValueError("returncode must be an integer or null, never a boolean")
+        for row in summary["cases"]:
+            for name in ("log_path", "report_json_path", "report_html_path", "completion_status"):
+                if row.get(name) is not None and not isinstance(row[name], str):
+                    raise ValueError(f"case.{name} must be a string or null")
+        return summary
+    except Exception as exc:
+        return {"cases": [], "_load_error": str(exc)}
+
+
+def _save_summary(run_dir: Path, summary: dict) -> None:
+    """Replace a complete snapshot; never truncate the last recovery ledger."""
+    payload = json.dumps(summary, ensure_ascii=False, indent=2)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
+                                         prefix=".summary-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, run_dir / "summary.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _batch_run_lock(run_dir: Path):
+    """One writer per batch directory, including concurrent resume invocations."""
+    with (run_dir / ".batch.lock").open("a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _latest_case_results(summary: dict) -> dict[str, dict]:
@@ -81,8 +125,8 @@ def _latest_case_results(summary: dict) -> dict[str, dict]:
 
 
 def _refresh_case_metadata_from_log(item: dict) -> dict:
-    """Backfill completion_status for older summaries using the saved log."""
-    if not isinstance(item, dict) or item.get("completion_status"):
+    """Reclassify saved logs so resume also upgrades older parser results."""
+    if not isinstance(item, dict):
         return item
     log_path_raw = item.get("log_path")
     if not log_path_raw:
@@ -96,7 +140,8 @@ def _refresh_case_metadata_from_log(item: dict) -> dict:
         output = log_path.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return item
-    item.update(_classify_case_output(output, int(item.get("returncode") or 1)))
+    returncode = item.get("returncode")
+    item.update(_classify_case_output(output, returncode if type(returncode) is int else 1))
     return item
 
 
@@ -104,11 +149,24 @@ def _should_skip_resume_case(prior: dict | None) -> bool:
     if not prior:
         return False
     _refresh_case_metadata_from_log(prior)
-    return prior.get("completion_status") in COMPLETED_CASE_STATUSES
+    # Recheck files even when the original log has disappeared or is unreadable.
+    _apply_report_metadata_classification(prior)
+    return (type(prior.get("returncode")) is int and prior["returncode"] == 0
+            and prior.get("completion_status") in COMPLETED_CASE_STATUSES
+            and prior.get("resume_artifact_valid") is True)
 
 
-def _attempt_number(summary: dict, rel_case: str) -> int:
-    return 1 + sum(1 for item in summary.get("cases") or [] if item.get("case_file") == rel_case)
+def _attempt_number(summary: dict, rel_case: str, run_dir: Path | None = None) -> int:
+    rows = [item for item in summary.get("cases") or [] if item.get("case_file") == rel_case]
+    prior_numbers = [row["attempt"] for row in rows
+                     if type(row.get("attempt")) is int and row["attempt"] > 0]
+    attempt = 1 + max([len(rows), *prior_numbers])
+    if run_dir is not None:
+        case_path = Path(rel_case)
+        while (_log_path_for_case(case_path, run_dir, attempt).exists()
+               or (run_dir / "graph" / f"{case_path.stem}.attempt{attempt}").exists()):
+            attempt += 1
+    return attempt
 
 
 def _log_path_for_case(case_path: Path, run_dir: Path, attempt: int) -> Path:
@@ -117,40 +175,72 @@ def _log_path_for_case(case_path: Path, run_dir: Path, attempt: int) -> Path:
     return run_dir / f"{case_path.stem}.attempt{attempt}.log"
 
 
+def _recorded_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def _same_input_dir(recorded: str, current: Path) -> bool:
+    recorded_path = Path(recorded)
+    if not recorded_path.is_absolute():
+        recorded_path = REPO_ROOT / recorded_path
+    try:
+        return os.path.samefile(recorded_path, current)
+    except OSError:
+        return recorded_path.resolve() == current.resolve()
+
+
 def _is_retryable_failure(output: str) -> bool:
-    text = (output or "").lower()
-    retryable_markers = (
-        "apiconnectionerror",
-        "connection error",
-        "connecterror",
-        "nodename nor servname provided",
-        "unexpected_eof_while_reading",
-        "ssl:",
-        "temporarily unavailable",
-        "connection reset",
-        "connection aborted",
-        "timeout",
-        "timed out",
-        "rate limit",
-        "ratelimiterror",
-        "429",
-        "503",
-        "502",
-        "504",
-    )
-    non_retryable_markers = (
-        "authenticationerror",
-        "permissiondenied",
-        "badrequesterror",
-        "invalid_request_error",
-        "pydantic validation",
-        "typeerror:",
-        "syntaxerror:",
-        "modulenotfounderror:",
-    )
-    if any(marker in text for marker in non_retryable_markers):
+    # Only the terminal traceback exception licenses a whole-case retry.
+    # Clinical prose, prior recovered failures and numeric IDs are not errors.
+    _, marker, traceback = (output or "").rpartition("Traceback (most recent call last):")
+    if not marker:
         return False
-    return any(marker in text for marker in retryable_markers)
+    exception = re.search(
+        r"^(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*(?:Error|Timeout|Exception)):[ \t]*(.*)$",
+        traceback, re.MULTILINE)
+    if not exception:
+        return False
+    # LangGraph appends task identity via Exception.add_note after the error.
+    # Only that exact execution note may follow a terminal exception.
+    note_pattern = (r"During task with name '[^'\r\n]+' and id '"
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'")
+    tail = [line for line in traceback[exception.end():].splitlines() if line.strip()]
+    if any(re.fullmatch(note_pattern, line) is None for line in tail):
+        return False
+    name, message = exception.groups()
+    if name in {
+        "APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError",
+        "LLMStallTimeout", "ConnectError", "ConnectTimeout", "ReadTimeout", "WriteTimeout",
+        "PoolTimeout", "RemoteProtocolError", "ConnectionResetError", "ConnectionAbortedError",
+        "TimeoutError",
+    }:
+        return True
+    if name == "HTTPStatusError":
+        status = re.search(r"(?:Client|Server) error ['\"](\d{3})\b", message)
+        return bool(status and int(status[1]) in {429, 500, 502, 503, 504})
+    return False
+
+
+def _stop_case_process(proc) -> None:
+    """Cancel the streamed graph's process group and reap its direct child."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # The leader may exit while descendants still hold its stdout pipe.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
 
 
 def _classify_case_output(output: str, returncode: int) -> dict:
@@ -158,13 +248,13 @@ def _classify_case_output(output: str, returncode: int) -> dict:
 
     def first_match(pattern: str) -> str | None:
         match = re.search(pattern, text)
-        return match.group(1) if match else None
+        return match.group(1).strip() if match else None
 
     all_gates_passed = "MDT SESSION COMPLETE: ALL SAFETY GATES PASSED" in text
     completed_with_warnings = "MDT SESSION COMPLETE WITH ORCHESTRATOR WARNINGS" in text
     override_exhausted = "Override budget exhausted" in text
-    report_json = first_match(r"Saved structured JSON report to:\s*(\S+)")
-    report_html = first_match(r"Saved clinician HTML report to:\s*(\S+)")
+    report_json = first_match(r"Saved structured JSON report to:\s*(.+)")
+    report_html = first_match(r"Saved clinician HTML report to:\s*(.+)")
 
     if all_gates_passed:
         completion_status = "gates_passed"
@@ -197,6 +287,7 @@ def _classify_case_output(output: str, returncode: int) -> dict:
 
 
 def _apply_report_metadata_classification(result: dict) -> None:
+    result["resume_artifact_valid"] = False
     report_json = result.get("report_json_path")
     if not report_json:
         if result.get("all_gates_passed") or result.get("completed_with_warnings"):
@@ -214,15 +305,26 @@ def _apply_report_metadata_classification(result: dict) -> None:
     checks = {}
     try:
         checks = json.loads(checks_path.read_text(encoding="utf-8"))
+        if not isinstance(checks, dict):
+            raise ValueError("final_checks is not an object")
+        if not isinstance(checks.get("graph_gates", {}), dict):
+            raise ValueError("final_checks.graph_gates is not an object")
         result["final_artifact_status"] = checks.get("final_artifact_status")
         result["graph_gates"] = checks.get("graph_gates")
     except Exception:
+        checks = {}
         result["final_artifact_status"] = "unreadable_or_missing_final_checks"
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report_bytes = report_path.read_bytes()
+        report = json.loads(report_bytes)
         metadata = report.get("report_metadata") or {}
         if not isinstance(metadata, dict):
             raise ValueError("report_metadata is not an object")
+        if metadata.get("completion_status") is not None and not isinstance(metadata["completion_status"], str):
+            raise ValueError("report_metadata.completion_status is not a string")
+        for name in ("warning_reasons", "gate_1_soft_warnings", "actionability_warnings"):
+            if metadata.get(name) is not None and not isinstance(metadata[name], list):
+                raise ValueError(f"report_metadata.{name} is not an array")
     except Exception:
         result["completion_status"] = "failed_or_incomplete"
         result["quality_passed"] = False
@@ -240,13 +342,18 @@ def _apply_report_metadata_classification(result: dict) -> None:
     result["warning_reasons"] = metadata.get("warning_reasons") or []
     result["gate_1_soft_warning_count"] = len(metadata.get("gate_1_soft_warnings") or [])
     result["actionability_warning_count"] = len(metadata.get("actionability_warnings") or [])
-    actual_report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    actual_report_sha = hashlib.sha256(report_bytes).hexdigest()
     html_path = Path(str(result.get("report_html_path") or ""))
     if not html_path.is_absolute():
         html_path = REPO_ROOT / html_path
     result["clinician_html_exists"] = bool(
         result.get("report_html_path") and html_path.is_file() and html_path.stat().st_size > 0)
     result["report_sha256_matches_final_checks"] = checks.get("report_sha256") == actual_report_sha
+    # Legacy saved reports can lack final_checks. If checks exist, they must
+    # identify this exact report; warnings remain a saved outcome, not a pass.
+    result["resume_artifact_valid"] = (
+        result.get("completion_status") in COMPLETED_CASE_STATUSES
+        and (not checks_path.exists() or result["report_sha256_matches_final_checks"]))
     metadata_gates = {
         key: metadata.get(key) for key in ("gate_1_passed", "gate_2_passed", "gate_3_passed")
     }
@@ -275,11 +382,19 @@ def _run_case(
     extra_graph_args: list[str] | None = None,
 ) -> dict:
     rel_case = case_path.relative_to(REPO_ROOT)
+    case_artifact_dir = run_dir / "graph" / f"{case_path.stem}.attempt{attempt}"
+    case_artifact_dir.mkdir(parents=True, exist_ok=False)
+    graph_db_path = case_artifact_dir / "session.db"
+    trace_dir = case_artifact_dir / "traces"
     cmd = [
         python_bin,
         str(REPO_ROOT / "core" / "v9_orchestrator_graph.py"),
         "-f",
         str(rel_case),
+        "--db",
+        str(graph_db_path),
+        "--trace-dir",
+        str(trace_dir),
         *list(extra_graph_args or []),
     ]
     env = os.environ.copy()
@@ -287,11 +402,13 @@ def _run_case(
     env["PYTHONUNBUFFERED"] = "1"
     start = dt.datetime.now(dt.timezone.utc)
     log_path = _log_path_for_case(case_path, run_dir, attempt)
+    # Reserve before launching the child. Never truncate an old log even if
+    # it was created by a legacy run that had not yet saved its summary.
+    log_path.touch(exist_ok=False)
 
-    if stream:
-        output_parts: list[str] = []
-        with log_path.open("w", encoding="utf-8") as log_file:
-            proc = subprocess.Popen(
+    output_parts: list[str] = []
+    with log_path.open("w", encoding="utf-8") as log_file:
+        proc = subprocess.Popen(
                 cmd,
                 cwd=REPO_ROOT,
                 env=env,
@@ -301,30 +418,24 @@ def _run_case(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=1,
-            )
+                start_new_session=True,
+        )
+        try:
             assert proc.stdout is not None
             for line in proc.stdout:
                 output_parts.append(line)
                 log_file.write(line)
                 log_file.flush()
-                print(line, end="")
+                if stream:
+                    print(line, end="")
             returncode = proc.wait()
-        output = "".join(output_parts)
-    else:
-        proc = subprocess.run(
-            cmd,
-            cwd=REPO_ROOT,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-        returncode = proc.returncode
-        output = proc.stdout
-        log_path.write_text(output, encoding="utf-8")
+        except BaseException:
+            _stop_case_process(proc)
+            raise
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+    output = "".join(output_parts)
 
     end = dt.datetime.now(dt.timezone.utc)
     result = {
@@ -335,7 +446,7 @@ def _run_case(
         "started_at_utc": start.isoformat(),
         "ended_at_utc": end.isoformat(),
         "duration_seconds": round((end - start).total_seconds(), 2),
-        "log_path": str(log_path.relative_to(REPO_ROOT)),
+        "log_path": _recorded_path(log_path),
     }
     result.update(_classify_case_output(output, returncode))
     return result
@@ -355,12 +466,18 @@ def _run_case_with_retries(
     result: dict | None = None
     max_attempts = 1 + max(0, retries)
     for local_attempt in range(max_attempts):
-        attempt = _attempt_number(summary, rel_case)
+        attempt = _attempt_number(summary, rel_case, run_dir)
         if local_attempt:
             print(f"  retrying after {retry_delay:g}s (attempt {local_attempt + 1}/{max_attempts})...")
             time.sleep(retry_delay)
+        entry = {"case_file": rel_case, "attempt": attempt, "returncode": None,
+                 "completion_status": "running", "attempt_state": "running",
+                 "log_path": _recorded_path(_log_path_for_case(case_path, run_dir, attempt))}
+        summary.setdefault("cases", []).append(entry)
+        _save_summary(run_dir, summary)
         result = _run_case(python_bin, case_path, run_dir, attempt, stream, extra_graph_args)
-        summary.setdefault("cases", []).append(result)
+        entry.update(result, attempt_state="finished")
+        _save_summary(run_dir, summary)
         print(
             f"  returncode={result['returncode']} "
             f"attempt={result['attempt']} "
@@ -463,8 +580,48 @@ def main() -> int:
         run_dir = DEFAULT_TRACE_ROOT / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    try:
+        with _batch_run_lock(run_dir):
+            return _execute_batch(args, input_dir, cases, run_dir)
+    except BlockingIOError:
+        print("ERROR: another batch process is already using this run directory.")
+        return 2
+
+
+def _execute_batch(args, input_dir, cases, run_dir) -> int:
+    if not args.resume and any(path.name != ".batch.lock" for path in run_dir.iterdir()):
+        print("ERROR: nonempty --run-dir requires --resume; use a new directory for a new batch.")
+        return 2
+    if args.resume and not (run_dir / "summary.json").is_file():
+        print("ERROR: --resume requires an existing summary.json; preserve this directory and start a new batch.")
+        return 2
+
     summary = _load_existing_summary(run_dir) if args.resume else {"cases": []}
+    input_dir_record = str(input_dir.relative_to(REPO_ROOT))
     if args.resume:
+        if summary.get("_load_error"):
+            print(f"ERROR: --resume cannot read the existing summary: {summary['_load_error']}")
+            return 2
+        prior_input_dir = summary.get("input_dir")
+        recorded_input_dirs = [str(prior_input_dir)] if prior_input_dir is not None else sorted({
+            str(Path(item["case_file"]).parent)
+            for item in summary.get("cases") or [] if item.get("case_file")
+        })
+        if len(recorded_input_dirs) > 1 or (
+                recorded_input_dirs and not _same_input_dir(recorded_input_dirs[0], input_dir)):
+            print(
+                f"ERROR: --resume cannot change the input directory. "
+                f"This run dir previously used input_dir={recorded_input_dirs or 'unknown'}; "
+                f"the current invocation would use {input_dir_record}. "
+                f"Start a new --run-dir instead."
+            )
+            return 2
+        if recorded_input_dirs:
+            input_dir_record = recorded_input_dirs[0]
+            recorded_dir = Path(input_dir_record)
+            if not recorded_dir.is_absolute():
+                recorded_dir = REPO_ROOT / recorded_dir
+            cases = [recorded_dir / case.name for case in cases]
         for item in summary.get("cases") or []:
             _refresh_case_metadata_from_log(item)
     extra_graph_args = ["--pharmacy-review-v1"] if args.pharmacy_review_v1 else []
@@ -483,12 +640,13 @@ def main() -> int:
             )
             return 2
     summary.update({
-        "input_dir": str(input_dir.relative_to(REPO_ROOT)),
+        "input_dir": input_dir_record,
         "python": args.python,
-        "run_dir": str(run_dir.relative_to(REPO_ROOT)),
+        "run_dir": _recorded_path(run_dir),
         "extra_graph_args": extra_graph_args,
     })
     latest = _latest_case_results(summary)
+    _save_summary(run_dir, summary)
     summary_path = run_dir / "summary.json"
 
     for idx, case_path in enumerate(cases, start=1):
@@ -514,20 +672,27 @@ def main() -> int:
             extra_graph_args,
         )
         latest[rel_case] = result
-        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _save_summary(run_dir, summary)
 
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _save_summary(run_dir, summary)
     latest = _latest_case_results(summary)
     failures = [case for case in latest.values() if case.get("returncode") != 0]
     status_counts: dict[str, int] = {}
     for case in latest.values():
         status = case.get("completion_status") or "unknown"
         status_counts[status] = status_counts.get(status, 0) + 1
-    print(f"\nSummary: {summary_path.relative_to(REPO_ROOT)}")
+    print(f"\nSummary: {_recorded_path(summary_path)}")
     print(f"Failures: {len(failures)}")
     print(f"Completion status: {json.dumps(status_counts, ensure_ascii=False, sort_keys=True)}")
     return 1 if failures else 0
 
 
+def _terminate_batch(signum, frame):
+    # Raise through _run_case's cleanup and the batch directory lock context.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate_batch)
+    signal.signal(signal.SIGHUP, _terminate_batch)
     raise SystemExit(main())

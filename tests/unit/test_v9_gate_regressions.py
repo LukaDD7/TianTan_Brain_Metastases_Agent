@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 
 import pytest
 from langgraph.graph import END
@@ -6,6 +7,7 @@ from langgraph.graph import END
 from core.v9_orchestrator_graph import (
     _apply_triage_safety_overrides,
     _sa_revision_budget_allows,
+    _source_repair_requests,
     dispatch_sa_revisions,
     _ensure_high_risk_inline_citations,
     _extract_citations_from_sa_outputs,
@@ -935,14 +937,16 @@ def test_markdown_formatter_uses_actual_gate_1_audit_metrics():
         audit_result={
             "evidence_grounding_rate": 0.0666666667,
             "support_consistency_rate": 0.0666666667,
+            "patient_fact_traceability_rate": 0.6666666667,
             "pass_threshold": False,
         },
         gate_1_passed=False,
         egr_score=0.0666666667,
     )
 
-    assert "**证据扎根率 (EGR)**: `0.067`" in md
+    assert "**外部证据扎根率 (EGR)**: `0.067`" in md
     assert "**支持一致率 (SCR)**: `0.067`" in md
+    assert "**患者记录溯源率**: `0.667`" in md
     assert "审计未完全通过" in md
     assert "AUDIT PASSED" not in md
 
@@ -1563,7 +1567,7 @@ def test_source_repair_blocked_and_awaiting_review_do_not_force_new_revision():
         assert route_after_gate_1(state) == "node_gate_2"
 
 
-def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_not_discard_it(monkeypatch):
+def test_clinical_source_repair_persistent_task_cannot_use_warning_admission():
     from core.v9_orchestrator_graph import _infer_failure_stage
     state = {
         "final_report": json.dumps({"claim_citations": []}),
@@ -1571,6 +1575,7 @@ def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_no
         "gate_1_passed": True,
         "inline_citation_audit_passed": True,
         "run_contract_context": {"pharmacy_review_v1": True},
+        "sa_revision_count": 2,
         "sa_revision_tasks": {"task": {
             "finding_id": "wrong_link", "owner": "primary-oncology-specialist",
             "status": "unresolved", "description": "Wrong disease evidence link",
@@ -1585,7 +1590,7 @@ def test_clinical_source_repair_precedes_numeric_gate_pass_and_admission_does_no
                   "failure_stage": "clinical_source_repair", "action": "continue_with_warnings",
               },
               "failure_arbitration_stage_counts": {"clinical_source_repair": 1}}
-    assert route_after_failure_arbitration(routed) == "node_orchestrator_review"
+    assert route_after_failure_arbitration(routed) == END
 
 
 def test_arbitration_budget_still_closes_a_repeated_current_failure_stage():
@@ -1962,14 +1967,137 @@ def test_patient_record_not_applicable_replay_is_not_an_external_repair_failure(
         "claim_id": "patient_fact", "source_claim_id": "patient_fact",
         "source_agent": "neurosurgery-specialist", "tool_name": "patient_record",
         "claim": "Patient-record fact", "source_claim": "Patient-record fact",
+        "verified": True,
     }
     state = _scr_state(findings=[finding], citations=[citation])
     assert _failing_audit_findings(state["audit_result"], json.loads(state["final_report"])) == []
     assert _scr_repair_requests(state) == []
-    external = {**citation, "tool_name": "search_evidence"}
+    external = {**citation, "tool_name": "search_evidence", "verified": False}
     external_state = _scr_state(findings=[finding], citations=[external])
     assert len(_failing_audit_findings(
         external_state["audit_result"], json.loads(external_state["final_report"]))) == 1
+
+
+def test_unbound_patient_observation_remains_a_physical_repair_failure():
+    from core.v9_orchestrator_graph import _failing_audit_findings, _scr_repair_requests
+    finding = {
+        "claim_id": "patient_fact", "support_consistency": True,
+        "semantic_support_status": "direct", "patient_applicability": "applicable",
+        "physical_traceability": True, "physical_replay_status": "not_applicable",
+    }
+    citation = {
+        "claim_id": "patient_fact", "source_claim_id": "patient_fact",
+        "source_agent": "neurosurgery-specialist", "claim_type": "patient_observation",
+        "evidence_level": "unknown", "claim": "Unbound patient fact", "verified": False,
+    }
+    state = _scr_state(findings=[finding], citations=[citation])
+    assert len(_failing_audit_findings(
+        state["audit_result"], json.loads(state["final_report"]))) == 1
+    requests = _scr_repair_requests(state)
+    assert len(requests) == 1
+    assert "patient-record traceability" in requests[0]["reason"]
+    assert "continuous verbatim substring" in requests[0]["instruction"]
+    assert "Do not attach an external evidence_handle" in requests[0]["instruction"]
+    assert "evidence_level=N/A" in requests[0]["instruction"]
+    assert "exactly once" in requests[0]["instruction"]
+    assert "Re-read the complete underlying source" not in requests[0]["instruction"]
+
+
+def test_current_claim_without_verified_fails_closed_in_arbitration_and_repair():
+    from core.v9_orchestrator_graph import _failing_audit_findings, _scr_repair_requests
+    finding = {
+        "claim_id": "report_x1", "support_consistency": True,
+        "semantic_support_status": "direct", "patient_applicability": "applicable",
+        "physical_traceability": True,
+    }
+    citation = {"claim_id": "report_x1", "source_claim_id": "po_e01",
+                "source_agent": "primary-oncology-specialist"}
+    state = _scr_state(findings=[finding], citations=[citation])
+    assert len(_failing_audit_findings(
+        state["audit_result"], json.loads(state["final_report"]))) == 1
+    assert len(_scr_repair_requests(state)) == 1
+
+
+def test_report_claim_remediation_uses_deterministic_physical_four_quadrants():
+    from core.v9_orchestrator_graph import _audit_claim_remediation
+    claims = [
+        {"claim_id": "det_true_model_true", "verified": True},
+        {"claim_id": "det_true_model_false", "verified": True},
+        {"claim_id": "det_false_model_true", "verified": False},
+        {"claim_id": "det_false_model_false", "verified": False},
+    ]
+    findings = [{
+        "claim_id": claim["claim_id"], "support_consistency": True,
+        "semantic_support_status": "direct", "patient_applicability": "applicable",
+        "physical_traceability": not claim["claim_id"].endswith("model_false"),
+        "physical_replay_status": "verified", "ebm_level_correctness": True,
+        "audit_comments": "Synthetic physical disagreement.",
+    } for claim in claims]
+    audit = {"audit_execution_status": "complete", "audit_findings": findings}
+    rows = _audit_claim_remediation(audit, report={"claim_citations": claims})
+    assert [row["claim_id"] for row in rows] == [
+        "det_false_model_true", "det_false_model_false"]
+    preserved = _audit_claim_remediation({
+        "audit_execution_status": "complete",
+        "audit_findings": rows,
+    })
+    assert [row["claim_id"] for row in preserved] == [
+        "det_false_model_true", "det_false_model_false"]
+
+
+def test_preserved_claim_remediation_does_not_recompute_from_ref_display_baseline():
+    from core.v9_orchestrator_graph import _report_claim_revision_context, _report_revision_snapshot
+    source = {
+        "claim_id": "source_claim", "source_claim_id": "source_claim", "claim": "Source claim",
+        "citation": "PMID:1", "evidence_level": "Level 2", "verified": True,
+        "source_agent": "primary-oncology-specialist", "source_output_id": "run/source/0",
+        "source_revision": 0,
+    }
+    report = {"claim_citations": [{**source, "claim_id": "report_claim"}]}
+    baseline = _report_revision_snapshot(json.dumps(report), [source])
+    assert "verified" not in baseline["claim_citations"][0]
+    stored = {
+        "claim_id": "report_claim", "claim": "Source claim", "citation": "PMID:1",
+        "support_consistency": False, "semantic_support_status": "partial",
+        "patient_applicability": "applicable", "physical_traceability": False,
+        "physical_replay_status": "failed", "ebm_level_correctness": True,
+        "revision_action": "withdraw", "audit_comments": "Preserve this stored observation.",
+        "deterministic_verified": True,
+    }
+    result = _report_claim_revision_context(
+        {"final_report": None, "audit_result": {"audit_execution_status": "incomplete"}},
+        [source],
+        {"claim_remediation": [stored], "revision_baseline": baseline},
+    )
+    assert result["preserved"] is True
+    assert result["rows"][0]["deterministic_verified"] is True
+
+
+def test_gate_1_reports_patient_fact_traceability_separately_without_relaxing_scr():
+    from skills.evidence_reliability.scripts.report import audit_metrics
+    claims = [
+        {"claim_id": "external", "tool_name": "search_evidence", "verified": True},
+        {"claim_id": "patient_unbound", "claim_type": "patient_observation",
+         "evidence_level": "unknown", "verified": False},
+    ]
+    findings = [
+        {"claim_id": "external", "physical_traceability": False, "support_consistency": True,
+         "semantic_support_status": "direct", "patient_applicability": "applicable"},
+        {"claim_id": "patient_unbound", "physical_traceability": True, "support_consistency": False,
+         "semantic_support_status": "partial", "patient_applicability": "applicable"},
+    ]
+    metrics = audit_metrics({"claim_citations": claims}, {"audit_findings": findings})
+    out = node_gate_1({
+        "audit_result": {"audit_execution_status": "complete", "_python_metrics": metrics,
+                         "detected_violations": [], "clinical_findings": []},
+        "messages": [],
+    })
+    assert out["gate_1_metrics"]["egr"] == 1.0
+    assert out["gate_1_metrics"]["patient_fact_traceability_rate"] == 0.0
+    assert out["gate_1_metrics"]["support_consistency_rate"] == 0.5
+    assert out["gate_1_passed"] is False
+    assert "patient-fact traceability<0.85" in out["messages"][0].content
+    assert "SCR<0.85" in out["messages"][0].content
 
 
 def test_execution_failures_do_not_consume_clinical_revision_budget():
@@ -2050,7 +2178,7 @@ def test_report_revision_receives_holistic_gate_veto_details():
     with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
         result = node_orchestrator_review(state)
     assert result["final_report"]
-    prompt = structured.invoke.call_args.args[0][0].content
+    prompt = structured.invoke.call_args.args[0][1].content
     assert "HOLISTIC SAFETY VIOLATIONS" in prompt
     assert violation["rule_id"] in prompt
     assert violation["description"] in prompt
@@ -2079,6 +2207,14 @@ def test_execution_retry_preserves_stale_safety_feedback_but_not_audit_authority
         "audit_result": {
             "audit_execution_status": "complete",
             "detected_violations": [violation],
+            "audit_findings": [{
+                "claim_id": "claim-a", "claim": "old compound claim",
+                "semantic_support_status": "partial",
+                "patient_applicability": "applicable",
+                "support_consistency": False, "physical_traceability": True,
+                "ebm_level_correctness": True, "physical_replay_status": "verified",
+                "audit_comments": "Remove the unsupported clause.",
+            }],
         },
     }
     if failure_kind == "schema":
@@ -2109,6 +2245,9 @@ def test_execution_retry_preserves_stale_safety_feedback_but_not_audit_authority
     assert feedback["status"] == "complete"
     assert feedback["violations"] == [violation]
     assert feedback["source_report_sha256"]
+    claim_feedback = failed["report_execution_receipt"]["claim_remediation"]
+    assert claim_feedback[0]["claim"] == "old compound claim"
+    assert claim_feedback[0]["required_revision"] == "derive_direct_atomic_claim_or_withdraw"
 
     second_structured = MagicMock()
     second_structured.invoke.return_value = {
@@ -2119,13 +2258,968 @@ def test_execution_retry_preserves_stale_safety_feedback_but_not_audit_authority
     second_llm.with_structured_output.return_value = second_structured
     with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=second_llm):
         recovered = node_orchestrator_review({**state, **failed})
-    prompt = second_structured.invoke.call_args.args[0][0].content
+    prompt = second_structured.invoke.call_args.args[0][1].content
     assert "HOLISTIC SAFETY VIOLATIONS" in prompt
     assert violation["rule_id"] in prompt
     assert violation["remediation"] in prompt
+    assert "old compound claim" in prompt
+    assert "CLAIM-LEVEL AUDITOR OBSERVATIONS" in prompt
+    assert "Re-emit the SAME clinical content" not in prompt
     assert '"stale_revision_feedback": true' in prompt
     assert recovered["audit_result"]["audit_execution_status"] == "incomplete"
     assert recovered["audit_result"]["detected_violations"] == []
+
+
+def test_claim_revision_retry_does_not_request_an_unseen_verbatim_replay():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "run/imaging/0", "source_revision": 0,
+            "output": {"imaging_citations": [source]},
+        }],
+        "conflict_records": [], "revision_count": 1,
+        "audit_result": {},
+        "report_execution_receipt": {
+            "status": "incomplete",
+            "error_kind": "structured_report_contract_failure",
+            "error_type": "ClaimRevisionContractError",
+            "schema_remediation": "claim-a must be changed or withdrawn",
+            "unapplied_claim_revision_ids": ["claim-a"],
+            "revision_baseline": {
+                "mdt_consensus": "Preserve the last audited wording [REF-1]",
+                "claim_citations": [{
+                    "claim_id": "claim-a", "claim": "old compound claim",
+                    "citation": "REF-1", "evidence_level": "N/A",
+                }],
+            },
+            "claim_remediation": [{
+                "claim_id": "claim-a", "claim": "old compound claim",
+                "source_claim_id": "claim-a", "source_agent": "imaging-specialist",
+                "source_output_id": "run/imaging/0", "source_revision": 0,
+                "required_revision": "derive_direct_atomic_claim_or_withdraw",
+            }],
+        },
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        node_orchestrator_review(state)
+
+    prompt = structured.invoke.call_args.args[0][1].content
+    assert "The discarded draft is not replayed here" in prompt
+    assert "for a legacy row without revision_action" in prompt
+    assert "do not copy any listed claim verbatim" not in prompt
+    assert "claim-a (REF-1)" in prompt
+    assert '"citation_ref": "REF-1"' in prompt
+    assert "Re-emit the SAME clinical content" not in prompt
+    assert "[AUDIT FEEDBACK]" not in prompt
+    assert "PREVIOUS REPORT REVISION BASELINE" in prompt
+    assert "Preserve the last audited wording [REF-1]" in prompt
+
+
+def test_report_revision_snapshot_restores_refs_without_replay_payloads():
+    from core.v9_orchestrator_graph import _report_revision_snapshot
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    previous = {
+        "mdt_consensus": "Preserve this wording [patient record]",
+        "overall_confidence": "Preserve this unreferenced field",
+        "treatment_options": [{
+            "option_id": "a", "rationale": "Preserve [patient record]",
+            "evidence_citation_ids": ["patient record"],
+        }],
+        "proposed_actions": [{"action": "observe", "evidence_ids": ["patient record"]}],
+        "pharmacy_assessment": {"large_duplicate_bundle": "exclude"},
+        "claim_citations": [{**source, "source_core_summary": "raw replay evidence"}],
+    }
+    snapshot = _report_revision_snapshot(json.dumps(previous), [source])
+    assert snapshot["mdt_consensus"] == "Preserve this wording [REF-1]"
+    assert snapshot["overall_confidence"] == "Preserve this unreferenced field"
+    assert snapshot["treatment_options"][0]["evidence_citation_ids"] == ["REF-1"]
+    assert snapshot["proposed_actions"][0]["evidence_ids"] == ["REF-1"]
+    assert snapshot["claim_citations"] == [{
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "REF-1", "evidence_level": "N/A",
+    }]
+    assert "pharmacy_assessment" not in snapshot
+    assert "raw replay evidence" not in json.dumps(snapshot)
+
+
+def test_report_revision_snapshot_only_uses_active_claims_for_label_disambiguation():
+    from core.v9_orchestrator_graph import _report_revision_snapshot
+
+    active = {
+        "claim_id": "claim-a", "claim": "active claim", "citation": "shared label",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    unused = {
+        "claim_id": "claim-b", "claim": "unused claim", "citation": "shared label",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    previous = {"mdt_consensus": "Preserve [shared label]", "claim_citations": [active]}
+    snapshot = _report_revision_snapshot(json.dumps(previous), [active, unused])
+    assert snapshot["mdt_consensus"] == "Preserve [REF-1]"
+
+    previous["claim_citations"] = [active, unused]
+    snapshot = _report_revision_snapshot(json.dumps(previous), [active, unused])
+    assert snapshot["mdt_consensus"] == "Preserve [shared label]"
+    assert [row["citation"] for row in snapshot["claim_citations"]] == ["REF-1", "REF-2"]
+
+
+def test_report_revision_snapshot_rejects_missing_source_generation():
+    from core.v9_orchestrator_graph import _report_revision_snapshot
+
+    source = {
+        "claim_id": "claim-a", "claim": "old claim", "citation": "patient record",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    previous = {"claim_citations": [{k: v for k, v in source.items() if k != "source_output_id"}]}
+    assert _report_revision_snapshot(json.dumps(previous), [source]) is None
+
+
+def test_first_report_revision_delivers_source_ref_before_model_call():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "run/imaging/0", "source_revision": 0,
+            "output": {"imaging_citations": [source]},
+        }],
+        "conflict_records": [], "revision_count": 1,
+        "final_report": json.dumps({"claim_citations": [source]}),
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audit_findings": [{
+                **source, "semantic_support_status": "partial",
+                "patient_applicability": "applicable", "support_consistency": False,
+                "physical_traceability": True, "ebm_level_correctness": True,
+                "physical_replay_status": "verified",
+                "audit_comments": "Remove the unsupported clause.",
+                "revision_action": "replace", "revision_claim": "MRI shows enhancement.",
+            }],
+        },
+    }
+    import hashlib
+    state["audit_result"]["audited_report_sha256"] = hashlib.sha256(
+        state["final_report"].encode()).hexdigest()
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        node_orchestrator_review(state)
+
+    prompt = structured.invoke.call_args.args[0][1].content
+    assert "CLAIM-LEVEL AUDITOR OBSERVATIONS" in prompt
+    assert '"citation_ref": "REF-1"' in prompt
+    assert '"revision_claim": "MRI shows enhancement."' not in prompt
+    assert "applies the audited replacement" in prompt
+    assert "copy that row's exact old" not in prompt
+    assert '"claim": "old compound claim"' in prompt
+    assert "PREVIOUS REPORT REVISION BASELINE" in prompt
+    assert '"citation":"REF-1"' in prompt
+
+
+def test_failed_report_revision_retry_preserves_audited_baseline():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "run/imaging/0", "source_revision": 0,
+            "output": {"imaging_citations": [source]},
+        }],
+        "conflict_records": [], "revision_count": 1,
+        "final_report": json.dumps({
+            "mdt_consensus": "Preserve the audited wording [patient record]",
+            "claim_citations": [source],
+        }),
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audit_findings": [{
+                **source, "semantic_support_status": "partial",
+                "patient_applicability": "applicable", "support_consistency": False,
+                "physical_traceability": True, "ebm_level_correctness": True,
+                "physical_replay_status": "verified",
+                "audit_comments": "Remove the unsupported clause.",
+                "revision_action": "replace", "revision_claim": "MRI shows enhancement.",
+            }],
+        },
+    }
+    import hashlib
+    state["audit_result"]["audited_report_sha256"] = hashlib.sha256(
+        state["final_report"].encode()).hexdigest()
+    structured = MagicMock()
+    structured.invoke.side_effect = [{
+        "parsed": None, "parsing_error": ValueError("invalid structured output"),
+        "raw": AIMessage(content="bad"),
+    }, {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }, {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }]
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        failed = node_orchestrator_review(state)
+        assert failed["final_report"] is None
+        baseline = failed["report_execution_receipt"]["revision_baseline"]
+        assert baseline["mdt_consensus"] == "Preserve the audited wording [REF-1]"
+        preserved_audit = failed["report_execution_receipt"]["previous_report_audit"]
+        assert preserved_audit["audit_execution_status"] == "complete"
+        assert preserved_audit["audit_findings"][0]["claim_id"] == "claim-a"
+        recovered = node_orchestrator_review({**state, **failed})
+        assert (recovered["report_execution_receipt"]["previous_report_audit"]
+                == preserved_audit)
+        inline_fatal_rewrite = node_orchestrator_review({**state, **recovered})
+        assert (inline_fatal_rewrite["report_execution_receipt"]["previous_report_audit"]
+                == preserved_audit)
+
+    retry_prompt = structured.invoke.call_args_list[1].args[0][1].content
+    assert "PREVIOUS REPORT REVISION BASELINE" in retry_prompt
+    assert "Preserve the audited wording [REF-1]" in retry_prompt
+    inline_retry_prompt = structured.invoke.call_args_list[2].args[0][1].content
+    assert "PREVIOUS REPORT REVISION BASELINE" in inline_retry_prompt
+    assert "Preserve the audited wording [REF-1]" in inline_retry_prompt
+
+
+def test_unavailable_source_recovery_restores_report_revision_feedback():
+    import hashlib
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    report_json = json.dumps({
+        "mdt_consensus": "Preserve the audited wording [patient record]",
+        "claim_citations": [source],
+    })
+    violation = {
+        "rule_id": "PERIOP_ANTI_VEGF_HOLD_WINDOW_0001",
+        "rule_name": "Conflicting holding windows", "severity": "major",
+        "description": "The report gives conflicting holding windows.",
+        "remediation": "Use the single SA-supported holding rule everywhere.",
+        "clinical_reason": "Inconsistent instructions create bleeding and wound risk.",
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "failed",
+            "extraction_method": "error", "error_message": "invalid Output",
+            "output_id": "run/imaging/1", "source_revision": 1,
+        }],
+        "source_evidence_pool": [source], "conflict_records": [], "revision_count": 1,
+        "final_report": report_json, "gate_1_passed": False,
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audited_report_sha256": hashlib.sha256(report_json.encode()).hexdigest(),
+            "detected_violations": [violation],
+            "audit_findings": [{
+                **source, "semantic_support_status": "partial",
+                "patient_applicability": "applicable", "support_consistency": False,
+                "physical_traceability": True, "ebm_level_correctness": True,
+                "physical_replay_status": "verified",
+                "audit_comments": "Remove the unsupported clause.",
+                "revision_action": "replace", "revision_claim": "MRI shows enhancement.",
+            }],
+        },
+    }
+    forbidden_llm = MagicMock()
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=forbidden_llm):
+        blocked = node_orchestrator_review(state)
+    forbidden_llm.with_structured_output.assert_not_called()
+    receipt = blocked["report_execution_receipt"]
+    assert receipt["claim_remediation"][0]["revision_claim"] == "MRI shows enhancement."
+    assert receipt["revision_feedback"]["violations"] == [violation]
+    assert receipt["revision_baseline"]["mdt_consensus"] == (
+        "Preserve the audited wording [REF-1]")
+
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "parsed": _mock_report_for_budget(), "parsing_error": None,
+        "raw": AIMessage(content="ok"),
+    }
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    valid_record = {
+        "agent": "imaging-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "run/imaging/0", "source_revision": 0,
+        "output": {"imaging_citations": [source]},
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        node_orchestrator_review({**state, **blocked, "sa_outputs": [valid_record]})
+    prompt = structured.invoke.call_args.args[0][1].content
+    assert "PREVIOUS REPORT REVISION BASELINE" in prompt
+    assert "Preserve the audited wording [REF-1]" in prompt
+    assert "CLAIM-LEVEL AUDITOR OBSERVATIONS" in prompt
+    assert '"claim": "old compound claim"' in prompt
+    assert '"revision_action": "replace"' in prompt
+    assert "applies the audited replacement" in prompt
+    assert "copy that row's exact old" not in prompt
+    assert '"revision_claim": "MRI shows enhancement."' not in prompt
+    assert "HOLISTIC SAFETY VIOLATIONS" in prompt
+    assert violation["remediation"] in prompt
+
+
+def test_repeated_unavailable_source_preserves_fatal_feedback_delivery_error():
+    import hashlib
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    report_json = json.dumps({"claim_citations": [source]})
+    failed_record = {
+        "agent": "imaging-specialist", "status": "failed",
+        "extraction_method": "error", "error_message": "invalid Output",
+        "output_id": "run/imaging/1", "source_revision": 1,
+    }
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [failed_record], "source_evidence_pool": [source],
+        "conflict_records": [], "revision_count": 1, "final_report": report_json,
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audited_report_sha256": hashlib.sha256(report_json.encode()).hexdigest(),
+            "audit_findings": [{
+                **source, "semantic_support_status": "partial",
+                "patient_applicability": "applicable", "support_consistency": False,
+                "physical_traceability": True, "ebm_level_correctness": True,
+                "physical_replay_status": "verified",
+                "audit_comments": "Replace with directly supported wording.",
+                "revision_action": "replace", "revision_claim": "",
+            }],
+        },
+    }
+    first = node_orchestrator_review(state)
+    second = node_orchestrator_review({**state, **first})
+    expected = "Structured claim replacement is missing or blank"
+    assert first["report_execution_receipt"]["claim_remediation_delivery_error"] == expected
+    assert second["report_execution_receipt"]["claim_remediation_delivery_error"] == expected
+
+    valid_record = {
+        "agent": "imaging-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "run/imaging/0", "source_revision": 0,
+        "output": {"imaging_citations": [source]},
+    }
+    structured = MagicMock()
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        recovered = node_orchestrator_review({**state, **second, "sa_outputs": [valid_record]})
+    structured.invoke.assert_not_called()
+    assert recovered["final_report"] is None
+    assert recovered["report_execution_receipt"]["error_kind"] == (
+        "claim_revision_feedback_delivery_failure")
+
+
+def test_claim_revision_feedback_binds_the_exact_source_ref():
+    from core.v9_orchestrator_graph import _claim_revision_feedback_with_lineage
+
+    source = {
+        "claim_id": "source-a", "claim": "old compound claim",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    rows = _claim_revision_feedback_with_lineage([{
+        "claim_id": "source-a", "claim": "old compound claim",
+        "source_claim_id": "source-a", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+        "citation_ref": "REF-99",
+        "required_revision": "derive_direct_atomic_claim_or_withdraw",
+    }], None, [{"claim_id": "other", "claim": "other"}, source])
+
+    assert rows[0]["citation_ref"] == "REF-2"
+
+
+def _claim_revision_guard_row(action, replacement=None):
+    return {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "source_claim_id": "claim-a", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+        "required_revision": "derive_direct_atomic_claim_or_withdraw",
+        "revision_action": action, "revision_claim": replacement,
+    }
+
+
+def _claim_revision_guard_report(claim, output_id="run/imaging/0"):
+    return {"claim_citations": [] if claim is None else [{
+        "claim_id": "report-a", "claim": claim, "source_claim_id": "claim-a",
+        "source_agent": "imaging-specialist", "source_output_id": output_id,
+        "source_revision": 0,
+    }]}
+
+
+def test_structured_replacement_requires_exact_text_on_the_exact_source_generation():
+    from core.v9_orchestrator_graph import _unapplied_required_claim_revision_ids
+
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("UNRELATED OR UNSUPPORTED TEXT"), [row]) == ["claim-a"]
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("MRI shows enhancement.", "run/other/0"), [row]) == ["claim-a"]
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("MRI shows enhancement."), [row]) == []
+
+
+def test_audited_replacement_refuses_same_ref_with_a_different_claim_generation():
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _claim_revision_feedback_with_lineage,
+    )
+
+    old_text = "old compound claim"
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1",
+        claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+    )
+    previous = json.dumps({"claim_citations": [{
+        "claim_id": "claim-a", "claim": "a newer clinical version",
+        "source_claim_id": "claim-a", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+    }]})
+    source = {
+        "claim_id": "claim-a", "claim": old_text,
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    enriched = _claim_revision_feedback_with_lineage([row], previous, [source])
+    assert enriched[0]["claim_sha256"] == row["claim_sha256"]
+    report = {"claim_citations": [{
+        "claim": "a newer clinical version", "citation": "REF-1",
+    }]}
+
+    assert _apply_audited_claim_replacements(report, enriched, previous) == []
+    assert report["claim_citations"][0]["claim"] == "a newer clinical version"
+
+
+def test_audited_replacement_uses_full_hash_without_previous_report():
+    import hashlib
+    from core.v9_orchestrator_graph import _apply_audited_claim_replacements
+
+    old_text = "old compound claim " + "x" * 2000
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim=old_text[:1600],
+        claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+    )
+    report = {"claim_citations": [{"claim": old_text, "citation": "REF-1"}]}
+
+    assert _apply_audited_claim_replacements(report, [row], None) == ["claim-a"]
+    assert report["claim_citations"][0]["claim"] == "MRI shows enhancement."
+
+
+@pytest.mark.parametrize("citation", ["REF-1", "[REF-1]", " ref_1 ", "ref-01"])
+def test_audited_replacement_accepts_bounded_old_text_and_normalizes_ref(citation):
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bounded_audit_text,
+    )
+
+    old_text = "derived old claim " + "x" * 2000
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim=_bounded_audit_text(old_text, 1600),
+        claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+    )
+    report = {"claim_citations": [{"claim": row["claim"], "citation": citation}]}
+    previous_report = _claim_revision_guard_report(old_text)
+    previous_report["claim_citations"][0]["claim_id"] = "claim-a"
+
+    assert _apply_audited_claim_replacements(
+        report, [row], json.dumps(previous_report)) == ["claim-a"]
+    assert report["claim_citations"][0]["claim"] == "MRI shows enhancement."
+
+
+def test_saved_long_claim_feedback_preserves_full_hashes_and_legacy_guard():
+    from core.v9_orchestrator_graph import (
+        _audit_claim_remediation, _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "Legacy derived old claim. " + "x" * 2000
+    finding = {
+        "claim_id": "claim-a", "claim": old_text,
+        "source_claim_id": "claim-a", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+        "semantic_support_status": "partial", "patient_applicability": "applicable",
+        "physical_replay_status": "verified", "support_consistency": False,
+        "physical_traceability": True, "ebm_level_correctness": True,
+        "audit_comments": "Derive or withdraw.",
+    }
+    first = _audit_claim_remediation({
+        "audit_execution_status": "complete", "audit_findings": [finding],
+    })[0]
+    restored = _audit_claim_remediation({
+        "audit_execution_status": "complete", "audit_findings": [first],
+    })[0]
+
+    assert restored["claim_sha256"] == first["claim_sha256"]
+    assert restored["claim_normalized_sha256"] == first["claim_normalized_sha256"]
+    report = _claim_revision_guard_report("  " + old_text + "\n")
+    assert _unapplied_required_claim_revision_ids(report, [first], None) == ["claim-a"]
+    assert _unapplied_required_claim_revision_ids(report, [restored], None) == ["claim-a"]
+
+
+def test_bounded_claim_projection_without_full_hashes_fails_closed():
+    from core.v9_orchestrator_graph import (
+        ClaimRemediationDeliveryError, _apply_audited_claim_replacements,
+        _audit_claim_remediation,
+    )
+
+    finding = {
+        "claim_id": "claim-a", "claim": "Derived old claim " + "x" * 2000,
+        "semantic_support_status": "partial", "patient_applicability": "applicable",
+        "physical_replay_status": "verified", "support_consistency": False,
+        "physical_traceability": True, "ebm_level_correctness": True,
+        "audit_comments": "Narrow.", "revision_action": "replace",
+        "revision_claim": "MRI shows enhancement.",
+    }
+    projected = _audit_claim_remediation({
+        "audit_execution_status": "complete", "audit_findings": [finding],
+    })[0]
+    projected.pop("claim_sha256")
+    projected.pop("claim_normalized_sha256")
+    projected["citation_ref"] = "REF-1"
+
+    with pytest.raises(ClaimRemediationDeliveryError, match="lacks the full old-claim hashes"):
+        _audit_claim_remediation({
+            "audit_execution_status": "complete", "audit_findings": [projected],
+        })
+    report = {"claim_citations": [{"claim": projected["claim"], "citation": "REF-1"}]}
+    assert _apply_audited_claim_replacements(report, [projected], None) == []
+
+
+def test_structured_withdrawal_requires_absence_from_the_exact_source_generation():
+    from core.v9_orchestrator_graph import _unapplied_required_claim_revision_ids
+
+    row = _claim_revision_guard_row("withdraw")
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("old compound claim"), [row]) == ["claim-a"]
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report(None), [row]) == []
+
+
+def test_legacy_unchanged_guard_ignores_padding_only_changes():
+    from core.v9_orchestrator_graph import _unapplied_required_claim_revision_ids
+
+    row = _claim_revision_guard_row(None)
+    row.pop("revision_action")
+    row.pop("revision_claim")
+    previous = json.dumps(_claim_revision_guard_report("old compound claim"))
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("  old compound claim\n"), [row], previous) == ["claim-a"]
+
+
+def test_structured_replacement_is_never_silently_truncated_for_delivery():
+    from core.v9_orchestrator_graph import _audit_claim_remediation
+
+    finding = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "physical_traceability": True, "support_consistency": False,
+        "ebm_level_correctness": True, "physical_replay_status": "verified",
+        "semantic_support_status": "partial", "patient_applicability": "applicable",
+        "audit_comments": "Use only the supported clause.",
+        "revision_action": "replace", "revision_claim": "x" * 81,
+    }
+    with pytest.raises(ValueError, match="cannot be truncated"):
+        _audit_claim_remediation({
+            "audit_execution_status": "complete", "audit_findings": [finding],
+        }, max_chars=80)
+
+
+def test_legacy_hash_only_retry_uses_the_saved_normalized_hash():
+    from core.v9_orchestrator_graph import _unapplied_required_claim_revision_ids
+    import hashlib
+
+    row = _claim_revision_guard_row(None)
+    row.update(
+        claim="  old compound claim\n",
+        claim_sha256=hashlib.sha256(b"  old compound claim\n").hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(b"old compound claim").hexdigest(),
+    )
+    row.pop("revision_action")
+    row.pop("revision_claim")
+    assert _unapplied_required_claim_revision_ids(
+        _claim_revision_guard_report("old compound claim"), [row]) == ["claim-a"]
+
+
+def test_audited_replacement_handoffs_bind_multi_claim_draft_without_old_text_copy():
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _bounded_audit_text, _claim_revision_feedback_with_lineage,
+        _restore_ref_citations_and_substitute, _unapplied_required_claim_revision_ids,
+    )
+
+    sources = []
+    previous_claims = []
+    feedback = []
+    for index in range(3):
+        old_text = f"Derived old claim {index}. " + ("x" * 2000 if index == 1 else "")
+        source = {
+            "claim_id": f"source-{index}", "claim": f"Original source claim {index}",
+            "citation": f"source citation {index}", "evidence_level": "N/A",
+            "source_agent": "imaging-specialist",
+            "source_output_id": f"run/imaging/{index}", "source_revision": 0,
+        }
+        previous = {
+            **source, "claim_id": f"report-{index}", "claim": old_text,
+            "source_claim_id": f"source-{index}", "source_claim": source["claim"],
+        }
+        row = _claim_revision_guard_row("replace", f"Audited replacement {index}")
+        row.update(
+            claim_id=f"report-{index}", claim=_bounded_audit_text(old_text, 1600),
+            source_claim_id=f"source-{index}", source_output_id=f"run/imaging/{index}",
+            claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+            claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+        )
+        sources.append(source)
+        previous_claims.append(previous)
+        feedback.append(row)
+    previous_json = json.dumps({"claim_citations": previous_claims})
+    enriched = _claim_revision_feedback_with_lineage(feedback, previous_json, sources)
+    report = {
+        "mdt_consensus": "Clinically narrowed prose [REF-1] [REF-2] [REF-3]",
+        "claim_citations": [
+            {"claim": "model paraphrase", "citation": "REF-1", "evidence_level": "N/A"},
+            {"claim": "first conflicting duplicate", "citation": "REF-2", "evidence_level": "N/A"},
+            {"claim": "second conflicting duplicate", "citation": "REF-2", "evidence_level": "N/A"},
+        ],
+    }
+    visible_before = deepcopy(report["mdt_consensus"])
+
+    diagnostics = _bind_audited_claim_replacement_handoffs(report, enriched, previous_json)
+    assert report["mdt_consensus"] == visible_before
+    assert [row["handoff_status"] for row in diagnostics] == [
+        "normalized_existing_ref", "normalized_existing_ref", "inserted_for_retained_ref"]
+    assert sorted(_apply_audited_claim_replacements(report, enriched, previous_json)) == [
+        "report-0", "report-1", "report-2"]
+    restored, errors, _ = _restore_ref_citations_and_substitute(report, sources)
+    assert errors == []
+    assert _unapplied_required_claim_revision_ids(restored, enriched, previous_json) == []
+    assert [row["claim"] for row in restored["claim_citations"]] == [
+        "Audited replacement 0", "Audited replacement 1", "Audited replacement 2"]
+
+
+def test_audited_replacement_handoff_does_not_invent_a_missing_ref():
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _restore_ref_citations_and_substitute, _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "old compound claim"
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+    )
+    report = {"mdt_consensus": "The model omitted the required REF", "claim_citations": []}
+
+    diagnostics = _bind_audited_claim_replacement_handoffs(report, [row])
+    assert diagnostics[0]["handoff_status"] == "missing_retained_ref"
+    assert _apply_audited_claim_replacements(report, [row]) == []
+    restored, errors, _ = _restore_ref_citations_and_substitute(report, [])
+    assert errors == []
+    assert _unapplied_required_claim_revision_ids(restored, [row]) == ["claim-a"]
+
+
+@pytest.mark.parametrize("candidate", [
+    "a newer clinical version", "old compound claim", "MRI shows enhancement."])
+def test_audited_replacement_handoff_rejects_stale_previous_claim_hash(candidate):
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _restore_ref_citations_and_substitute, _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "old compound claim"
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(old_text.strip().encode()).hexdigest(),
+    )
+    previous_report = _claim_revision_guard_report("a newer clinical version")
+    previous_report["claim_citations"][0]["claim_id"] = "claim-a"
+    previous = json.dumps(previous_report)
+    report = {"claim_citations": [{"claim": candidate, "citation": "REF-1"}]}
+
+    diagnostics = _bind_audited_claim_replacement_handoffs(report, [row], previous)
+    assert diagnostics[0]["handoff_status"] == "stale_previous_claim_hash"
+    assert report["claim_citations"][0]["claim"] == candidate
+    assert _apply_audited_claim_replacements(report, [row], previous) == []
+    source = {
+        "claim_id": "claim-a", "claim": old_text, "citation": "patient record",
+        "evidence_level": "N/A", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+    }
+    restored, errors, _ = _restore_ref_citations_and_substitute(report, [source])
+    assert errors == []
+    assert _unapplied_required_claim_revision_ids(restored, [row], previous) == ["claim-a"]
+
+
+@pytest.mark.parametrize("hash_field", ["claim_sha256", "claim_normalized_sha256"])
+@pytest.mark.parametrize("previous_text", ["old compound claim", "a newer clinical version"])
+def test_single_hash_feedback_never_borrows_complementary_hash_from_previous(
+        hash_field, previous_text):
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _claim_revision_feedback_with_lineage, _restore_ref_citations_and_substitute,
+        _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "old compound claim"
+    source = {
+        "claim_id": "claim-a", "claim": old_text, "citation": "patient record",
+        "evidence_level": "N/A", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+    }
+    previous_report = _claim_revision_guard_report(previous_text)
+    previous_report["claim_citations"][0]["claim_id"] = "claim-a"
+    previous = json.dumps(previous_report)
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row[hash_field] = hashlib.sha256(
+        old_text.encode() if hash_field == "claim_sha256" else old_text.strip().encode()
+    ).hexdigest()
+    other_hash = "claim_normalized_sha256" if hash_field == "claim_sha256" else "claim_sha256"
+    enriched = _claim_revision_feedback_with_lineage([row], previous, [source])
+    assert other_hash not in enriched[0]
+    report = {"claim_citations": [{"claim": old_text, "citation": "REF-1"}]}
+
+    diagnostics = _bind_audited_claim_replacement_handoffs(report, enriched, previous)
+    fresh = previous_text == old_text
+    assert diagnostics[0]["handoff_status"] == (
+        "normalized_existing_ref" if fresh else "stale_previous_claim_hash")
+    assert _apply_audited_claim_replacements(report, enriched, previous) == (
+        ["claim-a"] if fresh else [])
+    restored, errors, _ = _restore_ref_citations_and_substitute(report, [source])
+    assert errors == []
+    assert _unapplied_required_claim_revision_ids(restored, enriched, previous) == (
+        [] if fresh else ["claim-a"])
+
+
+def test_mixed_generation_hash_pair_is_rejected_during_feedback_delivery():
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        ClaimRemediationDeliveryError, _audit_claim_remediation,
+    )
+
+    old_text = "old compound claim"
+    finding = {
+        "claim_id": "claim-a", "claim": old_text,
+        "claim_sha256": hashlib.sha256(old_text.encode()).hexdigest(),
+        "claim_normalized_sha256": hashlib.sha256(
+            "a newer clinical version".strip().encode()).hexdigest(),
+        "semantic_support_status": "partial", "patient_applicability": "applicable",
+        "physical_replay_status": "verified", "support_consistency": False,
+        "physical_traceability": True, "ebm_level_correctness": True,
+        "audit_comments": "Narrow.", "revision_action": "replace",
+        "revision_claim": "MRI shows enhancement.",
+    }
+    with pytest.raises(ClaimRemediationDeliveryError, match="normalized hash does not match"):
+        _audit_claim_remediation({
+            "audit_execution_status": "complete", "audit_findings": [finding]})
+
+
+@pytest.mark.parametrize("previous_text", [None, "old compound claim", "a newer clinical version"])
+def test_mixed_generation_hash_pair_cannot_close_any_revision_path(previous_text):
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _restore_ref_citations_and_substitute, _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "old compound claim"
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(
+            "a newer clinical version".strip().encode()).hexdigest(),
+    )
+    previous = None
+    if previous_text is not None:
+        previous_report = _claim_revision_guard_report(previous_text)
+        previous_report["claim_citations"][0]["claim_id"] = "claim-a"
+        previous = json.dumps(previous_report)
+    report = {"claim_citations": [{"claim": "MRI shows enhancement.", "citation": "REF-1"}]}
+
+    diagnostics = _bind_audited_claim_replacement_handoffs(report, [row], previous)
+    assert diagnostics[0]["handoff_status"] == "invalid_feedback_claim_hash"
+    assert _apply_audited_claim_replacements(report, [row], previous) == []
+    source = {
+        "claim_id": "claim-a", "claim": old_text, "citation": "patient record",
+        "evidence_level": "N/A", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+    }
+    restored, errors, _ = _restore_ref_citations_and_substitute(report, [source])
+    assert errors == []
+    assert _unapplied_required_claim_revision_ids(restored, [row], previous) == ["claim-a"]
+
+
+@pytest.mark.parametrize("mixed_hash", [False, True])
+def test_truncated_projection_requires_a_matching_full_previous_text(mixed_hash):
+    import hashlib
+    from core.v9_orchestrator_graph import (
+        _apply_audited_claim_replacements, _bind_audited_claim_replacement_handoffs,
+        _bounded_audit_text, _restore_ref_citations_and_substitute,
+        _unapplied_required_claim_revision_ids,
+    )
+
+    old_text = "Derived old claim. " + "x" * 2000
+    other_text = "Different newer claim. " + "y" * 2000
+    normalized_source = other_text if mixed_hash else old_text
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    row.update(
+        citation_ref="REF-1", claim=_bounded_audit_text(old_text, 1600),
+        claim_sha256=hashlib.sha256(old_text.encode()).hexdigest(),
+        claim_normalized_sha256=hashlib.sha256(normalized_source.strip().encode()).hexdigest(),
+    )
+    source = {
+        "claim_id": "claim-a", "claim": old_text, "citation": "patient record",
+        "evidence_level": "N/A", "source_agent": "imaging-specialist",
+        "source_output_id": "run/imaging/0", "source_revision": 0,
+    }
+
+    def run(previous):
+        report = {"claim_citations": [{"claim": "MRI shows enhancement.", "citation": "REF-1"}]}
+        diagnostics = _bind_audited_claim_replacement_handoffs(report, [row], previous)
+        applied = _apply_audited_claim_replacements(report, [row], previous)
+        restored, errors, _ = _restore_ref_citations_and_substitute(report, [source])
+        unapplied = _unapplied_required_claim_revision_ids(restored, [row], previous)
+        return diagnostics, applied, errors, unapplied
+
+    diagnostics, applied, errors, unapplied = run(None)
+    assert diagnostics[0]["handoff_status"] == "unverifiable_truncated_feedback"
+    assert applied == [] and errors == [] and unapplied == ["claim-a"]
+
+    previous_report = _claim_revision_guard_report(old_text)
+    previous_report["claim_citations"][0]["claim_id"] = "claim-a"
+    diagnostics, applied, errors, unapplied = run(json.dumps(previous_report))
+    assert diagnostics[0]["handoff_status"] == (
+        "stale_previous_claim_hash" if mixed_hash else "normalized_existing_ref")
+    assert applied == ([] if mixed_hash else ["claim-a"])
+    assert errors == [] and unapplied == (["claim-a"] if mixed_hash else [])
+
+
+def test_structured_replacement_allows_another_derived_claim_from_the_same_source():
+    from core.v9_orchestrator_graph import _unapplied_required_claim_revision_ids
+
+    row = _claim_revision_guard_row("replace", "MRI shows enhancement.")
+    report = _claim_revision_guard_report("MRI shows enhancement.")
+    report["claim_citations"].append({
+        **report["claim_citations"][0], "claim_id": "report-b",
+        "claim": "Another supported atomic derivation.",
+    })
+    assert _unapplied_required_claim_revision_ids(report, [row]) == []
+
+
+def test_undeliverable_structured_feedback_stops_before_model_execution():
+    from unittest.mock import MagicMock, patch
+    from core.v9_orchestrator_graph import node_orchestrator_review
+
+    source = {
+        "claim_id": "claim-a", "claim": "old compound claim",
+        "citation": "patient record", "evidence_level": "N/A",
+        "source_agent": "imaging-specialist", "source_output_id": "run/imaging/0",
+        "source_revision": 0,
+    }
+    structured = MagicMock()
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    state = {
+        "messages": [HumanMessage(content="Patient: 58F NSCLC EGFR+ BM x2.")],
+        "sa_outputs": [{
+            "agent": "imaging-specialist", "status": "success",
+            "extraction_method": "structured_response",
+            "output_id": "run/imaging/0", "source_revision": 0,
+            "output": {"imaging_citations": [source]},
+        }],
+        "conflict_records": [], "revision_count": 1,
+        "final_report": json.dumps({"claim_citations": [source]}),
+        "audit_result": {
+            "audit_execution_status": "complete",
+            "audit_findings": [{
+                **source, "semantic_support_status": "partial",
+                "patient_applicability": "applicable", "support_consistency": False,
+                "physical_traceability": True, "ebm_level_correctness": True,
+                "physical_replay_status": "verified",
+                "audit_comments": "Replacement is too large to deliver.",
+                "revision_action": "replace", "revision_claim": "x" * 1601,
+            }],
+        },
+    }
+    with patch("core.v9_orchestrator_graph.get_brain_client_langchain", return_value=llm):
+        result = node_orchestrator_review(state)
+
+    assert result["final_report"] is None
+    assert result["report_execution_receipt"]["error_kind"] == (
+        "claim_revision_feedback_delivery_failure")
+    assert result["report_execution_receipt"]["retryable"] is False
+    assert result["report_request_receipts"][-1]["model_invoked"] is False
+    structured.invoke.assert_not_called()
 
 
 def test_oversized_safety_feedback_fails_delivery_closed():
@@ -2272,7 +3366,7 @@ def test_second_consecutive_truncation_preserves_original_safety_feedback():
     assert feedback["status"] == "complete"
     assert feedback["violations"] == [_safety_feedback_row()]
     assert feedback["stale_revision_feedback"] is True
-    assert "HOLISTIC SAFETY VIOLATIONS" in second_structured.invoke.call_args.args[0][0].content
+    assert "HOLISTIC SAFETY VIOLATIONS" in second_structured.invoke.call_args.args[0][1].content
 
 
 def _mock_report_for_budget():
@@ -2315,7 +3409,7 @@ def _scr_state(revision_count=4, sa_revision_count=1, gaps=None, findings=None,
             "claim_id": "report_x1", "source_claim_id": "po_e01",
             "source_agent": "primary-oncology-specialist",
             "claim": "Reworded narrower claim", "source_claim": "Original verbatim claim",
-            "report_claim_author": "orchestrator",
+            "report_claim_author": "orchestrator", "verified": True,
         }]
     if report_json is None:
         report_json = json.dumps({"claim_citations": citations}, ensure_ascii=False)
@@ -2413,7 +3507,9 @@ def test_pharmacy_priority_still_normalizes_rejected_scr_retry(monkeypatch):
 
 
 def test_old_dispatch_resume_normalizes_scr_instruction_and_marker():
-    from core.v9_orchestrator_graph import node_prepare_sa_revisions
+    from core.v9_orchestrator_graph import (
+        _normalize_scr_revision_requests, _sa_revision_requests_digest,
+        node_prepare_sa_revisions)
     state = _scr_state()
     key = "primary-oncology-specialist:scr_po_e01"
     old_request = {
@@ -2435,6 +3531,8 @@ def test_old_dispatch_resume_normalizes_scr_instruction_and_marker():
         "sa_revision_dispatch": {
             "authorized": True, "revision_count": 1, "base_revision_count": 0,
             "reviewed_revision_count": 0, "preflight_revision_count": 0,
+            "request_sha256": _sa_revision_requests_digest(
+                _normalize_scr_revision_requests([old_request])),
             "requests": [old_request], "blocked_upstream_requests": [],
         },
     })
@@ -2480,6 +3578,16 @@ def test_scr_open_task_is_not_recreated():
     assert _scr_repair_requests(state) == []
 
 
+def test_non_pharmacy_scr_failures_use_bounded_source_repair_before_arbitration():
+    state = _scr_state()
+    state["run_contract_context"] = {"evidence_handoff_version": "1.0.0"}
+    assert len(_source_repair_requests(state)) == 1
+    assert route_after_gate_1(state) == "node_prepare_quality_repair"
+    assert route_after_gate_1({
+        **state, "sa_revision_count": 5,
+    }) == "node_orchestrator_failure_arbitration"
+
+
 def test_persistent_duration_gap_with_scr_repairs_uses_sa_budget_not_arbitration():
     """Case21 terminal sequence: rc=4 with one persistent ph_06 duration gap
     previously went straight to arbitration, whose stage budget was already
@@ -2509,7 +3617,8 @@ def test_partial_claim_remediation_requires_atomic_derivation():
         "audit_findings": [
             {**base, "claim_id": "partial", "claim": "supported; unsupported",
              "semantic_support_status": "partial", "patient_applicability": "applicable",
-             "audit_comments": "Only the first clause is directly supported."},
+             "audit_comments": "Only the first clause is directly supported.",
+             "revision_action": "replace", "revision_claim": "supported"},
             {**base, "claim_id": "supported", "semantic_support_status": "direct",
              "patient_applicability": "applicable"},
             {**base, "claim_id": "limited", "semantic_support_status": "direct",
@@ -2520,6 +3629,8 @@ def test_partial_claim_remediation_requires_atomic_derivation():
     assert [row["claim_id"] for row in rows] == ["partial", "limited"]
     assert rows[0]["required_revision"] == "derive_direct_atomic_claim_or_withdraw"
     assert rows[0]["audit_comments"] == "Only the first clause is directly supported."
+    assert rows[0]["revision_action"] == "replace"
+    assert rows[0]["revision_claim"] == "supported"
     assert "required_revision" not in rows[1]
 
 
@@ -2641,7 +3752,11 @@ def test_scr_reason_labels_physical_traceability_only_failure():
     findings = [{"claim_id": "report_x1", "support_consistency": True,
                  "semantic_support_status": "direct", "patient_applicability": "applicable",
                  "physical_traceability": "not_traceable"}]
-    requests = _scr_repair_requests(_scr_state(findings=findings))
+    requests = _scr_repair_requests(_scr_state(
+        findings=findings,
+        citations=[{"claim_id": "report_x1", "source_claim_id": "po_e01",
+                    "source_agent": "primary-oncology-specialist", "verified": False}],
+    ))
     assert len(requests) == 1
     assert "physical traceability" in requests[0]["reason"]
     assert "direct" not in requests[0]["reason"]

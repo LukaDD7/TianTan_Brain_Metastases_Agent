@@ -11,7 +11,7 @@ ACI; PubMed accepts a bounded list of query variants.
 | `search_evidence` | Dose/modality lookup | `search_evidence(query: str, corpus_id: str, max_results: int)` | Search one selected corpus for modality/dose/fractionation evidence. |
 | `fetch_evidence_passage` | Physical context expansion | `fetch_evidence_passage(corpus_id: str, start_line: int, end_line: int)` | Fetch supporting line range, capped at 100 lines. |
 | `pubmed_search_skill` | Fallback/supplement | `pubmed_search_skill(queries: list[str], max_results_per_query: int) -> JSON` | Use when guideline evidence is insufficient or a trial-level supplement is needed. Cite only returned PMIDs. |
-| `RadiationOutput` schema | **MANDATORY** | `with_structured_output(RadiationOutput)` | Pydantic model forces valid radiation_modality, dose_fractionation, dose_dual_track_verified, recommended_regimens, kdp_votes, etc. |
+| `RadiationOutput` schema | **MANDATORY** | `with_structured_output(RadiationOutput)` | Validates radiation_modality, dose_fractionation, recommended_regimens and KDP fields. |
 
 ## Call Ordering Rule
 
@@ -26,12 +26,12 @@ Step 6: RadiationOutput      (final and only exit)
 
 | Function / Command | Status | Purpose |
 |---|---|---|
-| `dose_dual_track_verified` flag gate | **MANDATORY** | Python/schema: `True` iff independent traceable evidence confirms the same Gy value. Prevents LLM memory from leaking into dose claims. |
+| Receipt hydration and dose guardrail | **MANDATORY** | Python restores actual replay fields from evidence handles and validates structured current regimens; no model-written verification flag is consumed. |
 
 ## Tool Call Budget
 - Maximum 35 tool calls total per case.
 - Maximum 3 `analyze_image` calls: permitted for imaging review only, not for dose verification.
-- Once dose parameters are confirmed by dual-track grep, stop and output `RadiationOutput` immediately.
+- Once the selected dose has readable, applicable evidence and required alternatives are covered, submit `RadiationOutput`; do not repeat a search only to self-certify it.
 
 ## Forbidden Tool Patterns
 - The LLM must NOT state any Gy dose without first completing guideline evidence lookup and citation capture.

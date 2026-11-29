@@ -2,33 +2,32 @@
 
 ## Why this node exists
 
-Prior to this node, the evidence-auditor SA was asked to:
-1. Re-search the guideline files for each citation — re-doing work the SA already did
-2. Use LLM judgment to match paraphrased claims against guideline text — inherently unreliable
+Specialist agents already execute evidence tools during their clinical work. Repeating those requests to verify a citation wastes time, can return different external content, and does not prove that the new result supported the original claim.
 
-This violates the Latent/Deterministic boundary. Physical citation traceability is a
-deterministic question: "does this text exist at this location?" The SA already answered
-it by calling the tool. This node replays that exact call.
+Physical citation traceability is deterministic: the claim must identify an execution-owned receipt saved in this run, and that saved result must contain the pinned source and positive evidence.
 
 ## What it does
 
-For each `CitedClaim` in `final_report.claim_citations` that carries `tool_name + tool_args`:
-- Calls `CITATION_TOOL_REGISTRY[tool_name](**tool_args)` exactly
-- If the result is non-empty and not "NOT FOUND": `verified = True`
-- Rewrites `final_report` with updated `verified` flags before the auditor SA runs
+For each external `CitedClaim` in `final_report.claim_citations`:
+- Requires an explicit `evidence_handle` or `evidence_receipt_id`.
+- Binds the claim to a valid receipt from the current run and allowed specialist scope.
+- Validates the saved result, permitted tool/source, and pinned source identity/hash.
+- Sets `verified` for physical provenance only; it never judges clinical support.
+- Rewrites `final_report` with the validation flags before semantic auditing.
+
+No tool is executed and no external service is contacted. A model-written positive summary cannot replace a missing or invalid receipt.
 
 ## Anti-goals
 
-- MUST NOT use an LLM for any decision in this node
-- MUST NOT modify `tool_args` before replaying (replay must be exact)
-- MUST NOT fail silently — citations with missing `tool_name` are marked `verified=False`, not skipped
-- MUST NOT call any tool more than once per citation
+- MUST NOT use an LLM, deepagent, live tool replay, or network request.
+- MUST NOT recover a missing handle from matching tool arguments.
+- MUST NOT treat empty, failed, or blocked retrieval as positive evidence.
+- MUST NOT silently skip an unbound external citation.
 
 ## Invariants
 
-1. Pure Python — no LLM, no deepagents
-2. Deterministic — same inputs always produce same outputs
-3. Tool registry is closed — only the 5 guideline tools are allowed
-4. Patient observation citations (`tool_name=None`, citation contains "Patient MRI") → `verified=True` at Level 4
-5. PMID citations (`tool_name=None`, citation starts with "PMID:") → `verified=False` (no pubmed tool available)
-6. Result written to `final_report` (in-place JSON update), not a separate state field
+1. Pure deterministic Python; identical claims and saved receipts produce identical results.
+2. External claims require explicit execution-owned receipt binding.
+3. Properly identified patient observations remain separate from external evidence.
+4. Bare PMIDs and preserved summaries are not executable evidence.
+5. Results are written to `final_report`; semantic support and patient applicability remain the claim auditor's responsibility.

@@ -109,9 +109,9 @@ adds it unconditionally (line 14: `agents.add("imaging-specialist")`).
 
 ## Known Limits
 
-- **Ambiguous lesion counts**: When a report uses vague language like "多发散在转移" without enumeration, the LLM must estimate. The estimate is documented in `reasoning` and `local_rejected_alternatives`.
-- **Unit conversion**: Reports sometimes mix mm and cm. The SA is instructed to normalize to cm, but this is a latent step — downstream consumers should treat `max_diameter_cm` as approximate if the report quality is low.
-- **Edema index**: When the report does not explicitly state edema dimensions, `edema_index` defaults to `1.0` with a note in `reasoning`. This is a known approximation, not an error.
+- **Ambiguous lesion counts**: When a report uses vague language like "多发散在转移" without enumeration, `lesion_count` is null and the limitation remains visible in `reasoning`.
+- **Unit conversion**: Reports sometimes mix mm and cm. The SA converts explicitly reported mm to cm by dividing by 10; no automatic conversion layer exists.
+- **Edema index**: When edema and lesion diameters are not both explicit, `edema_index` is null. A numeric placeholder is not an estimate of risk.
 - **KDP vote scope**: The imaging SA only votes on `local_therapy_modality`, `surgery_indication`, and `treatment_urgency`. It does NOT vote on `systemic_therapy_class` or `molecular_testing_need` — those are outside its evidence base.
 - **No real-time imaging access**: The SA reads text and PDFs only. It cannot access PACS systems, DICOM files, or live MRI sequences.
 - **System prompt source**: `core/sa_configs.py` reads the system prompt body from `skills_sa/imaging_sa/SKILL.md`. The legacy `agents/imaging_prompt.py` has been archived under `archive/v8_legacy/agents/`.

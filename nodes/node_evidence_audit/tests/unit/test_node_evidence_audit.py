@@ -141,10 +141,10 @@ def test_support_consistency_below_threshold_fails_even_with_perfect_egr():
 
 
 # ---------------------------------------------------------------------------
-# Test 4: Missing egr_score key in audit output → defaults to 0.0 → passes=False
+# Test 4: Missing structured findings/EGR → incomplete, uninterpretable metrics
 # ---------------------------------------------------------------------------
 
-def test_missing_egr_score_defaults_to_zero():
+def test_missing_structured_audit_is_incomplete_not_zero_evidence():
     from core import v9_orchestrator_graph as mod
 
     state = _make_state()
@@ -169,12 +169,11 @@ def test_missing_egr_score_defaults_to_zero():
     finally:
         mod._DEEPAGENTS_AVAILABLE = original_deepagents
 
-    assert result["egr_score"] == pytest.approx(0.0, abs=0.001), (
-        "Missing egr_score should default to 0.0"
-    )
-    assert result["audit_passed"] is False, (
-        "egr_score=0.0 < 0.85 → audit_passed must be False"
-    )
+    assert result["egr_score"] is None
+    assert result["audit_result"]["audit_execution_status"] == "incomplete"
+    assert result["audit_result"]["_python_metrics"]["metric_validity"] == (
+        "not_clinically_interpretable")
+    assert result["audit_passed"] is False
 
 
 # ---------------------------------------------------------------------------

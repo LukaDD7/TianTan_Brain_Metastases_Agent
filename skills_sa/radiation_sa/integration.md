@@ -64,8 +64,8 @@ Read by `call_specialist` via `get_sa_config("radiation-oncology-specialist")["s
 
 Dose values in `recommended_regimens[*].total_dose_gy` are validated by
 `core/safety_invariants.py` guardrails (e.g. SI-002: SRS single-fraction ≤24 Gy).
-The `dose_dual_track_verified` field must be `true` for the guardrail to accept
-the output without escalating to manual review.
+The guardrail consumes the structured current regimen directly; no model-written
+self-verification flag participates in admission.
 
 ## Validation
 

@@ -25,7 +25,8 @@ def judgment(cid, supported=False):
             'physical_traceability':True,'support_consistency':supported,'ebm_level_correctness':False,
             'semantic_support_status':'direct' if supported else 'unsupported',
             'patient_applicability':'applicable','physical_replay_status':'verified',
-            'audit_comments':'Independent test judgment.'}
+            'audit_comments':'Independent test judgment.',
+            **({} if supported else {'revision_action': 'withdraw', 'revision_claim': None})}
 
 
 def report():
@@ -43,24 +44,24 @@ def test_active_claim_manifest_and_prompt_make_context_roles_explicit():
     assert manifest['context_roles']['latest_source_outputs']
     prompt = audit_claim_batch_prompt(data, data['claim_citations'][:1], 'deidentified record', 'cutoff')
     assert 'CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH' in prompt
-    assert 'CONTEXT 2: CURRENT FINAL REPORT' in prompt
-    assert 'CONTEXT 3: PATIENT RECORD (facts only)' in prompt
+    assert 'CONTEXT 2: PATIENT RECORD (facts only)' in prompt
+    assert 'CURRENT FINAL REPORT WORDING' not in prompt
     assert '"context_role": "active_claims"' in prompt
     assert 'semantic_support_status=direct|partial|unsupported|uncertain' in prompt
     assert 'patient_applicability=applicable|extrapolated|not_applicable|uncertain' in prompt
     assert 'scope limits belong in' in prompt
-
+    assert "copy the claim's deterministic verified boolean exactly" in prompt
 
     holistic = holistic_audit_input(
         data, 'deidentified record', 'cutoff',
-        latest_source_outputs=[{'agent': 'source-sa', 'output': {'source_claim_id': 'upstream'}}],
-        revision_tasks=[{'finding_id': 'repair-me'}],
-        supplemental_context='replay receipt summary')
-    assert 'CURRENT FINAL REPORT (this is the report under review)' in holistic
-    for role in ('final_report', 'patient_record', 'latest_source_outputs', 'revision_tasks'):
-        assert f'"context_role": "{role}"' in holistic
-    assert 'never an active-claim ID source' in holistic
-    assert 'replay receipt summary' in holistic
+        supplemental_context='saved receipt summary')
+    assert 'CURRENT FINAL REPORT (clinical wording under review)' in holistic
+    assert {'final_report', 'patient_record'} == {
+        role for role in ('final_report', 'patient_record')
+        if f'"context_role": "{role}"' in holistic}
+    assert 'latest_source_outputs' not in holistic
+    assert 'revision_tasks' not in holistic
+    assert 'saved receipt summary' in holistic
 
 
 def test_source_revision_prompts_are_bounded_and_keep_exact_evidence():
@@ -87,7 +88,7 @@ def test_source_revision_prompts_are_bounded_and_keep_exact_evidence():
     prompt = revision_review_prompt(batches[0])
     assert 'binding_e1' in prompt and 'output-2' in prompt
     assert 'Target claim' in prompt and 'read-e1' in prompt
-    assert 'Source passage' not in prompt  # The exact handle, not replay prose, is authoritative.
+    assert 'Source passage' in prompt
     assert giant_source not in prompt and giant_unrelated_claim not in prompt
     assert len(prompt) < 5_000
 
@@ -395,3 +396,112 @@ def test_partial_support_still_fails_and_unknown_enum_fails_closed():
     raw['audit_findings'][1]['patient_applicability']='direct/partial'
     assert audit_findings_schema_errors(raw['audit_findings'])
     assert not audit_metrics(report(),raw)['passed']
+
+
+def metric_claim(cid, domain='external', verified=True, **overrides):
+    claim = {'claim_id': cid, 'claim': 'Current assertion', 'verified': verified,
+             'tool_name': 'search_evidence', 'evidence_level': 'Level 2'}
+    if domain == 'patient':
+        claim.update(tool_name='patient_record', claim_type='patient_observation',
+                     citation_type='patient_record', evidence_level='N/A')
+    elif domain == 'unbound_patient':
+        claim.update(tool_name=None, claim_type='patient_observation',
+                     citation_type=None, evidence_level='unknown')
+    claim.update(overrides)
+    return claim
+
+
+def test_gate_metrics_separate_external_replay_from_patient_record_traceability():
+    claims = [
+        metric_claim('external_good'),
+        metric_claim('external_hit_only', verified=False),
+        metric_claim('patient_formal', domain='patient'),
+        metric_claim('patient_without_tool', domain='patient', tool_name=None),
+        metric_claim('patient_unbound', domain='unbound_patient', verified=False),
+    ]
+    findings = [judgment(claim['claim_id'], True) for claim in claims]
+    for finding in findings:
+        finding['physical_traceability'] = finding['claim_id'] != 'external_good'
+    metrics = audit_metrics({'claim_citations': claims}, {'audit_findings': findings})
+    assert metrics['external_count'] == 2
+    assert metrics['patient_fact_count'] == 3
+    assert metrics['egr'] == 0.5
+    assert metrics['grounded_external_claim_ids'] == ['external_good']
+    assert metrics['patient_fact_traceability_rate'] == pytest.approx(2 / 3)
+    assert metrics['grounded_patient_fact_claim_ids'] == [
+        'patient_formal', 'patient_without_tool']
+    assert metrics['support_consistency_rate'] == 1.0
+    assert metrics['egr_passed'] is False
+    assert metrics['patient_fact_traceability_passed'] is False
+    assert metrics['passed'] is False
+
+
+def test_gate_metrics_use_deterministic_replay_not_model_physical_opinion():
+    claims = [metric_claim('verified', verified=True),
+              metric_claim('unverified', verified=False)]
+    findings = [judgment('verified', True), judgment('unverified', True)]
+    findings[0]['physical_traceability'] = False
+    findings[1]['physical_traceability'] = True
+    metrics = audit_metrics({'claim_citations': claims}, {'audit_findings': findings})
+    assert metrics['egr'] == 0.5
+    assert metrics['grounded_external_claim_ids'] == ['verified']
+
+
+def test_unbound_patient_fact_cannot_pass_by_leaving_external_denominator():
+    claims = [metric_claim('patient_unbound', domain='unbound_patient', verified=False)]
+    metrics = audit_metrics(
+        {'claim_citations': claims},
+        {'audit_findings': [judgment('patient_unbound', True)]})
+    assert metrics['egr'] is None and metrics['egr_passed'] is True
+    assert metrics['patient_fact_traceability_rate'] == 0.0
+    assert metrics['patient_fact_traceability_passed'] is False
+    assert metrics['support_consistency_rate'] == 1.0
+    assert metrics['passed'] is False
+
+
+def test_empty_source_domain_is_not_applicable_but_empty_report_still_fails():
+    patient = metric_claim('patient', domain='patient')
+    patient_only = audit_metrics(
+        {'claim_citations': [patient]}, {'audit_findings': [judgment('patient', True)]})
+    assert patient_only['egr'] is None
+    assert patient_only['patient_fact_traceability_rate'] == 1.0
+    assert patient_only['passed'] is True
+    external_only = audit_metrics(report(), {'audit_findings': [judgment('a', True), judgment('b', True)]})
+    assert external_only['patient_fact_traceability_rate'] is None
+    assert external_only['patient_fact_traceability_passed'] is True
+    assert external_only['passed'] is True
+    empty = audit_metrics({'claim_citations': []}, {'audit_findings': []})
+    assert empty['support_consistency_rate'] is None
+    assert empty['support_passed'] is False and empty['passed'] is False
+
+
+def test_source_separated_metrics_fail_closed_on_missing_duplicate_and_partial():
+    claims = [metric_claim('a'), metric_claim('b', domain='patient')]
+    missing = audit_metrics(
+        {'claim_citations': claims}, {'audit_findings': [judgment('a', True)]})
+    assert missing['patient_fact_traceability_rate'] == 0.0
+    assert missing['missing_audit_claim_ids'] == ['b']
+    assert missing['passed'] is False
+    duplicate = audit_metrics(
+        {'claim_citations': claims},
+        {'audit_findings': [judgment('a', True), judgment('a', True), judgment('b', True)]})
+    assert duplicate['duplicate_audit_claim_ids'] == ['a']
+    assert duplicate['egr'] == 0.0 and duplicate['passed'] is False
+    partial = judgment('b', True)
+    partial.update(support_consistency=False, semantic_support_status='partial')
+    partial_metrics = audit_metrics(
+        {'claim_citations': claims}, {'audit_findings': [judgment('a', True), partial]})
+    assert partial_metrics['egr'] == 1.0
+    assert partial_metrics['patient_fact_traceability_rate'] == 1.0
+    assert partial_metrics['support_consistency_rate'] == 0.5
+    assert partial_metrics['passed'] is False
+
+
+def test_patient_observation_with_external_source_cannot_change_its_domain():
+    claim = metric_claim('external_masquerade', domain='unbound_patient', verified=False,
+                         citation='NCCN CNS guideline')
+    metrics = audit_metrics(
+        {'claim_citations': [claim]}, {'audit_findings': [judgment(claim['claim_id'], True)]})
+    assert metrics['external_claim_ids'] == ['external_masquerade']
+    assert metrics['patient_fact_claim_ids'] == []
+    assert metrics['egr'] == 0.0 and metrics['passed'] is False

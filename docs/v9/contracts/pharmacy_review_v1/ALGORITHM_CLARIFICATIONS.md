@@ -11,7 +11,7 @@
 7. P-05的报告层major finding即使Gate 1分数通过也应进入既有有限报告返修/仲裁；源专科finding优先进入源层修订。不把所有问题塞给药学或报告作者。
 8. P-07/P-08的not_attempted义务直接产生未取证finding；药名标准化、目录等元数据回执不能履行安全证据义务。回执阅读器允许按原始safety_sections的确切章节名读取，仍保留原始partial/failed状态和来源，不能升级证据完整性。
 9. 真实Case16第二轮暴露了错配：培美曲塞义务挂了卡铂回执，no_hits被写成blocked_by_policy。最终验证器新增药物名称与标签执行参数对账（使用本地别名，不判断临床支持）及standard模式策略阻断证明检查。名称/联合协议无法对齐时交药学澄清，不设新Critical门。
-10. 只有源option明确为hold、没有任何药物组件，monitoring义务使用drug_or_regimen=non_drug_hold_monitoring（或兼容旧运行的“暂缓系统治疗（option_id）执行阈值”），且药物/途径/地区/组件/章节字段均为空时，才跳过药品标签身份与章节对账；真实回执、正文状态和证据工具检查仍执行。该例外不得用于具体药物方案。
+10. 源option为hold或contingent暂缓，且每个选中option都有显式component_kind=non_drug_placeholder、status=held的合法非药物组件时，monitoring义务可使用drug_or_regimen=non_drug_hold_monitoring（或兼容旧运行的“暂缓系统治疗（option_id）执行阈值”）；真实药物组件可与placeholder并存，其独立义务不被豁免。义务的药物/途径/地区/组件/章节字段均为空时才跳过该非药物义务的标签身份与章节对账；真实回执、正文状态和证据工具检查仍执行。该例外不得用于具体药物方案或supportive等其他action。单一方案外合并用药可建立purpose=interaction义务，并以option_ids绑定拟用方案；该药须已在medication_reconciliation中以current/recent/held状态和fact_ref登记，双药回执必须同时包含该药与某个所选方案组件。这不豁免实际相互作用取证。
 
 第6—8项及章节阅读器在Case16第二轮启动后加入。该病例的冻结源码不代表最终源码；最终源码另以真实Azure两轮修订和仓库回归验证，具体范围见IMPLEMENTATION.md。
 

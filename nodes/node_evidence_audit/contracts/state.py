@@ -25,7 +25,7 @@ and which LangGraph reducers govern each field.
 #
 # egr_score: Optional[float]
 #   Reducer: direct assign
-#   Range:   [0.0, 1.0]; defaults to 0.0 on SA failure
+#   Range:   [0.0, 1.0]; null when audit execution is incomplete
 #
 # audit_passed: Optional[bool]
 #   Reducer: direct assign

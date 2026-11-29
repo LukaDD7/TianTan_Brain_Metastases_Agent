@@ -16,12 +16,12 @@ TREE = "b" * 40
 
 
 def record(revision=3):
+    from tests.unit.test_submitted_revision_routing import pharmacy_output
     return {
         "agent": OWNER, "output_id": f"ph/{revision}", "source_revision": revision,
         "status": "success", "extraction_method": "tool_calls",
-        "output": {"pharmacy_citations": [],
-                   "pharmacy_assessment": {
-                       "limitations": "ph_22 withdrawn; its source did not support the prior recommendation."}},
+        "output": pharmacy_output(
+            limitations="ph_22 withdrawn; its source did not support the prior recommendation."),
     }
 
 
@@ -402,6 +402,10 @@ def test_consumed_recovery_rebinds_same_output_without_another_generation():
         status="unresolved", checked_output_id="ph/3", checked_revision=3,
         mechanical_failures=["Claim lacks a valid executed read/source binding: ph_35"])
     active["sa_outputs"][0]["binding_findings"] = []
+    active["sa_outputs"][0]["output"]["pharmacy_assessment"]["limitations"] += (
+        " ph_35 withdrawn because the synthetic source was unavailable; "
+        "remaining limitation: no direct evidence; next action: reassess after a direct read."
+    )
     baseline["sa_outputs"] = active["sa_outputs"]
     update = physical_rebind_execution_recovery(
         active, repair_commit=COMMIT, repair_sha256=TREE,
@@ -411,7 +415,7 @@ def test_consumed_recovery_rebinds_same_output_without_another_generation():
     assert update["pharmacy_execution_recovery"]["extra_revision_budget"] == 1
     assert "sa_revision_count" not in update
     rebound = update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]
-    assert rebound["status"] == "awaiting_clinical_review"
+    assert rebound["status"] == "awaiting_clinical_review", rebound["mechanical_failures"]
     assert rebound["mechanical_failures"] == []
     assert rebound["current_workflow_finding_present"] is False
     assert consume_execution_recovery(
@@ -540,7 +544,7 @@ def test_physical_rebind_checkpoint_reopens_at_its_legal_destination(
         assert downstream.next == ("node_cross_validate",)
 
 
-def test_physical_replay_reviews_carried_forward_disclosures_without_rev3(tmp_path):
+def test_physical_replay_reviews_carried_forward_disclosures_without_rev3(tmp_path, monkeypatch):
     from core.checkpoint_recovery import rebase_current_output_review_tasks
     state = checkpoint()
     state["sa_outputs"] = [record(2), record(3)]
@@ -640,6 +644,9 @@ def test_physical_replay_reviews_carried_forward_disclosures_without_rev3(tmp_pa
     resumed_app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path))
     resumed = resumed_app.get_state(config)
     assert resumed.next == ("node_submitted_revision_review",)
+    monkeypatch.setattr(graph, "recovery_sha256", lambda commit: TREE)
+    assert graph._pending_nonpharmacy_recovery_required(resumed.values["pharmacy_execution_recovery"])
+    assert graph._revalidate_pending_nonpharmacy_recovery(resumed, COMMIT) == {}
     assert resumed.values["sa_revision_tasks"] == evaluated
     assert resumed.values["workflow_validation"] == baseline["workflow_validation"]
     assert resumed.values["sa_outputs"] == state["sa_outputs"]
@@ -824,3 +831,122 @@ def test_report_recovery_requires_current_sources_and_reaudits_not_approval():
         "pharmacy_execution_recovery"]["consumed_by"] == "node_orchestrator_review"
     with pytest.raises(ValueError, match="complete prior report"):
         plan({**state, "report_execution_receipt": {"status": "incomplete"}}, REPORT_RECOVERY)
+
+
+def test_pending_report_recovery_revalidates_and_consumes_after_recompile(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from langgraph.graph import END, START, StateGraph
+    import core.v9_orchestrator_graph as graph
+    from core.trace_recorder import make_sqlite_checkpointer
+    from core.v9_state import MDTState
+
+    state = reviewed(projected(checkpoint()), status="resolved")
+    state["final_report"] = "{}"
+    state["report_execution_receipt"] = {
+        "status": "complete", "source_output_identities": [
+            {"owner": OWNER, "output_id": "ph/2", "source_revision": 2}]}
+    update = plan(state, REPORT_RECOVERY)
+
+    def report(current):
+        return consume_execution_recovery(current, REPORT_RECOVERY)
+
+    builder = StateGraph(MDTState)
+    builder.add_node("setup", lambda current: {})
+    builder.add_node("node_orchestrator_failure_arbitration", lambda current: {})
+    builder.add_node("node_orchestrator_review", report)
+    builder.add_edge(START, "setup")
+    builder.add_edge("setup", "node_orchestrator_failure_arbitration")
+    builder.add_edge("node_orchestrator_failure_arbitration", "node_orchestrator_review")
+    builder.add_edge("node_orchestrator_review", END)
+    db_path = str(tmp_path / "report_recovery.db")
+    config = {"configurable": {"thread_id": "report-recovery"}}
+    app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path),
+                          interrupt_before=["node_orchestrator_review"])
+    app.invoke(state, config)
+    app.update_state(config, update, as_node="node_orchestrator_failure_arbitration")
+
+    resumed_app = builder.compile(checkpointer=make_sqlite_checkpointer(db_path))
+    resumed = resumed_app.get_state(config)
+    assert resumed.next == ("node_orchestrator_review",)
+    monkeypatch.setattr(graph, "recovery_sha256", lambda commit: TREE)
+    assert graph._revalidate_pending_nonpharmacy_recovery(resumed, COMMIT) == {}
+    unchanged = resumed_app.get_state(config)
+    assert unchanged.values["revision_count"] == update["revision_count"]
+    assert unchanged.values["sa_revision_count"] == state["sa_revision_count"]
+    assert unchanged.values["sa_revision_tasks"] == state["sa_revision_tasks"]
+
+    with pytest.raises(ValueError, match="original reviewed repair identity"):
+        graph._revalidate_pending_nonpharmacy_recovery(resumed, "c" * 40)
+    monkeypatch.setattr(graph, "recovery_sha256", lambda commit: "c" * 40)
+    with pytest.raises(ValueError, match="original reviewed repair identity"):
+        graph._revalidate_pending_nonpharmacy_recovery(resumed, COMMIT)
+    monkeypatch.setattr(graph, "recovery_sha256", lambda commit: TREE)
+    with pytest.raises(ValueError, match="exact next graph destination"):
+        graph._revalidate_pending_nonpharmacy_recovery(
+            SimpleNamespace(values=resumed.values, next=("node_gate_3",)), COMMIT)
+    wrong_kind = deepcopy(resumed.values)
+    wrong_kind["pharmacy_execution_recovery"]["kind"] = PHARMACY_REVISION_RECOVERY
+    with pytest.raises(ValueError, match="review or report authorization"):
+        graph._revalidate_pending_nonpharmacy_recovery(
+            SimpleNamespace(values=wrong_kind, next=resumed.next), COMMIT)
+    changed_source = deepcopy(resumed.values)
+    changed_source["sa_outputs"] = [record(4)]
+    with pytest.raises(ValueError, match="authorized source Outputs"):
+        graph._revalidate_pending_nonpharmacy_recovery(
+            SimpleNamespace(values=changed_source, next=resumed.next), COMMIT)
+
+    list(resumed_app.stream(None, config))
+    finished = builder.compile(
+        checkpointer=make_sqlite_checkpointer(db_path)).get_state(config)
+    assert finished.next == ()
+    assert finished.values["pharmacy_execution_recovery"]["status"] == "consumed"
+    assert finished.values["pharmacy_execution_recovery"]["consumed_by"] == "node_orchestrator_review"
+    assert finished.values["revision_count"] == update["revision_count"]
+    assert finished.values["sa_revision_count"] == state["sa_revision_count"]
+    assert consume_execution_recovery(finished.values, REPORT_RECOVERY) == {}
+
+
+def test_legacy_checkpoint_without_marker_can_physical_rebind_once():
+    from core.checkpoint_recovery import physical_rebind_execution_recovery
+    import core.v9_orchestrator_graph as graph
+
+    saved, baseline, prepared = pending_reconciliation_fixture()
+    active = {**saved, "sa_revision_requests": [
+        {"agent": OWNER, "finding_id": "pharmacy_current_findings"}],
+        "sa_revision_tasks": prepared}
+    active["sa_revision_tasks"][f"{OWNER}:binding_ph_35"].update(
+        status="unresolved", checked_output_id="ph/3", checked_revision=3,
+        mechanical_failures=["Claim lacks a valid executed read/source binding: ph_35"])
+    active["sa_outputs"][0]["binding_findings"] = []
+    active["sa_outputs"][0]["output"]["pharmacy_assessment"]["limitations"] += (
+        " ph_35 withdrawn because the synthetic source was unavailable; "
+        "remaining limitation: no direct evidence; next action: reassess after a direct read.")
+    baseline["sa_outputs"] = active["sa_outputs"]
+
+    terminal = {"is_terminal": True, "terminal_recovery_requested": False}
+    assert graph._physical_rebind_required({}, **terminal)
+    assert graph._physical_rebind_required({
+        "kind": PHARMACY_REVISION_RECOVERY, "status": "consumed"}, **terminal)
+    assert not graph._physical_rebind_required({
+        "kind": PHARMACY_REVISION_RECOVERY, "status": "pending"}, **terminal)
+    assert not graph._physical_rebind_required({
+        "kind": REPORT_RECOVERY, "status": "consumed"}, **terminal)
+    assert not graph._physical_rebind_required(
+        {}, is_terminal=False, terminal_recovery_requested=False)
+    assert not graph._physical_rebind_required(
+        {}, is_terminal=True, terminal_recovery_requested=True)
+
+    update = physical_rebind_execution_recovery(
+        active, repair_commit=COMMIT, repair_sha256=TREE,
+        baseline_values=baseline, prepared_tasks=prepared)
+    marker = update["pharmacy_execution_recovery"]
+    assert marker["physical_rebind_count"] == 1
+    assert marker["extra_revision_budget"] == 0
+    assert marker["status"] == "consumed"
+    assert "sa_revision_count" not in update
+    assert update["sa_revision_tasks"][f"{OWNER}:binding_ph_35"]["status"] == "awaiting_clinical_review"
+    assert not graph._physical_rebind_required(marker, **terminal)
+    with pytest.raises(ValueError, match="already been consumed|cannot replace"):
+        physical_rebind_execution_recovery(
+            {**active, **update}, repair_commit=COMMIT, repair_sha256=TREE,
+            baseline_values=baseline, prepared_tasks=prepared)

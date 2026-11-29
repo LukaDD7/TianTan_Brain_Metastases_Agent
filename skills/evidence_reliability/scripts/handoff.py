@@ -2,10 +2,29 @@
 from copy import deepcopy
 import hashlib
 import json
+import unicodedata
 
 VERSION = '1.0.0'
 LABEL_TOOLS = {'pharmacy_label_lookup', 'drug_label_lookup_skill'}
 FAILED = {'error', 'no_hits', 'blocked_by_policy', 'duplicate_call_suppressed', 'metadata_only', 'partial'}
+
+
+def bounded_attempts(attempts, limit=24):
+    rows = []
+    for attempt in (attempts if isinstance(attempts, list) else [])[:limit]:
+        if not isinstance(attempt, dict):
+            continue
+        row = {}
+        for key in ('source', 'query', 'setid', 'request_ok', 'metadata_found',
+                    'content_available', 'error', 'rejected'):
+            value = attempt.get(key)
+            if isinstance(value, str):
+                value = value[:500]
+            if value is not None:
+                row[key] = value
+        rows.append(row)
+    omitted = max(0, len(attempts) - len(rows)) if isinstance(attempts, list) else 0
+    return rows, omitted
 
 
 def enabled(context: dict) -> bool:
@@ -48,11 +67,65 @@ def successful(row):
     return bool(body.get('hits')) or body.get('status') == 'success'
 
 
+def read_parent_error(parent_row, read_row):
+    if parent_row['tool_name'] == 'normalize_drug_name_skill':
+        return 'normalization_metadata_is_not_clinical_evidence'
+    parent_body = body_of(parent_row)
+    read = body_of(read_row)
+    partial_section = (
+        parent_body.get('status') == 'partial'
+        and parent_body.get('retrieval_status') == 'partial_content'
+        and read.get('source_kind') == 'label_section'
+        and read.get('source_selector', '').startswith('section:'))
+    if not positive_evidence(parent_row) and not partial_section:
+        return 'parent_receipt_has_no_successful_evidence'
+    return None
+
+
+def positive_evidence(row):
+    if not successful(row):
+        return False
+    body = body_of(row)
+    if row['tool_name'] in {'search_evidence','fetch_evidence_passage'}:
+        return bool(body.get('hits'))
+    if row['tool_name'] == 'oncokb_query_skill':
+        result_class = str(body.get('result_class') or '').lower()
+        if result_class == 'no_oncokb_annotation':
+            return False
+        return bool(
+            body.get('therapy_options')
+            or body.get('highest_sensitive_level')
+            or body.get('highest_resistance_level')
+            or result_class == 'biological_annotation_only'
+            or str(body.get('oncogenic', '')).lower() not in {'', 'unknown', 'none', 'null'}
+        )
+    return True
+
+
+def disambiguate_hit_selector(row: dict, selector: str, source_summary) -> str:
+    if selector:
+        return selector
+    hits = body_of(row).get('hits') or []
+    if len(hits) <= 1 or not isinstance(source_summary, str):
+        return selector
+    normalize = lambda value: ''.join(
+        char for char in unicodedata.normalize('NFKC', value) if not char.isspace())
+    summary = normalize(source_summary)
+    if len(summary) < 12:
+        return selector
+    matches = []
+    for index, hit in enumerate(hits, 1):
+        text = hit.get('text')
+        if isinstance(text, str) and summary == normalize(text):
+            matches.append(index)
+    return f'hit:{matches[0]}' if len(matches) == 1 else selector
+
+
 def selected_source(row: dict, selector: str) -> dict:
     body = body_of(row)
     section_readable = (selector.startswith('section:') and body.get('status') in {'success','partial'}
                         and body.get('retrieval_status') in {'content_available','partial_content'})
-    if not successful(row) and not section_readable:
+    if not positive_evidence(row) and not section_readable:
         raise ValueError('receipt_has_no_successful_evidence_body')
     hits = body.get('hits') or []
     if selector.startswith('hit:'):
@@ -121,12 +194,15 @@ def envelope(row: dict, context: dict, reused: bool = False) -> dict:
         small['truncated'] = bool(body.get('truncated') or small.get('hits_truncated') or any(h.get('truncated') for h in small['hits']))
     failed_label = row['tool_name'] in LABEL_TOOLS and not sections and not successful(row)
     if failed_label:
+        small['attempts'], omitted = bounded_attempts(body.get('attempts'))
+        if omitted:
+            small['attempts_omitted'] = omitted
         small['read_instruction'] = ('No clinical evidence body was retrieved. Link this exact receipt_handle '
                                      'only to the matching evidence_obligation execution status; do not cite it '
                                      'as a clinical CitedClaim or request a nonexistent label section.')
-    small['read_required'] = bool((row['tool_name'] in LABEL_TOOLS and not failed_label)
-                                  or small.get('truncated')
-                                  or (not small.get('hits') and len(row['result_json']) > 10000))
+    small['read_required'] = bool(not failed_label and (
+        row['tool_name'] in LABEL_TOOLS or small.get('truncated')
+        or (not small.get('hits') and len(row['result_json']) > 10000)))
     if small['read_required']:
         small['next_read'] = {'tool_name':'fetch_evidence_receipt', 'args':{'receipt_id':handle,'offset':0,'max_chars':12000}}
     return small

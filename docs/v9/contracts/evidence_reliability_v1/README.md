@@ -13,4 +13,4 @@
 - [源码差异](SOURCE_DIFF.patch)
 - [上轮失败归因](../full_corpus_rag_v1/FAILURE_ANALYSIS_20261019.md)
 
-回滚协议使用--evidence-reliability legacy；精确源码回放使用冻结before。不同协议/source fingerprint必须使用新thread。
+2026-11-27 起当前运行仅支持 `--evidence-reliability v1`，引用校验只读取保存回执，不实时重跑工具，也不接受无 handle 的参数匹配恢复。历史协议或精确源码重现使用冻结快照；不同 source fingerprint 必须使用新 thread。最小证据链与增量审核见 [实施方案](../../MINIMAL_EVIDENCE_AUDIT_PLAN.md)。

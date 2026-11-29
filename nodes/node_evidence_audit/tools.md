@@ -37,5 +37,6 @@ response. This ensures the node is runnable in environments without deepagents.
 ## Failure handling
 
 If both deep-agent and direct LLM paths raise exceptions, `audit_output`
-defaults to `{"_error": str(e)}`, `egr_score` defaults to `0.0`, and
-`audit_passed` defaults to `False`. The gate then fails safely.
+contains `{"_error": str(e)}` and is marked `incomplete`; `egr_score` is null
+and `audit_passed` is False. The gate fails safely without converting an
+execution failure into a clinical EGR of zero.

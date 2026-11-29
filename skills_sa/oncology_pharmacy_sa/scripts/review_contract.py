@@ -8,6 +8,7 @@ import re
 from core.clinical_output_admission import valid_clinical_output
 from core.evidence_receipts import digest, validate_receipt
 from core.pharmacy_execution_ledger import execution_body_present
+from core.specialist_output_hydration import iter_specialist_claim_collections
 from skills.evidence_reliability.scripts.handoff import envelope, receipt_handle
 from schemas.pharmacy import PharmacyAssessment, WorkflowReviewFinding, WorkflowValidation
 
@@ -76,8 +77,9 @@ def _project_clinical_output(row):
         # These six strings repeat the linked source claims and applicability
         # notes. The claims themselves remain available by evidence_handle;
         # all actual options, safety conditions and decision gaps stay verbatim.
-        assessment.pop("evidence_alignment", None)
-        assessment.pop("coverage_review", None)
+        if isinstance(assessment, dict):
+            assessment.pop("evidence_alignment", None)
+            assessment.pop("coverage_review", None)
     if agent == "neurosurgery-specialist":
         projected["surgical_rationale"] = [_citation_digest(claim) for claim in output.get("surgical_rationale", [])]
     return {
@@ -210,6 +212,10 @@ def pharmacy_receipt_index(receipts, tasks=None, task_drugs=None, outputs=None):
             directory = envelope(receipt, {"evidence_handoff_version": "1.0.0"})
             row["section_handles"] = directory.get("section_handles", {})
             row["section_chars"] = directory.get("section_chars", {})
+            if "attempts" in directory:
+                row["attempts"] = directory["attempts"]
+            if "attempts_omitted" in directory:
+                row["attempts_omitted"] = directory["attempts_omitted"]
         identity = body.get("identity") or {}
         if isinstance(identity, dict):
             row["identity"] = {key: identity[key] for key in (
@@ -232,9 +238,10 @@ def source_context(outputs, patient_input="", tasks=None, receipts=None):
              "revision": r.get("source_revision", 0), "status": r.get("status"),
              "output": r.get("output") or {}} for r in upstream]
     primary = next((r for r in rows if r["agent"] == "primary-oncology-specialist"), {})
-    raw_options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get("systemic_options") or []
+    assessment = (primary.get("output") or {}).get("systemic_assessment") or {}
+    raw_options = assessment.get("systemic_options") or [] if isinstance(assessment, dict) else []
     options = raw_options if isinstance(raw_options, list) else []
-    source_option_errors = [] if isinstance(raw_options, list) else [
+    source_option_errors = [] if isinstance(assessment, dict) and isinstance(raw_options, list) else [
         {"reason": "invalid_options_container"}]
     source_option_errors.extend(
         {"index": index, "reason": "invalid_option_container"}
@@ -268,12 +275,56 @@ def source_context(outputs, patient_input="", tasks=None, receipts=None):
                 "other actual sources and fetch_evidence_receipt for full text. Never invent "
                 "missing options or handles."
             ),
+            "long_string_encoding": (
+                "A string whose JSON encoding exceeds 1000 chars is represented as _source_context_long_string; "
+                "concatenate chunks in order to recover the exact original string."
+            ),
         },
         "latest_clinical_outputs": [_project_clinical_output(row) for row in rows],
     }
     if receipts is not None:
         projected["available_evidence_receipts"] = pharmacy_receipt_index(receipts, tasks, outputs=outputs)
     return projected
+
+
+def source_context_json(context):
+    def encoded(text):
+        return (json.dumps(text, ensure_ascii=False)[1:-1]
+                .replace("\u0085", "\\u0085")
+                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+    def chunks(text):
+        current = ""
+        encoded_chars = 0
+        for character in text:
+            size = len(encoded(character))
+            if current and encoded_chars + size > 1000:
+                yield current
+                current = ""
+                encoded_chars = 0
+            current += character
+            encoded_chars += size
+        if current:
+            yield current
+
+    def line_bounded(value):
+        if isinstance(value, str) and len(encoded(value)) > 1000:
+            return {
+                "_source_context_long_string": {
+                    "encoding": "concatenate_chunks_in_order",
+                    "original_chars": len(value),
+                    "chunks": list(chunks(value)),
+                },
+            }
+        if isinstance(value, list):
+            return [line_bounded(item) for item in value]
+        if isinstance(value, dict):
+            return {key: line_bounded(item) for key, item in value.items()}
+        return value
+
+    rendered = json.dumps(line_bounded(context), ensure_ascii=False, indent=2)
+    return (rendered.replace("\u0085", "\\u0085")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 
 def fact_candidates(patient):
@@ -300,42 +351,115 @@ def _contains_patient_quote(quote, patient):
     return bool(normalized) and normalized in _normalize_patient_whitespace(patient)
 
 
+def _drug_alias_quote_candidates(quote):
+    from skills.molecular_evidence_tools.scripts.api_tools import drug_name_quote_alias_groups
+
+    variants = [quote]
+    for names in drug_name_quote_alias_groups():
+        expanded = []
+        for value in variants:
+            present = [name for name in names if name in value]
+            if not present:
+                expanded.append(value)
+                continue
+            pattern = re.compile("|".join(
+                re.escape(name) for name in sorted(present, key=len, reverse=True)))
+            for replacement in names:
+                candidate = pattern.sub(lambda _: replacement, value)
+                if candidate not in expanded:
+                    expanded.append(candidate)
+        if len(expanded) > 64:
+            return []
+        variants = expanded
+    return variants
+
+
+def _matches_longer_protected_drug(candidate, patient):
+    from skills.molecular_evidence_tools.scripts.api_tools import drug_name_quote_protected_terms
+
+    candidate_key = re.sub(r"\s+", "", candidate).casefold()
+    patient_key = re.sub(r"\s+", "", patient).casefold()
+    if not candidate_key:
+        return False
+
+    def occurrences(text, needle):
+        start = text.find(needle)
+        while start >= 0:
+            yield start, start + len(needle)
+            start = text.find(needle, start + 1)
+
+    candidate_spans = list(occurrences(patient_key, candidate_key))
+    for term in drug_name_quote_protected_terms():
+        term_key = re.sub(r"\s+", "", term).casefold()
+        if not term_key:
+            continue
+        for term_start, term_end in occurrences(patient_key, term_key):
+            for candidate_start, candidate_end in candidate_spans:
+                overlaps = max(candidate_start, term_start) < min(candidate_end, term_end)
+                covers_term = candidate_start <= term_start and candidate_end >= term_end
+                if overlaps and not covers_term:
+                    return True
+    return False
+
+
 def resolve_patient_record_quote(quote, patient):
     if not isinstance(quote, str) or not isinstance(patient, str):
         return None
-    quote_without_whitespace = "".join(quote.split())
-    if not quote_without_whitespace:
-        return None
-    if quote in patient:
-        return quote
-    patient_chars = []
-    patient_offsets = []
-    for offset, char in enumerate(patient):
-        if not char.isspace():
-            patient_chars.append(char)
-            patient_offsets.append(offset)
-    patient_without_whitespace = "".join(patient_chars)
-    matches = []
-    start = patient_without_whitespace.find(quote_without_whitespace)
-    while start >= 0:
-        matches.append(start)
-        start = patient_without_whitespace.find(quote_without_whitespace, start + 1)
-    if len(matches) != 1:
-        return None
-    start = matches[0]
-    end = start + len(quote_without_whitespace)
-    return patient[patient_offsets[start]:patient_offsets[end - 1] + 1]
+    from core.specialist_output_hydration import (
+        _is_informative_patient_quote, resolve_unique_patient_record_quote,
+    )
+    candidates = [quote]
+    wrapped = re.fullmatch(
+        r"\s*(?:原文|病历原文|引文)\s*[:：]\s*(?:“([^”]*)”|\"([^\"]*)\"|‘([^’]*)’|'([^']*)')[。．.]?\s*",
+        quote, re.DOTALL)
+    if wrapped:
+        candidates.append(next(value for value in wrapped.groups() if value is not None))
+    resolution_candidates = list(candidates)
+    for candidate in candidates:
+        resolution_candidates.extend(_drug_alias_quote_candidates(candidate))
+    resolved_quotes = set()
+    for candidate in dict.fromkeys(resolution_candidates):
+        if not _is_informative_patient_quote({"source_core_summary": candidate}, candidate):
+            continue
+        if _matches_longer_protected_drug(candidate, patient):
+            continue
+        resolved = resolve_unique_patient_record_quote(candidate, patient)
+        if resolved is not None:
+            resolved_quotes.add(resolved)
+            if len(resolved_quotes) > 1:
+                return None
+    return next(iter(resolved_quotes)) if resolved_quotes else None
+
+
+def _is_patient_fact_candidate(claim):
+    if not isinstance(claim, dict) or not (
+            claim.get("evidence_level") == "N/A"
+            and claim.get("claim_type") == "patient_observation"
+            and not (claim.get("evidence_handle") or claim.get("evidence_receipt_id"))
+            and claim.get("tool_name") in {None, "", "patient_record"}):
+        return False
+    from core.specialist_output_hydration import has_external_source_marker
+    return (claim.get("citation_type") in {None, "", "patient_record"}
+            and claim.get("verification_method") in {None, "", "patient_record"}
+            and not has_external_source_marker(claim))
 
 
 def canonicalize_pharmacy_fact_quotes(output, patient):
     canonicalized = deepcopy(output)
     assessment = canonicalized.get("pharmacy_assessment") or {}
-    for fact in assessment.get("fact_checks") or []:
-        if not isinstance(fact, dict):
+    for facts in (assessment.get("fact_checks"), canonicalized.get("fact_checks")):
+        for fact in facts or []:
+            if not isinstance(fact, dict):
+                continue
+            resolved = resolve_patient_record_quote(fact.get("source_quote"), patient)
+            if resolved is not None:
+                fact["source_quote"] = resolved
+    for claim in canonicalized.get("pharmacy_citations") or []:
+        if not _is_patient_fact_candidate(claim):
             continue
-        resolved = resolve_patient_record_quote(fact.get("source_quote"), patient)
+        resolved = resolve_patient_record_quote(claim.get("source_core_summary"), patient)
         if resolved is not None:
-            fact["source_quote"] = resolved
+            claim["source_core_summary"] = resolved
     return canonicalized
 
 
@@ -346,14 +470,225 @@ def finding(kind, owner, location, description, instruction, *, closure_policy="
                                  closure_policy=closure_policy)
 
 
+def _is_valid_patient_fact_quote(claim, patient):
+    from core.specialist_output_hydration import _is_informative_patient_quote
+    return (_is_informative_patient_quote(claim, patient)
+            and resolve_patient_record_quote(claim.get("source_core_summary"), patient) is not None)
+
+
+def _patient_record_quote_finding(claim, patient):
+    claim_id = claim.get("claim_id") if isinstance(claim, dict) else None
+    if (not isinstance(claim_id, str) or not claim_id.strip()
+            or not _is_patient_fact_candidate(claim)):
+        return None
+    if _is_valid_patient_fact_quote(claim, patient):
+        return None
+    return finding(
+        "patient_fact", PHARMACY_AGENT,
+        "pharmacy_citations." + claim_id,
+        "患者事实缺少有临床信息量的原始病历连续引句",
+        "将source_core_summary复制为原始病历中可唯一定位的一段连续原句；仅允许Unicode空白差异，不要使用省略号、拼接、改写、纯标点或孤立单字；此类患者事实无需外部回执。")
+
+
+def _unattempted_obligation_finding(task):
+    status = task.get("status") if isinstance(task, dict) else getattr(task, "status", None)
+    if status != "not_attempted":
+        return None
+    obligation_id = (task.get("obligation_id") if isinstance(task, dict)
+                     else getattr(task, "obligation_id", None))
+    if not isinstance(obligation_id, str) or not obligation_id.strip():
+        return None
+    return finding(
+        "patient_fact", PHARMACY_AGENT, "evidence_obligations." + str(obligation_id),
+        "已声明的药学取证任务尚未执行（真实状态披露；未执行的原因待该SA明确，不预断为表述错误或数据不可得）",
+        "取得所需正文或复用已有合法回执；若本题不适用或被策略限制，明确其理由与真实状态。",
+        closure_policy="clinical_review")
+
+
+def _obligation_execution_findings(task, outputs, receipts, context, pharmacy_scope):
+    from types import SimpleNamespace
+    if isinstance(task, dict):
+        task = SimpleNamespace(**task)
+    receipt_ids = []
+    if context.get("evidence_handoff_version"):
+        from skills.evidence_reliability.scripts.handoff import resolve_handle
+        for handle in task.receipt_ids:
+            try:
+                row, selector = resolve_handle(receipts, handle, context)
+                receipt_ids.append(handle if selector else row["receipt_id"])
+            except ValueError:
+                receipt_ids.append(handle)
+        task.receipt_ids = receipt_ids
+    table = {row.get("receipt_id"): row for row in receipts}
+    rows = [table.get(receipt_id) for receipt_id in task.receipt_ids]
+    selected_parent_ids = {
+        _execution_body(row).get("parent_receipt_id") for row in rows
+        if isinstance(row, dict) and row.get("tool_name") == "fetch_evidence_receipt"
+        and row.get("scope_id") == pharmacy_scope and validate_receipt(row, context)
+    }
+
+    def authorized_execution(row):
+        if not validate_receipt(row, context):
+            return False
+        if row.get("scope_id") == pharmacy_scope:
+            return True
+        return (row.get("tool_name") != "fetch_evidence_receipt"
+                and row.get("receipt_id") in selected_parent_ids)
+
+    valid = bool(rows) and all(authorized_execution(row) for row in rows)
+    identity_rows = [_execution_identity_row(row, table, context) for row in rows]
+    coverage_identity_rows = [
+        identity for row, identity in zip(rows, identity_rows)
+        if authorized_execution(row) and authorized_execution(identity)
+        and _execution_receipt_matches(task, identity, outputs)
+    ]
+    coverage_gaps = _execution_component_gaps(task, coverage_identity_rows, outputs)
+    relevant = (valid and len(identity_rows) == len(rows) and all(
+        authorized_execution(identity) and _execution_receipt_matches(task, identity, outputs)
+        for identity in identity_rows)
+        and not coverage_gaps
+        and _execution_attempts_complete(identity_rows, receipts, context, pharmacy_scope))
+    coverage_detail = ""
+    coverage_action = ""
+    if coverage_gaps:
+        coverage_detail = "；确定性组件覆盖缺口：" + "、".join(coverage_gaps)
+        if task.purpose == "interaction":
+            if all(" × " in gap for gap in coverage_gaps):
+                coverage_action = (" 对上述每个缺失组合分别调用 drug_interaction_skill(drug_a=组合中第一个药物, "
+                                   "drug_b=组合中第二个药物)，读取真实返回并绑定对应回执；")
+            else:
+                coverage_action = (" 先补齐明确的结构化组件身份；对单组件标签缺口分别调用 "
+                                   "pharmacy_label_lookup(drug_name=实际缺失药物或已选择的替代药物, "
+                                   "expected_route=对应途径)，读取真实返回并绑定对应回执；")
+    execution_bodies = [_execution_body(row) for row in identity_rows]
+    partial_bodies = [_execution_body(row) for row in rows]
+    findings = []
+    if task.status == "blocked_by_policy" and context.get("evidence_policy", "standard") == "standard":
+        blocked = relevant and all(
+            body.get("status") == "blocked_by_policy" for body in execution_bodies)
+        if not blocked:
+            findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                    "策略阻断声明没有相应策略或执行回执", "按真实返回标记未命中/失败/部分正文；不能把查询失败归因为策略禁止。"))
+    if task.status == "attempted_failed":
+        failed = (relevant and any(
+            _execution_attempt_failed(row, body)
+            for row, body in zip(identity_rows, execution_bodies)) and all(
+            body.get("status") == "blocked_by_policy" or _execution_attempt_failed(row, body)
+            for row, body in zip(identity_rows, execution_bodies)))
+        if not failed:
+            findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                    "未成功取证状态未关联完整、相关且真实的无正文、失败或策略阻断回执" + coverage_detail,
+                                    coverage_action + "链接当前药学专科实际执行的同药物/途径无正文、失败或策略阻断回执；不能用其他药物、其他工具或正文回执替代。"))
+    if task.status == "partial_content":
+        partial = relevant and any(
+            execution_body_present(row, body) and (
+                body.get("retrieval_status") in {"partial_content", "content_available"}
+                or body.get("status") in {"success", "partial"})
+            for row, body in zip(rows, partial_bodies))
+        if not partial:
+            findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                    "部分正文状态未关联完整、相关且真实的执行回执" + coverage_detail,
+                                    coverage_action + "链接当前药学专科实际执行的同药物/途径正文或读取回执；不得留空或借用其他执行记录。"))
+    unattempted_finding = _unattempted_obligation_finding(task)
+    if unattempted_finding is not None:
+        findings.append(unattempted_finding)
+    if task.status == "fulfilled" and not relevant:
+        findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
+                                "自报取证完成但没有完整、相关且可验证的回执" + coverage_detail,
+                                coverage_action + "按真实记录区分未查、失败、部分正文或策略限制。"))
+    return findings, valid, rows
+
+
+def pharmacy_candidate_findings(output, patient, *, upstream_outputs, source_options,
+                                receipts, context, pharmacy_scope,
+                                revision_tasks=None, prior_output=None):
+    from core.pharmacy_output_hydration import hydrate_pharmacy_output
+    try:
+        candidate = canonicalize_pharmacy_fact_quotes(output, patient)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        candidate = deepcopy(output)
+    if revision_tasks is not None:
+        from core.stable_pharmacy_revision import (
+            _ASSESSMENT_FIELDS, _NEW_CLAIM, _UPSERT_IDENTITIES,
+            _evidence_references, revision_scope,
+        )
+        scope = revision_scope(revision_tasks, prior_output)
+        assessment = candidate.get("pharmacy_assessment") or {}
+        scoped_assessment = {
+            "medication_reconciliation": deepcopy(
+                assessment.get("medication_reconciliation") or []),
+            "evidence_obligations": [],
+        }
+        for field in _ASSESSMENT_FIELDS:
+            if field not in scope or field not in assessment:
+                continue
+            value = deepcopy(assessment[field])
+            field_scope = scope[field]
+            identity_key = _UPSERT_IDENTITIES.get(field)
+            if field_scope != "*" and isinstance(value, list) and identity_key:
+                value = [row for row in value if isinstance(row, dict)
+                         and row.get(identity_key) in field_scope]
+            scoped_assessment[field] = value
+        linked_claim_ids = _evidence_references(scoped_assessment)
+        prior_claims = (prior_output or {}).get("pharmacy_citations") or []
+        prior_claim_ids = {
+            row.get("claim_id") for row in prior_claims if isinstance(row, dict)
+        } if isinstance(prior_claims, list) else set()
+        claims = candidate.get("pharmacy_citations")
+        claims = claims if isinstance(claims, list) else []
+        claim_scope = scope.get("pharmacy_citations")
+        selected = claim_scope if isinstance(claim_scope, set) else set()
+        claims = [row for row in claims if isinstance(row, dict) and (
+            (row.get("claim_id") in prior_claim_ids
+             and (claim_scope == "*" or row.get("claim_id") in selected))
+            or (row.get("claim_id") not in prior_claim_ids
+                and row.get("claim_id") in linked_claim_ids
+                and (claim_scope == "*" or _NEW_CLAIM in selected)))]
+        candidate = {
+            "pharmacy_assessment": scoped_assessment,
+            "pharmacy_citations": deepcopy(claims),
+        }
+    findings = []
+    claims = candidate.get("pharmacy_citations")
+    for claim in claims if isinstance(claims, list) else []:
+        row = _patient_record_quote_finding(claim, patient)
+        if row is not None:
+            findings.append(row)
+    obligations = (candidate.get("pharmacy_assessment") or {}).get("evidence_obligations")
+    for obligation in obligations if isinstance(obligations, list) else []:
+        single = {
+            "pharmacy_assessment": {
+                "medication_reconciliation": deepcopy(
+                    (candidate.get("pharmacy_assessment") or {}).get(
+                        "medication_reconciliation") or []),
+                "evidence_obligations": [deepcopy(obligation)],
+            },
+            "pharmacy_citations": [],
+        }
+        try:
+            hydrated = hydrate_pharmacy_output(
+                single, upstream_outputs=upstream_outputs, source_options=source_options,
+                receipts=receipts, context=context, pharmacy_scope=pharmacy_scope,
+                require_complete_matrix=False, validate_contract=False)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        for task in (hydrated.get("pharmacy_assessment") or {}).get("evidence_obligations") or []:
+            rows, _, _ = _obligation_execution_findings(
+                task, upstream_outputs, receipts, context, pharmacy_scope)
+            if task.get("status") == "fulfilled" and rows:
+                task = {**task, "status": "partial_content"}
+                rows, _, _ = _obligation_execution_findings(
+                    task, upstream_outputs, receipts, context, pharmacy_scope)
+            findings.extend(rows)
+    return [row.model_dump() for row in findings]
+
+
 def _upstream_claim_index(outputs):
     index = {}
     for row in outputs:
         if row.get("agent") == PHARMACY_AGENT or not valid_clinical_output(row):
             continue
-        for name, claims in (row.get("output") or {}).items():
-            if not name.endswith("_citations") or not isinstance(claims, list):
-                continue
+        for _, claims in iter_specialist_claim_collections(row.get("output") or {}):
             for claim in claims:
                 if isinstance(claim, dict) and claim.get("claim_id"):
                     index.setdefault(claim["claim_id"], []).append(
@@ -384,7 +719,11 @@ def _has_explicit_citation_marker(statement, claim_id):
 def _with_declared_upstream_rule_links(output, outputs):
     upstream = _upstream_claim_index(outputs)
     linked = deepcopy(output)
-    for condition in (linked.get("pharmacy_assessment") or {}).get("eligibility_and_safety") or []:
+    assessment = linked.get("pharmacy_assessment") or {}
+    conditions = assessment.get("eligibility_and_safety") or [] if isinstance(assessment, dict) else []
+    for condition in conditions if isinstance(conditions, list) else []:
+        if not isinstance(condition, dict):
+            continue
         statement = "\n".join(condition.get(key) or "" for key in (
             "rule_statement", "prerequisite_action", "toxicity_adjustment_or_support"))
         declared = [claim_id for claim_id, owners in sorted(upstream.items())
@@ -407,7 +746,7 @@ def _hold_has_non_drug_placeholder(selected):
     from skills.evidence_reliability.scripts.identity import drug_key, route_key
     unknown_routes = {"", "unknown", "未知", "不详", "未明确", "未记录", "n/a", "none"}
     administration_fields = (
-        "dose_value", "dose_basis", "dose_unit", "administration_days", "evidence_ids",
+        "dose_value", "dose_basis", "dose_unit", "administration_days",
     )
     for option in selected:
         has_placeholder = False
@@ -462,6 +801,18 @@ def _target_names(value):
                 item = re.sub(r"\s*(?:择一|可选|示例)$", "", item).strip()
                 if item:
                     targets.append(item)
+                    generic_code_alias = re.fullmatch(
+                        r"([A-Za-z][A-Za-z0-9]*)/([A-Za-z]+-\d+)(?:类)?", item)
+                    negated = re.search(
+                        r"不采用|不使用|禁用|排除|避免|禁止|停用|不推荐|"
+                        r"未(?:曾)?(?:使用|采用)|不再使用|不用|不应使用|不可使用", part)
+                    if generic_code_alias and not negated:
+                        from skills.evidence_reliability.scripts.identity import drug_key
+                        aliases = generic_code_alias.groups()
+                        identities = [drug_key(alias) for alias in aliases]
+                        if (all(recognized for _, recognized in identities)
+                                and identities[0][0] == identities[1][0]):
+                            targets.extend(aliases)
     return list(dict.fromkeys(targets))
 
 
@@ -571,7 +922,10 @@ def _execution_identity_matches(query_key, body, expected_route):
         routes = names("routes")
         if identity.get("route"):
             routes = [identity["route"], *routes]
-        if not routes or not any(route_key(route) == expected_route for route in routes):
+        if routes and not any(route_key(route) == expected_route for route in routes):
+            return False
+        if not routes and body.get("status") not in {
+                "error", "no_hits", "metadata_only", "blocked_by_policy"}:
             return False
     return True
 
@@ -623,7 +977,8 @@ def _execution_receipt_matches(task, row, outputs):
     expected_route = route_key(task.expected_route or "")
     if expected_route in {"unknown", "未知", "不详", "未明确", "未记录", "n/a", "none"}:
         expected_route = ""
-    if expected_route and route_key(args.get("expected_route") or "") != expected_route:
+    query_route = route_key(args.get("expected_route") or "")
+    if expected_route and query_route and query_route != expected_route:
         return False
     query_key = drug_key(query_name)[0]
     if query_key not in target_keys:
@@ -653,34 +1008,59 @@ def _execution_attempt_failed(row, body):
     return status in {"success", "partial"} and not execution_body_present(row, body)
 
 
-def _execution_components_covered(task, identity_rows, outputs):
+def _execution_component_gaps(task, identity_rows, outputs):
     if _is_non_drug_hold_monitoring(task, outputs):
-        return True
+        return []
     from skills.evidence_reliability.scripts.identity import drug_key
     groups = _obligation_component_groups(task)
     if not groups:
-        return False
+        return ["未确定取证目标组件"]
     rows = [row for row in identity_rows if isinstance(row, dict)]
     interaction_rows = [row for row in rows if row.get("tool_name") == "drug_interaction_skill"]
+    label_rows = [row for row in rows
+                  if row.get("tool_name") in {"drug_label_lookup_skill", "pharmacy_label_lookup"}]
+    pairs = []
+    for row in interaction_rows:
+        args = _json_arguments(row)
+        pairs.append({drug_key(args.get(key))[0] for key in ("drug_a", "drug_b")} - {""})
+    if not task.regimen_components and task.canonical_drug and (interaction_rows or not label_rows):
+        external_key = drug_key(task.canonical_drug)[0]
+        primary = next((row for row in outputs
+                        if row.get("agent") == "primary-oncology-specialist"
+                        and valid_clinical_output(row)), {})
+        options = ((primary.get("output") or {}).get("systemic_assessment") or {}).get(
+            "systemic_options") or []
+        selected_ids = set(task.option_ids or [])
+        component_keys = {
+            drug_key(component.get("drug_name"))[0]
+            for option in options if option.get("option_id") in selected_ids
+            for component in option.get("components") or []
+            if isinstance(component, dict) and component.get("drug_name")
+            and component.get("component_kind", "drug") == "drug"
+        } - {""}
+        if not external_key or not component_keys:
+            return ["未确定方案外药物或所选方案药物组件"]
+        return [
+            f"{external_key} × {component_key}"
+            for component_key in sorted(component_keys)
+            if not any({external_key, component_key} <= pair for pair in pairs)
+        ]
     if interaction_rows:
-        pairs = []
-        for row in interaction_rows:
-            args = _json_arguments(row)
-            pairs.append({drug_key(args.get(key))[0] for key in ("drug_a", "drug_b")} - {""})
+        missing = set()
         for index, left in enumerate(groups):
             for right in groups[index + 1:]:
                 for a in left:
                     for b in right:
                         if a != b and not any({a, b} <= pair for pair in pairs):
-                            return False
-        return True
+                            missing.add((a, b) if a <= b else (b, a))
+        return [f"{a} × {b}" for a, b in sorted(missing)]
     queried = set()
     for row in rows:
         if row.get("tool_name") in {"drug_label_lookup_skill", "pharmacy_label_lookup"}:
             key = drug_key(_json_arguments(row).get("drug_name"))[0]
             if key:
                 queried.add(key)
-    return all(group & queried for group in groups)
+    return [" / ".join(sorted(group)) for group in groups if not group & queried]
 
 
 def _json_arguments(row):
@@ -802,7 +1182,13 @@ def validate_review(patient, outputs, receipts, context):
                                 "逐项回读原始病历，区分缺失、旧值、冲突与未知。"))
     candidates = fact_candidates(patient)
     for check in review.fact_checks:
-        if check.source_quote and not _contains_patient_quote(check.source_quote, patient):
+        has_quote = bool(_normalize_patient_whitespace(check.source_quote or ""))
+        resolved_quote = resolve_patient_record_quote(check.source_quote, patient) if has_quote else None
+        protected_fragment = has_quote and _matches_longer_protected_drug(check.source_quote, patient)
+        uninformative_present_quote = (
+            check.status == "present" and not protected_fragment
+            and (not has_quote or _contains_patient_quote(check.source_quote, patient)))
+        if has_quote and resolved_quote is None and not uninformative_present_quote:
             source_of_quote = "原始病历"
             for record_row in outputs:
                 if not valid_clinical_output(record_row):
@@ -815,11 +1201,12 @@ def validate_review(patient, outputs, receipts, context):
                             source_of_quote = "其他专科(" + str(record_row.get("agent")) + ")输出"
                             break
             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
-                                    "所引患者原句不是原始病历子串（Unicode 空白已归一化；来源：" + source_of_quote + "）",
-                                    "回读原始病历，不能引用其他SA的改写作为原始事实。"))
-        if check.status == "present" and not _normalize_patient_whitespace(check.source_quote or ""):
+                                    "所引患者原句不是可唯一定位的原始病历子串，或属于更长药名的内部片段（Unicode 空白已归一化；来源：" + source_of_quote + "）",
+                                    "回读原始病历并复制可唯一定位的完整连续原句，不能引用其他SA的改写或长药名内部片段作为原始事实。"))
+        elif uninformative_present_quote and resolved_quote is None:
             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
-                                    "已提供事实但缺少原始引句", "补入可定位原句及采样/记录日期。"))
+                                    "已提供事实但缺少原始引句或引句没有临床信息量",
+                                    "复制原始病历中可定位的连续原句及采样/记录日期；不要使用纯标点或孤立单字。"))
         if check.status == "missing" and any(c["parameter"] == check.parameter and c["explicit_absolute_unit"] for c in candidates):
             findings.append(finding("patient_fact", PHARMACY_AGENT, "fact_checks." + check.parameter,
                                     "原文存在带绝对单位候选，与完全缺失声明冲突", "核对原句、单位及日期；缺更新值应写needs_recent_value，不直接认定可给药。"))
@@ -852,6 +1239,7 @@ def validate_review(patient, outputs, receipts, context):
         if name.endswith("_citations") and isinstance(values, list)
         for c in values if isinstance(c, dict) and c.get("claim_id")}
     upstream_claims = _upstream_claim_index(outputs)
+    global_claims.update(upstream_claims)
     ambiguous_claims = {claim_id for claim_id, owners in upstream_claims.items() if len(owners) != 1}
     for row in review.findings:
         if not set(row.evidence_ids).issubset(global_claims):
@@ -861,19 +1249,19 @@ def validate_review(patient, outputs, receipts, context):
             findings.append(finding("citation_display", PHARMACY_AGENT, "findings." + row.finding_id,
                                     "药学问题引用了跨专科重复、无法确定来源的claim ID",
                                     "使用当前上游唯一claim ID；有歧义时披露限制，不猜测来源。"))
-    from core.specialist_output_hydration import _is_informative_patient_quote
     for claim in output.get("pharmacy_citations", []):
         rid = claim.get("evidence_receipt_id")
+        patient_fact_candidate = _is_patient_fact_candidate(claim)
         patient_observation = (
-            claim.get("evidence_level") == "N/A"
-            and claim.get("claim_type") == "patient_observation"
-            and not (claim.get("evidence_handle") or claim.get("evidence_receipt_id"))
-            and claim.get("tool_name") in {None, "", "patient_record"}
-            and _is_informative_patient_quote(claim, patient)
+            patient_fact_candidate and _is_valid_patient_fact_quote(claim, patient)
         )
         if not patient_observation and not validate_receipt(table.get(rid), context):
-            findings.append(finding("missing_evidence", PHARMACY_AGENT, "pharmacy_citations." + str(claim.get("claim_id")),
-                                    "外部药学声明没有有效真实工具回执", "引用实际返回的receipt ID，或明确尚未取得依据，不自报verified。"))
+            patient_finding = _patient_record_quote_finding(claim, patient)
+            if patient_finding is not None:
+                findings.append(patient_finding)
+            else:
+                findings.append(finding("missing_evidence", PHARMACY_AGENT, "pharmacy_citations." + str(claim.get("claim_id")),
+                                        "外部药学声明没有有效真实工具回执", "引用实际返回的receipt ID，或明确尚未取得依据，不自报verified。"))
     for condition in review.eligibility_and_safety:
         external = {claim_id for claim_id in condition.rule_evidence_ids
                     if not claim_id.startswith("ph_")}
@@ -900,60 +1288,10 @@ def validate_review(patient, outputs, receipts, context):
                                     "evidence_obligations." + task.obligation_id,
                                     "取证任务总名称与组件是不同已识别药物，身份冲突",
                                     "核对并统一总名称、canonical_drug与regimen_components；不能用总名称覆盖不同药物组件。"))
-        rows = [table.get(rid) for rid in task.receipt_ids]
-        valid = bool(rows) and all(
-            validate_receipt(row, context) and row.get("scope_id") == pharmacy_scope
-            for row in rows)
-        identity_rows = [_execution_identity_row(row, table, context) for row in rows]
-        relevant = (valid and len(identity_rows) == len(rows) and all(
-            isinstance(identity, dict) and identity.get("scope_id") == pharmacy_scope
-            and _execution_receipt_matches(task, identity, outputs)
-            for identity in identity_rows)
-            and _execution_components_covered(task, identity_rows, outputs)
-            and _execution_attempts_complete(identity_rows, receipts, context, pharmacy_scope))
-        execution_bodies = [_execution_body(row) for row in identity_rows]
-        partial_bodies = [_execution_body(row) for row in rows]
-        if task.status == "blocked_by_policy" and context.get("evidence_policy", "standard") == "standard":
-            blocked = relevant and all(
-                body.get("status") == "blocked_by_policy" for body in execution_bodies)
-            if not blocked:
-                findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                        "策略阻断声明没有相应策略或执行回执", "按真实返回标记未命中/失败/部分正文；不能把查询失败归因为策略禁止。"))
-        if task.status == "attempted_failed":
-            failed = (relevant and any(
-                _execution_attempt_failed(row, body)
-                for row, body in zip(identity_rows, execution_bodies)) and all(
-                body.get("status") == "blocked_by_policy" or _execution_attempt_failed(row, body)
-                for row, body in zip(identity_rows, execution_bodies)))
-            if not failed:
-                findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                        "未成功取证状态未关联完整、相关且真实的无正文、失败或策略阻断回执",
-                                        "链接当前药学专科实际执行的同药物/途径无正文、失败或策略阻断回执；不能用其他药物、其他工具或正文回执替代。"))
-        if task.status == "partial_content":
-            partial = relevant and any(
-                execution_body_present(row, body) and (
-                    body.get("retrieval_status") in {"partial_content", "content_available"}
-                    or body.get("status") in {"success", "partial"})
-                for row, body in zip(rows, partial_bodies))
-            if not partial:
-                findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                        "部分正文状态未关联完整、相关且真实的执行回执",
-                                        "链接当前药学专科实际执行的同药物/途径正文或读取回执；不得留空或借用其他执行记录。"))
-        if task.status == "not_attempted":
-            # True-state disclosure, not a wording defect: routing this as
-            # patient_fact keeps the repair with pharmacy (the SA that owns the
-            # obligation) instead of source_plan/missing_evidence's semantic
-            # reassignment to the citation's source SA. The unexecuted
-            # obligation may reflect data availability or scope limits that
-            # are not a source-claim defect.
-            findings.append(finding("patient_fact", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                    "已声明的药学取证任务尚未执行（真实状态披露；未执行的原因待该SA明确，不预断为表述错误或数据不可得）",
-                                    "取得所需正文或复用已有合法回执；若本题不适用或被策略限制，明确其理由与真实状态。",
-                                    closure_policy="clinical_review"))
-        if task.status == "fulfilled" and not valid:
-            findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
-                                    "自报取证完成但没有可验证回执", "按真实记录区分未查、失败、部分正文或策略限制。"))
-        if task.status == "fulfilled" and valid:
+        execution_findings, valid, rows = _obligation_execution_findings(
+            task, outputs, receipts, context, pharmacy_scope)
+        findings.extend(execution_findings)
+        if task.status in {"fulfilled", "partial_content"} and valid:
             # Identity reconciliation only: a drug-specific label receipt for
             # another drug cannot establish fulfilment. This does not decide
             # whether the right drug's text clinically supports the conclusion.
@@ -996,33 +1334,36 @@ def validate_review(patient, outputs, receipts, context):
                         effective_routes[name] = expected_route
                     if not all(any(reconcile_drug(name,body,effective_routes[name])['status']=='matched' for body in bodies) for name in targets):
                         findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
-                            '药品/途径身份不匹配或需要人工确认','核对来源声明的活性成分、通用名与途径；身份仍未确认时将任务保持partial_content/attempted_failed并披露限制，不重复同一查询，不自报fulfilled。'))
+                            '药品/途径身份不匹配或需要人工确认','核对来源声明的活性成分、通用名与途径；身份仍未确认时将任务保持partial_content/attempted_failed并披露限制，不重复同一查询，不自报fulfilled。',
+                            closure_policy=('clinical_review' if task.status == 'partial_content'
+                                            else 'mechanical_absence')))
                     if task.jurisdiction and not all((body.get('identity') or {}).get('jurisdiction','').casefold()==task.jurisdiction.casefold() for body in bodies):
                         findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
                             '标签地区与取证任务不一致','读取所需地区已登记的适用标签；来源不可得时保持partial/attempted_failed。'))
-                    from skills.evidence_reliability.scripts.identity import SECTION_ALIASES
-                    for target in targets:
-                        matching = {r['receipt_id']:r for r in identity_rows if reconcile_drug(target,json.loads(r['result_json']),effective_routes[target])['status']=='matched'}
-                        if not matching:
-                            # The identity finding above already owns this defect.
-                            # Do not cascade it into a second, misleading section-read task.
-                            continue
-                        requested = set(task.required_sections)
-                        if not requested:
-                            for parent in matching.values():
-                                requested_arg = json.loads(parent['tool_args_json']).get('required_sections') or ''
-                                requested.update(requested_arg.split(',') if isinstance(requested_arg,str) else requested_arg)
-                        requested = {SECTION_ALIASES.get(x.strip(),x.strip()) for x in requested if x.strip()}
-                        observed = set()
-                        for read_row in rows:
-                            read_body = json.loads(read_row['result_json'])
-                            selector = read_body.get('source_selector','')
-                            if read_row['tool_name']=='fetch_evidence_receipt' and read_body.get('parent_receipt_id') in matching and selector.startswith('section:'):
-                                observed.add(selector.split(':',1)[1])
-                        if not requested or not requested.issubset(observed):
-                            findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
-                                '所声明药物的必需标签章节未逐项回读：'+target,
-                                '按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。'))
+                    if task.status == "fulfilled":
+                        from skills.evidence_reliability.scripts.identity import SECTION_ALIASES
+                        for target in targets:
+                            matching = {r['receipt_id']:r for r in identity_rows if reconcile_drug(target,json.loads(r['result_json']),effective_routes[target])['status']=='matched'}
+                            if not matching:
+                                # The identity finding above already owns this defect.
+                                # Do not cascade it into a second, misleading section-read task.
+                                continue
+                            requested = set(task.required_sections)
+                            if not requested:
+                                for parent in matching.values():
+                                    requested_arg = json.loads(parent['tool_args_json']).get('required_sections') or ''
+                                    requested.update(requested_arg.split(',') if isinstance(requested_arg,str) else requested_arg)
+                            requested = {SECTION_ALIASES.get(x.strip(),x.strip()) for x in requested if x.strip()}
+                            observed = set()
+                            for read_row in rows:
+                                read_body = json.loads(read_row['result_json'])
+                                selector = read_body.get('source_selector','')
+                                if read_row['tool_name']=='fetch_evidence_receipt' and read_body.get('parent_receipt_id') in matching and selector.startswith('section:'):
+                                    observed.add(selector.split(':',1)[1])
+                            if not requested or not requested.issubset(observed):
+                                findings.append(finding('missing_evidence',PHARMACY_AGENT,'evidence_obligations.'+task.obligation_id,
+                                    '所声明药物的必需标签章节未逐项回读：'+target,
+                                    '按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。'))
                 else:
                     from skills.molecular_evidence_tools.scripts.api_tools import normalize_drug_name_skill
                     def drug_key(name):
@@ -1044,9 +1385,10 @@ def validate_review(patient, outputs, receipts, context):
                     bodies.append(json.loads(row["result_json"]))
                 except (ValueError, TypeError):
                     bodies.append({"status": "unstructured"})
-            if not any(isinstance(body, dict) and body.get("status") == "success"
-                       and body.get("retrieval_status") not in {"partial_content", "metadata_only", "no_hits", "error"}
-                       for body in bodies):
+            if task.status == "fulfilled" and not any(
+                    isinstance(body, dict) and body.get("status") == "success"
+                    and body.get("retrieval_status") not in {"partial_content", "metadata_only", "no_hits", "error"}
+                    for body in bodies):
                 findings.append(finding("missing_evidence", PHARMACY_AGENT, "evidence_obligations." + task.obligation_id,
                                         "完成声明与返回的失败/部分正文状态不符", "保留已有正文，对本题必需缺项定向补查或记录限制。"))
     return WorkflowValidation(status="issues" if findings else "clear", findings=findings).model_dump()

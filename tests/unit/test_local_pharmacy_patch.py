@@ -71,6 +71,21 @@ def test_handle_patch_preserves_other_output_and_requires_exact_review():
     assert record["output"]["pharmacy_citations"][0]["evidence_handle"] == "Eunknown"
 
 
+@pytest.mark.parametrize("description", [
+    "normalization_metadata_is_not_clinical_evidence",
+    "Drug-name normalization is operational metadata, not clinical evidence.",
+])
+def test_normalization_metadata_failure_is_not_eligible_for_handle_repair(description):
+    _, _, _, record = fixture()
+    task = {
+        "finding_id": "binding_ph_1", "target_field": "ph_1", "acceptance_checks": [],
+        "description": description,
+    }
+    assert eligible_pharmacy_patch_task(task, record) is None
+    with pytest.raises(ValueError, match="not eligible"):
+        pharmacy_patch_prompt(task, record, "synthetic record", [])
+
+
 def test_quote_patch_is_verbatim_and_does_not_rewrite_assessment():
     context, store, _, record = fixture()
     task = {"finding_id": "wv_quote", "target_field": "fact_checks.current_medications",
@@ -112,6 +127,9 @@ def test_quote_patch_restores_only_unique_whitespace_identity(source_quote):
     ("替莫唑胺\u00a0240mg", "   "),
     ("actual patient medication text", ""),
     ("actual patient medication text", " "),
+    ("已停药。", "。"),
+    ("病情稳定……", "……"),
+    ("无", "无"),
 ])
 def test_quote_patch_rejects_ambiguous_empty_or_semantic_changes(patient, source_quote):
     context, store, _, record = fixture()
@@ -121,6 +139,17 @@ def test_quote_patch_rejects_ambiguous_empty_or_semantic_changes(patient, source
     with pytest.raises(ValueError, match="verbatim"):
         apply_pharmacy_evidence_patch(
             record, task, {"source_quote": source_quote}, patient, store.rows(), context)
+
+
+@pytest.mark.parametrize("patient,source_quote", [
+    ("开始甲中段X结束；开始甲中段Y结束", "开始甲……结束"),
+    ("第3周期后改善", "第3周期……恶化"),
+    ("病例A：停药。其他内容。病例B：恢复。", "停药……恢复。"),
+    ("没有句号", "。"),
+    ("没有分号", "；"),
+])
+def test_quote_patch_rejects_ambiguous_or_changed_omission(patient, source_quote):
+    assert resolve_patient_record_quote(source_quote, patient) is None
 
 
 def test_case17_quote_canonicalization_preserves_source_and_clinical_fields():
@@ -145,6 +174,141 @@ def test_case17_quote_canonicalization_preserves_source_and_clinical_fields():
         "pharmacy_assessment"]["limitations"]
     assert original["pharmacy_assessment"]["fact_checks"][0]["source_quote"].endswith(
         "替莫唑胺240mg d1-5 q4w。")
+
+
+def test_patient_citation_quote_canonicalization_does_not_touch_external_claims():
+    patient = "替莫唑胺\u00a0240mg"
+    original = {
+        "pharmacy_assessment": {},
+        "pharmacy_citations": [
+            {
+                "claim_id": "ph_patient",
+                "claim": "患者使用替莫唑胺。",
+                "claim_type": "patient_observation",
+                "evidence_level": "N/A",
+                "source_core_summary": "替莫唑胺240mg",
+            },
+            {
+                "claim_id": "ph_external",
+                "claim": "外部声明不变。",
+                "claim_type": "drug_safety",
+                "evidence_level": "Drug label",
+                "evidence_handle": "E123",
+                "source_core_summary": "替莫唑胺240mg",
+            },
+            {
+                "claim_id": "ph_mislabeled",
+                "claim": "患者使用替莫唑胺。",
+                "citation": "NCCN 2026",
+                "claim_type": "patient_observation",
+                "evidence_level": "N/A",
+                "source_core_summary": "替莫唑胺240mg",
+            },
+            {
+                "claim_id": "ph_structured_label",
+                "claim": "患者使用替莫唑胺。",
+                "claim_type": "patient_observation",
+                "evidence_level": "N/A",
+                "citation_type": "drug_label",
+                "verification_method": "drug_label_api",
+                "source_core_summary": "替莫唑胺240mg",
+            },
+            {
+                "claim_id": "ph_structured_pubmed",
+                "claim": "患者使用替莫唑胺。",
+                "claim_type": "patient_observation",
+                "evidence_level": "N/A",
+                "citation_type": "pubmed",
+                "verification_method": "pubmed_pmid_check",
+                "source_core_summary": "替莫唑胺240mg",
+            },
+        ],
+    }
+    canonicalized = canonicalize_pharmacy_fact_quotes(original, patient)
+    assert canonicalized["pharmacy_citations"][0]["source_core_summary"] == patient
+    assert canonicalized["pharmacy_citations"][1:] == original["pharmacy_citations"][1:]
+    assert original["pharmacy_citations"][0]["source_core_summary"] == "替莫唑胺240mg"
+
+
+def test_schema_roundtrip_preserves_patient_citation_without_default_external_source():
+    from core.evidence_policy import validate_context
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+
+    patient = "替莫唑胺\u00a0240mg"
+    rows = records(patient)
+    rows[-1]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_patient", "claim": "患者使用替莫唑胺。",
+        "citation": "Patient record", "claim_type": "patient_observation",
+        "evidence_level": "N/A", "source_core_summary": "替莫唑胺240mg",
+    }]
+    output = OncologyPharmacyOutput.model_validate(rows[-1]["output"]).model_dump()
+    assert output["pharmacy_citations"][0]["citation_type"] is None
+    rows[-1]["output"] = canonicalize_pharmacy_fact_quotes(output, patient)
+    assert rows[-1]["output"]["pharmacy_citations"][0]["source_core_summary"] == patient
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test"})
+    findings = validate_review(patient, rows, [], context)["findings"]
+    assert not any(row["location"] == "pharmacy_citations.ph_patient" for row in findings)
+
+
+@pytest.mark.parametrize("metadata", [
+    {"citation_type": "drug_label", "verification_method": "drug_label_api"},
+    {"citation_type": "pubmed", "verification_method": "pubmed_pmid_check"},
+    {"citation_type": "cns_drug_db", "verification_method": "cns_drug_db"},
+    {"citation_type": "vlm_visual", "verification_method": "vlm_dual_track"},
+])
+def test_structured_external_claim_requires_receipt_not_patient_quote_repair(metadata):
+    from core.evidence_policy import evidence_context, validate_context
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+
+    patient = "替莫唑胺\u00a0240mg"
+    rows = records(patient)
+    rows[-1]["output"]["pharmacy_citations"] = [{
+        "claim_id": "ph_external", "claim": "患者使用替莫唑胺。",
+        "citation": "Patient record", "claim_type": "patient_observation",
+        "evidence_level": "N/A", "source_core_summary": "替莫唑胺240mg", **metadata,
+    }]
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test"})
+    with evidence_context(context):
+        findings = validate_review(patient, rows, [], context)["findings"]
+    targeted = [row for row in findings if row["location"] == "pharmacy_citations.ph_external"]
+    assert [row["kind"] for row in targeted] == ["missing_evidence"]
+
+
+@pytest.mark.parametrize("quote", ["。", "……", "无"])
+def test_present_fact_requires_clinically_informative_verbatim_quote(quote):
+    from core.evidence_policy import validate_context
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+
+    patient = "当前用药。病情稳定……无"
+    rows = records(patient)
+    check = next(row for row in rows[-1]["output"]["pharmacy_assessment"]["fact_checks"]
+                 if row["parameter"] == "current_medications")
+    check.update(status="present", source_quote=quote)
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test"})
+    findings = validate_review(patient, rows, [], context)["findings"]
+    assert any(row["location"] == "fact_checks.current_medications"
+               and "临床信息量" in row["description"] for row in findings)
+
+
+def test_non_record_present_fact_has_one_actionable_finding():
+    from core.evidence_policy import validate_context
+    from skills_sa.oncology_pharmacy_sa.tests.fixtures import records
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import validate_review
+
+    patient = "当前用药为替莫唑胺240mg。"
+    rows = records(patient)
+    check = next(row for row in rows[-1]["output"]["pharmacy_assessment"]["fact_checks"]
+                 if row["parameter"] == "current_medications")
+    check.update(status="present", source_quote="不存在的事实引句")
+    context = validate_context({"pharmacy_review_v1": True, "receipt_run_id": "test"})
+    findings = validate_review(patient, rows, [], context)["findings"]
+    targeted = [row for row in findings if row["location"] == "fact_checks.current_medications"]
+    assert len(targeted) == 1
+    assert "原始病历子串" in targeted[0]["description"]
 
 
 def test_live_local_patch_node_uses_single_small_prompt_and_exact_submission(monkeypatch):
@@ -436,3 +600,40 @@ def test_local_patch_attempts_are_charged_only_to_the_selected_task(monkeypatch)
             assert state["sa_revision_tasks"][fact_key]["attempts"] == 0
     assert eligible_pharmacy_patch_task(state["sa_revision_tasks"][fact_key],
                                         state["sa_outputs"][0]) == "source_quote"
+
+
+
+def test_r22_wrapped_patient_quotes_resolve_without_accepting_omissions_or_joins():
+    sentences = [
+        "2022-8-30晚患者突发癫痫，就诊于我院急诊，予左乙拉西坦抗癫痫治疗。",
+        "复查头部MRI可见新发病灶，考虑颅内再次进展，患者于外院放疗科就诊后，回馈无法行全脑放疗。",
+        "治疗期间出现I级腹泻，II度恶心呕吐，对症治疗后好转。",
+    ]
+    patient = "\n".join(sentences)
+    for sentence in sentences:
+        assert resolve_patient_record_quote(f'原文："{sentence}"', patient) == sentence
+        wrapped = f'原文："{sentence[:-1]}"。'
+        assert resolve_patient_record_quote(wrapped, patient) == sentence[:-1]
+    assert resolve_patient_record_quote(
+        '原文："2022-8-30晚患者突发癫痫…予左乙拉西坦抗癫痫治疗。"', patient) is None
+    assert resolve_patient_record_quote(
+        '原文："2022-8-30晚患者突发癫痫"；"治疗期间出现I级腹泻"', patient) is None
+
+
+def test_r22_repeated_patient_sentence_is_not_a_unique_quote():
+    from core.specialist_output_hydration import _is_informative_patient_quote
+
+    sentence = "治疗期间出现I级腹泻，II度恶心呕吐，对症治疗后好转。"
+    patient = f"首次就诊：{sentence}\n再次就诊：{sentence}"
+    assert resolve_patient_record_quote(sentence, patient) is None
+    assert resolve_patient_record_quote(f'原文："{sentence}"', patient) is None
+    assert _is_informative_patient_quote({"source_core_summary": sentence}, patient) is False
+    contextual_quote = "首次就诊：" + sentence
+    assert resolve_patient_record_quote(contextual_quote, patient) == contextual_quote
+
+    for first, second in (("替莫唑胺 240mg", "替莫唑胺240mg"),
+                          ("替莫唑胺\u00a0240mg", "替莫唑胺 240mg")):
+        mixed_patient = f"首次：{first}；再次：{second}"
+        assert resolve_patient_record_quote(first, mixed_patient) is None
+        assert _is_informative_patient_quote(
+            {"source_core_summary": first}, mixed_patient) is False

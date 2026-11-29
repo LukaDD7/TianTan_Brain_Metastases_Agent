@@ -309,30 +309,20 @@ class TestSKILLMdFrontmatter:
 
 class TestSKILLMdBody:
 
-    def test_body_has_latent_vs_deterministic(self):
-        content = _read_skill_md()
-        assert "Latent vs. Deterministic" in content, \
-            "SKILL.md body must contain 'Latent vs. Deterministic' section"
+    def test_body_starts_with_patient_molecular_facts(self):
+        assert "先界定患者分子事实" in _read_skill_md()
 
-    def test_body_has_core_mission(self):
-        content = _read_skill_md()
-        assert "核心职责" in content, \
-            "SKILL.md body must contain '核心职责' section (from molecular_pathology_prompt.py)"
+    def test_body_covers_patient_specific_queries(self):
+        assert "按患者语境查询" in _read_skill_md()
 
-    def test_body_has_stay_in_lane(self):
-        content = _read_skill_md()
-        assert "航道限制" in content, \
-            "SKILL.md body must contain '航道限制' section (from molecular_pathology_prompt.py)"
+    def test_body_covers_evidence_composition(self):
+        assert "形成证据组合" in _read_skill_md()
 
-    def test_body_has_mandatory_workflow(self):
-        content = _read_skill_md()
-        assert "Mandatory Execution Protocol" in content, \
-            "SKILL.md body must contain 'Mandatory Execution Protocol' section"
+    def test_body_defines_output_and_citations(self):
+        assert "输出与引用" in _read_skill_md()
 
-    def test_body_has_termination_rule(self):
-        content = _read_skill_md()
-        assert "终止协议" in content or "TERMINATION RULE" in content, \
-            "SKILL.md body must contain termination protocol"
+    def test_body_has_stop_condition(self):
+        assert "后停止" in _read_skill_md()
 
     def test_body_forbids_filesystem_guideline_drift(self):
         content = _read_skill_md()

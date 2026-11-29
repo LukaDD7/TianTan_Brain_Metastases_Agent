@@ -16,6 +16,7 @@ from core.evidence_policy import (
     evidence_context, validate_context, bind_evidence_tool, current_context,
     make_evidence_middleware,
 )
+from core.evidence_receipts import ReceiptStore, fetch_evidence_receipt
 from schemas.systemic_therapy import (
     SystemicAssessmentV1, CnsExposureAssessmentV1, RegimenComponent,
     TreatmentEpisode, systemic_gaps, validate_evidence_links,
@@ -26,6 +27,7 @@ from skills.clinical_evidence_retrieval.scripts import corpus_catalog as cat
 from skills.clinical_evidence_retrieval.scripts.search_evidence import (
     list_evidence_corpora, search_evidence, fetch_evidence_passage,
 )
+from skills.evidence_reliability.scripts.handoff import receipt_handle
 from skills.universal_bm_mdt_skill.scripts.format_report import _render_systemic_contract
 from nodes.node_citation_verify.scripts import verify_citations as verifier
 
@@ -53,6 +55,25 @@ def bundle():
 
 
 EXPOSURE = {"evidence_status": "not_assessed", "penetrance_category": None, "limitations": "本库未查"}
+
+
+def saved_receipt_case(tool_name, tool_args, result, **claim):
+    ctx = validate_context({"evidence_handoff_version": "1.0.0", "receipt_run_id": "test"})
+    store = ReceiptStore(ctx, "test/agent")
+    ctx["_receipt_store"] = store
+    row = store.record(tool_name, tool_args, json.dumps(result))
+    receipts = [row]
+    if tool_name in {"drug_label_lookup_skill", "pharmacy_label_lookup"}:
+        with evidence_context(ctx):
+            read = json.loads(fetch_evidence_receipt(
+                receipt_handle(row) + ":section:warnings_precautions"))
+        row = store.get(read["evidence_receipt_id"])
+        receipts.append(row)
+    citation = {
+        "claim_id": "saved-claim", "claim": "synthetic claim", "citation": "saved source",
+        "evidence_handle": receipt_handle(row), "source_core_summary": "source passage", **claim,
+    }
+    return ctx, receipts, citation
 
 
 def primary():
@@ -226,6 +247,7 @@ def test_incomplete_chair_cns_draft_is_replaced_before_strict_final_validation(m
     assert bound_schemas == [graph.MDTFinalReportDraftV31]
     assert result["report_execution_receipt"]["status"] == "complete"
     final = json.loads(result["final_report"])
+    assert final["contract_id"] == "TTBM-MDT-EVIDENCE"
     assert final["cns_exposure_assessment"] == CnsExposureAssessmentV1.model_validate(
         source["cns_exposure_assessment"]).model_dump()
     graph.MDTFinalReportV31.model_validate(final)
@@ -306,6 +328,20 @@ def test_render_only_displays_authored_fields_and_does_not_mutate():
     assert "核对本次用药医嘱" in text and "仅作条件讨论" in text
     assert "mg" not in text and "培美曲塞" not in text
     assert b == before
+
+
+def test_handoff_render_only_marks_pharmacy_review_when_it_actually_ran():
+    b = bundle()
+    plain = "\n".join(_render_systemic_contract({
+        "systemic_assessment": b, "payload_version": "3.1.0",
+        "contract_id": "TTBM-MDT-EVIDENCE",
+    }))
+    reviewed = "\n".join(_render_systemic_contract({
+        "systemic_assessment": b, "payload_version": "3.1.0",
+        "contract_id": "TTBM-MDT-PHARMACY",
+    }))
+    assert "药学另审" not in plain
+    assert "药学另审" in reviewed
 
 
 def test_render_unknown_treatment_line_never_exposes_python_none():
@@ -392,22 +428,32 @@ def test_injected_tool_bypass_is_blocked(name):
     assert asyncio.run(middleware.awrap_tool_call(request, handler)).tool_call_id == "1"
 
 
-def test_replay_does_not_call_online_or_accept_preserved_summary(monkeypatch):
+def test_saved_receipt_never_calls_online_and_unbound_summary_fails(monkeypatch):
     def network(**_): pytest.fail("HTTP evidence must not execute")
-    monkeypatch.setitem(verifier.CITATION_TOOL_REGISTRY, "pubmed_search_skill", network)
-    citation = {"citation": "PMID:123", "tool_name": "pubmed_search_skill", "tool_args": {"query": "test"},
-                "source_core_summary": "A sufficiently long positive preserved summary is still not allowed evidence."}
-    with evidence_context({"evidence_policy": "doctor_collection_only"}):
-        updated, _, failed, _ = verifier.verify_citations([citation])
-        assert failed == 1 and updated[0]["physical_replay_status"] == "blocked_by_policy"
+    monkeypatch.setattr(api, "pubmed_search_skill", network)
+    ctx, receipts, citation = saved_receipt_case(
+        "pubmed_search_skill", {"queries": ["test"]},
+        {"status": "success", "articles": [{"pmid": "123", "abstract": "source passage"}]},
+        citation="PMID:123", evidence_level="Level 2",
+    )
+    with evidence_context(ctx):
+        updated, verified, failed, _ = verifier.verify_citations([deepcopy(citation)], evidence_receipts=receipts)
+        assert (verified, failed) == (1, 0)
+        unbound = {key: value for key, value in citation.items() if key != "evidence_handle"}
+        updated, verified, failed, _ = verifier.verify_citations([unbound], evidence_receipts=receipts)
+        assert (verified, failed) == (0, 1)
+        assert updated[0]["verification_warning"] == "missing_execution_handle"
 
 
-def test_pinned_replay_does_not_verify_changed_hash(monkeypatch):
-    monkeypatch.setitem(verifier.CITATION_TOOL_REGISTRY, "fetch_evidence_passage", lambda **_: json.dumps({"hits": [{"text": "positive", "provenance": {"source_sha256": "new", "document_id": "d", "block_id": "b"}}]}))
-    citation = {"citation": "Guideline", "tool_name": "fetch_evidence_passage", "tool_args": {"corpus_id": "x", "start_line": 1, "end_line": 2},
-                "source_core_summary": "A sufficiently long positive preserved summary cannot override a pinned hash mismatch.",
-                "source_provenance": {"source_sha256": "old", "document_id": "d", "block_id": "b"}}
-    updated, _, failed, _ = verifier.verify_citations([citation])
+def test_pinned_saved_receipt_does_not_verify_changed_hash():
+    provenance = {"source_sha256": "new", "document_id": "d", "block_id": "b"}
+    ctx, receipts, citation = saved_receipt_case(
+        "fetch_evidence_passage", {"corpus_id": "x", "start_line": 1, "end_line": 2},
+        {"status": "success", "hits": [{"text": "source passage", "provenance": provenance}]},
+        citation="Guideline", source_provenance={**provenance, "source_sha256": "old"},
+    )
+    with evidence_context(ctx):
+        updated, _, failed, _ = verifier.verify_citations([citation], evidence_receipts=receipts)
     assert failed == 1 and not updated[0]["verified"]
 
 
@@ -469,8 +515,126 @@ def test_missing_requested_section_is_explicit_and_network_errors_not_no_hits(mo
     daily_fixture(monkeypatch)
     result = json.loads(api.drug_label_lookup_skill("pemetrexed", required_sections=["contraindications"]))
     assert result["retrieval_status"] == "partial_content" and result["missing_sections"] == ["contraindications"]
-    monkeypatch.setattr(api, "_safe_get", lambda *a, **k: {"ok": False, "error": "fixture outage"})
-    assert json.loads(api.drug_label_lookup_skill("pemetrexed"))["retrieval_status"] == "error"
+    calls = []
+    def outage(url, **kwargs):
+        calls.append(url)
+        return {"ok": False, "error": "fixture outage https://example.test?api_key=secret"}
+    monkeypatch.setattr(api, "_safe_get", outage)
+    result = json.loads(api.drug_label_lookup_skill("pemetrexed"))
+    assert result["retrieval_status"] == "error"
+    assert len(calls) == 2 * len(result["aliases_tried"][:3])
+    assert len({attempt["query"] for attempt in result["attempts"]}) == len(result["aliases_tried"][:3])
+    assert {attempt["source"] for attempt in result["attempts"]} == {"DailyMed", "openFDA"}
+    assert all(attempt["error"].endswith("api_key=<redacted>") for attempt in result["attempts"])
+    assert "secret" not in json.dumps(result)
+
+
+def test_dailymed_transport_failure_tries_next_bounded_alias(monkeypatch):
+    monkeypatch.setattr(api, "_drug_name_alias_context", lambda _: {
+        "canonical_drug_name": "canonical", "aliases_tried": ["canonical", "ALIAS"],
+    })
+    calls = []
+
+    def transport(url, **kwargs):
+        calls.append(url)
+        if url.endswith("spls.json"):
+            if kwargs["params"]["drug_name"] == "canonical":
+                return {"ok": False, "error": "temporary outage"}
+            return {"ok": True, "data": {"data": [{"setid": "set1", "title": "ALIAS injection"}]}}
+        return {"ok": True, "data": {"spl_xml": spl()}}
+
+    monkeypatch.setattr(api, "_safe_get", transport)
+    result = json.loads(api.drug_label_lookup_skill("canonical", expected_route="iv"))
+    assert result["retrieval_status"] == "content_available"
+    assert [attempt["query"] for attempt in result["attempts"] if "query" in attempt] == [
+        "canonical", "ALIAS"]
+    assert len(calls) == 3
+
+
+def test_openfda_transport_failure_tries_next_bounded_alias(monkeypatch):
+    monkeypatch.setattr(api, "_drug_name_alias_context", lambda _: {
+        "canonical_drug_name": "canonical", "aliases_tried": ["canonical", "ALIAS"],
+    })
+
+    def transport(url, **kwargs):
+        if url.endswith("spls.json"):
+            return {"ok": True, "data": {"data": []}}
+        if kwargs["params"]["search"].startswith('openfda.generic_name:"canonical"'):
+            return {"ok": False, "error": "temporary outage"}
+        return {"ok": True, "data": {"results": [{
+            "openfda": {"generic_name": ["ALIAS"], "route": ["INTRAVENOUS"]},
+            "effective_time": "20250101", "dosage_and_administration": ["Full dose chapter"],
+            "warnings_and_precautions": ["Full warning chapter"],
+        }]}}
+
+    monkeypatch.setattr(api, "_safe_get", transport)
+    result = json.loads(api.drug_label_lookup_skill("canonical", expected_route="iv"))
+    assert result["retrieval_status"] == "content_available"
+    attempts = [attempt for attempt in result["attempts"] if attempt["source"] == "openFDA"]
+    assert [attempt["request_ok"] for attempt in attempts] == [False, True]
+
+
+def test_partial_alias_outage_is_not_misreported_as_complete_no_hits(monkeypatch):
+    monkeypatch.setattr(api, "_drug_name_alias_context", lambda _: {
+        "canonical_drug_name": "canonical", "aliases_tried": ["canonical", "ALIAS"],
+    })
+
+    def transport(url, **kwargs):
+        candidate = (kwargs["params"].get("drug_name")
+                     or ("canonical" if '"canonical"' in kwargs["params"].get("search", "") else "ALIAS"))
+        if candidate == "canonical":
+            return {"ok": False, "error": "temporary outage"}
+        if url.endswith("spls.json"):
+            return {"ok": True, "data": {"data": []}}
+        return {"ok": True, "data": {"results": []}}
+
+    monkeypatch.setattr(api, "_safe_get", transport)
+    result = json.loads(api.drug_label_lookup_skill("canonical"))
+    assert [attempt["request_ok"] for attempt in result["attempts"]] == [False, True, False, True]
+    assert result["status"] == "error" and result["retrieval_status"] == "error"
+    assert result["reason"] == "label_search_incomplete"
+
+
+@pytest.mark.parametrize("partial_section", [False, True])
+def test_incomplete_search_is_preserved_when_best_has_metadata_or_partial_content(
+        monkeypatch, partial_section):
+    monkeypatch.setattr(api, "_drug_name_alias_context", lambda _: {
+        "canonical_drug_name": "canonical", "aliases_tried": ["canonical", "ALIAS"],
+    })
+
+    def transport(url, **kwargs):
+        if url.endswith("spls.json"):
+            if kwargs["params"]["drug_name"] == "canonical":
+                return {"ok": False, "error": "temporary outage"}
+            return {"ok": True, "data": {"data": [{"setid": "set1", "title": "ALIAS injection"}]}}
+        if url.endswith(".xml"):
+            return ({"ok": True, "data": {"spl_xml": "synthetic"}} if partial_section
+                    else {"ok": False, "error": "detail outage"})
+        return {"ok": True, "data": {"results": []}}
+
+    monkeypatch.setattr(api, "_safe_get", transport)
+    if partial_section:
+        monkeypatch.setattr(api, "_spl_sections", lambda _: (
+            {"warnings_precautions": "actual warning"}, {"source_version": "20250101"}))
+    result = json.loads(api.drug_label_lookup_skill("canonical"))
+    assert result["reason"] == "label_search_incomplete"
+    if partial_section:
+        assert result["status"] == "partial" and result["retrieval_status"] == "partial_content"
+        assert result["safety_sections"] == {"warnings_precautions": "actual warning"}
+    else:
+        assert result["status"] == "error" and result["retrieval_status"] == "error"
+        assert not result["safety_sections"]
+
+
+@pytest.mark.parametrize("error", [
+    "https://example.test?apikey=secret",
+    "https://example.test?access_token=secret",
+    "Authorization: Bearer secret-token",
+])
+def test_label_error_sanitizes_supported_credentials(error):
+    sanitized = api._sanitize_error_text(error)
+    assert "secret" not in sanitized
+    assert "<redacted>" in sanitized
 
 
 def test_doctor_only_label_and_raw_http_never_fall_back(monkeypatch):
@@ -548,6 +712,29 @@ def test_label_body_network_failure_is_not_cutoff_policy_block(monkeypatch):
     assert not result["safety_sections"]
 
 
+def test_alias_outage_with_unknown_cutoff_date_returns_typed_error(monkeypatch):
+    monkeypatch.setattr(api, "_drug_name_alias_context", lambda _: {
+        "canonical_drug_name": "canonical", "aliases_tried": ["canonical", "ALIAS"],
+    })
+
+    def transport(url, **kwargs):
+        if url.endswith("spls.json"):
+            if kwargs["params"]["drug_name"] == "canonical":
+                return {"ok": False, "error": "metadata outage"}
+            return {"ok": True, "data": {"data": [{"setid": "set1", "title": "ALIAS oral"}]}}
+        if url.endswith(".xml"):
+            return {"ok": False, "error": "body outage"}
+        return {"ok": True, "data": {"results": []}}
+
+    monkeypatch.setattr(api, "_safe_get", transport)
+    with evidence_context({"evidence_policy": "standard", "knowledge_cutoff": "2026-10-20"}):
+        result = json.loads(api.drug_label_lookup_skill("canonical"))
+    assert result["status"] == "error"
+    assert result["retrieval_status"] == "error"
+    assert result["reason"] == "label_date_unknown_at_knowledge_cutoff"
+    assert result["safety_sections"] == {}
+
+
 def test_direct_legacy_schema_cannot_silently_consume_v2():
     from core.v9_orchestrator_graph import MDTFinalReport, read_final_report
     from schemas.v6_expert_schemas import PrimaryOncologyOutput
@@ -600,14 +787,15 @@ def test_last_recorded_administration_is_not_labeled_confirmed_stop():
     b = bundle()
     b["treatment_history"] = [{
         "episode_id": "pc", "line_certainty": "exact", "components": [],
-        "response_by_compartment": "该日为计划第4周期给药，不是确证永久停药日期。last_recorded_administration仅记录末次给药。",
+        "response_by_compartment": "颅内PR；颅外SD。",
         "end_date": "2025-01-21", "end_date_basis": "last_recorded_administration",
         "end_date_fact_ref": "last_recorded_administration: 现病史：2024-10-23、2024-11-26、2024-12-20、2025-01-21接受4周期PC方案化疗",
+        "end_date_is_confirmed_permanent_stop": False,
     }]
     episode = SystemicAssessmentV1.model_validate(b).treatment_history[0]
     assert episode.end_date_basis == "last_recorded_administration"
     rendered = "\n".join(_render_systemic_contract({"systemic_assessment": b}))
-    assert "后者为末次记录给药，非确证停药" in rendered
+    assert "后者为末次记录给药，非确证永久停药" in rendered
     b["treatment_history"][0]["end_date_basis"] = "observed"
     with pytest.raises(ValueError, match="last_recorded_administration"):
         SystemicAssessmentV1.model_validate(b)
@@ -625,50 +813,97 @@ def test_case20_chinese_last_dose_distinction_does_not_require_english_marker():
     b = bundle()
     b["treatment_history"] = [{
         "episode_id": "pc", "line_certainty": "exact", "components": [],
-        "response_by_compartment": "2025-11-17仅为末次记录给药日，不是确证永久停药日；病历未记载明确停药日期。",
+        "response_by_compartment": "各区室疗效未知。",
         "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
         "end_date_fact_ref": "last_recorded_administration: 现病史：行4周期PC方案化疗",
+        "end_date_is_confirmed_permanent_stop": False,
     }]
     assert SystemicAssessmentV1.model_validate(b).treatment_history[0].end_date_basis == "last_recorded_administration"
 
 
 @pytest.mark.parametrize("response", [
-    "2025-11-17是本疗程记录到的末次给药日期，不是已确证的永久停药日期；停药日期未知。",
-    "2025-11-17仅为末次给药时间锚点，不是确证停药日；病历未记载后续永久停用。",
-    "末次给药记录用于标记疗程时间；该日并非永久停药日期。",
-    "2025-11-21为末次记录鞘内给药日期，last-recorded administration is not a confirmed permanent stop，后续是否继续给药待确认。",
+    "颅内：本线疗效未知；颅外：状态未知。末次给药为记录锚点，不等同已确证的永久停药日期。",
+    "关于end_date=2023-04-16：该日仅为最后一次有记录的给药（last recorded administration），不是确认的永久停药（not a confirmed permanent stop）。",
+    "CNS response unknown; extracranial response unknown. Last-recorded administration is not a confirmed permanent stop.",
 ])
-def test_last_dose_semantics_do_not_depend_on_one_literal_translation(response):
-    """Observed Case21 repair wording was clinically correct but failed closed."""
+def test_last_dose_structured_semantics_do_not_depend_on_response_wording(response):
     episode = TreatmentEpisode.model_validate({
         "episode_id": "pc", "line_certainty": "exact", "components": [],
         "response_by_compartment": response,
+        "change_reason": "保留末次给药锚点，并非确认永久停药；既往毒性另列。",
         "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
         "end_date_fact_ref": "last_recorded_administration: synthetic record quote",
+        "end_date_is_confirmed_permanent_stop": False,
     })
-    assert episode.end_date_basis == "last_recorded_administration"
+    assert episode.end_date_is_confirmed_permanent_stop is False
+    assert episode.response_by_compartment == response
 
 
-@pytest.mark.parametrize("response", [
-    "2025-11-17是末次给药，需结合病程判断。",  # Does not distinguish a permanent stop.
-    "末次记录给药；后续情况待核实。",  # No explicit stop distinction.
-    "不是确证永久停药日。",  # Does not identify the recorded administration date.
-    "末次给药日期；患者需永久停药。",  # An unrelated negation must not imply uncertainty.
-    "末次给药日期；既往未手术，患者应永久停药。",
-    "末次给药日期；该日作为永久停药日期。",  # Opposite temporal meaning.
-    "末次给药日期；若非永久停药，则该日期不适用。",  # Hypothetical, not a denial.
-    "末次给药日期；该日并非不能作为永久停药日期。",  # Double negation.
-    "末次给药日期；if this is not a confirmed permanent stop, review later.",
-    "末次给药日期；it is incorrect to say this is not a confirmed permanent stop.",
-])
-def test_last_dose_schema_still_requires_the_actual_clinical_distinction(response):
-    with pytest.raises(ValueError, match="not a confirmed permanent stop"):
+@pytest.mark.parametrize("confirmed", [None, True])
+def test_last_dose_schema_requires_explicit_non_permanent_stop_semantics(confirmed):
+    with pytest.raises(ValueError, match="end_date_is_confirmed_permanent_stop=false"):
         TreatmentEpisode.model_validate({
             "episode_id": "pc", "line_certainty": "exact", "components": [],
-            "response_by_compartment": response,
+            "response_by_compartment": "末次记录给药。",
             "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
             "end_date_fact_ref": "last_recorded_administration: record quote",
+            "end_date_is_confirmed_permanent_stop": confirmed,
         })
+
+
+def test_renderer_projects_structured_stop_status_without_rewriting_narrative():
+    b = bundle()
+    b["treatment_history"] = [{
+        "episode_id": "last-recorded", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "颅内PR；末次给药不是确证永久停药。",
+        "change_reason": "保留末次给药锚点，并非确认永久停药。",
+        "end_date": "2025-11-17", "end_date_basis": "last_recorded_administration",
+        "end_date_fact_ref": "last_recorded_administration: record quote",
+        "end_date_is_confirmed_permanent_stop": False,
+    }, {
+        "episode_id": "observed-stop", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "颅内PR；颅外SD。",
+        "change_reason": "病历明确记录永久停药。",
+        "end_date": "2025-11-17", "end_date_basis": "observed",
+        "end_date_fact_ref": "record: permanent discontinuation",
+        "end_date_is_confirmed_permanent_stop": True,
+    }, {
+        "episode_id": "observed-none", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "CNS response unknown.",
+        "change_reason": "计划疗程结束。",
+        "end_date": "2025-11-17", "end_date_basis": "observed",
+        "end_date_fact_ref": "record: planned course complete",
+        "end_date_is_confirmed_permanent_stop": None,
+    }]
+    SystemicAssessmentV1.model_validate(b)
+    before = deepcopy(b)
+    rendered = "\n".join(_render_systemic_contract({"systemic_assessment": b}))
+    assert "后者为末次记录给药，非确证永久停药" in rendered
+    assert "后者为已确证永久停药日期" in rendered
+    assert "颅内PR；末次给药不是确证永久停药。" in rendered
+    assert "保留末次给药锚点，并非确认永久停药。" in rendered
+    neutral = next(line for line in rendered.splitlines() if "observed-none" in line)
+    assert "确证" not in neutral
+    assert b == before
+
+
+def test_confirmed_permanent_stop_requires_observed_end_date_basis():
+    payload = {
+        "episode_id": "pc", "line_certainty": "exact", "components": [],
+        "response_by_compartment": "颅内PR；颅外SD。",
+        "change_reason": "病历明确记录永久停药日期。",
+        "end_date": "2025-11-17", "end_date_basis": "observed",
+        "end_date_fact_ref": "record: permanent discontinuation on 2025-11-17",
+        "end_date_is_confirmed_permanent_stop": True,
+    }
+    assert TreatmentEpisode.model_validate(payload).end_date_is_confirmed_permanent_stop is True
+    payload["end_date_is_confirmed_permanent_stop"] = False
+    with pytest.raises(ValueError, match="false is only valid for last_recorded_administration"):
+        TreatmentEpisode.model_validate(payload)
+    payload["end_date_is_confirmed_permanent_stop"] = True
+    payload["end_date_basis"] = "inferred"
+    with pytest.raises(ValueError, match="confirmed permanent stop requires an observed"):
+        TreatmentEpisode.model_validate(payload)
 
 
 def test_nested_spl_sections_preserve_child_headings_and_footnotes():
@@ -736,18 +971,20 @@ def test_standard_primary_agent_uses_aci_instead_of_generic_filesystem(monkeypat
     assert result["structured_response"].payload_version == "2.0.0"
 
 
-def test_pinned_label_replay_accepts_label_identity_and_rejects_hash_drift(monkeypatch):
+def test_pinned_label_saved_receipt_accepts_identity_and_rejects_hash_drift():
     provenance = {"document_id": "dailymed_spl:set1", "source_sha256": "source_hash", "block_id": None}
     result = {"result_version": "2.0.0", "status": "success", "retrieval_status": "content_available",
               "safety_sections": {"dosage_administration": "body", "warnings_precautions": "body"},
               "source_provenance": provenance}
-    monkeypatch.setitem(verifier.CITATION_TOOL_REGISTRY, "drug_label_lookup_skill", lambda **_: json.dumps(result))
-    cite = {"citation": "DailyMed", "tool_name": "drug_label_lookup_skill", "tool_args": {"drug_name": "synthetic"},
-            "source_provenance": dict(provenance), "evidence_level": "Drug label"}
-    updated, verified, failed, _ = verifier.verify_citations([deepcopy(cite)])
-    assert verified == 1 and failed == 0 and updated[0]["verified"]
-    cite["source_provenance"]["source_sha256"] = "old_hash"
-    assert verifier.verify_citations([cite])[2] == 1
+    ctx, receipts, cite = saved_receipt_case(
+        "drug_label_lookup_skill", {"drug_name": "synthetic"}, result,
+        citation="DailyMed", source_provenance=dict(provenance), evidence_level="Drug label",
+    )
+    with evidence_context(ctx):
+        updated, verified, failed, _ = verifier.verify_citations([deepcopy(cite)], evidence_receipts=receipts)
+        assert verified == 1 and failed == 0 and updated[0]["verified"]
+        cite["source_provenance"]["source_sha256"] = "old_hash"
+        assert verifier.verify_citations([cite], evidence_receipts=receipts)[2] == 1
 
 
 def test_deepagent_can_read_approved_tool_offload_without_host_filesystem_access():
@@ -794,15 +1031,14 @@ def test_virtual_read_allowance_does_not_accept_missing_or_host_paths(path):
     assert json.loads(result.content)["status"] == "blocked_by_policy"
 
 
-def test_physical_replay_reuses_same_tool_result_for_multiple_claims(monkeypatch):
-    calls = []
-    def fetch(**kwargs):
-        calls.append(kwargs)
-        return json.dumps({"hits": [{"text": "source passage", "provenance": {}}]})
-    monkeypatch.setitem(verifier.CITATION_TOOL_REGISTRY, "fetch_evidence_passage", fetch)
-    citations = [{"claim_id": f"c{i}", "claim": f"claim {i}", "citation": "Guideline",
-                  "tool_name": "fetch_evidence_passage", "tool_args": {"corpus_id": "doc", "start_line": 1, "end_line": 10}}
-                 for i in range(3)]
-    updated, n_verified, _, _ = verifier.verify_citations(citations)
+def test_saved_receipt_is_reused_for_multiple_bound_claims_without_execution():
+    ctx, receipts, template = saved_receipt_case(
+        "fetch_evidence_passage", {"corpus_id": "doc", "start_line": 1, "end_line": 10},
+        {"status": "success", "hits": [{"text": "source passage", "provenance": {}}]},
+        citation="Guideline",
+    )
+    citations = [{**deepcopy(template), "claim_id": f"c{i}", "claim": f"claim {i}"} for i in range(3)]
+    with evidence_context(ctx):
+        updated, n_verified, _, _ = verifier.verify_citations(citations, evidence_receipts=receipts)
     assert n_verified == 3 and all(c["verified"] for c in updated)
-    assert len(calls) == 1
+    assert len({c["evidence_receipt_id"] for c in updated}) == 1

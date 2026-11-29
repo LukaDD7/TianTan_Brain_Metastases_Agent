@@ -25,6 +25,69 @@ def resolution(status="blocked", finding_id="duration"):
             "status": status, "rationale": "Reviewed exact submitted source Output."}
 
 
+def test_holistic_prompt_requires_executable_and_clinically_safe_repairs():
+    from core.audit_identity import holistic_audit_system_prompt
+
+    prompt = holistic_audit_system_prompt()
+    normalized = " ".join(prompt.split())
+    assert "executable by its named owner" in normalized
+    assert "violations have no owner field" in normalized
+    assert "source_core_summary, citation_type, claim_type" in normalized
+    assert "active_claim_source_owners" in normalized
+    assert "never guess an owner" in normalized
+    assert "Use owner=orchestrator only for an executable withdrawal" in normalized
+    assert "unknown to N/A" in normalized
+    assert "routine reassessment in 2-4 weeks is not a sufficient repair" in normalized
+    assert "urgent radiation-oncology and neurosurgical assessment" in normalized
+    assert "without a fabricated dose or procedure" in normalized
+    assert "separate major source finding" in normalized
+    assert "Future deterioration/escalation thresholds cannot substitute" in normalized
+
+
+def test_holistic_input_excludes_claim_evidence_and_upstream_output_bundles():
+    from core.audit_identity import holistic_audit_input
+    long_source = "FULL UPSTREAM SOURCE " * 500
+    report = {
+        "mdt_consensus": "current clinical wording remains",
+        "systemic_assessment": {
+            "systemic_options": [{
+                "option_id": "option-current", "when_to_choose": "CURRENT ELIGIBILITY CONDITION",
+                "components": [{"drug_name": "synthetic", "dose_value": 137.5, "dose_unit": "mg"}],
+            }],
+            "monitoring_and_reassessment": [{"monitoring": "CURRENT MONITORING INSTRUCTION"}],
+            "nested_citations": [{
+                "claim_id": "nested", "claim": "nested claim", "citation": "nested source",
+                "source_core_summary": "NESTED SOURCE MUST STAY OUT",
+                "read_request": {"tool_name": "forbidden_read"},
+                "tool_args_json": "{\"query\": \"forbidden replay\"}",
+            }],
+        },
+        "pharmacy_assessment": {
+            "option_reviews": [{"assessment": "CURRENT PHARMACY SAFETY CONCLUSION"}],
+            "limitations": "CURRENT PHARMACY LIMITATION",
+        },
+        "claim_citations": [{
+            "claim_id": "active-1", "claim": "active clinical claim", "citation": "source",
+            "source_core_summary": long_source, "verified": True,
+            "source_agent": "imaging-specialist",
+        }],
+    }
+    prompt = holistic_audit_input(report, "patient", "temporal")
+    assert "current clinical wording remains" in prompt
+    assert "active-1" in prompt
+    assert '"active_claim_source_owners": {"active-1": "imaging-specialist"}' in prompt
+    assert "137.5" in prompt and "CURRENT ELIGIBILITY CONDITION" in prompt
+    assert "CURRENT MONITORING INSTRUCTION" in prompt
+    assert "CURRENT PHARMACY SAFETY CONCLUSION" in prompt
+    assert "CURRENT PHARMACY LIMITATION" in prompt
+    assert long_source not in prompt
+    assert "NESTED SOURCE MUST STAY OUT" not in prompt
+    assert "forbidden replay" not in prompt
+    assert "active clinical claim" not in prompt
+    assert "latest_source_outputs" not in prompt
+    assert "read_request" not in prompt
+
+
 def test_holistic_output_does_not_accept_a_repair_resolution_channel():
     with pytest.raises(ValueError, match="bounded submitted-revision reviewer"):
         validate_holistic_audit_output(
@@ -89,6 +152,7 @@ class AuditModel:
         self.holistic = holistic
         self.claim = claim
         self.revision = revision
+        self.holistic_messages = []
 
     def with_structured_output(self, schema, include_raw=False):
         model = self
@@ -96,6 +160,7 @@ class AuditModel:
         class Call:
             def invoke(self, messages):
                 if schema is HolisticAuditOutput:
+                    model.holistic_messages.append(messages)
                     value = model.holistic.pop(0)
                     if isinstance(value, Exception):
                         raise value
@@ -160,6 +225,116 @@ def valid_violation():
         "remediation": "Remove the contraindicated action.",
         "clinical_reason": "The current recommendation conflicts with this patient's record.",
     }
+
+
+def test_oversized_report_projection_fails_closed_without_model_calls(monkeypatch):
+    state = audit_state()
+    report = json.loads(state["final_report"])
+    report["systemic_assessment"] = {
+        "monitoring_and_reassessment": [{"monitoring": "x" * 4001}],
+    }
+    state["final_report"] = json.dumps(report)
+    model = AuditModel([], [])
+    graph = install_auditor(monkeypatch, model)
+
+    result = graph.node_evidence_audit(state)
+
+    audit = result["audit_result"]
+    assert audit["audit_execution_status"] == "incomplete"
+    assert audit["audit_execution_error"] == {
+        "kind": "audit_contract", "claim_ids": [],
+        "reason": "holistic_projection_invalid",
+    }
+    assert audit["audit_coverage"]["status"] == "incomplete"
+    assert audit["audit_findings"] == [] and audit["clinical_findings"] == []
+    assert "incomplete" in audit["summary"]
+    assert audit["_python_metrics"]["egr"] is None
+    assert audit["_python_metrics"]["support_consistency_rate"] is None
+    assert result["egr_score"] is None and result["audit_passed"] is False
+    assert result["audit_recovery"] == {"status": "not_required", "attempt": 0}
+    assert model.holistic_messages == []
+    receipt = audit["audit_request_receipts"][0]
+    assert receipt["status"] == "not_invoked_for_invalid_projection"
+    assert "ValueError" in receipt["error"]
+    gated = graph.node_gate_1({**state, **result})
+    assert gated["gate_1_passed"] is False
+    assert gated["gate_1_metrics"]["egr"] is None
+
+
+def test_real_graph_holistic_prompt_excludes_active_claim_source(monkeypatch):
+    long_source = "ACTIVE SOURCE " * 500
+    state = audit_state()
+    report = json.loads(state["final_report"])
+    report["claim_citations"][0].update({
+        "source_core_summary": long_source,
+        "tool_args_json": json.dumps({"query": "replay payload must stay out"}),
+    })
+    state["final_report"] = json.dumps(report)
+    response = {"clinical_findings": [], "detected_violations": [], "summary": "Reviewed."}
+    model = AuditModel([response], claim_judgment())
+    graph = install_auditor(monkeypatch, model)
+    result = graph.node_evidence_audit(state)
+    assert result["audit_result"]["audit_execution_status"] == "complete"
+    system_prompt = model.holistic_messages[0][0].content
+    normalized_system = " ".join(system_prompt.split())
+    assert "violations have no owner field" in normalized_system
+    assert "without a fabricated dose or procedure" in normalized_system
+    assert "separate major source finding" in normalized_system
+    prompt = model.holistic_messages[0][-1].content
+    assert long_source not in prompt
+    assert "replay payload must stay out" not in prompt
+
+
+def test_unmapped_source_provenance_routes_to_withdrawal_not_fake_source_repair():
+    import core.v9_orchestrator_graph as graph
+
+    state = audit_state()
+    state.update({
+        'run_contract_context': {}, 'gate_1_passed': False, 'revision_count': 0,
+        'sa_revision_tasks': {}, 'sa_revision_requests': [],
+        'audit_result': {
+            'audit_execution_status': 'complete',
+            'clinical_findings': [valid_finding(
+                kind='report_expression', owner='orchestrator',
+                description='The source owner is unavailable; no source edit is authorized.',
+                repair_instruction=(
+                    'Withdraw the unsupported report claim and dependent prose; preserve the limitation.'),
+                semantic_support='unsupported', evidence_ids=['duration'],
+            )],
+            'detected_violations': [],
+        },
+    })
+    claim = json.loads(state['final_report'])['claim_citations'][0]
+    assert 'source_agent' not in claim
+
+    assert graph._source_repair_requests(state) == []
+    assert graph.route_after_gate_1(state) == 'node_orchestrator_review'
+
+
+@pytest.mark.parametrize("field", ["response_by_compartment", "change_reason"])
+def test_stop_status_narrative_contradiction_enters_blocking_source_review(monkeypatch, field):
+    finding = valid_finding(
+        finding_id="stop-status-narrative", kind="source_plan",
+        owner="primary-oncology-specialist",
+        location=f"systemic_assessment.treatment_history.0.{field}",
+        description="Narrative contradicts the structured non-permanent-stop status.",
+        repair_instruction="Align the narrative, structured date fields and patient quote.",
+    )
+    response = {"clinical_findings": [finding], "detected_violations": [],
+                "summary": "Stop-status narrative requires source review."}
+    graph = install_auditor(monkeypatch, AuditModel([response], claim_judgment()))
+    state = audit_state()
+    result = graph.node_evidence_audit(state)
+    assert result["audit_result"]["audit_execution_status"] == "complete"
+    requests = graph._source_repair_requests({**state, **result})
+    assert [(row["agent"], row["finding_id"], row["target_field"]) for row in requests] == [(
+        "primary-oncology-specialist", "stop-status-narrative",
+        f"systemic_assessment.treatment_history.0.{field}",
+    )]
+    gated = graph.node_gate_1({**state, **result})
+    assert graph.route_after_gate_1({
+        **state, **result, **gated, "revision_count": 0,
+    }) == "node_prepare_quality_repair"
 
 
 def test_transport_schema_exposes_complete_holistic_contract():
@@ -330,6 +505,40 @@ def test_arbitration_transport_failure_cannot_continue_a_missing_report(monkeypa
     assert result['failure_arbitration_warning'] == ''
 
 
+def test_real_arbitration_prompt_contains_capability_and_urgent_local_therapy_limits(
+        monkeypatch, tmp_path):
+    from core.v9_orchestrator_graph import node_orchestrator_failure_arbitration
+
+    llm = Mock()
+    structured = Mock()
+    structured.invoke.return_value = {
+        'failure_stage': 'gate_1', 'action': 'stop',
+        'rationale': 'Synthetic prompt-capture decision.',
+        'warning_disclosure': '', 'report_revision_instruction': '',
+        'revision_requests': [],
+    }
+    llm.with_structured_output.return_value = structured
+    monkeypatch.setattr('core.v9_orchestrator_graph.get_brain_client_langchain', lambda: llm)
+    state = audit_state()
+    state.update({
+        'run_contract_context': {}, 'gate_1_passed': False,
+        'sa_revision_tasks': {}, 'sa_revision_requests': [],
+        'audit_result': {'audit_execution_status': 'complete', 'clinical_findings': []},
+    })
+    monkeypatch.chdir(tmp_path)
+
+    result = node_orchestrator_failure_arbitration(state)
+
+    assert result['failure_arbitration_decision']['action'] == 'stop'
+    prompt = structured.invoke.call_args.args[0][0].content
+    normalized_prompt = ' '.join(prompt.split())
+    assert '## Capability-Aware Repair' in prompt
+    assert 'do not purchase an unclosable `revise_report`' in normalized_prompt
+    assert 'cannot repair those fields or convert source `evidence_level=unknown` to `N/A`' in prompt
+    assert 'routine reassessment in 2-4 weeks is not a safe repair' in prompt
+    assert 'Do not retain an unsupported claim merely to preserve a claim/REF ID' in prompt
+
+
 def test_failed_rewrite_can_retry_after_an_unrelated_new_failure():
     from core.v9_orchestrator_graph import node_orchestrator_failure_arbitration
     result = node_orchestrator_failure_arbitration({
@@ -471,7 +680,8 @@ def test_repeated_missing_location_preserves_valid_siblings_without_closure(monk
     assert audit["audit_execution_status"] == "incomplete"
     assert [row["finding_id"] for row in audit["clinical_findings"]] == ["valid-sibling"]
     assert audit["detected_violations"][0]["rule_id"] == "SI-001"
-    assert audit["summary"] == response["summary"]
+    assert "valid-sibling" in audit["summary"] and "SI-001" in audit["summary"]
+    assert response["summary"] not in audit["summary"]
     assert audit["_python_metrics"]["egr"] is None
     assert result["sa_revision_tasks"]["primary-oncology-specialist:duration"]["status"] == "awaiting_clinical_review"
     errors = audit["audit_request_receipts"][0]["preserved_semantic_row_errors"]
@@ -488,7 +698,8 @@ def test_repeated_missing_location_preserves_valid_siblings_without_closure(monk
     result = graph.node_evidence_audit(audit_state())
     audit = result["audit_result"]
     assert audit["audit_execution_status"] == "complete"
-    assert audit["summary"] == "Exact review completed"
+    assert audit["summary"] == (
+        "No material clinical findings or current-action safety violations were returned.")
     assert audit["audit_request_receipts"][0]["identity_repair_attempted"] is True
     assert audit["audit_request_receipts"][0]["repair_scope"] == "complete_clinical_and_safety_contract"
     holistic_receipt = audit["audit_request_receipts"][0]
@@ -546,7 +757,8 @@ def test_repeated_holistic_failure_keeps_valid_semantic_findings_incomplete(monk
     assert audit["audit_execution_status"] == "incomplete"
     assert audit["clinical_findings"][0]["finding_id"] == "unsafe-wording"
     assert audit["detected_violations"][0]["rule_id"] == "SI-001"
-    assert audit["summary"] == unsafe["summary"]
+    assert "unsafe-wording" in audit["summary"] and "SI-001" in audit["summary"]
+    assert unsafe["summary"] not in audit["summary"]
     assert audit["_python_metrics"]["egr"] is None
     task = result["sa_revision_tasks"]["primary-oncology-specialist:duration"]
     assert task["status"] == "awaiting_clinical_review"
@@ -594,7 +806,8 @@ def test_revision_review_failure_keeps_valid_holistic_findings_and_unreviewed_ta
     assert audit['audit_execution_status'] == 'complete'
     assert 'holistic_audit_error' not in audit
     assert audit['revision_resolutions'] == []
-    assert audit['summary'] == 'Reviewed report'
+    assert audit['summary'] == (
+        'No material clinical findings or current-action safety violations were returned.')
     assert result['sa_revision_tasks']['primary-oncology-specialist:duration']['status'] == 'awaiting_clinical_review'
     assert not any(row.get('batch_id', '').startswith('submitted_revision_review')
                    for row in audit['audit_request_receipts'])
@@ -606,3 +819,113 @@ def test_transport_failure_does_not_fall_back_to_unstructured_json(monkeypatch):
     result = graph.node_evidence_audit(audit_state())
     assert result["audit_result"]["audit_execution_status"] == "incomplete"
     assert "RuntimeError" in result["audit_result"]["holistic_audit_error"]
+
+
+def test_holistic_model_contract_has_no_free_text_summary_channel():
+    from core.audit_identity import HolisticAuditOutput, validate_holistic_audit_output
+
+    assert 'summary' not in HolisticAuditOutput.model_fields
+    response = HolisticAuditOutput.model_validate({
+        'clinical_findings': [valid_finding()], 'detected_violations': [],
+        'summary': 'Material problem hidden only in prose.',
+    })
+    assert 'summary' not in response.model_dump()
+    validated = validate_holistic_audit_output(response, [])
+    assert valid_finding()['finding_id'] in validated['summary']
+    assert 'hidden only in prose' not in validated['summary']
+
+
+def test_material_clinical_findings_close_gate_one_instead_of_passing():
+    import core.v9_orchestrator_graph as graph
+
+    metrics = graph._audit_quality_metrics({
+        'audit_execution_status': 'complete',
+        'clinical_findings': [valid_finding()],
+        'detected_violations': [],
+        'pass_threshold': True,
+        'audit_findings': [claim_judgment()],
+    })
+    assert metrics['has_material_clinical_findings'] is True
+    assert metrics['auditor_passed'] is False
+    assert metrics['passed'] is False
+
+
+def test_direct_claim_audit_requires_short_conclusion_not_repeated_source_text():
+    from core.audit_identity import active_claim_batch_system_prompt, audit_claim_batch_prompt
+
+    for prompt in (
+            active_claim_batch_system_prompt(),
+            audit_claim_batch_prompt({'claim_citations': []}, [], 'patient', 'temporal')):
+        assert 'at most 240 characters' in prompt
+        assert 'Do not repeat the claim' in prompt or 'Never repeat claim text' in prompt
+
+
+def test_real_handoff_metrics_close_gate_one_for_clinical_findings(monkeypatch):
+    response = {
+        'clinical_findings': [valid_finding(severity='minor')],
+        'detected_violations': [],
+    }
+    graph = install_auditor(monkeypatch, AuditModel([response], claim_judgment()))
+    state = audit_state()
+
+    result = graph.node_evidence_audit(state)
+    audit = result['audit_result']
+    assert audit['audit_execution_status'] == 'complete'
+    assert audit['_python_metrics']['has_material_clinical_findings'] is True
+    assert audit['_python_metrics']['auditor_passed'] is False
+    assert result['audit_passed'] is False
+    gated = graph.node_gate_1({**state, **result})
+    assert gated['gate_1_passed'] is False
+    assert gated['gate_1_metrics']['has_material_clinical_findings'] is True
+
+
+def test_long_audit_comment_does_not_discard_clinical_judgment(monkeypatch):
+    from core.audit_identity import validate_batch_judgments
+
+    comment = 'SOURCE TEXT ' * 140
+    finding = {**claim_judgment(), 'audit_comments': comment}
+    findings = validate_batch_judgments(
+        [{'claim_id': 'duration', 'claim': 'clinical claim', 'citation': 'source'}],
+        {'audit_findings': [finding]})
+    assert len(findings) == 1
+    assert findings[0]['audit_comments'] == comment
+    assert findings[0]['support_consistency'] is True
+    assert findings[0]['revision_action'] == 'preserve'
+
+    graph = install_auditor(monkeypatch, AuditModel(
+        [{'clinical_findings': [], 'detected_violations': []}], finding))
+    result = graph.node_evidence_audit(audit_state())
+    assert result['audit_result']['audit_execution_status'] == 'complete'
+    assert result['audit_result']['audit_coverage']['status'] == 'complete'
+    batches = result['audit_result']['audit_coverage']['batches']
+    assert len(batches) == 1
+    assert not batches[0].get('repair_attempted', False)
+    assert 'repair_raw_response' not in batches[0]
+    assert batches[0]['raw_response']['audit_findings'][0]['audit_comments'] == comment
+
+
+def test_incomplete_holistic_summary_cannot_claim_empty_review():
+    from core.audit_identity import deterministic_holistic_summary
+
+    summary = deterministic_holistic_summary({
+        'audit_execution_status': 'incomplete',
+        'clinical_findings': [], 'detected_violations': [],
+    })
+    assert 'incomplete' in summary
+    assert 'not clinical approval' in summary
+    assert not summary.startswith('No material clinical findings')
+
+
+def test_late_claim_audit_failure_recomputes_holistic_summary(monkeypatch):
+    wrong_claim = {**claim_judgment(), 'claim_id': 'unexpected-claim'}
+    graph = install_auditor(monkeypatch, AuditModel([{
+        'clinical_findings': [], 'detected_violations': [],
+    }], wrong_claim))
+
+    result = graph.node_evidence_audit(audit_state())
+    audit = result['audit_result']
+    assert audit['audit_execution_status'] == 'incomplete'
+    assert audit['audit_coverage']['status'] == 'incomplete'
+    assert 'incomplete' in audit['summary']
+    assert not audit['summary'].startswith('No material clinical findings')
+    assert result['audit_passed'] is False

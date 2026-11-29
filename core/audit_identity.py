@@ -10,9 +10,10 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
-from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS, iter_claim_collections
+from core.revision_context import MAX_SUBMITTED_REVIEW_BATCH_CHARS
+from core.specialist_output_hydration import iter_specialist_claim_collections
 
 from skills.evidence_reliability.scripts.report import (
     audit_findings_schema_errors,
@@ -71,13 +72,33 @@ class HolisticAuditOutput(BaseModel):
         default_factory=list,
         description='Internal assembly channel; leave empty. Python obtains exact receipts in bounded repair calls.')
 
-    summary: str = ''
+
+def deterministic_holistic_summary(output):
+    findings = output.get('clinical_findings') or []
+    violations = output.get('detected_violations') or []
+    incomplete = (output.get('audit_execution_status') not in (None, 'complete')
+                  or bool(output.get('holistic_audit_error')))
+    if not findings and not violations:
+        if incomplete:
+            return ('Audit execution is incomplete; no valid material clinical findings or '
+                    'current-action safety violations were preserved. This is not clinical approval.')
+        return 'No material clinical findings or current-action safety violations were returned.'
+    parts = []
+    if findings:
+        ids = ', '.join(row.get('finding_id', 'unknown') for row in findings)
+        parts.append(f'Material clinical findings ({len(findings)}): {ids}.')
+    if violations:
+        ids = ', '.join(row.get('rule_id', 'unknown') for row in violations)
+        parts.append(f'Current-action safety violations ({len(violations)}): {ids}.')
+    prefix = 'Audit execution is incomplete. ' if incomplete else ''
+    return (prefix + ' '.join(parts)
+            + ' These findings require structured closure; this summary is not clinical approval.')
 
 
 def holistic_audit_system_prompt():
     """Scope the direct holistic call; per-claim judgments have another contract."""
     return """You are the final-report clinical and safety auditor for one direct structured-output call.
-Use only the supplied current report, patient record, latest submitted source outputs and repair ledger.
+Use only the supplied current report, patient record and deterministic warnings.
 Do not call tools, use TODO lists, enumerate per-claim audit findings or calculate EGR/SCR.
 Python separately audits every active claim and calculates the evidence metrics.
 
@@ -89,15 +110,41 @@ patient_applicability. The location must identify the exact current-report modul
 option ID or claim ID being criticized. Use option_ids=[] and evidence_ids=[] when none apply.
 In detected_violations, identify an actual current-recommendation
 safety violation with rule_id, rule_name, severity, description, remediation and clinical_reason.
-Citation replay, failed
+Every clinical_finding repair_instruction must be executable by its named owner and must not create
+another safety violation. Every detected_violation remediation must be executable by the
+orchestrator using existing SA evidence and the explicit safety fallbacks below; violations have
+no owner field. If an antiedema regimen or local-treatment procedure is absent from SA evidence,
+do not demand that a report rewrite invent it. Add a major clinical_finding for the responsible
+source SA and limit the violation remediation to current urgent specialist assessment, an explicit
+execution prerequisite and preservation of non-executable care until that assessment occurs.
+An orchestrator report revision may change report prose, options/actions
+and contract-permitted claim wording using existing SA evidence. It cannot change SA-owned
+source_core_summary, citation_type, claim_type, verified or replay metadata, convert evidence_level
+unknown to N/A, or manufacture missing patient quotations, labels, investigator brochures, approvals
+or patient data. For source-owned provenance repairs, use active_claim_source_owners to select the
+source SA; never guess an owner. If that map has no source owner for the claim, do not invent a
+source assignment or use owner=python. Use owner=orchestrator only for an executable withdrawal:
+remove the unsupported report claim and dependent prose/options while preserving the explicit
+clinical limitation. If withdrawal would make the report unsafe or meaningless, state that clearly
+for bounded stop arbitration.
+For symptomatic brain metastases with severe edema, ventricular compression/midline shift or focal
+neurological deficits, routine reassessment in 2-4 weeks is not a sufficient repair. Require current
+urgent radiation-oncology and neurosurgical assessment, an antiedema plan and timely local therapy
+or a specifically justified exception. When SA evidence supplies no antiedema regimen or local
+procedure, the safe report fallback is the urgent assessment plus an explicit source-evidence gap
+and execution prerequisite, without a fabricated dose or procedure; the separate major source
+finding must request the missing clinical plan. Future deterioration/escalation thresholds cannot
+substitute for that current urgent assessment.
+Receipt validation, failed
 searches, prior therapy, excluded alternatives and absent typed actions are not themselves proposed
 therapy. Do not suppress a genuine contraindication merely because a deterministic rule also flags it.
 
 For every task whose status is awaiting_clinical_review, Python makes a separate bounded call
 with the exact submitted Output and required_action. Do not invent revision_resolutions in this
-report-wide call. Its only responsibilities are material clinical findings, actual current-recommendation
-safety violations, and a concise summary; missing task receipts remain incomplete in Python.
-Preserve uncertainty in findings and summary; never fabricate closure or clinical approval."""
+report-wide call. Its only responsibilities are material clinical findings and actual
+current-recommendation safety violations; missing task receipts remain incomplete in Python.
+Do not return a narrative summary: Python derives it from valid structured rows. Preserve
+uncertainty in the structured findings; never fabricate closure or clinical approval."""
 
 class RevisionResolutionBatchOutput(BaseModel):
     """Transport shape for a bounded source-repair review; no clinical summary."""
@@ -115,8 +162,9 @@ Use resolved only when the submission addresses the repair; unresolved when it d
 only when a submitted repair cannot be completed. For closure_policy=mechanical_absence,
 current_workflow_finding_present=true means the objective defect still exists: return unresolved
 or blocked, never resolved. When it is false, the exact current valid Output no longer has that
-objective defect: return resolved; Python deterministically closes it and preserves any contrary
-model verdict as model_review. For closure_policy=clinical_review, a truthful disclosed limitation may
+objective defect; assess the remaining required_action and acceptance checks. Python resolves eligible
+fully mechanical tasks before this call and preserves unresolved or blocked verdicts in clinical review.
+For closure_policy=clinical_review, a truthful disclosed limitation may
 be accepted even when the corresponding true-state finding remains. For a stale_review task, compare
 the exact prior and current pharmacy Outputs, their clinical differences, and the current upstream
 projection in supplemental_context. Resolve only after independently judging that the current upstream
@@ -137,22 +185,11 @@ applies only to removal-type repairs; a repair that demands obtaining or verifyi
 numeric value with evidence is NOT satisfied by null."""
 
 
-def _compact_evidence(claim):
-    """Retain semantic support and physical identity without replay/tool noise."""
-    if not isinstance(claim, dict):
-        return claim
-    return {key: deepcopy(claim.get(key)) for key in (
-        'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
-        'evidence_handle', 'evidence_receipt_id', 'source_provenance',
-        'uncertainty_type', 'verification_method',
-    ) if claim.get(key) is not None}
-
-
 def _task_source_projection(output, task, scope_tasks=None):
     """Review the actual submitted clinical Output, not guessed report field names.
 
     A binding-only task is deliberately narrow: its acceptance criterion is the
-    exact claim's executed evidence handle.  Other tasks need the source-owned
+    exact claim's executed evidence handle and current source summary. Other tasks need the source-owned
     clinical fields because report locations such as ``radiation_plan`` are not
     SA schema paths.  The bounded projection retains those fields verbatim and
     omits reasoning/replay payloads; oversize input fails closed before review.
@@ -185,11 +222,11 @@ def _task_source_projection(output, task, scope_tasks=None):
         clinical = submitted_clinical_observation(output)
         projected.update({key: value for key, value in clinical.items()
                           if not key.endswith('_citations') and key != 'surgical_rationale'})
-    for key, value in iter_claim_collections(output):
+    for key, value in iter_specialist_claim_collections(output):
         # This batch's binding scope is the union of only its own tasks.
         # Keep the explicitly requested claim IDs in source order, never
         # unrelated claims found by recursive scalar/key matching.
-        claims = [review_citation_projection(claim) for claim in value
+        claims = [review_citation_projection(claim, include_source_summary=True) for claim in value
                   if isinstance(claim, dict) and claim.get('claim_id') in claim_ids]
         if claims:
             projected[key] = claims
@@ -402,8 +439,9 @@ class RawAuditFinding(BaseModel):
     field an explicit task instead of an optional placeholder.
     """
     claim_id: str = Field(description='Exact active claim_id from this batch; never an upstream ID.')
-    physical_traceability: bool | str = Field(
-        description='Whether the preserved physical source is replayable and identifiable.')
+    physical_traceability: StrictBool = Field(
+        description='Boolean only: whether the saved execution receipt and physical source are valid and identifiable. '
+                    'Put handles, receipts and explanations in audit_comments, never in this field.')
     support_consistency: bool = Field(
         description='Whether the source substantively supports the claim without material overstatement.')
     ebm_level_correctness: bool = Field(
@@ -419,6 +457,27 @@ class RawAuditFinding(BaseModel):
         min_length=1,
         description='Required concise claim-specific comparison of the source and wording, '
                     'including applicability limits. Never an empty placeholder.')
+    revision_action: Literal['preserve', 'replace', 'withdraw'] = Field(
+        default='preserve',
+        description='Use preserve for a direct claim. For partial, unsupported or uncertain support, '
+                    'return replace with a directly supported atomic revision_claim, or withdraw.')
+    revision_claim: str | None = Field(
+        default=None, max_length=1600,
+        description='For replace only: the exact bounded atomic replacement supported by this claim\'s '
+                    'single existing source. Null for preserve or withdraw. Do not copy the rejected claim.')
+
+
+    @model_validator(mode='after')
+    def complete_revision_handoff(self):
+        if self.revision_action == 'replace':
+            if not isinstance(self.revision_claim, str) or not self.revision_claim.strip():
+                raise ValueError('revision_action=replace requires a nonblank revision_claim')
+        elif self.revision_claim is not None:
+            raise ValueError('revision_claim is allowed only for revision_action=replace')
+        if self.semantic_support_status != 'direct' and self.revision_action == 'preserve':
+            raise ValueError(
+                'A non-direct claim requires revision_action=replace or withdraw, not preserve')
+        return self
 
 
 class AuditBatchOutput(BaseModel):
@@ -470,7 +529,7 @@ def validate_holistic_audit_output(response, tasks):
     output = dict(response)
     output.setdefault('clinical_findings', [])
     output.setdefault('detected_violations', [])
-    output.setdefault('summary', '')
+    output.pop('summary', None)
     output['clinical_findings'] = [
         ClinicalAuditFinding.model_validate(row).model_dump()
         for row in output.get('clinical_findings') or []
@@ -484,6 +543,7 @@ def validate_holistic_audit_output(response, tasks):
             'Holistic output must not return revision resolutions; use the bounded submitted-revision reviewer.',
             output)
     output['revision_resolutions'] = []
+    output['summary'] = deterministic_holistic_summary(output)
     return output
 
 
@@ -522,9 +582,9 @@ def preserve_valid_holistic_semantics(response):
         'clinical_findings': findings,
         'detected_violations': violations,
         'revision_resolutions': [],
-        'summary': response.get('summary') if isinstance(response.get('summary'), str) else '',
         'preserved_semantic_row_errors': errors,
     }
+    output['summary'] = deterministic_holistic_summary(output)
     return output
 
 
@@ -555,7 +615,7 @@ def active_claims(report):
 def audit_context_manifest(report, batch_size=AUDIT_BATCH_SIZE):
     """Make the final-report boundary visible before any model call."""
     claims = active_claims(report)
-    batches = [claims[index:index + batch_size] for index in range(0, len(claims), batch_size)]
+    batches = claim_batches(claims, batch_size)
     return {
         'context_contract_version': AUDIT_CONTEXT_VERSION,
         'active_claim_authority': 'CURRENT_FINAL_REPORT_CLAIM_CITATIONS_ONLY',
@@ -576,169 +636,139 @@ def audit_context_manifest(report, batch_size=AUDIT_BATCH_SIZE):
     }
 
 
-def _audit_claim_projection(claim):
-    """One source excerpt for report-wide support and applicability review."""
-    return {key: deepcopy(claim.get(key)) for key in (
-        'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
-        'evidence_handle', 'evidence_receipt_id', 'verified', 'source_agent', 'source_claim_id',
-    )}
-
-
 def holistic_report_projection(report):
-    """Clinical report wording, current typed actions, and no duplicated bundles."""
-    projected = claim_batch_report_projection(report, [])
-    claims = active_claims(report)
-    projected.pop('claim_citations', None)
-    projected['projection_contract'] = {
-        'scope': 'current_report_wording_only',
-        'active_claim_count': len(claims),
-        'active_claim_ids': [claim['claim_id'] for claim in claims],
-        'active_claims_location': 'CONTEXT 1.bounded_source_excerpts',
-        'instruction': ('These IDs describe the separately supplied active claims; '
-                        'the empty batch used to build this wording projection is not '
-                        'an empty final-report claim list.'),
-    }
-    projected['current_actions'] = deepcopy(report.get('proposed_actions') or [])
-    return projected
-def _source_audit_projection(record):
-    from core.clinical_output_admission import clinical_output_unavailability, valid_clinical_output
-    if not valid_clinical_output(record):
-        return clinical_output_unavailability(record)
-    output = record.get('output') or {}
-    return {
-        'agent': record.get('agent'), 'output_id': record.get('output_id'),
-        'source_revision': record.get('source_revision'), 'status': record.get('status'),
-        'output': {key: ([_compact_evidence(claim) for claim in value]
-                         if key.endswith('_citations') and isinstance(value, list)
-                         else deepcopy(value))
-                   for key, value in output.items()
-                   if key.endswith('_citations') or key in {
-                       'systemic_assessment', 'pharmacy_assessment', 'candidate_drug_list',
-                       'recommended_systemic_drug', 'recommended_regimens', 'historical_treatments',
-                       'surgical_rationale', 'surgical_urgency', 'surgical_goal',
-                       'location_details', 'local_rejected_alternatives',
-                   }},
-    }
-
-
-def holistic_audit_input(report, patient_input, temporal, latest_source_outputs=None,
-                         revision_tasks=None, supplemental_context=''):
-    """Bounded report/safety context; exact repair receipts use separate calls."""
-    tasks = [task for task in revision_tasks or [] if task.get('status') == 'awaiting_clinical_review']
-    contexts = [
-        ('CONTEXT 1: CURRENT FINAL REPORT (this is the report under review)',
-         {'context_role': 'final_report', 'report': holistic_report_projection(report),
-          'bounded_source_excerpts': [_audit_claim_projection(claim) for claim in report.get('claim_citations') or []]}),
-        ('CONTEXT 2: PATIENT RECORD (deidentified facts only)',
-         {'context_role': 'patient_record', 'record': patient_input}),
-        ('CONTEXT 3: LATEST SOURCE OUTPUTS (background; not active-claim IDs)',
-         {'context_role': 'latest_source_outputs',
-          'outputs': [_source_audit_projection(record) for record in latest_source_outputs or []]}),
-        ('CONTEXT 4: SUBMITTED REVISION TASK LEDGER (reviewed by separate bounded calls)',
-         {'context_role': 'revision_tasks',
-          'instruction': 'Do not return revision_resolutions from this call. Python asks a bounded '
-                         'source-repair reviewer to compare the exact submitted Output for each task.',
-          'tasks': tasks}),
-    ]
-    manifest = audit_context_manifest(report)
-    return (
-        temporal + '\n\n'
-        + json.dumps({'context_contract_version': manifest['context_contract_version'],
-                      'active_claim_authority': manifest['active_claim_authority'],
-                      'instruction': 'Audit the CURRENT FINAL REPORT only. Source outputs and revision tasks '
-                                     'are background, never an active-claim ID source. Return holistic '
-                                     'clinical/safety findings only; Python separately owns bounded per-claim audit_findings and '
-          'EGR/SCR plus exact submitted-revision review receipts.'}, ensure_ascii=False)
-        + '\n\n' + '\n\n'.join(
-            f'=== {title} ===\n{json.dumps(body, ensure_ascii=False)}'
-            for title, body in contexts)
-        + '\n\n=== CONTEXT 5: DETERMINISTIC REPLAY AND CITATION WARNINGS ===\n'
-        + 'node_citation_verify has already replayed structured tool calls. '
-          'For external citations with verified=true and non-empty source_core_summary, treat physical '
-          'traceability as satisfied unless the source is negative/no-hit or the claim overstates it. '
-          'Distinguish physical replay from semantic support.\n'
-        + supplemental_context
-        + '\n\n=== OUTPUT BOUNDARY ===\n'
-        + 'Only the current final report is being audited. Do not enumerate upstream source IDs.\n'
-        + 'For every clinical_finding, kind MUST be exactly one of: patient_fact, missing_evidence, '
-          'source_plan, report_expression, citation_display, execution, stale_review. '
-          'semantic_support MUST be exactly one of: direct, partial, unsupported, uncertain. '
-          'patient_applicability MUST be exactly one of: applicable, extrapolated, not_applicable, uncertain. '
-        + holistic_finding_contract_instruction() + ' '
-        + 'Put prose explanations only in description, repair_instruction, summary and clinical_reason. '
-          'Do not return revision_resolutions from this holistic call; Python owns the separate '
-          'exact-submission review receipts. Never use free text in enum fields.'
-    )
-
-
-def claim_batch_report_projection(report, claims):
-    """Current report wording plus only this batch's evidence.
-
-    Full upstream bundle copies, every other claim, and tool replay metadata are
-    execution/audit context, not necessary model input for a four-claim batch.
-    The full report and all role-separated prompts remain in the graph/trace.
-    """
+    """Current report wording only; claim evidence is audited separately."""
     projected = {
         key: deepcopy(value) for key, value in report.items()
         if key not in {
             'claim_citations', 'systemic_assessment', 'pharmacy_assessment',
             'proposed_actions', 'workflow_validation', 'systemic_contract_warnings',
-            'evidence_policy_events',
+            'evidence_policy_events', 'report_metadata',
         }
     }
-    projected['claim_citations'] = [{
-        key: deepcopy(claim.get(key)) for key in (
-            'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
-            'evidence_handle', 'evidence_receipt_id', 'verified',
-        )
-    } for claim in claims]
+    claims = active_claims(report)
     projected['projection_contract'] = {
-        'scope': 'current_report_wording_and_this_active_claim_batch_only',
+        'scope': 'current_report_wording_for_clinical_and_safety_audit',
+        'active_claim_count': len(claims),
         'active_claim_ids': [claim['claim_id'] for claim in claims],
-        'full_report_remains_in': 'MDTState.final_report and audit_request_receipts',
-        'excluded': 'other claims, duplicate upstream bundles, action/workflow mirrors, tool replay arguments and execution metadata',
+        'active_claim_source_owners': {
+            claim['claim_id']: claim['source_agent'] for claim in claims
+            if claim.get('source_agent')
+        },
+        'instruction': ('Claim IDs preserve report references. Per-claim evidence support '
+                        'is returned by the separate claim auditor, not repeated here. '
+                        'Use active_claim_source_owners for source-repair ownership; '
+                        'never guess a source SA when the map has no entry.'),
     }
+    projected['current_actions'] = deepcopy(report.get('proposed_actions') or [])
+    from core.revision_context import submitted_clinical_observation
+    for key in ('systemic_assessment', 'pharmacy_assessment'):
+        value = report.get(key)
+        if isinstance(value, dict):
+            projected.update(submitted_clinical_observation({key: value}))
     return projected
+
+
+def holistic_audit_input(report, patient_input, temporal, supplemental_context=''):
+    """One report-level clinical/safety review without upstream or evidence bundles."""
+    manifest = audit_context_manifest(report)
+    contexts = [
+        ('CONTEXT 1: CURRENT FINAL REPORT (clinical wording under review)',
+         {'context_role': 'final_report', 'report': holistic_report_projection(report)}),
+        ('CONTEXT 2: PATIENT RECORD (deidentified facts only)',
+         {'context_role': 'patient_record', 'record': patient_input}),
+    ]
+    return (
+        temporal + '\n\n'
+        + json.dumps({
+            'context_contract_version': manifest['context_contract_version'],
+            'active_claim_authority': manifest['active_claim_authority'],
+            'instruction': ('Audit only current-report clinical consistency, citation roles and safety. '
+                            'Python separately owns per-claim evidence findings, EGR/SCR and exact '
+                            'submitted-revision receipts. Do not infer missing evidence from the absence '
+                            'of source excerpts in this report-level call.'),
+        }, ensure_ascii=False)
+        + '\n\n' + '\n\n'.join(
+            f'=== {title} ===\n{json.dumps(body, ensure_ascii=False)}'
+            for title, body in contexts)
+        + '\n\n=== CONTEXT 3: DETERMINISTIC RECEIPT AND CITATION WARNINGS ===\n'
+        + 'node_citation_verify has validated saved execution receipts without rerunning tools. '
+          'verified=true means physical provenance only, not semantic support or clinical suitability.\n'
+        + supplemental_context
+        + '\n\n=== OUTPUT BOUNDARY ===\n'
+        + 'Only the current final report is being audited. Do not enumerate upstream source IDs or '
+          'per-claim audit findings. For report-only clinical/safety findings, use '
+          'semantic_support=uncertain unless the supplied patient record directly resolves the issue.\n'
+        + 'For every clinical_finding, kind MUST be exactly one of: patient_fact, missing_evidence, '
+          'source_plan, report_expression, citation_display, execution, stale_review. '
+          'semantic_support MUST be exactly one of: direct, partial, unsupported, uncertain. '
+          'patient_applicability MUST be exactly one of: applicable, extrapolated, not_applicable, uncertain. '
+        + holistic_finding_contract_instruction() + ' '
+        + 'Put prose explanations only in description, repair_instruction and clinical_reason. '
+          'Do not return a summary or revision_resolutions from this report-level call; Python owns '
+          'the deterministic summary and separate '
+          'exact-submission review receipts. Never use free text in enum fields.'
+    )
+
+
+def claim_batches(claims, batch_size=AUDIT_BATCH_SIZE):
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError('Audit batch size must be a positive integer')
+    return [claims[index:index + batch_size]
+            for index in range(0, len(claims), batch_size)]
+
+
+def audit_claim_projection(claim):
+    return {key: deepcopy(claim.get(key)) for key in (
+        'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
+        'evidence_handle', 'evidence_receipt_id', 'verified',
+    )}
 
 
 def audit_claim_batch_prompt(report, claims, patient_input, temporal, repair=False):
     manifest = audit_context_manifest(report)
     batch_ids = [claim['claim_id'] for claim in claims]
-    report_projection = claim_batch_report_projection(report, claims)
-    batch_evidence = report_projection.pop('claim_citations')
     return (
         temporal + '\n\n'
-        '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH (this is the final report claim subset) ===\n'
+        '=== CONTEXT 1: AUTHORITATIVE ACTIVE-CLAIM BATCH ===\n'
         + json.dumps({'context_role': 'active_claims',
                       'authority': manifest['active_claim_authority'],
                       'batch_claim_ids': batch_ids,
                       'instruction': 'Return EXACTLY one AuditFinding for each listed claim_id, in the same order. '
                                      'Do not output IDs from any other context. Do not merge or split claims.',
-                      'claims': batch_evidence}, ensure_ascii=False)
-        + '\n\n=== CONTEXT 2: CURRENT FINAL REPORT WORDING (clinical wording under review) ===\n'
-        + json.dumps(report_projection, ensure_ascii=False)
-        + '\n\n=== CONTEXT 3: PATIENT RECORD (facts only) ===\n'
+                      'claims': [audit_claim_projection(claim) for claim in claims]}, ensure_ascii=False)
+        + '\n\n=== CONTEXT 2: PATIENT RECORD (facts only) ===\n'
         + patient_input
         + '\n\n=== OUTPUT BOUNDARY ===\n'
         + ('This is a bounded identity repair for the active batch; do not re-audit unrelated IDs.\n' if repair else '')
         + 'Only audit_findings is returned by this call. Python merges batches and computes EGR/SCR. '
           'The previous attempt is not authoritative: you MUST include every requested claim_id, even if '
           'you previously returned only a prefix. Empty findings are never a valid batch response. '
-          'Judge physical replay, semantic support, patient applicability and evidence-level wording independently. '
+          'Judge semantic support, patient applicability and evidence-level wording independently. '
+          'For physical_traceability, copy the claim\'s deterministic verified boolean exactly; do not '
+          're-audit receipt existence or fail a verified patient fact because it has no external tool receipt. '
           'Use ONLY these exact enum values, even when adding limitations in audit_comments: '
           'physical_traceability=true|false; semantic_support_status=direct|partial|unsupported|uncertain; '
           'patient_applicability=applicable|extrapolated|not_applicable|uncertain. '
           'For a directly verified patient fact, use applicable, not direct_patient_fact. '
           'For a general source applied to this patient, use extrapolated; scope limits belong in '
           'audit_comments, never in the enum value. '
-          'Judge patient_applicability for the exact claim as written and its actual role in this report, '
-          'not merely whether the patient currently satisfies every treatment-eligibility trigger. '
-          'A directly supported conditional claim whose trigger is unknown remains applicable or '
-          'extrapolated when the report preserves that trigger and uses it only as a conditional pathway; '
+          'Judge patient_applicability for the exact claim as written, not merely whether the patient '
+          'currently satisfies every treatment-eligibility trigger. A directly supported conditional claim '
+          'whose trigger is unknown remains applicable or extrapolated when that trigger remains explicit; '
           'record the unmet/unknown trigger in audit_comments instead of automatically choosing uncertain. '
           'Use uncertain when applicability as written genuinely cannot be judged, and not_applicable when '
-          'the source condition excludes this patient or the report applies the claim outside its stated scope. '
-          'Preserve uncertainty; never invent evidence or upgrade partial support to direct.'
+          'the source condition excludes this patient. The separate report-level audit reviews citation roles. '
+          'Preserve uncertainty; never invent evidence or upgrade partial support to direct. '
+          'For every non-direct claim, also return the exact handoff: revision_action=replace with a '
+          'revision_claim containing only the directly supported atomic wording from this same source, '
+          'or revision_action=withdraw when no such wording exists. Do not repeat the rejected compound '
+          'claim as revision_claim and do not put a replacement only in audit_comments. Direct claims use '
+          'revision_action=preserve and revision_claim=null. For direct + preserve, audit_comments is '
+          'ONE short sentence (at most 240 characters) stating the support/applicability conclusion. '
+          'Do not repeat the claim, source excerpt, handles, patient record or audit process. '
+          'For every non-direct, false or uncertain judgment, briefly name the concrete discrepancy and '
+          'repair reason instead of copying source text.'
     )
 
 
@@ -750,22 +780,33 @@ def active_claim_batch_system_prompt():
     Those incompatible responsibilities must not be sent to the batch model.
     """
     return """You are the bounded active-claim evidence auditor for one direct structured-output call.
-Use only the supplied current report, this batch's preserved evidence and the patient record.
+Use only this batch's preserved claims/evidence and the patient record.
 Do not call tools, use TODO lists, run the 15-item safety checklist, resolve revision tasks,
 or enumerate upstream source IDs. This is not a holistic report/safety/revision audit.
 
 Return one complete AuditFinding for every requested active claim_id in the exact given order.
 Do not stop after a prefix. Do not copy claim or citation text: Python retains them by ID.
 For each claim, read its source_core_summary and compare it with the exact clinical wording.
-Independently judge physical replay, semantic support, patient applicability and evidence level.
+Independently judge semantic support, patient applicability and evidence level.
+For physical_traceability, copy the claim's deterministic verified boolean exactly. Do not re-audit
+receipt existence or fail a verified patient fact for lacking an external tool receipt.
 Fill every schema field, including all three semantic statuses and nonempty claim-specific
 audit_comments. An empty judgment, null status or copied prefix is not a completed audit.
-Patient applicability concerns the exact claim as written and its role in the report, not just
-current treatment eligibility. When a supported claim explicitly preserves an unknown biomarker,
-diagnosis or other trigger and the report uses it only conditionally, judge that conditional claim
-applicable/extrapolated as appropriate and explain the unresolved trigger in audit_comments; do not
-automatically mark it uncertain. Use not_applicable when the patient is outside the source scope or
-the report ignores that scope. Preserve uncertainty; do not invent evidence or upgrade partial support to direct."""
+For direct + preserve, write one short sentence (at most 240 characters) with only the
+support/applicability conclusion. Never repeat claim text, evidence excerpts, handles, patient
+record text or your audit process. Non-direct, false or uncertain judgments must instead name
+the concrete discrepancy and repair reason without copying source text.
+For partial, unsupported or uncertain support, return revision_action=replace plus an exact atomic
+revision_claim directly supported by this same source, or revision_action=withdraw if none exists.
+The replacement must differ from the rejected claim; never hide the replacement only in audit_comments.
+Use preserve with revision_claim=null for direct claims. This is a structured handoff to the report
+author, not permission to invent a new recommendation, source or clinical fact.
+Patient applicability concerns the exact claim as written, not just current treatment eligibility.
+When a supported claim explicitly preserves an unknown biomarker, diagnosis or other trigger,
+judge that conditional claim applicable/extrapolated as appropriate and explain the unresolved trigger
+in audit_comments; do not automatically mark it uncertain. Use not_applicable when the patient is
+outside the source scope. The separate report-level audit reviews citation roles and cross-module
+safety. Preserve uncertainty; do not invent evidence or upgrade partial support to direct."""
 
 
 def validate_batch_judgments(claims, response):
@@ -780,6 +821,12 @@ def validate_batch_judgments(claims, response):
         raise ValueError(f'Audit batch has unsupported judgment vocabulary: {errors}')
     findings = AuditBatchOutput.model_validate({'audit_findings': findings}).model_dump()['audit_findings']
     by_id = {claim['claim_id']: claim for claim in claims}
+    for finding in findings:
+        if (finding.get('revision_action') == 'replace'
+                and finding.get('revision_claim', '').strip()
+                == (by_id[finding['claim_id']].get('claim') or '').strip()):
+            raise ValueError(
+                f"Audit replacement for {finding['claim_id']} repeats the rejected claim verbatim")
     return [{**finding,
              'claim': by_id[finding['claim_id']].get('claim', ''),
              'citation': by_id[finding['claim_id']].get('citation', '')}
@@ -789,7 +836,7 @@ def validate_batch_judgments(claims, response):
 def audit_active_claims(report, patient_input, temporal, request_batch,
                         batch_size=AUDIT_BATCH_SIZE, claim_ids=None,
                         batch_id_prefix='active_claims'):
-    """Audit bounded active-claim batches; preserve all raw responses for replay.
+    """Audit bounded active-claim batches and preserve raw response receipts.
 
     A recovery subset must be an explicit list of unique IDs from this exact
     report. Transport failures skip identity repair but do not abandon later
@@ -809,7 +856,7 @@ def audit_active_claims(report, patient_input, temporal, request_batch,
     if not isinstance(batch_id_prefix, str) or not re.fullmatch(
             r'[a-z][a-z0-9_]*', batch_id_prefix):
         raise ValueError('Audit batch ID prefix must be a bounded snake-case identifier')
-    batches = [claims[index:index + batch_size] for index in range(0, len(claims), batch_size)]
+    batches = claim_batches(claims, batch_size)
     findings = []
     receipts = []
     for index, batch in enumerate(batches):
@@ -882,11 +929,14 @@ def audit_active_claims(report, patient_input, temporal, request_batch,
         findings.extend(batch_findings)
         receipt['status'] = 'complete'
         receipts.append(receipt)
-    return {'audit_findings': findings,
+    findings_by_id = {finding['claim_id']: finding for finding in findings}
+    ordered_findings = [findings_by_id[claim['claim_id']] for claim in claims
+                        if claim['claim_id'] in findings_by_id]
+    return {'audit_findings': ordered_findings,
             'audit_coverage': {
-                'status': ('complete' if len(findings) == len(claims) else 'incomplete'),
+                'status': ('complete' if len(ordered_findings) == len(claims) else 'incomplete'),
                 'batches': receipts,
-                'completed_claim_ids': [finding['claim_id'] for finding in findings],
+                'completed_claim_ids': [finding['claim_id'] for finding in ordered_findings],
                 'execution_failure_claim_ids': [
                     claim_id for receipt in receipts if receipt.get('execution_error')
                     for claim_id in receipt.get('claim_ids') or []],

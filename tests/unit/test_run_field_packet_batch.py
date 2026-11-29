@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -8,7 +9,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.run_field_packet_batch import _classify_case_output, _should_skip_resume_case
+from scripts.run_field_packet_batch import (
+    _classify_case_output,
+    _refresh_case_metadata_from_log,
+    _should_skip_resume_case,
+)
 
 
 def _write_pass_artifacts(report_path, **metadata_updates):
@@ -44,6 +49,48 @@ def test_classify_case_output_gates_passed(tmp_path):
     assert classified["quality_passed"] is True
     assert classified["session_id"] == "mdt_session_test"
     assert classified["report_json_path"] == str(report_path)
+
+
+def test_classify_case_output_preserves_artifact_paths_with_spaces(tmp_path):
+    report_path = tmp_path / "chemo 10" / "report.json"
+    report_path.parent.mkdir()
+    _write_pass_artifacts(report_path)
+    output = f"""
+🔑 LangGraph Session Thread ID: mdt_session_spaces
+✅ MDT SESSION COMPLETE: ALL SAFETY GATES PASSED
+📂 Saved structured JSON report to: {report_path}
+📄 Saved clinician HTML report to: {report_path.with_suffix(".html")}
+"""
+
+    classified = _classify_case_output(output, 0)
+
+    assert classified["quality_passed"] is True
+    assert classified["report_json_path"] == str(report_path)
+    assert classified["report_html_path"] == str(report_path.with_suffix(".html"))
+
+
+def test_resume_refresh_repairs_previously_truncated_artifact_path(tmp_path):
+    report_path = tmp_path / "chemo 10" / "report.json"
+    report_path.parent.mkdir()
+    _write_pass_artifacts(report_path)
+    log_path = tmp_path / "case.log"
+    log_path.write_text(f"""
+✅ MDT SESSION COMPLETE: ALL SAFETY GATES PASSED
+📂 Saved structured JSON report to: {report_path}
+📄 Saved clinician HTML report to: {report_path.with_suffix(".html")}
+""", encoding="utf-8")
+    prior = {
+        "returncode": 0,
+        "completion_status": "gates_passed",
+        "quality_passed": False,
+        "report_json_path": str(tmp_path / "chemo"),
+        "log_path": str(log_path),
+    }
+
+    refreshed = _refresh_case_metadata_from_log(prior)
+
+    assert refreshed["quality_passed"] is True
+    assert refreshed["report_json_path"] == str(report_path)
 
 
 def test_classify_case_output_rejects_missing_artifacts(tmp_path):
@@ -157,17 +204,19 @@ def test_classify_case_output_prefers_report_metadata(tmp_path):
 
 
 def test_resume_skips_legacy_summary_when_log_confirms_saved_report(tmp_path):
+    report_path = tmp_path / "legacy_report.json"
+    report_path.write_text(json.dumps({"legacy_clinical_report": "saved warning report"}))
     log_path = tmp_path / "case.log"
     log_path.write_text(
-        """
-📂 Saved structured JSON report to: workspace/traces/mdt_session_budget/report.json
-📄 Saved clinician HTML report to: workspace/traces/mdt_session_budget/report.html
+        f"""
+📂 Saved structured JSON report to: {report_path}
 """,
         encoding="utf-8",
     )
     prior = {"returncode": 0, "log_path": str(log_path)}
 
     assert _should_skip_resume_case(prior) is True
+    assert prior["returncode"] == 0
     assert prior["completion_status"] == "saved_no_completion_banner"
 
 
@@ -177,7 +226,7 @@ def test_resume_does_not_skip_returncode_zero_without_report_confirmation():
     assert _should_skip_resume_case(prior) is False
 
 
-def test_pharmacy_review_v1_flag_forwards_contract_flag_to_graph_cmd(tmp_path, capsys):
+def test_pharmacy_review_v1_flag_forwards_contract_flag_to_graph_cmd(tmp_path, monkeypatch):
     """The batch runner must be able to exercise the pharmacy-review contract.
 
     Without forwarding, every batch run silently uses the graph CLI default
@@ -186,23 +235,26 @@ def test_pharmacy_review_v1_flag_forwards_contract_flag_to_graph_cmd(tmp_path, c
     """
     import scripts.run_field_packet_batch as batch
 
-    # _run_case computes both the case and the log path relative to REPO_ROOT,
-    # so the probe must live inside the repo (a throwaway trace dir).
-    run_dir = batch.REPO_ROOT / "workspace" / "traces" / "batch_runs" / "_flag_test_probe"
+    monkeypatch.setattr(batch, "REPO_ROOT", tmp_path)
+    run_dir = tmp_path / "batch"
     run_dir.mkdir(parents=True, exist_ok=True)
     repo_case = run_dir / "case_Case1_patient_1_input.txt"
     repo_case.write_text("leakage-controlled field packet", encoding="utf-8")
 
     class FakeProc:
         returncode = 0
-        stdout = "dry-run probe: no graph executed"
+        from io import StringIO
+        stdout = StringIO("dry-run probe: no graph executed\n")
+
+        def wait(self):
+            return self.returncode
 
     def fake_run(cmd, **kwargs):
         fake_run.cmd = cmd
         return FakeProc()
 
-    original_run = batch.subprocess.run
-    batch.subprocess.run = fake_run
+    original_run = batch.subprocess.Popen
+    batch.subprocess.Popen = fake_run
     try:
         result = batch._run_case(
             str(sys.executable),
@@ -213,13 +265,15 @@ def test_pharmacy_review_v1_flag_forwards_contract_flag_to_graph_cmd(tmp_path, c
             extra_graph_args=["--pharmacy-review-v1"],
         )
         assert "--pharmacy-review-v1" in fake_run.cmd
+        artifact_dir = run_dir / "graph" / f"{repo_case.stem}.attempt1"
+        assert fake_run.cmd[fake_run.cmd.index("--db") + 1] == str(artifact_dir / "session.db")
+        assert fake_run.cmd[fake_run.cmd.index("--trace-dir") + 1] == str(artifact_dir / "traces")
+        assert artifact_dir.is_dir()
         assert result["returncode"] == 0
         assert result["log_path"]
     finally:
-        batch.subprocess.run = original_run
-        for item in run_dir.iterdir():
-            item.unlink()
-        run_dir.rmdir()
+        batch.subprocess.Popen = original_run
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def test_pharmacy_review_v1_dry_run_stays_free_of_api_budget():
@@ -272,7 +326,83 @@ def test_resume_refuses_to_change_graph_contract_flags(tmp_path):
     assert "cannot change the graph contract flags" in proc.stdout
 
 
-def test_resume_accepts_matching_graph_contract_flags():
+def test_resume_refuses_to_change_input_dir(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    run_dir = tmp_path / "batch"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({
+        "cases": [],
+        "input_dir": "patient_input/Set-1_field_packets",
+        "extra_graph_args": ["--pharmacy-review-v1"],
+    }))
+    proc = subprocess.run(
+        [_sys.executable, str(PROJECT_ROOT / "scripts" / "run_field_packet_batch.py"),
+         "--input-dir", "patient_input/Set-2_field_packets", "--case", "Case17",
+         "--execute", "--resume", "--run-dir", str(run_dir), "--pharmacy-review-v1",
+         "--python", str(tmp_path / "must-not-execute")],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, check=False,
+    )
+
+    assert proc.returncode == 2
+    assert "cannot change the input directory" in proc.stdout
+    assert "Running case_Case17" not in proc.stdout
+
+
+def test_resume_infers_input_dir_from_legacy_case_paths(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    run_dir = tmp_path / "batch"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({
+        "cases": [{
+            "case_file": "patient_input/Set-1_field_packets/case_Case17_patient_715725_input.txt",
+            "returncode": 1,
+        }],
+        "extra_graph_args": ["--pharmacy-review-v1"],
+    }))
+    proc = subprocess.run(
+        [_sys.executable, str(PROJECT_ROOT / "scripts" / "run_field_packet_batch.py"),
+         "--input-dir", "patient_input/Set-2_field_packets", "--case", "Case17",
+         "--execute", "--resume", "--run-dir", str(run_dir), "--pharmacy-review-v1",
+         "--python", str(tmp_path / "must-not-execute")],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, check=False,
+    )
+
+    assert proc.returncode == 2
+    assert "cannot change the input directory" in proc.stdout
+
+
+def test_resume_accepts_same_physical_input_dir_with_case_alias(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    run_dir = tmp_path / "batch"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({
+        "cases": [],
+        "input_dir": "patient_input/Set-1_field_packets",
+        "extra_graph_args": [],
+    }))
+    true_stub = tmp_path / "true_stub.sh"
+    true_stub.write_text("#!/bin/sh\nexit 0\n")
+    true_stub.chmod(0o755)
+    proc = subprocess.run(
+        [_sys.executable, str(PROJECT_ROOT / "scripts" / "run_field_packet_batch.py"),
+         "--input-dir", "patient_input/set-1_field_packets", "--limit", "1",
+         "--execute", "--resume", "--run-dir", str(run_dir), "--python", str(true_stub)],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, check=False,
+    )
+
+    assert proc.returncode == 0, proc.stdout
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["input_dir"] == "patient_input/Set-1_field_packets"
+    assert summary["cases"][0]["case_file"].startswith("patient_input/Set-1_field_packets/")
+
+
+def test_resume_accepts_matching_graph_contract_flags(tmp_path):
     """Matching flags pass the guard; the case itself is not executed here.
 
     The runner would launch the real graph, so point it at a python that
@@ -283,13 +413,13 @@ def test_resume_accepts_matching_graph_contract_flags():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[2]
-    run_dir = repo_root / "workspace" / "traces" / "batch_runs" / "_resume_guard_probe"
+    run_dir = tmp_path / "batch"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "summary.json").write_text(json.dumps({
         "cases": [],
         "extra_graph_args": [],
     }))
-    true_stub = repo_root / "workspace" / "traces" / "batch_runs" / "_true_stub.sh"
+    true_stub = tmp_path / "true_stub.sh"
     true_stub.write_text("#!/bin/sh\nexit 0\n")
     true_stub.chmod(0o755)
     try:
@@ -306,7 +436,41 @@ def test_resume_accepts_matching_graph_contract_flags():
         assert proc.returncode == 0
         assert "cannot change the graph contract flags" not in proc.stdout
     finally:
-        for item in run_dir.iterdir():
-            item.unlink()
-        run_dir.rmdir()
-        true_stub.unlink()
+        shutil.rmtree(run_dir, ignore_errors=True)
+        true_stub.unlink(missing_ok=True)
+
+
+
+def test_external_run_dir_uses_absolute_recoverable_paths(tmp_path):
+    import subprocess
+
+    run_dir = tmp_path / "external_batch"
+    true_stub = tmp_path / "true_stub.sh"
+    true_stub.write_text("#!/bin/sh\nexit 0\n")
+    true_stub.chmod(0o755)
+    proc = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_field_packet_batch.py"),
+         "--input-dir", "patient_input/Set-1_field_packets", "--limit", "1",
+         "--execute", "--run-dir", str(run_dir), "--python", str(true_stub)],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, check=False)
+
+    assert proc.returncode == 0, proc.stdout
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["run_dir"] == str(run_dir)
+    log_path = Path(summary["cases"][0]["log_path"])
+    assert log_path.is_absolute()
+    assert log_path.parent == run_dir
+    assert log_path.exists()
+
+    summary["cases"][0].pop("completion_status")
+    log_path.write_text("Saved structured JSON report to: missing/report.json\n")
+    (run_dir / "summary.json").write_text(json.dumps(summary))
+    resumed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_field_packet_batch.py"),
+         "--input-dir", "patient_input/Set-1_field_packets", "--limit", "1",
+         "--execute", "--resume", "--run-dir", str(run_dir), "--python", str(true_stub)],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, check=False)
+    assert resumed.returncode == 0, resumed.stdout
+    assert "already saved:" not in resumed.stdout
+    refreshed = json.loads((run_dir / "summary.json").read_text())
+    assert [row["attempt"] for row in refreshed["cases"]] == [1, 2]

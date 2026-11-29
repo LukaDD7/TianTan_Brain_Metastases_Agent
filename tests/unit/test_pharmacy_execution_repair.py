@@ -530,11 +530,12 @@ def test_pharmacy_checkpoint_recovery_binds_original_claim_ids_without_new_llm(m
     record["review_context_sha256"] = "a" * 64
     record["output"]["pharmacy_citations"] = [{
         "claim_id": "ph_01", "claim": "Synthetic label warning",
-        "citation": "Synthetic label", "evidence_level": "Drug label",
-        "evidence_handle": receipt_handle(read),
+        "citation": "Synthetic label", "source_core_summary": "Synthetic label warning",
+        "evidence_level": "Drug label", "evidence_handle": receipt_handle(read),
     }, {
         "claim_id": "ph_02", "claim": "Unresolved synthetic label claim",
-        "citation": "Unread synthetic label", "evidence_level": "Drug label",
+        "citation": "Unread synthetic label", "source_core_summary": "Unread label claim",
+        "evidence_level": "Drug label",
         "evidence_handle": "Eunavailable:section:warnings_precautions",
     }]
     with evidence_context(context):
@@ -593,11 +594,12 @@ def test_checkpoint_recovery_completes_exact_review_graph_without_second_generat
     }]
     original["output"]["pharmacy_citations"] = [{
         "claim_id": "ph_01", "claim": "Synthetic label warning",
-        "citation": "Synthetic label", "evidence_level": "Drug label",
-        "evidence_handle": receipt_handle(read),
+        "citation": "Synthetic label", "source_core_summary": "Synthetic label warning",
+        "evidence_level": "Drug label", "evidence_handle": receipt_handle(read),
     }, {
         "claim_id": "ph_02", "claim": "Unresolved synthetic label claim",
-        "citation": "Unread synthetic label", "evidence_level": "Drug label",
+        "citation": "Unread synthetic label", "source_core_summary": "Unread label claim",
+        "evidence_level": "Drug label",
         "evidence_handle": "Eunavailable:section:warnings_precautions",
     }]
     generations = []
@@ -611,6 +613,11 @@ def test_checkpoint_recovery_completes_exact_review_graph_without_second_generat
         submitted = _pharmacy_record(binding=False)
         submitted.update(source_revision=1, output_id=f"synthetic/{PHARMACY_AGENT}/1")
         submitted["output"]["pharmacy_assessment"] = _minimal_assessment()
+        submitted["output"]["pharmacy_citations"] = [dict(original["output"]["pharmacy_citations"][0])]
+        submitted["output"]["pharmacy_assessment"]["limitations"] = (
+            "ph_02 withdrawn because the synthetic unread source did not support the prior claim; "
+            "remaining limitation: no readable evidence; next action: reassess only after a direct read."
+        )
         submitted["review_context_sha256"] = "a" * 64
         assert state["revision_tasks"], "The pre-submission repair ledger must reach the SA"
         return {"sa_outputs": [submitted], "evidence_receipts": [new_read]}
@@ -717,6 +724,10 @@ def test_matrix_coverage_is_one_current_mechanical_task_not_global_task_noise():
     record["output"]["pharmacy_assessment"] = {
         "option_reviews": [{"source_option_id": "option-1"}],
         "evidence_support_matrix": [],
+        "limitations": (
+            "ph_01 withdrawn because the synthetic source was unsupported; "
+            "remaining limitation: reassess only with direct evidence."
+        ),
     }
     def request():
         return {"agent": PHARMACY_AGENT, "finding_id": "binding_ph_01",
@@ -2029,6 +2040,96 @@ def test_validated_pharmacy_contract_defaults_to_stable_execution():
     assert context["pharmacy_execution_mode"] == "stable_v1"
 
 
+@pytest.mark.parametrize("corrected", [False, True], ids=["initial_patch", "corrected_patch"])
+def test_stable_revision_canonicalizes_only_the_authorized_patch(
+        monkeypatch, tmp_path, corrected):
+    import core.v9_orchestrator_graph as graph
+    from copy import deepcopy
+    from core.evidence_policy import evidence_context
+    from tests.unit.test_local_pharmacy_patch import fixture
+    import core.trace_recorder as trace_recorder
+
+    context, store, _, record = fixture()
+    context["pharmacy_execution_mode"] = "stable_v1"
+    original = "阿帕替尼250mg/日+卡瑞丽珠单抗200mg d1+白紫300mg d1 q3w"
+    normalized = "阿帕替尼250mg/日+卡瑞利珠单抗200mg d1+白紫300mg d1 q3w"
+
+    def patient_claim(claim_id):
+        return {
+            "claim_id": claim_id, "claim": "五线治疗用药记录。",
+            "citation": "现病史五线段", "source_core_summary": normalized,
+            "evidence_level": "N/A", "claim_type": "patient_observation",
+            "citation_type": "patient_record", "verification_method": "patient_record",
+            "tool_name": None,
+        }
+
+    record["output"]["pharmacy_citations"] = [patient_claim("ph_1"), patient_claim("ph_old")]
+    facts = record["output"]["pharmacy_assessment"]["fact_checks"]
+    current_fact = next(row for row in facts if row["parameter"] == "current_medications")
+    current_fact["source_quote"] = normalized
+    old_fact = next(row for row in facts if row["parameter"] == "neutrophils")
+    old_fact.update(status="uncertain", source_quote=normalized)
+    patch = {
+        "revision_note": "Repair only ph_1 and current_medications.",
+        "fact_checks": [deepcopy(current_fact)],
+        "pharmacy_citations": [deepcopy(record["output"]["pharmacy_citations"][0])],
+    }
+
+    class StructuredAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, payload, **kwargs):
+            yield {"messages": [], "structured_response": patch}
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: StructuredAgent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit the authorized patch"})
+    monkeypatch.setattr(trace_recorder, "get_sa_checkpointer", lambda *args: object())
+    trace_recorder._SA_CHECKPOINTER_CACHE.clear()
+    original_apply = graph.apply_stable_pharmacy_revision
+    apply_calls = 0
+
+    def apply_with_initial_failure(*args, **kwargs):
+        nonlocal apply_calls
+        apply_calls += 1
+        if corrected and apply_calls == 1:
+            raise ValueError("synthetic rejected patch")
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(graph, "apply_stable_pharmacy_revision", apply_with_initial_failure)
+    if corrected:
+        monkeypatch.setattr(
+            graph, "_run_bounded_stable_contract_repair",
+            lambda *args, **kwargs: deepcopy(patch))
+    with evidence_context(context):
+        result = graph.call_specialist({
+            "agent_name": PHARMACY_AGENT, "patient_input": original,
+            "evidence_receipts": store.rows(), "run_contract_context": context,
+            "review_context_sha256": "a" * 64, "review_option_ids": [],
+            "review_upstream_outputs": [], "review_source_options": [],
+            "is_revision": True, "source_revision": 1,
+            "prior_output": record["output"],
+            "revision_tasks": [
+                {"finding_id": "wv_authorized", "target_field": "ph_1"},
+                {"finding_id": "wv_fact", "target_field": "fact_checks.current_medications"},
+            ],
+        }, {"configurable": {"thread_id": "synthetic", "trace_run_dir": str(tmp_path)}})
+
+    output = result["sa_outputs"][0]["output"]
+    assert result["sa_outputs"][0]["status"] == "success"
+    assert apply_calls == (2 if corrected else 1)
+    assert next(row for row in output["pharmacy_citations"]
+                if row["claim_id"] == "ph_1")["source_core_summary"] == original
+    assert next(row for row in output["pharmacy_citations"]
+                if row["claim_id"] == "ph_old")["source_core_summary"] == normalized
+    output_facts = output["pharmacy_assessment"]["fact_checks"]
+    assert next(row for row in output_facts
+                if row["parameter"] == "current_medications")["source_quote"] == original
+    assert next(row for row in output_facts
+                if row["parameter"] == "neutrophils")["source_quote"] == normalized
+
+
 def test_stable_preflight_uses_one_full_revision_instead_of_local_patch():
     import core.v9_orchestrator_graph as graph
     state = _stable(_state())
@@ -2375,6 +2476,67 @@ def test_stable_current_rev1_without_open_findings_does_not_false_stop():
     assert graph._stable_pharmacy_stop_required(state) is False
 
 
+def test_completed_pharmacy_binding_failure_uses_source_stop_without_extra_model(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    state = {
+        "patient_input": "", "run_contract_context": _stable_only_context(),
+        "sa_outputs": _stable_fixture_records(), "evidence_receipts": [],
+        "sa_completion_passed": True, "sa_completion_errors": [],
+        "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "final_report": None, "sa_revision_requests": [],
+        "sa_revision_tasks": {PHARMACY_AGENT + ":binding_ph_09": {
+            "owner": PHARMACY_AGENT, "finding_id": "binding_ph_09",
+            "status": "unresolved", "target_field": "ph_09",
+            "description": "No executed evidence binding", "required_action": "Repair or withdraw",
+            "closure_policy": "mechanical_absence", "acceptance_checks": [
+                {"kind": "bound_claims", "path": "", "claim_ids": ["ph_09"]}],
+        }},
+    }
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: pytest.fail(
+        "a stable exhausted source must not purchase another model arbitration"))
+    assert graph._infer_failure_stage(state) == "clinical_source_repair"
+    result = graph.node_orchestrator_failure_arbitration(state)
+    decision = result["failure_arbitration_decision"]
+    assert decision["action"] == "stop"
+    assert decision["failure_stage"] == "clinical_source_repair"
+    assert "Stable pharmacy" in decision["rationale"]
+    assert "SA execution is incomplete" not in decision["rationale"]
+    assert result["sa_revision_requests"] == []
+    assert graph.route_after_failure_arbitration({**state, **result}) == graph.END
+
+
+def test_failed_stable_revision_stop_is_not_masked_by_generic_sa_reason(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    rows = _stable_fixture_records()
+    pharmacy = next(row for row in rows if row["agent"] == PHARMACY_AGENT)
+    pharmacy.update(status="failed", extraction_method="error",
+                    structured_response_present=False,
+                    error_type="AssertionError", error_message="factory failed")
+    state = {
+        "patient_input": "", "run_contract_context": _stable_only_context(),
+        "sa_outputs": rows, "evidence_receipts": [],
+        "sa_completion_passed": True, "sa_completion_errors": [],
+        "sa_revision_count": 1, "sa_base_revision_count": 1,
+        "final_report": None, "sa_revision_requests": [],
+        "sa_revision_tasks": {PHARMACY_AGENT + ":execution": {
+            "owner": PHARMACY_AGENT, "finding_id": "execution", "status": "unresolved",
+            "target_field": "pharmacy_assessment", "description": "Factory failed",
+            "required_action": "Return a current pharmacy Output",
+            "closure_policy": "mechanical_absence", "acceptance_checks": [],
+        }},
+    }
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: pytest.fail(
+        "an exhausted stable revision must not purchase model arbitration"))
+    assert graph._infer_failure_stage(state) == "sa_completion"
+    result = graph.node_orchestrator_failure_arbitration(state)
+    decision = result["failure_arbitration_decision"]
+    assert decision["action"] == "stop"
+    assert "Stable pharmacy" in decision["rationale"]
+    assert "SA execution is incomplete" not in decision["rationale"]
+    assert graph.route_after_failure_arbitration({**state, **result}) == graph.END
+
+
 def test_stable_arbitration_prompt_directs_report_repair_instead_of_frozen_sa(monkeypatch):
     import core.v9_orchestrator_graph as graph
 
@@ -2407,8 +2569,113 @@ def test_stable_arbitration_prompt_directs_report_repair_instead_of_frozen_sa(mo
 
     assert "STABLE PHARMACY REV1 FREEZE" in review.prompt
     assert "Do NOT choose revise_sa" in review.prompt
+    assert "Persistent pending/unresolved source tasks are not warning-admissible" in review.prompt
+    assert "never purchase an unclosable revise_report or warning route" in review.prompt
+    assert "continue_with_warnings only when a clinically safe and useful report" not in review.prompt
     assert result["failure_arbitration_decision"]["action"] == "revise_report"
     assert graph.route_after_failure_arbitration({**state, **result}) == "node_orchestrator_review"
+
+
+def test_stable_persistent_source_task_cannot_continue_with_warnings(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    class Review:
+        def __init__(self):
+            self.calls = 0
+
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            return graph.FailureArbitrationDecision(
+                failure_stage="clinical_source_repair", action="continue_with_warnings",
+                rationale="Synthetic attempt to admit a persistent source task",
+                warning_disclosure="Unresolved source quotation remains disclosed")
+
+    review = Review()
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: review)
+    state = {
+        "patient_input": "", "run_contract_context": _stable_only_context(),
+        "sa_outputs": _stable_fixture_records(), "evidence_receipts": [],
+        "sa_revision_tasks": {"primary-oncology-specialist:source_quote": {
+            "owner": "primary-oncology-specialist", "finding_id": "source_quote",
+            "status": "unresolved", "target_field": "oncology_citations",
+            "description": "Source quotation remains invalid",
+            "required_action": "Repair the source quotation", "acceptance_checks": [],
+        }},
+        "workflow_validation": {"status": "clear", "findings": []},
+        "sa_revision_requests": [], "sa_revision_count": 2, "sa_base_revision_count": 2,
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
+        "audit_result": {"audit_execution_status": "complete", "clinical_findings": []},
+        "gate_1_passed": False,
+    }
+
+    result = graph.node_orchestrator_failure_arbitration(state)
+
+    assert review.calls == 1
+    assert result["failure_arbitration_decision"]["action"] == "stop"
+    assert "not warning-admissible" in result["failure_arbitration_decision"]["rationale"]
+    assert graph.route_after_failure_arbitration({**state, **result}) == graph.END
+    legacy_warning = {
+        **state,
+        "failure_arbitration_decision": {
+            "failure_stage": "clinical_source_repair", "action": "continue_with_warnings"},
+        "failure_arbitration_stage_counts": {"clinical_source_repair": 1},
+    }
+    assert graph.route_after_failure_arbitration(legacy_warning) == graph.END
+
+
+def test_legacy_requests_do_not_exhaust_current_source_repair_budget(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    class Review:
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            return graph.FailureArbitrationDecision(
+                failure_stage="clinical_source_repair", action="continue_with_warnings",
+                rationale="Source repair remains authorized",
+                warning_disclosure="Current limitation remains disclosed")
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: Review())
+    state = {
+        "patient_input": "", "run_contract_context": _context(),
+        "sa_outputs": _stable_fixture_records(), "evidence_receipts": [],
+        "sa_revision_tasks": {"primary-oncology-specialist:source_quote": {
+            "owner": "primary-oncology-specialist", "finding_id": "source_quote",
+            "status": "unresolved", "target_field": "oncology_citations",
+            "description": "Source quotation remains invalid",
+            "required_action": "Repair the source quotation", "acceptance_checks": [],
+        }},
+        "workflow_validation": {"status": "clear", "findings": []},
+        "sa_revision_requests": [{
+            "agent": "primary-oncology-specialist", "finding_id": "old_preflight",
+            "severity": "orchestrator_review", "instruction": "Old exhausted preflight request",
+        }],
+        "sa_revision_count": 0, "sa_base_revision_count": 0,
+        "sa_reviewed_revision_count": 0, "sa_preflight_revision_count": 1,
+        "final_report": json.dumps({"claim_citations": []}),
+        "report_execution_receipt": {"status": "complete"},
+        "audit_result": {"audit_execution_status": "complete", "clinical_findings": []},
+        "gate_1_passed": False,
+    }
+
+    result = graph.node_orchestrator_failure_arbitration(state)
+
+    assert result["failure_arbitration_decision"]["action"] == "continue_with_warnings"
+    legacy_warning = {
+        **state,
+        "failure_arbitration_decision": {
+            "failure_stage": "clinical_source_repair", "action": "continue_with_warnings"},
+        "failure_arbitration_stage_counts": {"clinical_source_repair": 1},
+    }
+    assert graph.route_after_failure_arbitration(legacy_warning) == "node_orchestrator_review"
+    assert graph.route_after_gate_1(state) == "node_prepare_quality_repair"
+    state["sa_base_revision_count"] = graph.SA_REVISION_BUDGET
+    assert graph.route_after_gate_1(state) == "node_orchestrator_failure_arbitration"
 
 
 def test_stable_mixed_dispatch_cannot_run_upstream_with_old_authorized_marker():
@@ -3323,3 +3590,269 @@ def test_unauthorized_upstream_blocks_every_repeated_pharmacy_resume(mode, task_
     assert [send.arg["agent_name"] for send in sends] == ["primary-oncology-specialist"]
     assert recovered["sa_revision_count"] == 3
     assert recovered["sa_base_revision_count"] == 3
+
+
+
+def _r22_rejected_candidate(patient):
+    quotes = {
+        "ph_01": '原文："于2023-2-15起行六线第1-3周期治疗，具体方案为阿帕替尼250mg qd+卡瑞利珠单抗200mg d1 q3w+替莫唑胺240mg d1-5 q4w…末次化疗结束时间2023-4-16。"未提及该线是否继续。',
+        "ph_02": '原文："第3周期化疗后IV度中性粒细胞、血小板减少，并出现鼻衄"；"化疗后出现粒缺性发热及IV度血小板下降"；"考虑患者三线4周期化疗，多次出现重度骨髓抑制，故停化疗。"',
+        "ph_03": '原文："2022-8-30晚患者突发癫痫，就诊于我院急诊，予左乙拉西坦抗癫痫治疗。"',
+        "ph_04": '原文："建议患者行BRAC1/2基因及PD-L1检测，患者拒绝"；"患者出现III度消化道反应。且患者极力拒绝化疗。"',
+        "ph_05": '原文："左额开颅术后改变，骨板下信号混杂，增强扫描显示左额脑膜强化…多发斑块状或小圆形轻度强化影…幕上脑室扩大，中线结构居中，部分脑沟紊乱"。',
+        "ph_06": '原文："复查头部MRI可见新发病灶，考虑颅内再次进展，患者于外院放疗科就诊后，回馈无法行全脑放疗"。',
+        "ph_16": '原文："治疗期间出现I级腹泻，II度恶心呕吐，对症治疗后好转。"',
+    }
+    return {
+        "pharmacy_assessment": {
+            "medication_reconciliation": [], "evidence_support_matrix": [],
+            "evidence_obligations": [{
+                "obligation_id": "P-04", "option_ids": ["opt_continue_current"],
+                "drug_or_regimen": "apatinib", "purpose": "safety",
+                "explanation": "No matching execution is present in this synthetic replay.",
+            }, {
+                "obligation_id": "P-05", "option_ids": ["opt_continue_current"],
+                "drug_or_regimen": "camrelizumab", "purpose": "implementation",
+                "explanation": "No matching execution is present in this synthetic replay.",
+            }],
+        },
+        "pharmacy_citations": [{
+            "claim_id": claim_id, "claim": "Synthetic patient observation",
+            "citation": "Patient record", "source_core_summary": quote,
+            "evidence_level": "N/A", "claim_type": "patient_observation",
+            "citation_type": "patient_record",
+        } for claim_id, quote in quotes.items()],
+    }
+
+
+def _r22_patient():
+    return """2022-8-30晚患者突发癫痫，就诊于我院急诊，予左乙拉西坦抗癫痫治疗。
+于2023-2-15起行六线第1-3周期治疗，具体方案为阿帕替尼250mg qd+卡瑞利珠单抗200mg d1 q3w+替莫唑胺240mg d1-5 q4w，末次化疗结束时间2023-4-16。
+第3周期化疗后IV度中性粒细胞、血小板减少，并出现鼻衄。化疗后出现粒缺性发热及IV度血小板下降。考虑患者三线4周期化疗，多次出现重度骨髓抑制，故停化疗。
+建议患者行BRAC1/2基因及PD-L1检测，患者拒绝。患者出现III度消化道反应。且患者极力拒绝化疗。
+左额开颅术后改变，骨板下信号混杂，增强扫描显示左额脑膜强化，多发斑块状或小圆形轻度强化影，幕上脑室扩大，中线结构居中，部分脑沟紊乱。
+复查头部MRI可见新发病灶，考虑颅内再次进展，患者于外院放疗科就诊后，回馈无法行全脑放疗。
+治疗期间出现I级腹泻，II度恶心呕吐，对症治疗后好转。"""
+
+
+def test_r22_rejected_candidate_findings_join_the_first_stable_revision(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    from core.schema_repair import SchemaContractValidationError
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    context = _stable_only_context()
+    options = [{"option_id": "opt_continue_current", "components": [
+        {"drug_name": "apatinib", "route": "oral"},
+        {"drug_name": "camrelizumab", "route": "intravenous"},
+    ]}]
+    candidate = _r22_rejected_candidate(patient)
+    monkeypatch.setattr(graph, "_complete_targeted_pharmacy_fields", lambda *args: candidate)
+    monkeypatch.setattr(graph, "build_evidence_workset", lambda messages: {
+        "sources": [{"reads": [{"evidence_handle": "er_actual_read"}]}],
+    })
+    with pytest.raises(SchemaContractValidationError) as rejected:
+        graph._run_bounded_clinical_structured_completion(
+            object(), "pharmacy", PHARMACY_AGENT, OncologyPharmacyOutput, patient,
+            {"is_revision": False, "review_source_options": options}, [], [], False,
+            "", "", candidate, None)
+    assert rejected.value.repair_candidate is candidate
+    findings = pharmacy_candidate_findings(
+        rejected.value.repair_candidate, patient, upstream_outputs=[],
+        source_options=options, receipts=[], context=context,
+        pharmacy_scope=f"synthetic/{PHARMACY_AGENT}")
+    expected = {
+        "pharmacy_citations.ph_01", "pharmacy_citations.ph_02",
+        "pharmacy_citations.ph_04", "pharmacy_citations.ph_05",
+        "evidence_obligations.P-04", "evidence_obligations.P-05",
+    }
+    assert {row["location"] for row in findings} == expected
+    assert not any(row["location"] in {
+        "pharmacy_citations.ph_03", "pharmacy_citations.ph_06",
+        "pharmacy_citations.ph_16",
+    } for row in findings)
+
+    record = {
+        "agent": PHARMACY_AGENT, "output_id": f"synthetic/{PHARMACY_AGENT}/0",
+        "source_revision": 0, "status": "failed", "extraction_method": "raw_text",
+        "error_type": "PharmacyContractValidationError", "error_message": "r22 dose schema error",
+        "output": {"raw_text": "candidate was preserved separately"},
+        "candidate_findings": findings, "binding_findings": [],
+    }
+    state = {
+        "patient_input": patient, "run_contract_context": context,
+        "sa_outputs": [record], "evidence_receipts": [], "sa_revision_tasks": {},
+        "workflow_validation": {"status": "clear", "findings": []},
+        "sa_revision_requests": [], "sa_revision_count": 0, "sa_base_revision_count": 0,
+    }
+    workflow = graph.node_workflow_validation(state)
+    assert expected <= {row["location"] for row in workflow["workflow_validation"]["findings"]}
+    request = {
+        "agent": PHARMACY_AGENT, "reason": record["error_message"],
+        "instruction": "Correct the r22 schema error and every accompanying candidate finding.",
+        "severity": "hard",
+    }
+    prepared = graph.node_prepare_sa_revisions({
+        **state, **workflow, "sa_revision_requests": [request],
+    })
+    task_targets = {
+        row.get("target_field") for row in prepared["sa_revision_tasks"].values()
+        if row.get("owner") == PHARMACY_AGENT
+    }
+    assert expected <= task_targets
+    sends = graph.dispatch_sa_revisions({**state, **workflow, **prepared})
+    assert len(sends) == 1
+    assert sends[0].arg["source_revision"] == 1
+    assert expected <= {row.get("target_field") for row in sends[0].arg["revision_tasks"]}
+
+
+def test_r22_candidate_preflight_skips_missing_finding_ids():
+    from types import SimpleNamespace
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
+        _patient_record_quote_finding, _unattempted_obligation_finding,
+    )
+
+    for claim_id in (None, "", "  "):
+        assert _patient_record_quote_finding({
+            "claim_id": claim_id, "source_core_summary": "...",
+            "evidence_level": "N/A", "claim_type": "patient_observation",
+            "citation_type": "patient_record",
+        }, _r22_patient()) is None
+        assert _unattempted_obligation_finding(SimpleNamespace(
+            obligation_id=claim_id, status="not_attempted")) is None
+
+
+def test_r22_candidate_preflight_keeps_quotes_when_obligations_cannot_hydrate():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    candidate = _r22_rejected_candidate(patient)
+    candidate["pharmacy_assessment"]["evidence_obligations"][0]["option_ids"] = [
+        "option_not_in_source"]
+    findings = pharmacy_candidate_findings(
+        candidate, patient, upstream_outputs=[], source_options=[{
+            "option_id": "opt_continue_current", "components": [
+                {"drug_name": "apatinib", "route": "oral"},
+                {"drug_name": "camrelizumab", "route": "intravenous"},
+            ],
+        }], receipts=[], context=_stable_only_context(),
+        pharmacy_scope=f"synthetic/{PHARMACY_AGENT}")
+
+    assert {row["location"] for row in findings} == {
+        "pharmacy_citations.ph_01", "pharmacy_citations.ph_02",
+        "pharmacy_citations.ph_04", "pharmacy_citations.ph_05",
+        "evidence_obligations.P-05",
+    }
+
+
+def test_r22_malformed_obligations_do_not_crash_candidate_preflight():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    options = [{"option_id": "opt_continue_current", "components": [
+        {"drug_name": "apatinib", "route": "oral"},
+        {"drug_name": "camrelizumab", "route": "intravenous"},
+    ]}]
+    for malformed in ([None], {"P-04": {"option_ids": []}}, "not-a-list"):
+        candidate = _r22_rejected_candidate(patient)
+        candidate["pharmacy_assessment"]["evidence_obligations"] = malformed
+        findings = pharmacy_candidate_findings(
+            candidate, patient, upstream_outputs=[], source_options=options,
+            receipts=[], context=_stable_only_context(),
+            pharmacy_scope=f"synthetic/{PHARMACY_AGENT}")
+        assert {row["location"] for row in findings} == {
+            "pharmacy_citations.ph_01", "pharmacy_citations.ph_02",
+            "pharmacy_citations.ph_04", "pharmacy_citations.ph_05",
+        }
+
+
+def test_r22_malformed_rows_survive_binding_and_workflow_validation():
+    import core.v9_orchestrator_graph as graph
+    from core.evidence_receipts import bind_claim_receipts
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    options = [{"option_id": "opt_continue_current", "components": [
+        {"drug_name": "apatinib", "route": "oral"},
+    ]}]
+    context = _stable_only_context()
+    binding = bind_claim_receipts([None, "not-a-claim"], [], context)
+    assert [row["reason"] for row in binding] == ["invalid_claim_row"] * 2
+    for malformed in ([None], {"P-04": {"option_ids": []}}, "not-a-list"):
+        candidate = _r22_rejected_candidate(patient)
+        candidate["pharmacy_assessment"]["evidence_obligations"] = malformed
+        findings = pharmacy_candidate_findings(
+            candidate, patient, upstream_outputs=[], source_options=options,
+            receipts=[], context=context, pharmacy_scope=f"synthetic/{PHARMACY_AGENT}")
+        record = {
+            "agent": PHARMACY_AGENT, "output_id": f"synthetic/{PHARMACY_AGENT}/0",
+            "source_revision": 0, "status": "failed", "extraction_method": "raw_text",
+            "error_type": "PharmacyContractValidationError", "error_message": "bad shape",
+            "output": candidate, "candidate_findings": findings,
+            "binding_findings": binding,
+        }
+        result = graph.node_workflow_validation({
+            "patient_input": patient, "run_contract_context": context,
+            "sa_outputs": [record], "evidence_receipts": [], "sa_revision_tasks": {},
+            "workflow_validation": {"status": "clear", "findings": []},
+            "sa_revision_requests": [], "sa_revision_count": 0, "sa_base_revision_count": 0,
+        })
+        assert result["workflow_validation"]["status"] == "issues"
+
+
+def test_r22_one_bad_obligation_does_not_hide_another_unattempted_obligation():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    candidate = _r22_rejected_candidate(patient)
+    candidate["pharmacy_citations"] = []
+    candidate["pharmacy_assessment"]["evidence_obligations"][0]["option_ids"] = [
+        "option_not_in_source"]
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = [{
+        "option_ids": ["another_missing_option"], "evidence_ids": [],
+    }]
+    tasks = [{"target_field": "evidence_obligations.P-04"},
+             {"target_field": "evidence_obligations.P-05"}]
+    for revision_tasks in (None, tasks):
+        findings = pharmacy_candidate_findings(
+            candidate, patient, upstream_outputs=[], source_options=[{
+                "option_id": "opt_continue_current", "components": [
+                    {"drug_name": "apatinib", "route": "oral"},
+                    {"drug_name": "camrelizumab", "route": "intravenous"},
+                ],
+            }], receipts=[], context=_stable_only_context(),
+            pharmacy_scope=f"synthetic/{PHARMACY_AGENT}", revision_tasks=revision_tasks,
+            prior_output={"pharmacy_assessment": {}, "pharmacy_citations": []})
+        assert [row["location"] for row in findings] == ["evidence_obligations.P-05"]
+
+
+def test_r22_only_linked_new_claims_create_scoped_candidate_findings():
+    from skills_sa.oncology_pharmacy_sa.scripts.review_contract import pharmacy_candidate_findings
+
+    patient = _r22_patient()
+    candidate = _r22_rejected_candidate(patient)
+    candidate["pharmacy_assessment"]["evidence_obligations"] = [
+        candidate["pharmacy_assessment"]["evidence_obligations"][0]]
+    candidate["pharmacy_assessment"]["evidence_support_matrix"] = [{
+        "option_ids": ["opt_continue_current"], "evidence_ids": ["ph_linked"],
+    }]
+    candidate["pharmacy_citations"] = [{
+        "claim_id": claim_id, "claim": "Synthetic patient observation",
+        "citation": "Patient record", "source_core_summary": "...",
+        "evidence_level": "N/A", "claim_type": "patient_observation",
+        "citation_type": "patient_record",
+    } for claim_id in ("ph_linked", "ph_orphan")]
+    tasks = [{"target_field": "evidence_obligations.P-04"},
+             {"target_field": "evidence_support_matrix"}]
+    findings = pharmacy_candidate_findings(
+        candidate, patient, upstream_outputs=[], source_options=[{
+            "option_id": "opt_continue_current", "components": [
+                {"drug_name": "apatinib", "route": "oral"},
+            ],
+        }], receipts=[], context=_stable_only_context(),
+        pharmacy_scope=f"synthetic/{PHARMACY_AGENT}", revision_tasks=tasks,
+        prior_output={"pharmacy_assessment": {}, "pharmacy_citations": []})
+    assert {row["location"] for row in findings} == {
+        "pharmacy_citations.ph_linked", "evidence_obligations.P-04",
+    }

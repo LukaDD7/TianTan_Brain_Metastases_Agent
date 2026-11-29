@@ -59,12 +59,11 @@ def _valid_radiation_output(**overrides) -> dict:
     base = {
         "reasoning": (
             "黑色素瘤脑转移，放射抗性。1个病灶，最大径2.0cm。"
-            "NCCN grep: SRS 24Gy/1f。pdf-inspector VLM确认剂量。双轨验证通过。"
+            "NCCN指南正文明确给出SRS 24Gy/1f，引用覆盖当前推荐。"
         ),
         "is_radioresistant_histology": True,
         "radiation_modality": "SRS",
         "dose_fractionation": "24Gy/1f",
-        "dose_dual_track_verified": True,
         "radionecrosis_risk_score": 0.12,
         "radiation_citations": [_valid_cited_claim()],
         "local_rejected_alternatives": ["WBRT: 单发病灶不需要全脑放疗"],
@@ -86,7 +85,7 @@ class TestRadiationOutputValid:
         obj = RadiationOutput.model_validate(_valid_radiation_output())
         assert obj.radiation_modality == "SRS"
         assert obj.dose_fractionation == "24Gy/1f"
-        assert obj.dose_dual_track_verified is True
+        assert "dose_dual_track_verified" not in RadiationOutput.model_fields
         assert obj.is_radioresistant_histology is True
 
     def test_radionecrosis_score_null_allowed_as_not_computed(self):
@@ -173,7 +172,6 @@ class TestRadiationOutputValid:
             _valid_radiation_output(
                 radiation_modality="none",
                 dose_fractionation="N/A",
-                dose_dual_track_verified=False,
                 recommended_regimens=[],
             )
         )
@@ -248,7 +246,7 @@ class TestRadiationOutputValid:
         obj2 = RadiationOutput.model_validate(obj1.model_dump())
         assert obj1.radiation_modality == obj2.radiation_modality
         assert obj1.dose_fractionation == obj2.dose_fractionation
-        assert obj1.dose_dual_track_verified == obj2.dose_dual_track_verified
+        assert obj1.recommended_regimens == obj2.recommended_regimens
 
 
 class TestRadiationOutputInvalid:

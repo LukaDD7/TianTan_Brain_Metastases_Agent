@@ -108,7 +108,7 @@ def build_fingerprint(root: Path) -> dict:
              "core/local_pharmacy_patch.py",
              "core/harness_observability.py", "core/clinical_sa_middleware.py",
              "core/stable_pharmacy_revision.py", "core/pharmacy_execution_ledger.py",
-             "core/pharmacy_output_hydration.py",
+             "core/pharmacy_output_hydration.py", "core/specialist_output_hydration.py",
              "skills/universal_bm_mdt_skill/scripts/format_report.py", "utils/llm_factory.py", "config.py"]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills/full_pdf_evidence/scripts").glob("*.py"))]
     files += [str(p.relative_to(root)) for p in sorted((root / "skills_sa").glob("*/SKILL.md")) if str(p.relative_to(root)) not in files]
@@ -166,11 +166,11 @@ def bind_evidence_tool(func, context: dict):
                 return content, artifact
             if not tool_permitted(func.__name__):
                 result = blocked_result(func.__name__)
-                if context.get("pharmacy_review_v1"):
+                if context.get("_receipt_store") is not None:
                     from core.evidence_receipts import record_result
                     return record_result(func, context, args, kwargs, result)
                 return result
-            if context.get("pharmacy_review_v1"):
+            if context.get("_receipt_store") is not None:
                 from core.evidence_receipts import call_with_receipt
                 return call_with_receipt(func, context, args, kwargs)
             return func(*args, **kwargs)

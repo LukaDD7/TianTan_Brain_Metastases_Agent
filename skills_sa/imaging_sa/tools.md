@@ -26,7 +26,7 @@ are outside the SA's skill lane and must not be invoked.
 
 6. **Stop-on-complete**: Once `max_diameter_cm`, `lesion_count`, and `midline_shift` are all confirmed (from text or tool), stop calling tools immediately and proceed to Step 4 (latent judgment) then output the ImagingOutput JSON.
 
-7. **Citation required**: Every numeric value sourced via `pdf-inspector` must be recorded in `imaging_citations` with `verification_method: "local_grep"` (text extraction) or `verification_method: "vlm_dual_track"` (VLM rendering), and `verification_evidence` quoting the exact extracted text and page.
+7. **Citation required**: Every numeric value needs an `imaging_citations` entry with the exact source text and actual evidence handle when external. Python restores `verification_method` and replay metadata from the receipt.
 
 ## Out-of-Scope Tools (FORBIDDEN for imaging SA)
 
@@ -36,6 +36,6 @@ Invoking them constitutes a lane violation (see `boundary.md`):
 | Tool | Reason |
 |---|---|
 | `pubmed-search` / `oncokb-lookup` | Literature and molecular databases — owned by primary-oncology and molecular-pathology SAs |
-| `execute` / shell tools | No code execution allowed; arithmetic (mm → cm) is handled by the deterministic validation layer, not by shell commands |
+| `execute` / shell tools | No code execution allowed; the SA divides an explicitly extracted mm value by 10 before filling `max_diameter_cm` |
 | `cns_drug_db_skill` | CNS penetrance lookup — belongs to primary-oncology SA lane |
 | Any tool not listed in `skills/_agent_sources/imaging/` | Out of lane |

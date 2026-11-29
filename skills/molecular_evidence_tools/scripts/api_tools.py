@@ -107,7 +107,15 @@ def _env_value(name: str, default: str = "") -> str:
 
 def _sanitize_error_text(value: Any) -> str:
     text = str(value or "")
-    return re.sub(r"([?&]api_key=)[^&\s)]+", r"\1<redacted>", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"((?:[?&]|^)(?:api_key|apikey|access_token)=)[^&\s)]+",
+        r"\1<redacted>", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(\b(?:api_key|apikey|access_token)=)[^&\s)]+",
+        r"\1<redacted>", text, flags=re.IGNORECASE)
+    return re.sub(
+        r"(\bAuthorization\s*:\s*Bearer\s+)[^\s,)]+",
+        r"\1<redacted>", text, flags=re.IGNORECASE)
 
 
 def _normalise_drug_alias_key(value: str) -> str:
@@ -124,6 +132,31 @@ def _load_drug_name_aliases() -> list[dict[str, Any]]:
         return []
     entries = data.get("entries") if isinstance(data, dict) else []
     return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def drug_name_quote_alias_groups() -> list[list[str]]:
+    groups: list[list[str]] = []
+    for entry in _load_drug_name_aliases():
+        quote_aliases = entry.get("quote_safe_aliases") or []
+        if not quote_aliases:
+            continue
+        names: list[str] = []
+        for name in [entry.get("canonical_name"), *quote_aliases]:
+            if name and str(name) not in names:
+                names.append(str(name))
+        if len(names) > 1:
+            groups.append(names)
+    return groups
+
+
+def drug_name_quote_protected_terms() -> list[str]:
+    terms: list[str] = []
+    for entry in _load_drug_name_aliases():
+        for name in [entry.get("canonical_name"), *(entry.get("aliases") or []),
+                     *(entry.get("must_not_confuse_with") or [])]:
+            if name and str(name) not in terms:
+                terms.append(str(name))
+    return terms
 
 
 def _drug_name_alias_context(drug_name: str) -> dict[str, Any]:
@@ -942,7 +975,10 @@ def drug_label_lookup_skill(
     best = None
     for candidate in aliases["aliases_tried"][:3]:
         daily = _safe_get(f"{DAILYMED_BASE_URL}/spls.json", params={"drug_name": candidate})
-        label["attempts"].append({"source": "DailyMed", "query": candidate, "request_ok": bool(daily.get("ok")), "metadata_found": bool(daily.get("ok") and (daily.get("data") or {}).get("data"))})
+        attempt = {"source": "DailyMed", "query": candidate, "request_ok": bool(daily.get("ok")), "metadata_found": bool(daily.get("ok") and (daily.get("data") or {}).get("data"))}
+        if not daily.get("ok") and daily.get("error"):
+            attempt["error"] = _sanitize_error_text(daily["error"])[:500]
+        label["attempts"].append(attempt)
         if not daily.get("ok"):
             continue
         for item in (daily["data"].get("data") or [])[:3]:
@@ -952,7 +988,10 @@ def drug_label_lookup_skill(
                 continue
             url = f"{DAILYMED_BASE_URL}/spls/{setid}.xml"
             detail = _safe_get(url)
-            label["attempts"].append({"source": "DailyMed", "setid": setid, "content_available": bool(detail.get("ok"))})
+            attempt = {"source": "DailyMed", "setid": setid, "content_available": bool(detail.get("ok"))}
+            if not detail.get("ok") and detail.get("error"):
+                attempt["error"] = _sanitize_error_text(detail["error"])[:500]
+            label["attempts"].append(attempt)
             if not detail.get("ok"):
                 best = best or ({}, {"setid": setid, "product": title, "source_url": url}, "DailyMed")
                 continue
@@ -981,7 +1020,10 @@ def drug_label_lookup_skill(
     for candidate in aliases["aliases_tried"][:3]:
         search = f'openfda.generic_name:"{candidate}" OR openfda.brand_name:"{candidate}" OR openfda.substance_name:"{candidate}"'
         fda = _safe_get(OPENFDA_LABEL_URL, params={"search": search, "limit": 3})
-        label["attempts"].append({"source": "openFDA", "query": candidate, "request_ok": bool(fda.get("ok")), "content_available": bool(fda.get("ok"))})
+        attempt = {"source": "openFDA", "query": candidate, "request_ok": bool(fda.get("ok")), "content_available": bool(fda.get("ok"))}
+        if not fda.get("ok") and fda.get("error"):
+            attempt["error"] = _sanitize_error_text(fda["error"])[:500]
+        label["attempts"].append(attempt)
         if not fda.get("ok"):
             continue
         for item in fda["data"].get("results") or []:
@@ -1017,13 +1059,23 @@ def drug_label_lookup_skill(
                 best = (sections, metadata, "openFDA drug label")
             if sections and all(sections.get(k) for k in required):
                 return _json(finish(sections, metadata, "openFDA drug label"))
-    if best:
-        return _json(finish(*best))
     request_statuses = [a["request_ok"] for a in label["attempts"] if "request_ok" in a]
-    failed = bool(request_statuses) and not any(request_statuses)
+    failed = any(not ok for ok in request_statuses)
+    if best:
+        result = finish(*best)
+        if failed:
+            result.setdefault("reason", "label_search_incomplete")
+            if not result.get("safety_sections") and result.get("status") != "blocked_by_policy":
+                result.update(status="error", retrieval_status="error")
+            provenance = result.get("source_provenance")
+            if not result.get("safety_sections") and isinstance(provenance, dict):
+                provenance["quality_status"] = "error"
+        return _json(result)
     label.update({"missing_sections": required, "retrieval_status": "error" if failed else "no_hits",
                   "status": "error" if failed else "no_hits",
                   "section_coverage": {x: "absent" if x in required else "not_requested" for x in _LABEL_SECTIONS.values()}})
+    if failed:
+        label["reason"] = "label_search_incomplete"
     return _json(label)
 
 

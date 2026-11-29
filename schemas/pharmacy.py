@@ -91,6 +91,16 @@ class EvidenceObligationInitialDraft(EvidenceObligationDraft):
         "Execution-owned identity assigned deterministically by Python; omit from the initial draft."))
 
 
+class EvidenceObligationRevisionDraft(BaseModel):
+    obligation_id: str = Field(min_length=1, pattern=r"\S", description=(
+        "Copy the exact prior obligation_id for a retained or revised row. Use NEW for a genuinely "
+        "new obligation; Python assigns its final ID. Never infer or exchange existing identities."))
+    option_ids: list[str]
+    drug_or_regimen: str
+    purpose: Literal["implementation", "safety", "interaction", "support", "monitoring"]
+    explanation: str
+
+
 class EvidenceSupportRowDraft(BaseModel):
     clinical_question: str
     option_ids: list[str]
@@ -100,6 +110,30 @@ class EvidenceSupportRowDraft(BaseModel):
     support: Literal['direct','partial','unsupported','uncertain','not_applicable']
     patient_applicability: str
     limitations_and_next_step: str
+
+
+class PharmacyObligationSourceRepair(BaseModel):
+    obligation_id: str = Field(min_length=1, pattern=r"\S")
+    option_ids: list[str]
+
+
+class PharmacyPatientFactQuoteRepair(BaseModel):
+    claim_id: str = Field(min_length=1, pattern=r"\S")
+    source_core_summary: str = Field(min_length=1)
+
+
+class PharmacyHydrationRepairOutput(BaseModel):
+    evidence_obligations: list[PharmacyObligationSourceRepair] = Field(default_factory=list)
+    withdraw_obligation_ids: list[str] = Field(default_factory=list)
+    patient_fact_quotes: list[PharmacyPatientFactQuoteRepair] = Field(default_factory=list)
+    withdrawal_disclosure: str | None = None
+
+    @model_validator(mode="after")
+    def require_targeted_change(self):
+        if not (self.evidence_obligations or self.withdraw_obligation_ids
+                or self.patient_fact_quotes):
+            raise ValueError("Pharmacy hydration repair requires a targeted change")
+        return self
 
 
 class PharmacySafetyCondition(SafetyCondition):
@@ -113,7 +147,11 @@ class PharmacyAssessment(BaseModel):
     source_context_sha256: str | None = Field(default=None, min_length=64, max_length=64,
         description="Execution-owned hash of actual review inputs. The runtime attaches this; it is not a clinical judgment.")
     evidence_support_matrix: list[EvidenceSupportRow] = Field(default_factory=list)
-    medication_reconciliation: list[RegimenComponent]
+    medication_reconciliation: list[RegimenComponent] = Field(description=(
+        "Patient-record medications only: current, recent, held, stopped, historical, "
+        "or uncertain actual exposure. Do not copy proposed source-option components "
+        "or proposed_standard doses here; review those in option_reviews and "
+        "eligibility_and_safety with their supporting evidence."))
     option_reviews: list[PharmacyOptionReview]
     eligibility_and_safety: list[PharmacySafetyCondition]
     monitoring_and_reassessment: list[Reassessment]

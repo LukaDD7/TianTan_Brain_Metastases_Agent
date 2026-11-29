@@ -4,9 +4,9 @@
 
 ## 版本与行为
 
-新CLI在--pharmacy-review-v1下默认--evidence-reliability v1：回执协议1.0.0，运行编排contract1.1.0-rc.1，最终payload3.1.0。原发肿瘤/药学SA源payload保持原版本，新字段有默认值；原1/2/3.0报告读入兼容。模型保持SA gpt-6-luna、主席gpt-6-sol；33篇618页全文snapshot和encoder不变。
+新CLI默认--evidence-reliability v1（不要求同时启用--pharmacy-review-v1）：回执协议1.0.0，运行编排contract1.1.0-rc.1，最终payload3.1.0。无pharmacy时，报告contract_id为TTBM-MDT-EVIDENCE；实际启用独立药学审查时才为TTBM-MDT-PHARMACY。已提交SA修订先经过独立审查，再进入preflight；机械失败、临床否定和SCR失败均可进入既有有界SA源修复，不要求pharmacy标志。审查打断已授权pass时，早于marker中该SA目标Output代数的机械失败余项可恢复到该pass，不额外消耗预算；全局pass数不与SA本地代数混比，当前pass新发生的失败不能借此重复生成。恢复前必须验证原请求digest，缺失目标代数或digest不合法的旧marker安全拒绝恢复。专科草稿中的患者事实必须显式使用claim_type=patient_observation，并携带原始病历中具有临床信息量的原文子串，孤立词语、标点或外部来源标签不符合要求，否则规范为unknown并要求外部执行handle，其他证据等级只要没有执行来源也同样处理；后续文本启发式不得重新分类为患者事实，REF恢复不得把无执行来源声明改成N/A，也不得覆盖unknown；保存的空检索/失败回执保留执行身份但不能作为正面证据，也不得使用模型摘要fallback判为replayable；声明了evidence handle或receipt ID的引用必须先通过执行回执绑定，不能被患者事实分支豁免。原发肿瘤/药学SA源payload保持原版本，新字段有默认值；原1/2/3.0报告读入兼容。所有新运行记录源码fingerprint，specialist hydration也属于受检来源。模型保持SA gpt-6-luna、主席gpt-6-sol；33篇618页全文snapshot和encoder不变。
 
---evidence-reliability legacy保留旧回执和引用合并协议；全局药名别名、药物相互作用错误状态修复仍生效。精确重现旧源码须使用冻结before，而不是只靠legacy开关。来源/协议fingerprint变化后必须新thread，不能续跑旧checkpoint。
+2026-11-27 起 CLI 仅支持 `--evidence-reliability v1`；旧协议只能从冻结源码精确重现。全局药名别名、药物相互作用错误状态修复仍生效。审计执行状态存在且非complete（包括incomplete/failed/error/partial）时不消耗报告重写预算，直接进入有界仲裁，且不作为当前终稿发布；旧成功报告缺少该字段的兼容读取不变。精确重现旧源码须使用冻结before，而不是只靠legacy开关。来源/协议fingerprint变化后必须新thread，不能续跑旧checkpoint；旧默认legacy checkpoint不会被新默认v1命令静默迁移。
 
 ## 已实现
 
@@ -14,7 +14,7 @@
 |---|---|
 | 标签长JSON末尾ID不可见 | 标签返回小元数据包；原body完整保存在执行回执；真实片段/章节和读取handle明确区分 |
 | 回执难找、缩略ID误读 | list_run_receipts按药名/工具/status查找；执行器登记精确短别名；不接受截断er_ ID |
-| 重复/修订只有抑制事件 | 优先复用同run/policy/scope/参数的成功回执；失败最多2次实际尝试，序号随执行回执保存 |
+| 重复/修订只有抑制事件 | 优先复用同run/policy/scope/参数且含实际证据内容的成功回执；空检索/空注释不占用成功缓存，失败最多2次实际尝试，序号随执行回执保存 |
 | 部分正文被过度拒绝 | 实际存在的partial章节仍可读/引用；缺少所需章节时整项任务不能fulfilled |
 | claim漏绑定而静默通过 | CitedClaim.evidence_handle＋按实际片段程序回填；缺失/越权/歧义绑定反馈到原SA preflight |
 | 主席删除引用后回灌 | v1只恢复实际使用REF，候选池另存state.source_evidence_pool；旧合并仅legacy使用 |

@@ -1,4 +1,5 @@
 """Regression tests for real deepagent stream and structured completion boundaries."""
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -60,6 +61,218 @@ class FallbackModel:
     def with_structured_output(self, schema):
         assert schema.__name__ == "FakeOutput"
         return self.call
+
+
+def test_tool_key_error_is_not_misreported_as_missing_sa_config(monkeypatch, capsys):
+    import core.v9_orchestrator_graph as graph
+
+    class BrokenToolAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            raise KeyError("source_provenance")
+            yield
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: BrokenToolAgent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "synthetic",
+        "run_contract_context": {
+            "pharmacy_review_v1": True,
+            "pharmacy_execution_mode": graph.PHARMACY_STABLE_EXECUTION,
+        },
+    })["sa_outputs"][0]
+    assert record["error_type"] == "KeyError"
+    assert record["error_message"] == "'source_provenance'"
+    assert "No SA config registered" not in capsys.readouterr().out
+
+
+def test_pathological_output_error_is_bounded_before_revision_tasks(monkeypatch, capsys):
+    import core.v9_orchestrator_graph as graph
+
+    parser_tail = (
+        "\n\nare not valid JSON. Received JSONDecodeError Unterminated string "
+        "starting at: line 1 column 369 (char 368)"
+    )
+    pathological_error = (
+        "Function OncologyPharmacyOutput arguments:\n{\"patient_fact\":\""
+        + "未提供/待补/不推断/保留缺口。" * 10000
+        + parser_tail
+    )
+
+    class InvalidOutputAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            raise RuntimeError(pathological_error)
+            yield
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: InvalidOutputAgent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({
+        "agent_name": graph.PHARMACY_AGENT, "patient_input": "synthetic",
+        "run_contract_context": {
+            "pharmacy_review_v1": True,
+            "pharmacy_execution_mode": graph.PHARMACY_STABLE_EXECUTION,
+        },
+    })["sa_outputs"][0]
+
+    assert len(record["error_message"]) <= graph.MAX_SPECIALIST_ERROR_CHARS
+    assert "JSONDecodeError Unterminated string" in record["error_message"]
+    assert "line 1 column 369" in record["error_message"]
+    assert "chars omitted from execution diagnostic" in record["error_message"]
+    logged = capsys.readouterr().out
+    assert len(logged) < graph.MAX_SPECIALIST_ERROR_CHARS + 2000
+    assert "JSONDecodeError Unterminated string" in logged
+
+    state = {
+        "patient_input": "synthetic",
+        "run_contract_context": {
+            "pharmacy_review_v1": True,
+            "pharmacy_execution_mode": graph.PHARMACY_STABLE_EXECUTION,
+        },
+        "stage_1_agents": [], "stage_2_agents": [graph.PHARMACY_AGENT],
+        "sa_outputs": [record], "evidence_receipts": [], "sa_revision_tasks": {},
+        "workflow_validation": {"status": "clear", "findings": []},
+        "sa_revision_requests": [], "sa_revision_count": 0, "sa_base_revision_count": 0,
+        "messages": [],
+    }
+    completion = graph.node_sa_completion_gate(state)
+    workflow = graph.node_workflow_validation({**state, **completion})
+    routed = {
+        **state, **completion, **workflow,
+        "sa_revision_requests": completion["sa_revision_requests"],
+    }
+    prepared = graph.node_prepare_sa_revisions(routed)
+    sends = graph.dispatch_sa_revisions({**routed, **prepared})
+    assert len(sends) == 1
+    revision_request = sends[0].arg["revision_reason"]
+    assert len(revision_request) < graph.MAX_STRUCTURED_COMPLETION_CHARS
+    assert "JSONDecodeError Unterminated string" in revision_request
+    assert "line 1 column 369" in revision_request
+    assert all(len(task.get("description") or "") <= graph.MAX_SPECIALIST_ERROR_CHARS + 100
+               for task in sends[0].arg["revision_tasks"])
+
+
+def test_failed_large_raw_text_is_compact_in_record_and_global_message(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    raw_text = "truncated-output:" + "未提供/待补。" * 30000 + ":terminal-preview"
+
+    class RawTextAgent:
+        def stream(self, *args, **kwargs):
+            yield {"messages": [AIMessage(content=raw_text)]}
+
+    class FailingCall:
+        def invoke(self, messages):
+            raise RuntimeError("structured completion transport unavailable")
+
+    class FailingModel:
+        def with_structured_output(self, schema):
+            return FailingCall()
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: RawTextAgent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": FailingModel(), "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    result = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })
+    record = result["sa_outputs"][0]
+    assert record["status"] != "success"
+    assert record["error_type"] == "RuntimeError"
+    assert len(record["output"]["raw_text"]) <= graph.MAX_SPECIALIST_ERROR_CHARS
+    assert record["output"]["raw_text_original_chars"] == len(raw_text)
+    assert record["output"]["raw_text_sha256"] == hashlib.sha256(raw_text.encode()).hexdigest()
+    assert record["output"]["raw_text"].endswith(":terminal-preview")
+    message = result["messages"][0].content
+    assert len(message) < graph.MAX_SPECIALIST_ERROR_CHARS + 2000
+    assert raw_text not in message
+    assert "structured completion transport unavailable" in message
+
+    seen = {}
+    output_call = {
+        "name": "FakeOutput", "id": "revision-output",
+        "args": {"assessment": "clinically revised"},
+    }
+
+    class RevisionAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, payload, **kwargs):
+            seen["payload"] = payload
+            yield {"messages": [
+                AIMessage(content="", tool_calls=[output_call]),
+                ToolMessage(content="Output accepted", tool_call_id="revision-output"),
+            ]}
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: RevisionAgent())
+    revised = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+        "is_revision": True, "source_revision": 1,
+        "revision_reason": "correct the rejected Output",
+        "prior_output": record["output"],
+    })["sa_outputs"][0]
+    supporting = seen["payload"]["messages"][1].content
+    assert raw_text not in supporting
+    assert "chars omitted from execution diagnostic" in supporting
+    assert revised["output"] == {"assessment": "clinically revised"}
+
+
+def test_failed_structured_agent_does_not_invoke_toolless_direct_model(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    class InterruptedAgent:
+        def get_state(self, config):
+            return SimpleNamespace(values={})
+
+        def stream(self, *args, **kwargs):
+            raise RuntimeError("stream interrupted")
+            yield
+
+    class NoDirectModel:
+        def invoke(self, messages):
+            raise AssertionError("A tool-using SA must not fall back to a toolless raw-text call")
+
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: InterruptedAgent())
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": NoDirectModel(), "system_prompt": "Use tools and submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert record["path"] == "deepagent"
+    assert record["extraction_method"] == "error"
+    assert record["error_type"] == "RuntimeError"
+    assert record["output"]["_error"] == "stream interrupted"
+
+
+def test_unavailable_structured_agent_fails_without_direct_model(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+
+    monkeypatch.setattr(graph, "create_deep_agent", None)
+    monkeypatch.setattr(graph, "_DEEPAGENTS_AVAILABLE", False)
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: pytest.fail(
+        "An unavailable structured agent must not purchase a direct raw-text call"))
+    record = call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["status"] == "failed"
+    assert record["path"] == "structured_agent_unavailable"
+    assert record["extraction_method"] == "error"
+    assert "validated structured Output" in record["output"]["_error"]
 
 
 def test_pending_output_arguments_are_not_accepted_before_tool_confirmation():
@@ -241,6 +454,53 @@ def test_loop_guard_waits_for_same_batch_output_confirmation(monkeypatch, output
         assert record["output"] == {"assessment": "fallback"}
         assert record["extraction_method"] == "direct_structured_completion"
         assert len(model.call.calls) == 1
+
+
+def test_loop_guard_exempts_projected_receipt_body_recovery(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    output_call = {"name": "FakeOutput", "id": "out-1", "args": {"assessment": "completed"}}
+
+    class ReceiptRecoveryAgent:
+        def __init__(self):
+            self.messages = []
+
+        def stream(self, *args, **kwargs):
+            for index in range(4):
+                calls = [{
+                    "name": "fetch_evidence_receipt", "id": f"read-{index}",
+                    "args": {"receipt_id": "E-source", "offset": 0},
+                }]
+                if index == 3:
+                    calls.append(output_call)
+                model_message = AIMessage(content="", tool_calls=calls)
+                self.messages.append(model_message)
+                yield ("updates", {"model": {"messages": [model_message]}})
+                yield {"messages": self.messages}
+                for call in calls:
+                    self.messages.append(ToolMessage(
+                        content="Output accepted" if call is output_call else "cached body",
+                        tool_call_id=call["id"], name=call["name"]))
+                yield {"messages": self.messages}
+
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": self.messages})
+
+    model = FallbackModel({"assessment": "fallback must not run"})
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: ReceiptRecoveryAgent())
+    monkeypatch.setattr(
+        graph, "is_receipt_body_recovery",
+        lambda key: key[0] == "fetch_evidence_receipt")
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": model, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+    })["sa_outputs"][0]
+    assert record["execution_stop"] is None
+    assert record["output"] == {"assessment": "completed"}
+    assert record["extraction_method"] == "tool_calls"
+    assert len(model.call.calls) == 0
 
 
 def test_early_stop_preserves_confirmed_output_from_final_checkpoint(monkeypatch):
@@ -467,8 +727,10 @@ def test_bounded_completion_covers_large_revision_and_prior_output_fields():
     }))
     assert len(json.dumps(payload, ensure_ascii=False)) <= MAX_STRUCTURED_COMPLETION_CHARS
     omitted = {row["field"] for row in payload["completion_context_omissions"]}
-    assert {"revision_request", "targeted_additional_context",
+    assert {"targeted_additional_context",
             "prior_output_requiring_correction"}.issubset(omitted)
+    assert "revision_request" not in omitted
+    assert payload["revision_request"] == "V" * 110000
 
 
 def test_bounded_revision_preserves_large_prior_clinical_fields():
@@ -521,6 +783,22 @@ def test_bounded_revision_preserves_large_prior_clinical_fields():
     assert "cannot execute read_request" in payload["prior_output_projection_semantics"]
 
 
+def test_bounded_completion_without_checkpoint_keeps_revision_tasks():
+    import core.v9_orchestrator_graph as graph
+    model = FallbackModel({"assessment": "corrected without checkpoint"})
+    graph._run_bounded_clinical_structured_completion(
+        model, "Submit FakeOutput", "imaging-specialist",
+        type("FakeOutput", (), {}), "synthetic patient",
+        {"is_revision": True, "prior_output": {"assessment": "old"}},
+        [], [], False, "NO_CHECKPOINT_REVISION_TASK", "NO_CHECKPOINT_TASK_CONTEXT", {}, None,
+    )
+    prompt = model.call.calls[0][-1].content
+    payload = json.loads(prompt.split(
+        "Do not call tools or reconstruct conversation-history artifacts.\n\n", 1)[1])
+    assert payload["revision_request"] == "NO_CHECKPOINT_REVISION_TASK"
+    assert payload["targeted_additional_context"] == "NO_CHECKPOINT_TASK_CONTEXT"
+
+
 def test_bounded_completion_rejects_an_empty_structured_response():
     import core.v9_orchestrator_graph as graph
 
@@ -553,7 +831,7 @@ def test_bounded_revision_compacts_auxiliary_context_before_prior_output():
             type("FakeOutput", (), {}), "synthetic patient",
             {"is_revision": True, "prior_output": prior,
              "clinical_context": "D" * 110000},
-            [], [], True, "V" * 110000, "C" * 110000, {}, None,
+            [], [], True, "V" * 20000, "C" * 110000, {}, None,
         )
     prompt = model.call.calls[0][-1].content
     assert len(prompt) < graph.MAX_STRUCTURED_COMPLETION_CHARS + 1000
@@ -561,8 +839,9 @@ def test_bounded_revision_compacts_auxiliary_context_before_prior_output():
         "Do not call tools or reconstruct conversation-history artifacts.\n\n", 1)[1])
     assert payload["prior_output_requiring_correction"] == prior
     omitted = {row["field"] for row in payload["completion_context_omissions"]}
-    assert {"derived_clinical_context", "revision_request",
-            "targeted_additional_context"}.issubset(omitted)
+    assert {"derived_clinical_context", "targeted_additional_context"}.issubset(omitted)
+    assert "revision_request" not in omitted
+    assert payload["revision_request"] == "V" * 20000
     assert "prior_output_requiring_correction" not in omitted
 
 
@@ -639,6 +918,171 @@ def test_tool_receipt_json_is_not_accepted_as_specialist_output(monkeypatch):
     assert "executed_evidence_workset" in prompt
 
 
+def test_pharmacy_bounded_completion_requires_linking_actual_reads():
+    import core.v9_orchestrator_graph as graph
+
+    evidence = json.dumps({
+        "status": "success", "evidence_handle": "E-pharmacy-read", "offset": 0,
+        "continuation_handle": "E-label:section:dosage_administration",
+        "text": "Actual label dosage and administration text", "next_read": None,
+    })
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "name": "fetch_evidence_receipt", "id": "read-1",
+            "args": {"receipt_id": "E-label:section:dosage_administration"},
+        }]),
+        ToolMessage(content=evidence, tool_call_id="read-1", name="fetch_evidence_receipt"),
+    ]
+    model = FallbackModel({"assessment": "bounded pharmacy completion"})
+    graph._run_bounded_clinical_structured_completion(
+        model, "Submit FakeOutput", graph.PHARMACY_AGENT,
+        type("FakeOutput", (), {}), "synthetic patient", {}, messages, [], False,
+        "", "", {}, {"kind": "ToolCallLoopDetected"},
+    )
+    prompt = model.call.calls[0][-1].content
+    assert "E-pharmacy-read" in prompt
+    assert "A non-empty sources list proves those sections were read" in prompt
+    assert "create a pharmacy_citations row" in prompt
+    assert "option_reviews.evidence_ids, evidence_support_matrix.evidence_ids" in prompt
+    assert "eligibility_and_safety.rule_evidence_ids" in prompt
+    assert "do not describe them as unavailable citations" in prompt
+
+
+def test_pharmacy_bounded_completion_enforces_actual_read_evidence():
+    import core.v9_orchestrator_graph as graph
+    from schemas.v6_expert_schemas import OncologyPharmacyOutput
+
+    parameters = [
+        "current_medications", "neutrophils", "platelets", "renal_function",
+        "hepatic_function", "prior_toxicity", "patient_preferences",
+    ]
+    output = {
+        "reasoning": "bounded pharmacy review",
+        "pharmacy_assessment": {
+            "evidence_support_matrix": [{
+                "clinical_question": "Can the proposed dose be used?", "option_ids": ["PO-01"],
+                "component_names": ["drug"], "evidence_ids": [], "support": "uncertain",
+                "patient_applicability": "uncertain",
+                "limitations_and_next_step": "本次任务未提供任何可用 CitedClaim",
+            }],
+            "medication_reconciliation": [],
+            "option_reviews": [{
+                "source_option_id": "PO-01", "status": "conditional",
+                "assessment": "Review the actual read label", "limitations": "window limited",
+                "evidence_ids": [],
+            }],
+            "eligibility_and_safety": [], "monitoring_and_reassessment": [],
+            "fact_checks": [{"parameter": p, "status": "missing", "assessment": "missing"}
+                            for p in parameters],
+            "evidence_obligations": [], "findings": [], "limitations": "window limited",
+        },
+        "pharmacy_citations": [],
+    }
+    evidence = json.dumps({
+        "status": "success", "evidence_handle": "E-pharmacy-read", "offset": 0,
+        "continuation_handle": "E-label:section:dosage_administration",
+        "text": "Actual label dosage and administration text", "next_read": None,
+    })
+    messages = [ToolMessage(
+        content=evidence, tool_call_id="read-1", name="fetch_evidence_receipt")]
+
+    class Model:
+        def __init__(self, response):
+            self.call = StructuredCall(response)
+
+        def with_structured_output(self, schema):
+            assert schema is OncologyPharmacyOutput
+            return self.call
+
+    with pytest.raises(graph.SchemaContractValidationError, match="used no actual read claims") as late:
+        graph._run_bounded_clinical_structured_completion(
+            Model(output), "Submit pharmacy Output", graph.PHARMACY_AGENT,
+            OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+            "", "", {}, {"kind": "ToolCallLoopDetected"},
+        )
+    assert late.value.repair_candidate == output
+    with pytest.raises(graph.SchemaContractValidationError, match="used no actual read claims"):
+        graph._recover_completed_candidate(
+            Model(output), "Submit pharmacy Output", graph.PHARMACY_AGENT, messages,
+            OncologyPharmacyOutput, late.value, "synthetic patient", {})
+
+    early_model = Model(output)
+    with pytest.raises(graph.SchemaContractValidationError, match="used no actual read claims") as early:
+        graph._run_bounded_clinical_structured_completion(
+            early_model, "Submit pharmacy Output", graph.PHARMACY_AGENT,
+            OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+            "", "", output, {"kind": "SpecialistOutputRejected"},
+        )
+    assert early.value.repair_candidate == output
+    assert early_model.call.calls == []
+
+    output["pharmacy_assessment"]["evidence_support_matrix"][0].update({
+        "support": "direct", "evidence_ids": ["ph_read"],
+        "limitations_and_next_step": "Only the supplied dosage window supports this rule",
+    })
+    output["pharmacy_assessment"]["option_reviews"][0]["evidence_ids"] = ["ph_read"]
+    output["pharmacy_citations"] = [{
+        "claim_id": "ph_read", "evidence_handle": "E-pharmacy-read",
+        "claim": "The read label window states the administration rule",
+        "citation": "DailyMed drug label, dosage and administration",
+        "source_core_summary": "Actual label dosage and administration text",
+        "evidence_level": "Drug label/Regulatory label", "claim_type": "dose_regimen",
+    }]
+    completed = graph._run_bounded_clinical_structured_completion(
+        Model(output), "Submit pharmacy Output", graph.PHARMACY_AGENT,
+        OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+        "", "", {}, {"kind": "ToolCallLoopDetected"},
+    )
+    assert completed["pharmacy_citations"][0]["claim_id"] == "ph_read"
+    assert completed["pharmacy_assessment"]["evidence_support_matrix"][0]["evidence_ids"] == ["ph_read"]
+
+    borrowed = json.loads(json.dumps(output))
+    borrowed_assessment = borrowed["pharmacy_assessment"]
+    borrowed_assessment["evidence_support_matrix"][0]["evidence_ids"] = []
+    borrowed_assessment["option_reviews"][0]["evidence_ids"] = []
+    borrowed_assessment["findings"] = [{
+        "finding_id": "ph_finding", "kind": "source_plan",
+        "owner": graph.PHARMACY_AGENT, "location": "evidence_support_matrix",
+        "description": "Unrelated source-plan finding", "repair_instruction": "Review the finding",
+        "option_ids": ["PO-01"], "evidence_ids": ["ph_read"],
+    }]
+    with pytest.raises(graph.SchemaContractValidationError, match="direct/partial without linking"):
+        graph._run_bounded_clinical_structured_completion(
+            Model(borrowed), "Submit pharmacy Output", graph.PHARMACY_AGENT,
+            OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+            "", "", {}, {"kind": "ToolCallLoopDetected"},
+        )
+
+    legitimate = json.loads(json.dumps(output))
+    assessment = legitimate["pharmacy_assessment"]
+    assessment["evidence_support_matrix"][0].update({
+        "support": "uncertain", "evidence_ids": [],
+        "limitations_and_next_step": "并非 available_citations 为空：已读窗口未覆盖该具体规则",
+    })
+    assessment["option_reviews"][0]["evidence_ids"] = []
+    assessment["evidence_obligations"] = [{
+        "obligation_id": "P-01", "option_ids": ["PO-01"], "drug_or_regimen": "drug",
+        "purpose": "implementation", "status": "partial_content",
+        "receipt_ids": ["E-pharmacy-read"],
+        "explanation": "The actual read window does not cover the requested rule",
+    }]
+    legitimate["pharmacy_citations"] = []
+    completed = graph._run_bounded_clinical_structured_completion(
+        Model(legitimate), "Submit pharmacy Output", graph.PHARMACY_AGENT,
+        OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+        "", "", {}, {"kind": "ToolCallLoopDetected"},
+    )
+    assert completed["pharmacy_citations"] == []
+
+    assessment["evidence_support_matrix"][0]["support"] = "direct"
+    with pytest.raises(graph.SchemaContractValidationError, match="direct/partial without linking"):
+        graph._run_bounded_clinical_structured_completion(
+            Model(legitimate), "Submit pharmacy Output", graph.PHARMACY_AGENT,
+            OncologyPharmacyOutput, "synthetic patient", {}, messages, [], False,
+            "", "", {}, {"kind": "ToolCallLoopDetected"},
+        )
+
+
 def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
     from core.revision_context import revision_source_context
     records = [
@@ -671,11 +1115,11 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
     ]
     text = revision_source_context(records, "primary-oncology-specialist")
     assert "One lesion shrank; one stable surgical bed." in text
-    assert '"claim":"Lesion shrank"' in text
-    assert '"claim":"Decompression is an option"' in text
-    assert '"dual_track_verified":true' in text
-    assert '"verification_method":"vlm_dual_track"' in text
-    assert '"document_id":"synthetic-image"' in text
+    assert '"claim": "Lesion shrank"' in text
+    assert '"claim": "Decompression is an option"' in text
+    assert '"dual_track_verified": true' in text
+    assert '"verification_method": "vlm_dual_track"' in text
+    assert '"document_id": "synthetic-image"' in text
     assert "large surgical physical passage" not in text
     assert "surgical replay arguments" not in text
     assert "full historical reasoning" not in text
@@ -685,6 +1129,37 @@ def test_revision_sources_keep_clinical_facts_without_reasoning_replay():
     assert "not clinical content" not in text
     assert "unavailable_for_clinical_revision" not in text
     assert len(text) < 10_000
+
+
+def test_large_revision_source_is_line_navigable_and_lossless():
+    from core.revision_context import revision_source_context
+    records = [{
+        "agent": "imaging-specialist", "output_id": "image-large", "source_revision": 0,
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"imaging_citations": [{
+            "claim_id": f"image-{index}", "claim": f"decision-{index}-" + "x" * 800,
+        } for index in range(150)]},
+    }]
+    text = revision_source_context(records, "primary-oncology-specialist")
+    assert len(text) > 100_000
+    assert max(map(len, text.splitlines())) < 1_000
+    restored = json.loads(text)
+    assert [claim["claim_id"] for claim in restored["clinical_output"]["imaging_citations"]] == [
+        f"image-{index}" for index in range(150)]
+
+
+def test_revision_line_formatting_does_not_reduce_semantic_capacity():
+    from core.revision_context import MAX_REVISION_CONTEXT_CHARS, revision_source_context
+    records = [{
+        "agent": "imaging-specialist", "output_id": "image-capacity", "source_revision": 0,
+        "status": "success", "extraction_method": "structured_response",
+        "output": {"imaging_citations": [{
+            "claim_id": f"image-{index}", "claim": f"decision-{index}-" + "x" * 800,
+        } for index in range(220)]},
+    }]
+    text = revision_source_context(records, "primary-oncology-specialist")
+    assert len(text) <= MAX_REVISION_CONTEXT_CHARS
+    assert len(json.loads(text)["clinical_output"]["imaging_citations"]) == 220
 
 
 def test_revision_dispatch_projects_each_worker_without_mutating_other_sources():
@@ -716,8 +1191,89 @@ def test_revision_dispatch_projects_each_worker_without_mutating_other_sources()
         assert "Clinical Output" not in state["revision_reason"]
         expected = "Correct exact finding" if index == 0 else "Check another finding"
         assert f'"required_action": "{expected}"' in state["revision_reason"]
+        assert '"location_details": "stable"' in state["revision_context"]
         assert state["source_revision"] >= 1
     assert output["reasoning"].startswith("history history")
+
+
+def test_preflight_reuses_downstream_projection_without_mutating_source(monkeypatch, tmp_path):
+    import core.v9_orchestrator_graph as graph
+    long_source = "FULL REPLAY SOURCE " * 500
+    output = {
+        "histology": "clinical field remains",
+        "oncology_citations": [{
+            "claim_id": "po-1", "claim": "clinical claim remains",
+            "citation": "synthetic source", "evidence_handle": "E-source",
+            "source_core_summary": long_source,
+            "tool_args": {"query": "replay payload must leave preflight"},
+            "tool_name": "fetch_evidence_receipt",
+        }],
+    }
+    captured = {}
+
+    class Structured:
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return SimpleNamespace(model_dump=lambda: {
+                "scanner_false_positive": True, "continue_pipeline": True,
+                "rationale": "synthetic", "revision_requests": [],
+            })
+
+    class Client:
+        def with_structured_output(self, schema):
+            return Structured()
+
+    monkeypatch.setattr(graph, "get_brain_client_langchain", lambda: Client())
+    monkeypatch.setattr(graph, "_scan_sa_evidence_coverage", lambda state: ["synthetic signal"])
+    monkeypatch.chdir(tmp_path)
+    graph.node_orchestrator_sa_preflight_review({
+        "patient_input": "synthetic", "run_contract_context": {},
+        "sa_outputs": [{"agent": "primary-oncology-specialist", "output": output,
+                        "output_id": "test/primary/0", "source_revision": 0,
+                        "status": "success", "extraction_method": "structured_response"}],
+        "sa_revision_tasks": {}, "sa_revision_requests": [],
+    })
+    prompt = captured["messages"][0].content
+    assert "# SA Preflight Review Skill" in prompt
+    assert "clinical field remains" in prompt and "clinical claim remains" in prompt
+    assert "FULL REPLAY SOURCE" in prompt
+    assert long_source not in prompt
+    assert "replay payload must leave preflight" not in prompt
+    assert "must not treat preview truncation as missing evidence" in prompt
+    assert output["oncology_citations"][0]["source_core_summary"] == long_source
+    assert output["oncology_citations"][0]["tool_args"]["query"] == "replay payload must leave preflight"
+
+
+def test_pharmacy_revision_dispatch_does_not_duplicate_upstream_output():
+    import core.v9_orchestrator_graph as graph
+    marker = "UNIQUE_UPSTREAM_CLINICAL_OBSERVATION"
+    state = {
+        "patient_input": "synthetic",
+        "run_contract_context": {
+            "pharmacy_review_v1": True,
+            "pharmacy_execution_mode": graph.PHARMACY_STABLE_EXECUTION,
+        },
+        "sa_revision_requests": [{
+            "agent": graph.PHARMACY_AGENT, "finding_id": "ph-task",
+            "instruction": "Correct the current pharmacy task",
+        }],
+        "sa_outputs": [{
+            "agent": "primary-oncology-specialist", "source_revision": 0,
+            "status": "success", "output_id": "test/primary/0",
+            "extraction_method": "structured_response",
+            "output": {"histology": marker},
+        }, {
+            "agent": graph.PHARMACY_AGENT, "source_revision": 0,
+            "status": "success", "output_id": "test/pharmacy/0",
+            "extraction_method": "structured_response", "output": {},
+        }],
+        "evidence_receipts": [],
+    }
+    send = graph.dispatch_sa_revisions(state)[0]
+    assert send.arg["agent_name"] == graph.PHARMACY_AGENT
+    assert send.arg["revision_context"] == ""
+    assert send.arg["clinical_context"].count(marker) == 1
+    assert send.arg["review_upstream_outputs"] == state["sa_outputs"]
 
 
 def test_prepared_revision_uses_canonical_task_without_duplicate_instructions():
@@ -840,8 +1396,8 @@ def test_pharmacy_revision_input_contains_current_context_exactly_once(monkeypat
         "evidence_receipts": [], "run_contract_context": {}, "sa_revision_tasks": {},
     })
     state = contexts[0]
-    assert state["clinical_context"] not in state["revision_context"]
-    assert "Unclosed repair tasks" in state["revision_context"]
+    assert state["revision_context"] == ""
+    assert "Unclosed repair tasks" in state["revision_reason"]
 
 
 def test_arbitration_projection_never_replays_per_claim_prompt_payloads():
@@ -933,7 +1489,9 @@ def test_unscoped_completion_boundary_is_a_lightweight_passthrough():
     stack = clinical_middleware_stack(None, None, [])
     assert [type(item) for item in stack] == [ClinicalOutputBoundaryMiddleware]
     stack[0].wrap_model_call(Request(), lambda request: seen.append(request.system_message.text))
-    assert "Do not read /conversation_history/" in seen[0]
+    assert "Do not read /conversation_history/" not in seen[0]
+    assert "exact /conversation_history/ path" in seen[0]
+    assert "do not browse unrelated history" in seen[0]
     assert "submit it now" in seen[0]
     assert seen[0].startswith("skills")
 
@@ -1141,14 +1699,15 @@ def test_revision_budget_completion_does_not_recover_pre_admission_rejection(mon
     assert record["output"] == {"assessment": "bounded current revision"}
 
 
-def test_clinical_revision_ignores_latest_old_schema_rejection(monkeypatch):
+@pytest.mark.parametrize("checkpoint_available", [True, False])
+def test_clinical_revision_task_survives_support_context_eviction(monkeypatch, checkpoint_available):
     import core.v9_orchestrator_graph as graph
     prior = [
         AIMessage(content="", tool_calls=[{
             "name": "FakeOutput", "id": "old-rejected", "args": {"assessment": "old rejected"},
         }]),
         ToolMessage(content="Error: old contract failure", tool_call_id="old-rejected"),
-    ]
+    ] if checkpoint_available else []
     new_call = {
         "name": "FakeOutput", "id": "revision-output", "args": {"assessment": "clinically revised"},
     }
@@ -1174,10 +1733,25 @@ def test_clinical_revision_ignores_latest_old_schema_rejection(monkeypatch):
         "is_revision": True, "source_revision": 1,
         "revision_reason": "CURRENT_BINDING_C1_REQUIREMENT",
         "revision_context": "CURRENT_BINDING_C1_CONTEXT",
+        "clinical_context": "CURRENT_BINDING_C1_CLINICAL_CONTEXT\n" + "D" * 205000,
     })["sa_outputs"][0]
-    prompt = seen["payload"]["messages"][0].content
-    assert "CURRENT_BINDING_C1_REQUIREMENT" in prompt
-    assert "CURRENT_BINDING_C1_CONTEXT" in prompt
+    task, supporting = seen["payload"]["messages"]
+    assert task.content.startswith("=== TARGETED REVISION REQUEST")
+    assert "CURRENT_BINDING_C1_REQUIREMENT" in task.content
+    assert "CURRENT_BINDING_C1_CLINICAL_CONTEXT" in supporting.content
+    assert "CURRENT_BINDING_C1_CONTEXT" in supporting.content
+    assert "Do not read /conversation_history/" not in task.content
+    assert len(supporting.content) > 200000
+
+    from deepagents.middleware.filesystem import _build_truncated_human_message
+    model_support = _build_truncated_human_message(
+        supporting, "/conversation_history/test.md").content
+    assert "CURRENT_BINDING_C1_REQUIREMENT" not in model_support
+    assert "CURRENT_BINDING_C1_REQUIREMENT" in task.content
+    if checkpoint_available:
+        assert "Address the targeted tasks before exploring supporting context" in task.content
+    else:
+        assert "checkpoint unavailable" in task.content
     assert record["output"] == {"assessment": "clinically revised"}
     assert record["extraction_method"] == "tool_calls"
 
@@ -1223,6 +1797,48 @@ def test_revision_completion_never_repairs_old_rejected_output(monkeypatch, fail
         assert record["execution_stop"]["kind"] == "SpecialistExecutionBudgetExceeded"
     assert record["output"] == {"assessment": "bounded current revision"}
     assert record["extraction_method"] == "direct_structured_completion"
+
+
+def test_revision_retry_before_first_event_does_not_duplicate_task_messages(monkeypatch):
+    import core.v9_orchestrator_graph as graph
+    output_call = {
+        "name": "FakeOutput", "id": "revision-output",
+        "args": {"assessment": "revised after retry"},
+    }
+
+    class PreEventRetryAgent:
+        def __init__(self):
+            self.messages = []
+            self.payloads = []
+
+        def get_state(self, config):
+            return SimpleNamespace(values={"messages": self.messages})
+
+        def stream(self, payload, **kwargs):
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                self.messages.extend(payload["messages"])
+                raise RuntimeError("429 too many requests")
+            assert payload is None
+            yield {"messages": [*self.messages, AIMessage(content="", tool_calls=[output_call]),
+                                ToolMessage(content="Output accepted", tool_call_id="revision-output")]}
+
+    agent = PreEventRetryAgent()
+    monkeypatch.setattr(graph.time, "sleep", lambda _: None)
+    monkeypatch.setattr(graph, "create_deep_agent", lambda **kwargs: agent)
+    monkeypatch.setattr(graph, "get_sa_config", lambda *args, **kwargs: {
+        "model": None, "system_prompt": "Submit FakeOutput",
+        "response_format": SimpleNamespace(schema=type("FakeOutput", (), {})),
+    })
+    record = graph.call_specialist({
+        "agent_name": "imaging-specialist", "patient_input": "synthetic",
+        "is_revision": True, "source_revision": 1,
+        "revision_reason": "PRE_EVENT_RETRY_TASK",
+    })["sa_outputs"][0]
+    assert len(agent.payloads) == 2
+    assert agent.payloads[1] is None
+    assert sum("PRE_EVENT_RETRY_TASK" in message.content for message in agent.messages) == 1
+    assert record["output"] == {"assessment": "revised after retry"}
 
 
 def test_transport_retry_shares_model_budget_and_never_restarts_at_zero(monkeypatch):

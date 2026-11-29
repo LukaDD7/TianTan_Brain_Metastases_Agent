@@ -125,13 +125,14 @@ class TestImagingOutputSchema(unittest.TestCase):
             max_diameter_cm=None,
             midline_shift=False,
             mass_effect_level="none",
-            edema_index=1.0,
+            edema_index=None,
         )
 
         output = ImagingOutput(**data)
 
         self.assertIsNone(output.lesion_count)
         self.assertIsNone(output.max_diameter_cm)
+        self.assertIsNone(output.edema_index)
         self.assertFalse(output.midline_shift)
 
     def test_decision_confidence_bounds(self):
@@ -320,17 +321,14 @@ class TestSKILLMDFrontmatter(unittest.TestCase):
         """Description must mention 'ImagingOutput' to document the output contract."""
         self.assertIn("ImagingOutput", self.frontmatter["description"])
 
-    def test_body_contains_latent_vs_deterministic_section(self):
-        """SKILL.md body must have a Latent vs. Deterministic section."""
-        self.assertIn("Latent vs. Deterministic", self.body)
+    def test_body_contains_execution_workflow(self):
+        self.assertIn("执行流程", self.body)
 
-    def test_body_contains_mandatory_workflow(self):
-        """SKILL.md body must have a Mandatory Execution Protocol section."""
-        self.assertIn("Mandatory Execution Protocol", self.body)
+    def test_body_contains_measurement_rules(self):
+        self.assertIn("数值纪律", self.body)
 
-    def test_body_contains_termination_rule(self):
-        """SKILL.md body must contain the termination rule."""
-        self.assertIn("CRITICAL TERMINATION RULE", self.body)
+    def test_body_contains_stop_conditions(self):
+        self.assertIn("停止条件", self.body)
 
 
 if __name__ == "__main__":

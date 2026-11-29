@@ -82,6 +82,11 @@ def test_withdrawal_requires_claim_scoped_action_reason_and_limitation():
         "ph_17 已撤回，因为没有证据支持；后续重新评估。",
     ]}
     assert require_complete_withdrawal_disclosure(chinese, "ph_17")["complete"] is True
+    embedded_label = {"pharmacy_assessment": {"limitations": (
+        "【local_rejected_alternatives 口径单列】ph_17：已撤回（withdrawn）；"
+        "缺乏支持；剩余限制：直接证据未取得；下一步：取得证据后重新评估。"
+    )}}
+    assert require_complete_withdrawal_disclosure(embedded_label, "ph_17")["complete"] is True
     negated_limit = {"local_rejected_alternatives": [
         "ph_17 withdrawn because unsupported; no remaining limitation or next step.",
     ]}
@@ -147,7 +152,11 @@ def test_withdrawal_disclosure_does_not_match_longer_or_negated_claim_ids():
             "will not be withdrawn", "撤回请求被驳回", "withdrawal was rejected",
             "待撤回", "拟撤回", "建议撤回", "未删除", "建议删除", "待移除",
             "删除计划已记录", "的删除将在下一版执行", "withdrawal is pending",
-            "撤回待执行", "撤回尚未完成"):
+            "撤回待执行", "撤回尚未完成", "withdrawal is not recommended; retain the claim",
+            "withdrawal: not recommended", "withdrawal — not recommended",
+            "withdrawal:not recommended", "withdrawn: no", "withdrawn = no",
+            "withdrawn=no", "withdrawal status: no", "withdrawal status:no",
+            "withdrawn? no, keep it"):
         negated = {"pharmacy_assessment": {"limitations": (
             f"ph_18 {statement}；后续重新评估。")}}
         assert require_complete_withdrawal_disclosure(negated, "ph_18")["complete"] is False
@@ -184,7 +193,7 @@ def test_withdrawal_disclosure_binds_collective_reference_and_current_action():
         assert require_complete_withdrawal_disclosure(excluded, "ph_18")["complete"] is False
 
 
-def test_withdrawn_task_has_no_nonexistent_claim_review():
+def test_withdrawn_task_review_does_not_require_duplicate_nlp_gate():
     from core.revision_review import review_submitted_revisions
     task = {
         "owner": "oncology-pharmacy-specialist", "finding_id": "binding_ph_17",
@@ -194,13 +203,51 @@ def test_withdrawn_task_has_no_nonexistent_claim_review():
         "required_action": "Read support or withdraw with disclosure",
         "acceptance_checks": [{"kind": "bound_claims", "claim_ids": ["ph_17"]}],
     }
+    parameters = (
+        "current_medications", "neutrophils", "platelets", "renal_function",
+        "hepatic_function", "prior_toxicity", "patient_preferences",
+    )
+    limitations = (
+        "ph_17 withdrawn because the prior source was unsupported; "
+        "remaining limitation: no direct evidence; next action: reassess after a direct read."
+    )
     record = {"agent": "oncology-pharmacy-specialist", "output_id": task["checked_output_id"],
               "source_revision": 2, "status": "success", "extraction_method": "tool_calls",
-              "output": {"pharmacy_assessment": {"limitations": ""}, "pharmacy_citations": []}}
+              "output": {
+                  "reasoning": "Synthetic pharmacy review",
+                  "pharmacy_assessment": {
+                      "medication_reconciliation": [], "option_reviews": [],
+                      "eligibility_and_safety": [], "monitoring_and_reassessment": [],
+                      "fact_checks": [{"parameter": parameter, "status": "missing",
+                                       "assessment": "Not supplied"} for parameter in parameters],
+                      "evidence_obligations": [], "findings": [], "limitations": limitations,
+                  },
+                  "pharmacy_citations": [],
+              }}
     key = task["owner"] + ":" + task["finding_id"]
+    from langchain_core.messages import AIMessage
+    parsed = {"revision_resolutions": [{
+        "owner": task["owner"], "finding_id": task["finding_id"], "status": "resolved",
+        "rationale": "The unsupported claim is absent and no dangling reference remains.",
+    }]}
+    raw = AIMessage(content="", tool_calls=[{
+        "name": "RevisionResolutionBatchOutput", "args": parsed, "id": "synthetic",
+    }])
+    raw.response_metadata = {"finish_reason": "tool_calls", "model_name": "test"}
+    raw.usage_metadata = {"input_tokens": 10, "output_tokens": 20}
+
+    class Call:
+        def invoke(self, messages):
+            return {"raw": raw, "parsed": parsed, "parsing_error": None}
+
+    class Auditor:
+        def with_structured_output(self, schema, include_raw=False):
+            return Call()
+
     review = review_submitted_revisions(
         {"sa_outputs": [record], "sa_revision_tasks": {key: task}},
-        auditor_config={"model": None}, invoke=lambda *args, **kwargs: None)
-    assert review["status"] == "not_required"
-    assert any("withdrawal_disclosure_required" in error for error in review["errors"])
-    assert review["sa_revision_tasks"][key]["status"] == "unresolved"
+        auditor_config={"model": Auditor()},
+        invoke=lambda call, messages, **kwargs: call(messages))
+    assert review["status"] == "complete"
+    assert review["errors"] == []
+    assert review["sa_revision_tasks"][key]["status"] == "resolved"

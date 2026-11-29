@@ -5,8 +5,12 @@ from skills_sa.oncology_pharmacy_sa.scripts.review_contract import source_contex
 
 def clinical_outputs():
     return [{"agent": "primary-oncology-specialist", "output_id": "test/primary/0", "source_revision": 0,
-             "status": "success", "extraction_method": "structured_response", "output": {"systemic_assessment": {
-                 "systemic_options": [{"option_id": "o1", "title": "await clarification", "components": []}]}}}]
+             "status": "success", "extraction_method": "structured_response", "output": {
+                 "reasoning": "Synthetic primary oncology assessment", "primary_tumor_type": "synthetic",
+                 "histology": None, "systemic_control_status": "unknown", "has_targetable_mutation": False,
+                 "cns_penetrance_level": "unknown", "recommended_systemic_drug": None,
+                 "oncology_citations": [], "local_rejected_alternatives": [], "systemic_assessment": {
+                     "systemic_options": [{"option_id": "o1", "title": "await clarification", "components": []}]}}}]
 
 
 def pharmacy_output(outputs=None, patient_input=""):

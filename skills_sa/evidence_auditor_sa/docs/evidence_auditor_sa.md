@@ -25,6 +25,10 @@ Each `AuditFinding` contains:
 - `ebm_level_correctness: bool` — is the EBM level label accurate?
 - `audit_comments: str` — explanation if any field is False
 
+The current evidence-handoff active-claim transport (`RawAuditFinding`) additionally returns:
+- `revision_action`: `preserve` for direct support; otherwise `replace` or `withdraw`
+- `revision_claim`: for `replace` only, the complete atomic wording directly supported by the same source (maximum 1600 characters); otherwise null
+
 ## EGR Formula
 
 ```

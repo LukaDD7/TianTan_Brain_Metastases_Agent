@@ -3,9 +3,12 @@ from copy import deepcopy
 import json
 import re
 from types import SimpleNamespace
+import unicodedata
 
 from core.evidence_receipts import validate_receipt
-from core.pharmacy_execution_ledger import LABEL_TOOLS, build_pharmacy_execution_ledger
+from core.pharmacy_execution_ledger import (
+    LABEL_TOOLS, build_pharmacy_execution_ledger, execution_body_present,
+)
 from skills.evidence_reliability.scripts.handoff import receipt_handle
 from skills.evidence_reliability.scripts.identity import SECTION_ALIASES, drug_key, route_key
 from skills_sa.oncology_pharmacy_sa.scripts.review_contract import (
@@ -79,6 +82,14 @@ def _name_keys(value):
         if part and part != value:
             names.append(part)
     for value in names:
+        qualifiers = re.findall(r"[（(]([^()（）]*)[）)]", str(value or ""))
+        base = re.sub(r"\s*[（(][^()（）]*[）)]", "", str(value or "")).strip()
+        base_key, base_recognized = drug_key(base)
+        if base_recognized and any(
+                qualifier_recognized and qualifier_key != base_key
+                for qualifier_key, qualifier_recognized in (
+                    drug_key(qualifier.strip()) for qualifier in qualifiers)):
+            raise ValueError("conflicting_drug_name_identities:" + str(value))
         for name in _target_names(value):
             key, recognized = drug_key(name)
             if key:
@@ -94,7 +105,40 @@ def _patient_parameter_monitoring(obligation):
     return parameter_label in {"给药前安全参数核验", "安全参数核验"}
 
 
-def _obligation_metadata(obligation, table, upstream_outputs):
+def _has_visible_fact_ref(value):
+    return isinstance(value, str) and any(
+        not char.isspace() and unicodedata.category(char) != "Cf"
+        for char in value)
+
+
+def _external_interaction_reconciliation_error(obligation, external_key, rows):
+    matches = [
+        (index, row) for index, row in enumerate(rows or [])
+        if isinstance(row, dict) and external_key in _name_keys(row.get("drug_name"))
+    ]
+    requirements = {
+        "component_kind=drug": lambda row: row.get("component_kind", "drug") == "drug",
+        "status=current|recent|held": lambda row: row.get("status") in {"current", "recent", "held"},
+        "nonblank_fact_ref": lambda row: _has_visible_fact_ref(row.get("fact_ref")),
+    }
+    per_row = [
+        f"row{index}:" + "|".join(
+            name for name, satisfied in requirements.items() if not satisfied(row))
+        for index, row in matches
+    ]
+    unmet = ["matching_drug_name"] if not matches else per_row
+    return (
+        "external_interaction_medication_not_reconciled:"
+        + str(obligation.get("obligation_id"))
+        + "; target=" + str(obligation.get("drug_or_regimen"))
+        + "; option_ids=" + json.dumps(obligation.get("option_ids") or [])
+        + "; required medication_reconciliation: drug_name identity=" + external_key
+        + ", component_kind=drug, status=current|recent|held, nonblank fact_ref"
+        + "; unmet=" + ";".join(unmet)
+    )
+
+
+def _obligation_metadata(obligation, table, upstream_outputs, medication_reconciliation=None):
     selected = _selected_options(
         obligation.get("option_ids") or [], table,
         location=f"evidence_obligations.{obligation.get('obligation_id')}")
@@ -154,6 +198,20 @@ def _obligation_metadata(obligation, table, upstream_outputs):
                 unselected_keys.update(_name_keys(name))
     missing_or_unsatisfied = missing | unsatisfied_class_keys
     combination = bool(COMBINATION_SEPARATOR_RE.search(str(obligation.get("drug_or_regimen"))))
+    if (not matched and obligation.get("purpose") == "interaction" and selected
+            and not combination and len(targets) == 1):
+        external_key = next(iter(targets))
+        reconciled = any(
+            isinstance(row, dict)
+            and row.get("component_kind", "drug") == "drug"
+            and row.get("status") in {"current", "recent", "held"}
+            and _has_visible_fact_ref(row.get("fact_ref"))
+            and external_key in _name_keys(row.get("drug_name"))
+            for row in medication_reconciliation or [])
+        if reconciled:
+            return [], external_key, None
+        raise ValueError(_external_interaction_reconciliation_error(
+            obligation, external_key, medication_reconciliation))
     if (missing_or_unsatisfied & unselected_keys
             and (combination or not matched)):
         raise ValueError(
@@ -175,7 +233,22 @@ def _obligation_metadata(obligation, table, upstream_outputs):
         if route not in UNKNOWN_ROUTES:
             routes.add(route)
     expected_route = next(iter(routes)) if len(routes) == 1 else None
+    raw_names = {
+        component.get("raw_drug_name").strip() for component in matched
+        if isinstance(component.get("raw_drug_name"), str)
+        and component.get("raw_drug_name").strip()
+    }
     canonical_drug = next(iter(matched_target_keys)) if len(matched_target_keys) == 1 else None
+    if len(matched_target_keys) == 1 and len(raw_names) == 1:
+        raw_name = next(iter(raw_names))
+        raw_key, raw_recognized = drug_key(raw_name)
+        same_component_identity = all(
+            component_recognized and component_key == raw_key
+            for component_key, component_recognized in (
+                drug_key(component["drug_name"]) for component in matched))
+        if (raw_recognized and same_component_identity
+                and not COMBINATION_SEPARATOR_RE.search(raw_name)):
+            canonical_drug = raw_name
     return names, canonical_drug, expected_route
 
 
@@ -201,20 +274,6 @@ def _label_sections(body):
         return {}
     return {_canonical_section(str(name)): text for name, text in sections.items()
             if isinstance(text, str) and text}
-
-
-def _non_label_body_present(body):
-    def present(value):
-        if isinstance(value, str):
-            return bool(value.strip())
-        if isinstance(value, list):
-            return any(present(item) for item in value)
-        if isinstance(value, dict):
-            return any(present(value.get(key)) for key in (
-                "text", "abstract", "content", "passage", "summary", "snippet"))
-        return False
-
-    return any(present(body.get(key)) for key in ("text", "hits", "articles", "trials"))
 
 
 def _continuation_pending(value):
@@ -267,7 +326,7 @@ def _execution_shape(matches, reads_by_parent):
         reads = reads_by_parent.get(row["receipt_id"], [])
         if row["tool_name"] in LABEL_TOOLS:
             sections = _label_sections(body)
-            has_body = has_body or bool(sections)
+            has_body = has_body or execution_body_present(row, body)
             observed = set(attempt["observed_sections"])
             requested = set(attempt["required_sections"])
             required.update(observed & requested if requested else observed)
@@ -283,7 +342,7 @@ def _execution_shape(matches, reads_by_parent):
         else:
             successful = (body.get("status") == "success"
                           and body.get("retrieval_status") not in FAILED | {"partial_content"})
-            body_present = _non_label_body_present(body)
+            body_present = execution_body_present(row, body)
             has_body = has_body or body_present
             if (not successful or not body_present or _continuation_pending(body)
                     or not _raw_body_complete(attempt, row, reads)):
@@ -309,6 +368,9 @@ def _status(matches, has_body, complete):
         return BLOCKED
     if all(status in FAILED for status in statuses):
         return "attempted_failed"
+    if (not has_body and all(
+            status in FAILED | {BLOCKED, "success", "partial"} for status in statuses)):
+        return "attempted_failed"
     if any(status in FAILED | {BLOCKED} for status in statuses):
         return "partial_content"
     return "fulfilled" if has_body and complete else "partial_content"
@@ -320,7 +382,7 @@ def _contract_findings(hydrated, upstream_outputs, receipts, context, pharmacy_s
     try:
         OncologyPharmacyOutput.model_validate(hydrated)
     except (TypeError, ValueError) as exc:
-        raise ValueError("pharmacy_output_schema_validation_failed") from exc
+        raise ValueError(f"pharmacy_output_schema_validation_failed: {exc}") from exc
     assessment = hydrated["pharmacy_assessment"]
     record = {
         "agent": PHARMACY_AGENT,
@@ -341,9 +403,14 @@ def _contract_findings(hydrated, upstream_outputs, receipts, context, pharmacy_s
 
 
 def _obligation_clinical_identity(row):
+    drug_parts = [part for part in COMBINATION_SEPARATOR_RE.split(
+        str(row.get("drug_or_regimen") or "")) if part]
+    drug_keys = set()
+    for part in drug_parts:
+        drug_keys.update(_name_keys(part))
     return (
         tuple(sorted(str(option_id) for option_id in row.get("option_ids") or [])),
-        str(row.get("drug_or_regimen") or ""),
+        tuple(sorted(drug_keys)),
         str(row.get("purpose") or ""),
     )
 
@@ -365,6 +432,9 @@ def _obligation_rows(output, *, location):
 
 
 def reject_new_unattempted_obligations(prior_output, candidate_output):
+    prior_assessment = (prior_output or {}).get("pharmacy_assessment") or {}
+    if not isinstance(prior_assessment.get("evidence_obligations"), list):
+        return
     prior = {
         obligation_id: _obligation_clinical_identity(row)
         for obligation_id, row in _obligation_rows(
@@ -393,24 +463,24 @@ def validate_obligation_withdrawals(prior_output, candidate_output, *, authorize
     current = _obligation_rows(candidate_output, location="candidate")
     removed = sorted(set(prior) - set(current))
 
-    def complete_disclosure(output, obligation_id, *, explicit_next_step=False):
+    def complete_disclosure(output, obligation_id, *, explicit_next_step=False,
+                            require_reason=True):
         assessment = (output or {}).get("pharmacy_assessment") or {}
         return require_complete_withdrawal_disclosure({
             "pharmacy_assessment": {"limitations": assessment.get("limitations") or ""},
-        }, obligation_id, require_explicit_next_step=explicit_next_step)["complete"]
+        }, obligation_id, require_explicit_next_step=explicit_next_step,
+            require_reason=require_reason)["complete"]
 
-    current_claims = {
-        row.get("claim_id") for row in (candidate_output or {}).get("pharmacy_citations") or []
-        if isinstance(row, dict)
-    }
-    historical = sorted(
-        set(disclosed_withdrawal_ids(prior_assessment.get("limitations") or ""))
-        - set(current) - current_claims)
+    historical = disclosed_withdrawal_ids(prior_assessment.get("limitations") or "")
     for obligation_id in historical:
         explicit_next_step = complete_disclosure(
-            prior_output, obligation_id, explicit_next_step=True)
+            prior_output, obligation_id, explicit_next_step=True, require_reason=False)
+        require_reason = not explicit_next_step or complete_disclosure(
+            prior_output, obligation_id, explicit_next_step=explicit_next_step,
+            require_reason=True)
         if not complete_disclosure(
-                candidate_output, obligation_id, explicit_next_step=explicit_next_step):
+                candidate_output, obligation_id, explicit_next_step=explicit_next_step,
+                require_reason=require_reason):
             raise ValueError("withdrawal_disclosure_must_remain_visible:" + obligation_id)
 
     if not removed:
@@ -423,7 +493,9 @@ def validate_obligation_withdrawals(prior_output, candidate_output, *, authorize
     table = _options(source_options)
     for obligation_id in removed:
         try:
-            _obligation_metadata(prior[obligation_id], table, upstream_outputs)
+            _obligation_metadata(
+                prior[obligation_id], table, upstream_outputs,
+                prior_assessment.get("medication_reconciliation"))
         except ValueError as exc:
             if str(exc) != "obligation_has_no_selected_source_component:" + obligation_id:
                 raise ValueError(
@@ -433,15 +505,11 @@ def validate_obligation_withdrawals(prior_output, candidate_output, *, authorize
             raise ValueError(
                 "evidence_obligation_withdrawal_requires_unmatched_source_component:"
                 + obligation_id)
-        if not complete_disclosure(
-                candidate_output, obligation_id, explicit_next_step=True):
-            raise ValueError(
-                "Complete withdrawal disclosure required for " + obligation_id
-                + ": name the obligation, its clinical removal reason, and remaining limitation/next step")
 
 
 def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipts,
-                            context, pharmacy_scope, require_complete_matrix=True) -> dict:
+                            context, pharmacy_scope, require_complete_matrix=True,
+                            validate_contract=True) -> dict:
     """Hydrate mechanical fields without changing clinical text or source hash."""
     hydrated = deepcopy(output)
     assessment = hydrated["pharmacy_assessment"]
@@ -463,8 +531,7 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
 
     ledger = build_pharmacy_execution_ledger(receipts, context, pharmacy_scope)
     rows = {row["receipt_id"]: row for row in receipts or ()
-            if isinstance(row, dict) and row.get("scope_id") == pharmacy_scope
-            and validate_receipt(row, context)}
+            if isinstance(row, dict) and validate_receipt(row, context)}
     reads_by_parent = {}
     for read in ledger["reads"]:
         reads_by_parent.setdefault(read["parent_receipt_id"], []).append(read)
@@ -474,7 +541,8 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
     for obligation in assessment.get("evidence_obligations") or []:
         try:
             components, canonical_drug, expected_route = _obligation_metadata(
-                obligation, table, upstream_outputs)
+                obligation, table, upstream_outputs,
+                assessment.get("medication_reconciliation"))
         except ValueError as exc:
             structural_errors.append(str(exc))
             continue
@@ -492,7 +560,10 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
         for attempt, row in matches:
             if row["tool_name"] not in LABEL_TOOLS:
                 continue
-            identity = _object(row.get("result_json")).get("identity") or {}
+            body = _object(row.get("result_json"))
+            if "no_hits" in {body.get("status"), body.get("retrieval_status")}:
+                continue
+            identity = body.get("identity") or {}
             value = _jurisdiction(identity.get("jurisdiction"))
             if value:
                 jurisdictions[value.casefold()] = value
@@ -511,6 +582,8 @@ def hydrate_pharmacy_output(output, *, upstream_outputs, source_options, receipt
     if structural_errors:
         raise ValueError(";".join([*structural_errors, *unattempted]))
 
+    if not validate_contract:
+        return hydrated
     findings = _contract_findings(
         hydrated, upstream_outputs, receipts, context, pharmacy_scope)
     for obligation in assessment.get("evidence_obligations") or []:

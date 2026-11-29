@@ -18,6 +18,18 @@ MAX_SUBMITTED_OBSERVATION_CHARS = 4_000
 MAX_SUBMITTED_REVIEW_OUTPUT_CHARS = 80_000
 MAX_SUBMITTED_REVIEW_BATCH_CHARS = 120_000
 
+CLAIM_WITHDRAWAL_DISCLOSURE_INSTRUCTION = (
+    "When correcting, qualifying or re-finding an existing claim, keep its exact claim_id; "
+    "do not rename it or replace it with multiple new IDs. If withdrawing, remove the old "
+    "claim and every evidence/reference link to its ID, and add a separate "
+    "local_rejected_alternatives entry for each withdrawn ID, with the exact claim ID in "
+    "the entry, stating: withdrawn; why the prior wording lacked support; the remaining "
+    "limitation; and the next action. An old ID that disappears through renaming or "
+    "splitting is also withdrawn and needs its own disclosure. A newly independent claim "
+    "does not inherit the old claim's review or closure. Do not put this disclosure only "
+    "in reasoning, which the independent reviewer cannot see."
+)
+
 # Source-owned clinical facts/options; free-text reasoning and transport
 # diagnostics are deliberately excluded. Every schema's citations are handled
 # separately because their claims carry decision-relevant provenance handles.
@@ -110,7 +122,7 @@ def _looks_like_cited_claim(value):
 def _bounded_clinical_value(value, limit=MAX_SUBMITTED_OBSERVATION_CHARS):
     """Do not truncate a submitted clinical statement or drop list elements."""
     if isinstance(value, str):
-        if len(value) > limit:
+        if limit is not None and len(value) > limit:
             raise ValueError(
                 f"Submitted clinical observation exceeds {limit} chars; "
                 "the full Output remains in the checkpoint, but it cannot be clinically reviewed losslessly."
@@ -120,12 +132,13 @@ def _bounded_clinical_value(value, limit=MAX_SUBMITTED_OBSERVATION_CHARS):
         return [_bounded_clinical_value(item, limit) for item in value]
     if isinstance(value, dict):
         if _looks_like_cited_claim(value):
-            return review_citation_projection(value)
+            return review_citation_projection(value, max_chars=limit)
         return {key: _bounded_clinical_value(item, limit) for key, item in value.items()}
     return deepcopy(value)
 
 
-def review_citation_projection(claim):
+def review_citation_projection(
+        claim, *, include_source_summary=False, max_chars=MAX_SUBMITTED_OBSERVATION_CHARS):
     """Keep exact clinical text and evidence identity; never truncate a handle."""
     projected = {
         field: deepcopy(claim.get(field)) for field in (
@@ -134,17 +147,20 @@ def review_citation_projection(claim):
             "verified", "verification_method",
         ) if claim.get(field) is not None
     }
-    for field in ("claim_id", "claim", "citation", "evidence_handle", "evidence_receipt_id"):
+    if include_source_summary and claim.get("source_core_summary") is not None:
+        projected["source_core_summary"] = deepcopy(claim["source_core_summary"])
+    for field in ("claim_id", "claim", "citation", "evidence_handle", "evidence_receipt_id",
+                  *(("source_core_summary",) if include_source_summary else ())):
         value = projected.get(field)
-        if isinstance(value, str) and len(value) > MAX_SUBMITTED_OBSERVATION_CHARS:
+        if max_chars is not None and isinstance(value, str) and len(value) > max_chars:
             raise ValueError(
-                f"Submitted citation field {field} exceeds {MAX_SUBMITTED_OBSERVATION_CHARS} chars; "
+                f"Submitted citation field {field} exceeds {max_chars} chars; "
                 "exact clinical text and evidence handles cannot be truncated for review."
             )
     return projected
 
 
-def submitted_clinical_observation(output):
+def submitted_clinical_observation(output, *, enforce_limits=True):
     """Bound one submitted Output without inferring SA fields from report labels.
 
     Citation provenance stays in the checkpoint: claim/citation text, levels and
@@ -152,15 +168,16 @@ def submitted_clinical_observation(output):
     has its own narrow evidence projection in ``core.audit_identity``.
     """
     projected = {}
+    limit = MAX_SUBMITTED_OBSERVATION_CHARS if enforce_limits else None
     claim_fields = {name for name, _ in iter_claim_collections(output)}
     for key, value in (output or {}).items():
         if key in _OBSERVATION_FIELDS and key not in claim_fields:
-            projected[key] = _bounded_clinical_value(value)
+            projected[key] = _bounded_clinical_value(value, limit)
     for key, value in iter_claim_collections(output):
-        projected[key] = [review_citation_projection(claim) for claim in value
+        projected[key] = [review_citation_projection(claim, max_chars=limit) for claim in value
                           if isinstance(claim, dict)]
     serialized = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
-    if len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
+    if enforce_limits and len(serialized) > MAX_SUBMITTED_REVIEW_OUTPUT_CHARS:
         raise ValueError(
             f"Submitted clinical observation exceeds {MAX_SUBMITTED_REVIEW_OUTPUT_CHARS} chars; "
             "refine the source output before clinical review instead of silently dropping evidence."
@@ -181,8 +198,9 @@ def revision_source_context(records, owner):
         header = {"agent": agent, "output_id": record.get("output_id"),
                   "source_revision": record.get("source_revision"), "status": status}
         body = _clinical_observation(output)
-        parts.append(json.dumps({"source": header, "clinical_output": body},
-                                ensure_ascii=False, separators=(",", ":")))
+        rendered = json.dumps({"source": header, "clinical_output": body},
+                              ensure_ascii=False, indent=2)
+        parts.append("\n".join(line.lstrip(" ") for line in rendered.splitlines()))
     text = "\n\n".join(parts)
     if len(text) <= MAX_REVISION_CONTEXT_CHARS:
         return text
@@ -230,6 +248,9 @@ def revision_task_instructions(tasks):
                 "mechanical_failures", "attempts",
             ) if task.get(key) not in (None, [], {})
         }
+        if any(isinstance(check, dict) and check.get("kind") == "bound_claims"
+               for check in task.get("acceptance_checks") or []):
+            row["withdrawal_disclosure_contract"] = CLAIM_WITHDRAWAL_DISCLOSURE_INSTRUCTION
         feedback = _review_feedback(task.get("clinical_review"))
         if feedback is not None:
             row["prior_clinical_review"] = feedback

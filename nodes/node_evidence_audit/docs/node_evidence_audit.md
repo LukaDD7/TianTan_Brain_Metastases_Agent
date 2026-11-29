@@ -53,19 +53,22 @@ resp = llm.invoke([
 # Regex-parse first JSON block from response
 ```
 
-This fallback produces a best-effort EGR score without deep-agent tool use.
+This fallback still has to return the required structured audit. Tool-reading
+text or a bare score without the required findings is `incomplete`, not EGR=0.
 
 ## Known limits
 
-1. **EGR granularity**: The auditor scores at the report level, not per claim.
-   A report with one uncited critical claim and nine supported claims may still
-   pass if the auditor scores EGR = 0.9.
+1. **EGR granularity**: Legacy report-level scores can hide one unsupported
+   critical claim among supported claims. Handoff v1 instead audits every active
+   claim and derives EGR/SCR from those per-claim judgments.
 2. **Fallback quality**: The direct LLM fallback does not perform citation
    retrieval — it relies solely on the model's training knowledge. EGR scores
    from the fallback path are less reliable.
 3. **SA call failure**: If both deep-agent and direct LLM calls fail (network
-   error, quota), `egr_score` defaults to 0.0 and `audit_passed` to False,
-   blocking submission. The error is captured in `audit_result["_error"]`.
+   error, quota), the audit is `incomplete`, `egr_score` is null, and
+   `audit_passed` is False, blocking submission without misrepresenting an
+   execution failure as zero grounded evidence. The error is captured in
+   `audit_result["_error"]` and `audit_result["audit_execution_error"]`.
 4. **audit_passed semantics**: Both `node_evidence_audit` and `node_gate_1`
    use the same deterministic audit-quality rule. EGR must be >= 0.85,
    `support_consistency_rate` must be >= 0.85 when present, and auditor

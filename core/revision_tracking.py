@@ -1,7 +1,7 @@
 """Execution checks for repair tasks; clinical closure belongs to the auditor."""
 from copy import deepcopy
 
-from core.clinical_output_admission import valid_clinical_output
+from core.clinical_output_admission import valid_clinical_output, valid_submitted_clinical_output
 from core.evidence_receipts import digest
 from core.specialist_output_hydration import iter_specialist_claim_collections
 from skills.evidence_reliability.scripts.binding import is_patient_record_claim
@@ -32,6 +32,10 @@ _BINDING_REASONS = {
     'parent_receipt_has_no_successful_evidence':
         'The read receipt\'s parent tool call did not return successful evidence; the underlying '
         'query must be re-executed successfully before reading and citing it.',
+    'normalization_metadata_is_not_clinical_evidence':
+        'Drug-name normalization is operational metadata, not clinical evidence. Do not read or '
+        'query this receipt again; withdraw the unsupported claim and disclose the remaining '
+        'source limitation instead.',
     'unknown_or_ambiguous_run_handle':
         'The cited run/owner handle does not resolve to exactly one receipt in this run; cite the '
         'receipt\'s exact handle from list_run_receipts instead.',
@@ -146,6 +150,19 @@ def _reopen_contradictory_mechanical_closure(task):
     _preserve_clinical_review(task)
     task.update(status="awaiting_clinical_review", mechanical_failures=[])
     task.pop("clinical_review", None)
+
+
+def _migrate_binding_acceptance(task):
+    finding_id = str(task.get("finding_id") or "")
+    if not finding_id.startswith("binding_"):
+        return
+    checks = task.setdefault("acceptance_checks", [])
+    if any(isinstance(check, dict) and check.get("kind") == "bound_claims"
+           for check in checks):
+        return
+    claim_id = finding_id.removeprefix("binding_")
+    if claim_id:
+        checks.append({"kind": "bound_claims", "path": "", "claim_ids": [claim_id]})
 
 
 def prepare_tasks(state, latest):
@@ -348,6 +365,9 @@ def prepare_tasks(state, latest):
                        "baseline_output_id": baseline_output_id,
                        "baseline_revision": baseline_revision,
                        "attempts": prior.get("attempts", 0)}
+    for task in ledger.values():
+        if isinstance(task, dict):
+            _migrate_binding_acceptance(task)
     for key in deleted:
         if key not in ledger:
             ledger[key] = None
@@ -400,6 +420,17 @@ def valid_binding_findings(record):
     return findings
 
 
+def pharmacy_mechanical_observation_valid(workflow_validation):
+    if not isinstance(workflow_validation, dict):
+        return False
+    return not any(
+        isinstance(row, dict)
+        and row.get("owner") == "oncology-pharmacy-specialist"
+        and row.get("kind") == "execution"
+        and row.get("location") == "pharmacy_assessment"
+        for row in workflow_validation.get("findings") or [])
+
+
 def _mechanical_observation(task, record, workflow_validation):
     if not valid_clinical_output(record) or workflow_validation is None:
         return None
@@ -413,6 +444,9 @@ def _mechanical_observation(task, record, workflow_validation):
                    for row in findings if isinstance(row, dict))
     findings = [row for row in (workflow_validation or {}).get("findings") or []
                 if isinstance(row, dict)]
+    if (task.get("owner") == "oncology-pharmacy-specialist"
+            and not pharmacy_mechanical_observation_valid(workflow_validation)):
+        return None
     present = any((row.get("owner"), str(row.get("finding_id"))) == (task.get("owner"), finding_id)
                   for row in findings)
     if task.get("owner") == "oncology-pharmacy-specialist":
@@ -489,6 +523,7 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
     for key, task in result.items():
         if not isinstance(task, dict):
             continue
+        _migrate_binding_acceptance(task)
         _reopen_contradictory_mechanical_closure(task)
         record = records.get(task["owner"], {})
         legacy_identity = task.get("legacy_withdrawal_reconciliation")
@@ -497,7 +532,47 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                 or legacy_identity.get("checked_output_id") != record.get("output_id")
                 or legacy_identity.get("checked_revision") != record.get("source_revision")):
             task.pop("legacy_withdrawal_reconciliation", None)
-        force_acceptance_evaluation = False
+        disclosure_identity = task.get("withdrawal_disclosure_reconciliation")
+        if disclosure_identity and (
+                not isinstance(disclosure_identity, dict)
+                or disclosure_identity.get("checked_output_id") != record.get("output_id")
+                or disclosure_identity.get("checked_revision") != record.get("source_revision")):
+            task.pop("withdrawal_disclosure_reconciliation", None)
+            disclosure_identity = None
+        disclosure_elements = None
+        if disclosure_identity:
+            if not valid_submitted_clinical_output(record):
+                task.pop("withdrawal_disclosure_reconciliation", None)
+                disclosure_identity = None
+            else:
+                from core.local_pharmacy_patch import (
+                    _withdrawal_disclosure_elements, withdrawal_disclosure_visible,
+                )
+                disclosure_elements = _withdrawal_disclosure_elements(record["output"])
+                claim_ids = disclosure_identity.get("claim_ids")
+                if (not isinstance(claim_ids, list)
+                        or disclosure_identity.get("disclosure_sha256") != digest(disclosure_elements)
+                        or not all(isinstance(cid, str) and cid and withdrawal_disclosure_visible(
+                            record["output"], cid, elements=disclosure_elements)
+                                   for cid in claim_ids)):
+                    task.pop("withdrawal_disclosure_reconciliation", None)
+                    disclosure_identity = None
+        reconciled_withdrawals = set((disclosure_identity or {}).get("claim_ids") or [])
+        bound_claim_check = any(
+            check.get("kind") == "bound_claims"
+            for check in task.get("acceptance_checks") or []
+            if isinstance(check, dict))
+        same_record_identity = (
+            task.get("checked_output_id") == record.get("output_id")
+            and task.get("checked_revision") == record.get("source_revision"))
+        withdrawal_reconciliation = (
+            bound_claim_check
+            and task.get("status") in {"resolved", "awaiting_clinical_review"}
+            and same_record_identity
+            and ("withdrawn_claim_ids" not in task
+                 or (bool(task.get("withdrawn_claim_ids"))
+                     and not reconciled_withdrawals.issuperset(task["withdrawn_claim_ids"]))))
+        force_acceptance_evaluation = withdrawal_reconciliation
         legacy_withdrawal_check = False
         if task.get("closure_policy") == "mechanical_absence":
             present = _mechanical_observation(task, record, workflow_validation)
@@ -505,13 +580,11 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                 task["current_workflow_finding_present"] = False
                 same_identity = (task.get("checked_output_id") == record.get("output_id")
                                  and task.get("checked_revision") == record.get("source_revision"))
-                legacy_withdrawal_check = (
-                    "withdrawn_claim_ids" not in task
-                    and any(check.get("kind") == "bound_claims"
-                            for check in task.get("acceptance_checks") or []))
-                if task.get("status") == "resolved" and same_identity and not legacy_withdrawal_check:
+                legacy_withdrawal_check = withdrawal_reconciliation
+                if task.get("status") == "resolved" and same_identity and not withdrawal_reconciliation:
                     continue
-                force_acceptance_evaluation = bool(task.get("acceptance_checks"))
+                force_acceptance_evaluation = (
+                    force_acceptance_evaluation or bool(task.get("acceptance_checks")))
                 if not force_acceptance_evaluation:
                     _submit_mechanical_task(task, record)
                     continue
@@ -536,8 +609,11 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
         if record.get("status") != "success" or record.get("extraction_method") not in {"structured_response", "tool_calls", "direct_structured_completion"}:
             failures.append("No new successful structured output")
         output = record.get("output") or {}
-        if not valid_clinical_output(record):
+        if not valid_clinical_output(record) or not isinstance(output, dict):
             output = {}
+        elif (record.get("agent") == "oncology-pharmacy-specialist"
+              and not isinstance(output.get("pharmacy_assessment"), dict)):
+            output = {**output, "pharmacy_assessment": {}}
         for check in task.get("acceptance_checks", []):
             kind = check.get("kind")
             value = _at_path(output, check.get("path", ""))
@@ -565,8 +641,28 @@ def evaluate_tasks(ledger, latest, workflow_validation=None, attempt_keys=None):
                         failures.append("Claim lacks a valid executed read/source binding: " + cid)
             else:
                 failures.append("Unknown acceptance check: " + str(kind))
+        if withdrawn:
+            from core.local_pharmacy_patch import (
+                _withdrawal_disclosure_elements, withdrawal_disclosure_visible,
+            )
+            if disclosure_elements is None:
+                disclosure_elements = _withdrawal_disclosure_elements(output)
+            for cid in sorted(set(withdrawn)):
+                if not withdrawal_disclosure_visible(output, cid, elements=disclosure_elements):
+                    failures.append(
+                        f"withdrawal_disclosure_required:{cid}; restore the exact claim ID or "
+                        "disclose its withdrawal in a separate local_rejected_alternatives entry")
         same_identity = (task.get("checked_output_id") == record.get("output_id")
                          and task.get("checked_revision") == record.get("source_revision"))
+        if withdrawn and not failures:
+            task["withdrawal_disclosure_reconciliation"] = {
+                "checked_output_id": record.get("output_id"),
+                "checked_revision": record.get("source_revision"),
+                "claim_ids": sorted(set(withdrawn)),
+                "disclosure_sha256": digest(disclosure_elements),
+            }
+        else:
+            task.pop("withdrawal_disclosure_reconciliation", None)
         if task.get("status") == "resolved":
             _preserve_clinical_review(task)
             if legacy_withdrawal_check and same_identity:

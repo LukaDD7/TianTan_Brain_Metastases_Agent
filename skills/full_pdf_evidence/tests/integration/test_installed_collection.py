@@ -6,7 +6,6 @@ from skills.full_pdf_evidence.scripts.runtime import resolve_profile,load_snapsh
 from core.evidence_policy import validate_context,evidence_context
 from core.sa_configs import get_sa_config
 from skills.clinical_evidence_retrieval import list_evidence_corpora
-from nodes.node_citation_verify.scripts.verify_citations import CITATION_TOOL_REGISTRY
 
 
 def installed():
@@ -38,7 +37,8 @@ def test_shared_specialist_registration_and_replay():
             assert tools['view_evidence_page'].response_format=='content_and_artifact'
             assert {'search_evidence','read_evidence_page'}.issubset(tools)
         cid=catalog['hits'][0]['provenance']['corpus_id']
-        r=json.loads(CITATION_TOOL_REGISTRY['view_evidence_page'](cid,1));assert r['status']=='success'
+        content,_=tools['view_evidence_page'].func(cid,1)
+        r=json.loads(content[0]['text']);assert r['status']=='success'
         assert r['source_provenance']['pdf_pages']==[1]
 
 

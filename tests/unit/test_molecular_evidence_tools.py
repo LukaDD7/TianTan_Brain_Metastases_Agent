@@ -444,6 +444,31 @@ def test_cns_drug_db_lorlatinib_pmids_are_not_known_bad_unrelated_records():
     assert {"33207094", "35605188", "36535300", "30413378"}.issubset(set(result["pmid"]))
 
 
+@pytest.mark.parametrize("alias,canonical", [
+    ("戈沙妥珠单抗", "sacituzumab govitecan"),
+    ("Trodelvy", "sacituzumab govitecan"),
+    ("艾立布林", "eribulin"),
+    ("Halaven", "eribulin"),
+    ("左乙拉西坦", "levetiracetam"),
+    ("levetiracetam", "levetiracetam"),
+    ("左甲状腺素", "levothyroxine"),
+    ("左甲状腺素钠", "levothyroxine"),
+    ("优甲乐", "levothyroxine"),
+    ("levothyroxine sodium", "levothyroxine"),
+    ("daraxonrasib", "daraxonrasib"),
+    ("RMC-6236", "daraxonrasib"),
+    ("irinotecan hydrochloride", "irinotecan"),
+    ("盐酸伊立替康", "irinotecan"),
+    ("Vegzelma", "bevacizumab"),
+])
+def test_normalize_drug_name_resolves_case17_generic_and_brand_identities(alias, canonical):
+    result = json.loads(normalize_drug_name_skill(alias))
+
+    assert result["status"] == "success"
+    assert result["normalization_status"] == "matched_alias"
+    assert result["canonical_drug_name"] == canonical
+
+
 def test_normalize_drug_name_disambiguates_ivonescimab_from_ivosidenib():
     result = json.loads(normalize_drug_name_skill("依沃西单抗"))
 

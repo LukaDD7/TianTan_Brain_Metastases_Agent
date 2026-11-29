@@ -126,7 +126,7 @@ class TestPrimaryOncologyOutputValidation:
 
     def test_cns_penetrance_level_valid_literals(self):
         """Each valid cns_penetrance_level should pass."""
-        for level in ("high", "medium", "low", "none"):
+        for level in ("high", "medium", "low", "none", "unknown"):
             out = PrimaryOncologyOutput(**_valid_primary_oncology_output(
                 cns_penetrance_level=level
             ))
@@ -338,40 +338,26 @@ class TestSKILLMDBody:
         with open(_SKILL_MD_PATH, "r", encoding="utf-8") as fh:
             return fh.read()
 
-    def test_body_has_latent_vs_deterministic_section(self, skill_md_body):
-        assert "Latent vs. Deterministic" in skill_md_body, (
-            "SKILL.md body must contain a 'Latent vs. Deterministic' section"
-        )
+    def test_body_starts_with_patient_decision_problem(self, skill_md_body):
+        assert "从病历形成决策问题" in skill_md_body
 
-    def test_body_has_core_mission_section(self, skill_md_body):
-        assert "核心职责" in skill_md_body, (
-            "SKILL.md body must contain the '核心职责' section from the system prompt"
-        )
+    def test_body_covers_molecular_and_disease_guidelines(self, skill_md_body):
+        assert "分子与疾病指南" in skill_md_body
 
-    def test_body_has_stay_in_lane_section(self, skill_md_body):
-        assert "航道限制" in skill_md_body, (
-            "SKILL.md body must contain the '航道限制' section from the system prompt"
-        )
+    def test_body_covers_candidate_drugs_and_cns_evidence(self, skill_md_body):
+        assert "候选药物与 CNS 证据" in skill_md_body
 
-    def test_body_has_guideline_first_section(self, skill_md_body):
-        assert "指南优先协议" in skill_md_body, (
-            "SKILL.md body must contain the '指南优先协议' section"
-        )
+    def test_body_covers_options_safety_and_output(self, skill_md_body):
+        assert "方案、安全与输出" in skill_md_body
 
-    def test_body_has_skill_usage_section(self, skill_md_body):
-        assert "Mandatory Execution Protocol" in skill_md_body, (
-            "SKILL.md body must contain the 'Mandatory Execution Protocol' section"
-        )
+    def test_body_defines_citation_drafts_and_stop_conditions(self, skill_md_body):
+        assert "引用草稿与停止条件" in skill_md_body
 
-    def test_body_has_efficiency_constraints_section(self, skill_md_body):
-        assert "效率约束" in skill_md_body, (
-            "SKILL.md body must contain the '效率约束' section"
-        )
+    def test_body_requires_abstract_verification_for_cns_numbers(self, skill_md_body):
+        assert "pubmed_fetch_pmids_skill" in skill_md_body
 
-    def test_body_has_pubmed_fallback_section(self, skill_md_body):
-        assert "PubMed 搜索回退策略" in skill_md_body, (
-            "SKILL.md body must contain the 'PubMed 搜索回退策略' section"
-        )
+    def test_body_does_not_make_fixed_retrieval_counts_a_goal(self, skill_md_body):
+        assert "固定检索次数不是目标" in skill_md_body
 
     def test_body_mentions_forbidden_tools(self, skill_md_body):
         """The body must explicitly list the forbidden tools."""

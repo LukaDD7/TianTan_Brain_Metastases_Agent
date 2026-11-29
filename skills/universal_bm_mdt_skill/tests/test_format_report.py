@@ -68,7 +68,7 @@ def test_unexecuted_safety_gate_and_missing_agreement_stay_unavailable():
     assert "阻断 (Safety Violation)" not in html
     assert "Major warnings 未评估" in html
     assert "未生成结构化冲突记录；一致性统计未提供" in markdown
-    assert "**证据扎根率 (EGR)**: `N/A`" in markdown
+    assert "**外部证据扎根率 (EGR)**: `N/A`" in markdown
     assert "**证据扎根率 (EGR)**: `0.000`" not in markdown
 
 
@@ -371,7 +371,7 @@ def test_formatter_prefers_final_gate_1_metrics_over_stale_audit_result():
         },
     )
 
-    assert "**证据扎根率 (EGR)**: `1.000`" in markdown
+    assert "**外部证据扎根率 (EGR)**: `1.000`" in markdown
     assert "**支持一致率 (SCR)**: `1.000`" in markdown
     assert "AUDIT PASSED" in markdown
     assert "<td>1.000</td>" in html

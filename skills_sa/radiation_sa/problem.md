@@ -25,6 +25,6 @@ Select the optimal local radiation modality (SRS, fSRT, WBRT, or Hippocampal-spa
 - Reviewed schemas/v6_expert_schemas.py lines 274–365: RadiationOutput, RecommendedRegimen, HistoricalTreatment.
 - Reviewed `skills_sa/radiation_sa/SKILL.md` for 核心职责, 航道限制, 指南优先协议 (NCCN-first), 效率约束 (max 35 tool calls).
 - Reviewed skills/_agent_sources/radiation-oncology/: pdf-inspector and pubmed-search available.
-- Current V9 ACI requires guideline discovery/search/fetch with corpus_id and physical line ranges; `dose_dual_track_verified` must be true only after independent traceable evidence confirms the same dose.
+- Current V9 ACI requires guideline discovery/search/fetch with corpus_id and physical line ranges; each current or alternative dose needs an actual supporting citation and handle.
 - Confirmed pubmed_search_skill is supplement/fallback only when guideline evidence is insufficient.
 - Confirmed Stage 2 dispatch via dispatch_stage_2() in core/v9_orchestrator_graph.py.

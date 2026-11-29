@@ -13,6 +13,9 @@ CLINICAL_HISTORY_PREVIEW_CHARS = 500
 CLINICAL_HISTORY_MAX_HITS = 4
 EVIDENCE_WORKSET_MAX_SOURCES = 8
 EVIDENCE_WORKSET_MAX_READS = 4
+EVIDENCE_WORKSET_MAX_EXECUTION_ATTEMPTS = 8
+EVIDENCE_WORKSET_MAX_NESTED_ATTEMPTS = 6
+CLINICAL_HISTORY_MAX_NESTED_ATTEMPTS = 6
 EVIDENCE_WORKSET_PREVIEW_CHARS = 240
 DOWNSTREAM_SOURCE_PREVIEW_CHARS = 1200
 RECEIPT_READ_CHARS = 12000
@@ -34,7 +37,7 @@ _PROJECTION_KEYS = (
     "reason", "tool_name", "origin_tool_name", "origin_tool_args_json", "source_kind",
     "source_provenance", "corpus_id", "line_range", "identity", "interaction_found",
     "interaction_status", "retryable", "body_chars", "reused", "clinical_approval",
-    "stop", "result_version", "pdf_page", "offset", "text_sha256", "source_is_excerpt",
+    "attempts", "attempts_omitted", "stop", "result_version", "pdf_page", "offset", "text_sha256", "source_is_excerpt",
 )
 _PROVENANCE_KEYS = (
     "document_id", "source_sha256", "source_version", "pdf_pages", "block_id",
@@ -45,8 +48,31 @@ _EXECUTION_ATTEMPT_KEYS = (
     "handoff_version", "status", "retrieval_status", "original_retrieval_status", "reason",
     "tool_name", "origin_tool_name", "origin_tool_args_json", "tool_args_json", "identity",
     "receipt_handle", "evidence_receipt_id", "evidence_handle", "requested_handle",
-    "resolved_source_handle", "parent_receipt_id", "continuation_handle", "retryable",
+    "resolved_source_handle", "parent_receipt_id", "continuation_handle", "retryable", "attempts",
+    "attempts_omitted",
 )
+_FAILED_RETRIEVAL_STATUSES = {
+    "error", "no_hits", "blocked_by_policy", "duplicate_call_suppressed", "metadata_only",
+}
+
+
+def _failed_result(data):
+    return (data.get("status") in _FAILED_RETRIEVAL_STATUSES | {"partial"}
+            or data.get("original_retrieval_status") in _FAILED_RETRIEVAL_STATUSES
+            or (data.get("original_retrieval_status") == "partial_content"
+                and data.get("source_kind") == "raw_body"))
+
+
+def _bound_nested_attempts(projected, limit):
+    if "attempts" not in projected:
+        return
+    from skills.evidence_reliability.scripts.handoff import bounded_attempts
+    previous = projected.get("attempts_omitted", 0)
+    if not isinstance(previous, int) or previous < 0:
+        previous = 0
+    projected["attempts"], omitted = bounded_attempts(projected["attempts"], limit)
+    if previous or omitted:
+        projected["attempts_omitted"] = previous + omitted
 
 
 def clinical_context_token_limit():
@@ -87,9 +113,10 @@ def _tool_name(tool):
 class SpecialistToolVisibilityMiddleware(AgentMiddleware):
     """Do not advertise generic harness capabilities to a clinical specialist."""
 
-    def __init__(self, agent_name):
-        self.excluded = (_IMAGING_HIDDEN_TOOLS if agent_name == "imaging-specialist"
-                         else _NON_IMAGING_HIDDEN_TOOLS)
+    def __init__(self, agent_name, exclude_tools=()):
+        baseline = (_IMAGING_HIDDEN_TOOLS if agent_name == "imaging-specialist"
+                    else _NON_IMAGING_HIDDEN_TOOLS)
+        self.excluded = tuple(dict.fromkeys([*baseline, *exclude_tools]))
 
     def wrap_model_call(self, request, handler):
         visible = [tool for tool in request.tools if _tool_name(tool) not in self.excluded]
@@ -126,9 +153,11 @@ class SpecialistToolVisibilityMiddleware(AgentMiddleware):
 def _with_completion_boundary(request):
     instruction = (
         "Clinical SA completion boundary: the current task, recent results, and recoverable "
-        "evidence handles are sufficient working memory. Do not read /conversation_history/, "
-        "restart retrieval, or delegate a subagent merely to reconstruct the transcript. "
-        "Re-read an exact receipt only when its evidence is needed. If required evidence is "
+        "evidence handles are sufficient working memory. Do not restart retrieval or delegate "
+        "a subagent merely to reconstruct the transcript. If the current supporting-context "
+        "preview provides an exact /conversation_history/ path, read_file may recover more of "
+        "that input; do not browse unrelated history. Re-read an exact receipt only when its "
+        "evidence is needed. If required evidence is "
         "absent, disclose that limitation in the structured Output and submit it now. "
         "Do not claim unexecuted tools."
     )
@@ -186,13 +215,28 @@ class SpecialistExecutionGuardMiddleware(AgentMiddleware):
                 f"Clinical specialist reached {self.max_model_calls} model calls without an admitted Output")
         self.counter["model_calls"] += 1
 
+    def _with_execution_budget(self, request):
+        remaining = self.max_model_calls - self.model_calls
+        if remaining >= 10 or not hasattr(request, "override"):
+            return request
+        original = getattr(request, "system_message", None)
+        content = [*original.content_blocks] if original is not None else []
+        content.append({"type": "text", "text": (
+            f"Execution budget: model call {self.model_calls}/{self.max_model_calls}; "
+            f"{remaining} calls remain after this request. Do not open new broad retrieval. "
+            "Use already-read evidence and only exact receipt reads required for a cited claim. "
+            f"Submit {self.output_schema_name or 'the structured Output'} as soon as clinically sufficient. "
+            "If evidence is incomplete, disclose the limitation and submit instead of exhausting the budget."
+        )})
+        return request.override(system_message=SystemMessage(content_blocks=content))
+
     def wrap_model_call(self, request, handler):
         self._before_model_call(request.messages)
-        return handler(request)
+        return handler(self._with_execution_budget(request))
 
     async def awrap_model_call(self, request, handler):
         self._before_model_call(request.messages)
-        return await handler(request)
+        return await handler(self._with_execution_budget(request))
 
 
 def _downstream_read_request(citation):
@@ -328,6 +372,7 @@ def _project_receipt_content(message):
             data.get(key) for key in ("handoff_version", "receipt_handle", "evidence_handle")):
         return None
     projected = {key: deepcopy(data[key]) for key in _PROJECTION_KEYS if key in data}
+    _bound_nested_attempts(projected, CLINICAL_HISTORY_MAX_NESTED_ATTEMPTS)
     original_chars = len(message.content)
     projected["history_projection"] = {
         "kind": "older_evidence_tool_result",
@@ -346,7 +391,9 @@ def _project_receipt_content(message):
     text = data.get("text")
     if isinstance(text, str):
         projected.pop("text", None)
-        if len(text) <= CLINICAL_HISTORY_PREVIEW_CHARS and not data.get("truncated"):
+        if _failed_result(data):
+            pass
+        elif len(text) <= CLINICAL_HISTORY_PREVIEW_CHARS and not data.get("truncated"):
             projected["text"] = text
         else:
             projected["text_preview"] = text[:CLINICAL_HISTORY_PREVIEW_CHARS]
@@ -366,9 +413,63 @@ def _project_receipt_content(message):
     return json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
 
 
+def _framework_file_read_calls(messages):
+    calls = {}
+    for message in messages:
+        for call in getattr(message, "tool_calls", None) or []:
+            if call.get("name") != "read_file" or not call.get("id"):
+                continue
+            args = call.get("args") or {}
+            if not isinstance(args, dict):
+                continue
+            path = args.get("file_path")
+            if (isinstance(path, str)
+                    and path.startswith(("/conversation_history/", "/large_tool_results/"))):
+                calls[call["id"]] = {
+                    key: deepcopy(args[key]) for key in ("file_path", "offset", "limit")
+                    if key in args
+                }
+    return calls
+
+
+def _project_framework_file_read(message, call):
+    if (not isinstance(message.content, str) or message.artifact is not None
+            or len(message.content) <= CLINICAL_HISTORY_PREVIEW_CHARS):
+        return None
+    projected = {
+        "history_projection": {
+            "kind": "older_framework_file_read",
+            "original_chars": len(message.content),
+            "read_arguments": call,
+        },
+        "text_preview": message.content[:CLINICAL_HISTORY_PREVIEW_CHARS],
+        "text_preview_truncated": True,
+        "read_instruction": (
+            "Only the latest framework file-read batch is retained in full. Use the current "
+            "task-scoped inputs and executed evidence handles; do not reconstruct the "
+            "transcript with overlapping bulk reads. The original message remains in the checkpoint."
+        ),
+    }
+    return json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+
+
 def project_clinical_history(messages, keep_recent=CLINICAL_HISTORY_TAIL_MESSAGES):
     """Project only the model request; never mutate checkpoint messages or receipts."""
     messages = list(messages)
+    file_read_calls = _framework_file_read_calls(messages)
+    file_read_result_ids = {
+        message.tool_call_id for message in messages
+        if isinstance(message, ToolMessage) and message.tool_call_id in file_read_calls
+    }
+    latest_file_read_call_ids = set()
+    for message in reversed(messages):
+        batch = {
+            call["id"] for call in (getattr(message, "tool_calls", None) or [])
+            if call.get("id") in file_read_result_ids
+        }
+        if batch:
+            latest_file_read_call_ids = batch
+            break
     output_call_ids = {
         call.get("id")
         for message in messages
@@ -383,6 +484,11 @@ def project_clinical_history(messages, keep_recent=CLINICAL_HISTORY_TAIL_MESSAGE
                 and message.tool_call_id not in output_call_ids
                 and "Output" not in str(message.name or "")):
             content = _project_receipt_content(message)
+        if (content is None and isinstance(message, ToolMessage)
+                and message.tool_call_id in file_read_calls
+                and message.tool_call_id not in latest_file_read_call_ids):
+            content = _project_framework_file_read(
+                message, file_read_calls[message.tool_call_id])
         if content is None:
             projected.append(message)
         else:
@@ -407,13 +513,15 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
                 data.get(key) for key in ("handoff_version", "receipt_handle", "evidence_handle")):
             continue
         successful_read = (
-            data.get("status") == "success" and data.get("evidence_handle")
-            and isinstance(data.get("text"), str) and data.get("offset") is not None
+            data.get("status") == "success" and not _failed_result(data)
+            and data.get("evidence_handle") and isinstance(data.get("text"), str)
+            and data.get("offset") is not None
         )
         if not successful_read:
             attempt = {
                 key: deepcopy(data[key]) for key in _EXECUTION_ATTEMPT_KEYS if key in data
             }
+            _bound_nested_attempts(attempt, EVIDENCE_WORKSET_MAX_NESTED_ATTEMPTS)
             attempt_key = json.dumps(attempt, sort_keys=True, ensure_ascii=False, default=str)
             if attempt_key not in seen_attempts:
                 seen_attempts.add(attempt_key)
@@ -458,9 +566,14 @@ def build_evidence_workset(messages, max_sources=EVIDENCE_WORKSET_MAX_SOURCES):
             "next_read": deepcopy(plan["next_read"]),
             "text_preview": source["text_preview"],
         })
+    execution_attempts_omitted = max(
+        0, len(execution_attempts) - EVIDENCE_WORKSET_MAX_EXECUTION_ATTEMPTS)
+    if execution_attempts_omitted:
+        execution_attempts = execution_attempts[-EVIDENCE_WORKSET_MAX_EXECUTION_ATTEMPTS:]
     return {
         "kind": "executed_evidence_workset", "sources": projected,
         "sources_omitted": 0, "execution_attempts": execution_attempts,
+        "execution_attempts_omitted": execution_attempts_omitted,
         "instruction": (
             "These windows and execution attempts actually occurred. Cite successful evidence_handle "
             "values directly; do not reread a window merely to reconstruct a citation. For new text, "
@@ -482,13 +595,23 @@ def _with_evidence_workset(request, messages):
 class ClinicalHistoryProjectionMiddleware(AgentMiddleware):
     """Bound repeated replay of old evidence without a model-generated summary."""
 
-    def wrap_model_call(self, request, handler):
+    def _project_request(self, request):
+        from core.tool_dedup_guard import sync_receipt_replay_visibility
+
         messages = project_clinical_history(request.messages)
-        return handler(_with_evidence_workset(request, messages))
+        tool_functions = {
+            _tool_name(tool): getattr(tool, "func", tool)
+            for tool in getattr(request, "tools", []) if _tool_name(tool)
+        }
+        sync_receipt_replay_visibility(
+            request.messages, messages, tool_functions, is_failed_result=_failed_result)
+        return _with_evidence_workset(request, messages)
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._project_request(request))
 
     async def awrap_model_call(self, request, handler):
-        messages = project_clinical_history(request.messages)
-        return await handler(_with_evidence_workset(request, messages))
+        return await handler(self._project_request(request))
 
 
 def _clinical_filesystem_middleware(backend, agent_name):
@@ -499,8 +622,9 @@ def _clinical_filesystem_middleware(backend, agent_name):
         "Use read_file, ls, glob and grep only for patient imaging/PDF inputs and disclosed "
         "skill instructions in the configured read-only backend. Do not write files or execute shell."
         if imaging else
-        "Use read_file only for an exact run-local /large_tool_results/ path returned by a tool. "
-        "Do not use filesystem tools for guidelines, patient facts or transcript reconstruction."
+        "Use read_file only for an exact run-local /large_tool_results/ path returned by a tool "
+        "or an exact /conversation_history/ path in the current supporting-context preview. "
+        "Do not use filesystem tools for guidelines, unrelated patient facts or transcript reconstruction."
     )
     middleware = FilesystemMiddleware(backend=backend, system_prompt=prompt)
     allowed = {"read_file", "ls", "glob", "grep"} if imaging else {"read_file"}
@@ -517,14 +641,19 @@ def clinical_middleware_stack(model, backend, extra, agent_name=None):
     from deepagents.middleware.summarization import create_summarization_middleware
 
     backend = backend or StateBackend()
+    extra = list(extra or [])
+    visibilities = [item for item in extra if isinstance(item, SpecialistToolVisibilityMiddleware)]
+    excluded = [tool for item in visibilities for tool in item.excluded]
+    visibility = SpecialistToolVisibilityMiddleware(agent_name, exclude_tools=excluded)
+    extra = [item for item in extra if not isinstance(item, SpecialistToolVisibilityMiddleware)]
     return [
         _clinical_filesystem_middleware(backend, agent_name),
         ClinicalHistoryProjectionMiddleware(),
         create_summarization_middleware(model, backend),
         PatchToolCallsMiddleware(),
         ClinicalOutputBoundaryMiddleware(),
-        SpecialistToolVisibilityMiddleware(agent_name),
-        *(extra or []),
+        visibility,
+        *extra,
     ]
 
 

@@ -20,7 +20,7 @@ lead to incorrect drug selection.
 | **Final drug recommendation synthesis** | Yes — but ONLY after Steps 2–4 (oncokb_query_skill, cns_drug_db_skill, guideline ACI/PubMed as needed) have returned results | No | Synthesis of tool-confirmed evidence levels, tool-confirmed CNS penetrance, and guideline/literature framework into a clinical recommendation is the SA's core latent value — but it is downstream of, not independent of, the deterministic steps |
 | **KDP votes** | Yes — based on tool-confirmed mutation evidence, CNS penetrance, and NCCN framework gathered in prior steps | No (schema Pydantic validation enforces valid option sets) | Votes are latent judgment FROM deterministic facts; a vote must not be cast before all relevant tool calls have returned |
 | **`decision_confidence` float** | Yes — final calibration | Partially — base score follows: Level 1 → 0.90, Level 2 → 0.70, Level 3 → 0.50, Level 4 → 0.30 per citation; final adjustment for clinical uncertainty is LLM judgment | Base confidence is rule-based per evidence level; the LLM adjusts for completeness and conflicting signals |
-| **Citation self-verification** | No | Yes — `verified: true` is set only when the corresponding tool call (oncokb_query_skill, cns_drug_db_skill, pubmed_search_skill) positively returned the cited value | Prevents hallucinated citations; a citation without a matching tool return must have `verified: false` |
+| **Citation execution metadata** | No | Yes — Python binds the claim's actual evidence handle to execution receipts and restores tool arguments, source identity and verification state | The model supplies the clinical claim and exact handle, not self-reported replay metadata |
 | **Routing (which agent runs next)** | No | Yes — `triage_resolver.py` and `dispatch_stage_1()` in orchestrator | This SA has no routing authority |
 
 ## Boundary Rules Summary
@@ -31,7 +31,7 @@ lead to incorrect drug selection.
 
 2. **CNS penetrance is always tool-sourced.** Never state a BBB classification or penetrance
    rate without having called `cns_drug_db_skill(drug_name=<drug>)` in the current session.
-   If the tool returns "not found", annotate with `[需专家复核]` and set `verified: false`.
+   If the tool returns "not found", disclose the evidence gap and use `unknown`, not `none`.
    The drug must first appear in the explicit patient-specific `candidate_drug_list`.
    Do not query CNS penetrance for example drugs, generic memory-based options, or
    drugs from a different tumor/mutation context.

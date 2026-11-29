@@ -1,27 +1,21 @@
 # node_citation_verify — Latent/Deterministic Boundary
 
-## Deterministic ONLY
+## Deterministic only
 
-Every decision in this node is deterministic:
+| Step | Logic |
+|------|-------|
+| Identify citations | Read `json.loads(final_report)["claim_citations"]` |
+| Classify patient observation | Apply the explicit patient-record and source-marker contract |
+| Bind external evidence | Resolve the explicit handle to a valid current-run receipt |
+| Check saved result | Require positive evidence and a permitted source |
+| Check pinned provenance | Compare the claim's original source identity/hash with the saved receipt |
+| Set verified flag | Record physical provenance only |
 
-| Step | Logic | Why deterministic |
-|------|-------|-------------------|
-| Identify citations | `json.loads(final_report)["claim_citations"]` | Pure data extraction |
-| Classify observation | `"Patient MRI" in citation or tool_name is None` | String match |
-| Replay tool call | `REGISTRY[tool_name](**tool_args)` | Same args → same result |
-| Check result | `"NOT FOUND" not in result and "ERROR" not in result` | String match |
-| Set verified flag | Boolean assignment | Arithmetic |
-
-## No LLM involvement
-
-This node must never call any LLM. The "does text X exist in file Y" question is a
-grep-equivalent operation, not a semantic judgment. The SA answered it already.
+This node never calls an LLM or executes an evidence tool. `physical_replay_status` is a retained serialization field name; it describes saved-receipt validation, not a new tool execution.
 
 ## Boundary with evidence-auditor SA
 
-- **node_citation_verify**: physical traceability (does the source text exist?)
-- **evidence-auditor SA**: EBM level correctness + support consistency (does the text actually support the claim?)
+- **node_citation_verify**: receipt identity, scope, source hash, policy, and positive saved result.
+- **evidence-auditor SA**: evidence level, semantic support, patient applicability, and report-level clinical safety.
 
-The auditor receives `final_report` with `verified` flags already set by this node.
-It must NOT redo physical traceability. It should skip verified=True citations for
-physical checks and focus on semantic consistency.
+The claim auditor receives only the active claim batch, saved source excerpt, and patient record. It does not repeat physical receipt validation. Report wording and citation roles are reviewed once at report level.

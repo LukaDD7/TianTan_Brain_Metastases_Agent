@@ -20,7 +20,7 @@ description: 系统治疗方案级决策、实施条件、适用性和复评；�
 ## 1. 病历先读成一个决策问题
 
 1. 说明本次需要解决什么：继续获益方案、因毒性暂缓/调整、确认进展再换线、CNS与颅外不同步或仅能条件讨论。记录clinical_as_of；无日期则null，不能把生成日期当患者资料日期。
-2. 逐段提取治疗episode：原始药名/标准名、组件、途径、起止、明确线次或null、不同部位反应、停药/减量原因和毒性及恢复。每个事实保留病历标题/段落/原句定位fact_ref。维持、再挑战、减量不自动算新线。`start_date`/`end_date`只能填病历明确写出的日期，并分别填`observed`和对应`*_date_fact_ref`。没有原句时日期和basis均保持null/unknown；下一线开始、住院日、影像日或药物顺序不能机械推导精确停药日。确有原文明确支持近似推断时才标`inferred`，并在`response_by_compartment`写出推断依据和限制，绝不冒充原始停药记录。**同一疗程最后一剂/最后一个周期的日期不等于确证停药日期**：若原句明确是完整计划疗程的末次给药，且需要保留这个时间锚点，`end_date_basis`填`last_recorded_administration`，`end_date_fact_ref`必须以`last_recorded_administration:`开头并保留支持末次给药的完整原句，同时在`response_by_compartment`说明这不是已确证的永久停药日期；否则保持null/unknown。不得把该basis用于`start_date`。
+2. 逐段提取治疗episode：原始药名/标准名、组件、途径、起止、明确线次或null、不同部位反应、停药/减量原因和毒性及恢复。每个事实保留病历标题/段落/原句定位fact_ref。维持、再挑战、减量不自动算新线。`start_date`/`end_date`只能填病历明确写出的日期，并分别填`observed`和对应`*_date_fact_ref`。没有原句时日期和basis均保持null/unknown；下一线开始、住院日、影像日或药物顺序不能机械推导精确停药日。确有原文明确支持近似推断时才标`inferred`，并在`response_by_compartment`写出推断依据和限制，绝不冒充原始停药记录。**同一疗程最后一剂/最后一个周期的日期不等于确证停药日期**：若原句明确是完整计划疗程的末次给药，且需要保留这个时间锚点，`end_date_basis`填`last_recorded_administration`，`end_date_fact_ref`必须以`last_recorded_administration:`开头并保留支持末次给药的完整原句，同时填`end_date_is_confirmed_permanent_stop=false`；否则保持null/unknown。`response_by_compartment`与`change_reason`可记录一致的临床解释和推断限制，但不以措辞代替上述结构化字段。病历明确记录永久停药且`end_date_basis=observed`时该布尔值填true；其他observed/inferred/unknown情形填null，false只用于last_recorded_administration。不得把该basis用于`start_date`。
 3. current_regimen是对象，含components[]与identity_uncertainty。每个组件标current/recent/held/stopped/historical/unknown和日期。末次单药不能证明其他两药永久停用，也不能自动继续原三联；不清楚建current_regimen_unclear gap。
 4. 区分颅外、脑实质、线性LM/CSF、结节/髓内，分别记录活动性/反应/未知。不要把笼统“PR”扩展到所有区室。
 5. 明确体能、器官功能/血象的实际值、日期、来源、毒性史、患者意愿与可及性。历史正常值不是当前可给药依据。拒绝化疗属于需要尊重并澄清范围的事实，不能静默覆盖。
@@ -79,7 +79,7 @@ eligibility_and_safety把两条链分开：rule_statement+rule_evidence_ids是�
 
 systemic_options[]稳定option_id；action为continue/hold/modify/switch/supportive/contingent；写目标区室、完整组件、理由、选择条件、限制、备选和不选原因。实际药物组件的component_kind保持默认drug，无需额外填写；只有不指代任何具体药物的hold/supportive规划占位才显式写component_kind=non_drug_placeholder，未收录、身份不明或未来可能选择的真实药物仍是drug，不得标成占位。患者偏好、既往失败和毒性、支持与复评进入比较；不把“能进脑”排在病理/人群/线次适用性之前。
 
-每个高影响claim在oncology_citations写稳定claim_id，例如po_e01，不用REF-X；bundle的evidence_ids/rule_evidence_ids只能引用这些claim_id。来源工具参数必须足够回放，source_core_summary包含原文核心段落和条件。固定库命中同时复制source_provenance的document_id/source_sha256/source_version/pdf_pages/block_id/extraction_version/quality_status/corpus_id/line_range，不能编hash/页码。
+每个高影响claim在oncology_citations写稳定claim_id，例如po_e01，不用REF-X；bundle的evidence_ids/rule_evidence_ids只能引用这些claim_id。source_core_summary保留支持文本和适用条件，外部claim复制真实完整evidence_handle；患者事实才用N/A和无handle。病历引句优先连续复制；省略号只能跨完整句子或字段，不能在句内删词或拼接半句。不要填写verified、source_agent、工具参数、传播路径或source_provenance，程序从真实回执恢复原文、hash、页码和回放信息。
 
 evidence_alignment逐高影响claim区分physical_replay_status、semantic_support_status、patient_applicability；明确疾病/病理、分子亚型、线次/暴露、完整组合、途径、CNS活动状态及终点。尚未回放写not_checked，不能自称replayable。区分clinical_cns_outcome/systemic_outcome/pharmacokinetic/patient_prior_response/safety_label/guideline。本人PR只能是patient_prior_response；ALK→ROS1、IV→鞘内、稳定→活动BM或不同ADC毒性必须注明证据边界，不能借一个适应证推整个组合的等级。主动记录相关阴性证据。
 
@@ -91,6 +91,8 @@ decision_gaps包含gap_id、gap_type、option_ids、已知信息、决策影响�
 
 收到主席修订时先回答目标gap/option/claim，替换整份bundle，旧方案不混入新revision；不必重复全部检索，复用仍有效且在本run权限内的证据。预算不足时明确尚未完成的具体任务，不能假装已经核验。
 
+修订中若撤回claim，必须删除该claim及其全部evidence/reference链接，并在`local_rejected_alternatives`为每个撤回ID单独写一项，每项开头写出精确claim ID，并说明：已撤回、原措辞为何缺乏支持、剩余限制和下一步。不能只写在reasoning，也不能用其他方案的一般性排除说明代替逐ID披露；披露后仍须独立审核。
+
 ## 7. 证据策略
 
 run的evidence_policy、manifest及日期是权威边界。doctor_collection_only只用列出的医生块；offline_fixed只用固定manifest及显式标签快照；被审旧报告不是本轮正证据。blocked_by_policy需作为资源缺口处理，不能换外部客户端、文件、委派工具绕行。模型推理服务联网与外部证据联网不同；不要宣称全系统air-gapped。standard允许授权工具取证但仍遵守版本、内容及适用性要求。
@@ -98,21 +100,6 @@ run的evidence_policy、manifest及日期是权威边界。doctor_collection_onl
 资源日期晚于临床时点时明确这是回顾性新证据视角，不能伪装当时已知；knowledge_cutoff之外资料不得用于正证据。无日期保留未知。
 
 
-## 完整PDF共享证据库（1.0.0-rc.1）
+## 回执边界
 
-如本次profile提供doctor_full_*文档，先用list_evidence_corpora查看33篇共享目录和日期/质量标记，再按本专科问题调用search_evidence；corpus_id为空可显式跨全文库检索。结果的retrieval_mode/semantic_status说明是否使用真实本地向量，排名不是证据等级。无命中时缩短问题、中英改写或选文档直接读页，不能断言没有证据。
-
-read_evidence_page(corpus_id,pdf_page)读取物理页并提供全文行范围/相邻页提示；超过100行用fetch_evidence_passage续读。遇扫描表、剂量单位、跨页表、脚注或OCR矛盾，调用view_evidence_page查看真实原图，并追读邻页。图像工具失败时不得声称已目视核验。自动表格识别和OCR均不等于临床认证。
-
-当前来源全量可见，不等于全量适用。publication_date_unverified、after_knowledge_cutoff、异病种/仅摘要等标记必须审查；未核实日期或晚于知识截止的资料不能当作满足时效的正面依据。CitedClaim优先绑定实际读过的fetch/read/view工具回执与document/page/line/hash；多模态摘要或目录不能冒充原文。全文库不能替代缺失的患者数据、适用药品标签或联合方案。各专科按自己的临床责任查阅，最终审计独立完成。
-
-
-## 回执交接v1：按问题取证与失败修复
-
-当run启用evidence_handoff_version=1.0.0时：
-1. 为本病例实际要回答的问题列出取证任务：策略/线次、人群、疗效、实施安全、监测；只查本专科问题。检索命中后判断是否读到了推荐正文，不能用首页、目录或参考文献代替推荐。复杂数字、表列、脚注有歧义则追读相邻页或view_evidence_page。
-2. 工具可能只返回短元数据包。receipt_handle是执行器登记的精确别名，不能截断或猜测er_哈希。药品标签元数据不等于已经读过章节；按section_handles调用fetch_evidence_receipt(receipt_id="实际返回的section handle",offset=0,max_chars=12000)，有continuation_offset则使用continuation_handle与该offset继续读本题必需正文；不要用新生成的evidence_handle代替翻页源。**具体窗口结论可直接引用**：CitedClaim只覆盖实际读到的窗口时，不为装配引用读完整节；只有整节性结论必须读完，即用同一continuation_handle+continuation_offset续读至continuation_offset为null。需要整节覆盖而未读完时保持窗口化表述或披露限制，不反复重读旧窗口。
-3. CitedClaim填写实际返回的evidence_handle。搜索hit完整可见时用该hit handle；标记truncated的hit要先fetch，改用读正文返回的evidence_handle。章节读取后的handle对应实际看到的范围，不能声称整篇全部支持。原文和物理来源由程序回填，禁止自报verified作为执行证明。
-4. 已有成功回执时用list_run_receipts(tool_name="pharmacy_label_lookup",drug_name="规范药名",status="success")发现，再读取正文；重复查询会复用原成功结果。normalize、目录、失败和去重事件不是药学正文。
-5. missing_execution_handle、section_not_in_receipt、unknown_or_invalid_run_receipt：回目录选择真实成功来源；不要反复抄写错误ID。无正文或语义不支持时，保留partial/attempted_failed/uncertain与下一步，不自报fulfilled，不为过门补造来源。
-6. 患者事实引用原始病历并保留日期、单位，历史检验不自动等于当前可给药。KPS缺失影响对应评分，不替代对现有功能状态或其他治疗域的专科判断。
+证据必须来自本run授权工具和实际读取窗口；目录、元数据、失败结果与hash本身不是临床正文。标签章节按section handle读取，continuation只按返回的下一窗口继续；具体窗口结论可直接引用，整节性结论必须读完并覆盖至continuation_offset为null，不反复重读旧窗口。检索排名不是证据等级，异病种、日期未知或超出cutoff的资料不能作为本病例正面依据。missing/invalid handle应回真实回执目录修正，不反复抄写或编造ID。

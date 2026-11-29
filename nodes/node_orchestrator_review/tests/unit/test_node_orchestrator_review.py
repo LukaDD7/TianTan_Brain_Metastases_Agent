@@ -117,6 +117,84 @@ def _mock_mdt_final_report(claim_citations=None) -> MagicMock:
     return mock_report
 
 
+def _make_claim_revision_state() -> dict:
+    claims = [
+        {
+            "claim_id": "partial", "claim": "MRI shows enhancement; active disease.",
+            "citation": "Patient MRI observation", "evidence_level": "N/A",
+            "verified": True, "tool_name": "patient_record",
+            "source_core_summary": "MRI shows enhancement.",
+        },
+        {
+            "claim_id": "withdraw", "claim": "Unsupported compound statement.",
+            "citation": "PMID:12345678", "evidence_level": "Level 2",
+            "verified": True, "tool_name": "pubmed_search_skill",
+            "source_core_summary": "Only a narrower statement is supported.",
+        },
+    ]
+    sa_outputs = [{
+        "agent": "imaging-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "test/imaging/0", "source_revision": 0,
+        "output": {
+            "imaging_citations": claims, "oncology_citations": [],
+            "radiation_citations": [], "molecular_citations": [], "audit_findings": [],
+        },
+    }]
+    previous_claims = [{
+        **claim, "claim_id": f"report_{claim['claim_id']}",
+        "source_claim_id": claim["claim_id"], "source_claim": claim["claim"],
+        "source_agent": "imaging-specialist", "source_output_id": "test/imaging/0",
+        "source_revision": 0,
+    } for claim in claims]
+    findings = [{
+        "claim_id": claim["claim_id"], "claim": claim["claim"],
+        "citation": claim["citation"], "support_consistency": True,
+        "physical_traceability": True, "ebm_level_correctness": True,
+        "physical_replay_status": "verified", "semantic_support_status": "partial",
+        "patient_applicability": "applicable",
+        "audit_comments": f"Narrow or withdraw {claim['claim_id']}.",
+    } for claim in previous_claims]
+    state = _make_minimal_state(sa_outputs=sa_outputs)
+    state.update({
+        "run_contract_context": {"evidence_handoff_version": "1.0.0"},
+        "final_report": json.dumps({"claim_citations": previous_claims}),
+        "audit_result": {
+            "audit_execution_status": "complete", "audit_findings": findings,
+            "support_consistency_rate": 0.0,
+        },
+        "gate_1_passed": False, "revision_count": 1,
+    })
+    return state
+
+
+def _claim_revision_response(derived: bool) -> dict:
+    report = _mock_mdt_final_report(claim_citations=[{
+        "claim": "MRI shows enhancement." if derived else "MRI shows enhancement; active disease.",
+        "citation": "REF-1", "evidence_level": "N/A",
+    }])
+    return {"parsed": report, "parsing_error": None, "raw": AIMessage(content="")}
+
+
+def _add_same_id_radiation_source(state: dict) -> dict:
+    state["sa_outputs"].append({
+        "agent": "radiation-oncology-specialist", "status": "success",
+        "extraction_method": "structured_response",
+        "output_id": "test/radiation/0", "source_revision": 0,
+        "output": {
+            "imaging_citations": [], "oncology_citations": [],
+            "radiation_citations": [{
+                "claim_id": "partial", "claim": "MRI shows enhancement; active disease.",
+                "citation": "Patient MRI observation", "evidence_level": "N/A",
+                "verified": True, "tool_name": "patient_record",
+                "source_core_summary": "Independent radiation interpretation.",
+            }],
+            "molecular_citations": [], "audit_findings": [],
+        },
+    })
+    return state
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -851,6 +929,48 @@ class TestEmptySaOutputsProducesValidReportStructure(unittest.TestCase):
         assert "must NOT be more permissive than the safety floors" in prompt
         # The gate ordering: the consistency block sits after the option-set rule.
         assert prompt.index("6. OPTION SET") < prompt.index("CONSENSUS/ACTION CONDITION CONSISTENCY")
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_arbitration_revision_is_bounded_by_report_authority_and_safety(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        mock_report = _mock_mdt_final_report(claim_citations=[])
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": mock_report, "parsing_error": None, "raw": AIMessage(content="")}
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_minimal_state()
+        state.update({
+            "revision_count": 1,
+            "failure_arbitration_decision": {
+                "failure_stage": "gate_1",
+                "action": "revise_report",
+                "rationale": "Synthetic replay of an overbroad arbitration instruction.",
+                "warning_disclosure": "Keep unresolved evidence limits visible.",
+                "report_revision_instruction": (
+                    "Set source unknown to N/A, replace source_core_summary, and wait 2-4 weeks."),
+                "revision_requests": [],
+            },
+        })
+
+        from tempfile import TemporaryDirectory
+        previous_cwd = os.getcwd()
+        with TemporaryDirectory() as directory:
+            os.chdir(directory)
+            try:
+                node_orchestrator_review(state)
+            finally:
+                os.chdir(previous_cwd)
+
+        system_prompt, human_prompt = [
+            message.content for message in structured.invoke.call_args.args[0]]
+        assert "Set source unknown to N/A" in human_prompt
+        assert "Apply this arbitration decision exactly" not in human_prompt
+        assert "Apply this arbitration decision only within report/schema authority" in human_prompt
+        assert "cannot authorize editing SA-owned" in human_prompt
+        assert "Narrow or withdraw unsupported content" in human_prompt
+        assert "Symptomatic Local-Therapy Timing" in system_prompt
+        assert "routine reassessment in 2-4 weeks" in system_prompt
+        assert "urgent radiation-oncology and neurosurgical assessment" in system_prompt
 
 
 class TestMissingStructuredReport(unittest.TestCase):
@@ -882,7 +1002,7 @@ class TestMissingStructuredReport(unittest.TestCase):
         assert request_receipt["status"] == "incomplete"
         assert request_receipt["response_metadata"]["finish_reason"] == "length"
         # No truncation instruction on the very first attempt.
-        assert "OUTPUT LENGTH LIMIT" not in structured.invoke.call_args.args[0][0].content
+        assert "OUTPUT LENGTH LIMIT" not in structured.invoke.call_args.args[0][1].content
 
     @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
     def test_length_truncated_failure_gets_one_concise_rewrite_retry(self, mock_llm_factory):
@@ -920,7 +1040,7 @@ class TestMissingStructuredReport(unittest.TestCase):
 
         # The rewrite attempt carries the deterministic concision instruction.
         second = node_orchestrator_review({**state, **first, **retry})
-        prompt = structured.invoke.call_args.args[0][0].content
+        prompt = structured.invoke.call_args.args[0][1].content
         assert "OUTPUT LENGTH LIMIT" in prompt
         assert "truncated by the provider" in prompt
         assert second["final_report"] is None
@@ -1008,7 +1128,7 @@ class TestMissingStructuredReport(unittest.TestCase):
         assert "Recorded dose needs a patient fact reference" in receipt["schema_remediation"]
         assert "systemic" in receipt["schema_remediation"]  # loc path is projected
         # No schema-fix instruction on the first attempt.
-        assert "SCHEMA CONTRACT ERRORS" not in structured.invoke.call_args.args[0][0].content
+        assert "SCHEMA CONTRACT ERRORS" not in structured.invoke.call_args.args[0][1].content
 
         retry = node_orchestrator_failure_arbitration({**state, **first})
         assert retry["failure_arbitration_decision"]["action"] == "revise_report"
@@ -1017,7 +1137,7 @@ class TestMissingStructuredReport(unittest.TestCase):
 
         # The rewrite carries the exact field-level contract errors.
         second = node_orchestrator_review({**state, **first, **retry})
-        prompt = structured.invoke.call_args.args[0][0].content
+        prompt = structured.invoke.call_args.args[0][1].content
         assert "SCHEMA CONTRACT ERRORS" in prompt
         assert "Recorded dose needs a patient fact reference" in prompt
         assert second["final_report"] is None
@@ -1204,7 +1324,7 @@ class TestMissingStructuredReport(unittest.TestCase):
 
         changed = node_orchestrator_review({**state, **first, **retry})
         assert structured.invoke.call_count == 5
-        assert "ORCHESTRATOR FAILURE ARBITRATION" not in structured.invoke.call_args.args[0][0].content
+        assert "ORCHESTRATOR FAILURE ARBITRATION" not in structured.invoke.call_args.args[0][1].content
         assert changed["report_execution_receipt"]["retryable"] is False
         stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **changed})
         assert stopped["failure_arbitration_decision"]["action"] == "stop"
@@ -1360,6 +1480,453 @@ class TestBoundedSynthesisContext(unittest.TestCase):
             "evidence_receipt_id": None, "citation_type": None, "claim_type": None,
             "source_agent": "imaging-specialist",
         }
+
+
+class TestRequiredClaimRevisionClosure(unittest.TestCase):
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_revision_feedback_is_final_human_instruction(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        structured = MagicMock()
+        structured.invoke.return_value = _claim_revision_response(derived=True)
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(_make_claim_revision_state())
+
+        messages = structured.invoke.call_args.args[0]
+        system_prompt = messages[0].content
+        human_prompt = messages[1].content
+        assert result["final_report"]
+        assert "REMEDIATION AND REVISION REQUIRED" not in system_prompt
+        assert "CLAIM-LEVEL AUDITOR OBSERVATIONS" not in system_prompt
+        assert "REMEDIATION AND REVISION REQUIRED" in human_prompt
+        assert "Narrow or withdraw report_partial." in human_prompt
+        assert human_prompt.index("copying source claims verbatim by default") < human_prompt.index(
+            "the default verbatim-copy rule is explicitly overridden")
+        assert human_prompt.rstrip().endswith("=========================================")
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_exact_audited_replacement_repairs_verbatim_source_copy(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        state["audit_result"]["audit_findings"][0].update({
+            "revision_action": "replace",
+            "revision_claim": "MRI shows enhancement.",
+        })
+        structured = MagicMock()
+        structured.invoke.return_value = _claim_revision_response(derived=False)
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"]
+        claims = json.loads(result["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert claims[0]["claim_origin"] == "derived"
+        assert claims[0]["derived_from_claim_ids"] == ["partial"]
+        assert result["report_execution_receipt"]["deterministic_claim_revision_ids"] == [
+            "report_partial"]
+        assert result["report_request_receipts"][-1][
+            "deterministic_claim_revision_ids"] == ["report_partial"]
+        human_prompt = structured.invoke.call_args.args[0][1].content
+        assert "applies the audited replacement" in human_prompt
+        assert "copy that row's exact old" not in human_prompt
+        assert "MRI shows enhancement." not in human_prompt
+        assert "claim_sha256" not in human_prompt
+        assert "source_output_id" not in human_prompt
+        assert structured.invoke.call_count == 1
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_exact_replacement_retry_uses_bounded_derived_claim_projection(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            _bounded_audit_text, node_orchestrator_review,
+            node_orchestrator_failure_arbitration,
+        )
+
+        state = _make_claim_revision_state()
+        long_claim = "Derived old clinical claim. " + "x" * 2000
+        previous_report = json.loads(state["final_report"])
+        previous_report["claim_citations"][0]["claim"] = long_claim
+        state["final_report"] = json.dumps(previous_report)
+        import hashlib
+        state["audit_result"]["audited_report_sha256"] = hashlib.sha256(
+            state["final_report"].encode()).hexdigest()
+        state["audit_result"]["audit_findings"][0].update({
+            "claim": long_claim,
+            "revision_action": "replace",
+            "revision_claim": "MRI shows enhancement.",
+        })
+        first_response = _claim_revision_response(derived=False)
+        first_response["parsed"].model_dump.return_value["claim_citations"] = []
+        second_response = _claim_revision_response(derived=False)
+        second_response["parsed"].model_dump.return_value["claim_citations"][0]["claim"] = (
+            _bounded_audit_text(long_claim, 1600))
+        structured = MagicMock()
+        structured.invoke.side_effect = [first_response, second_response]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        rejected = node_orchestrator_review(state)
+        assert rejected["final_report"] is None
+        assert len(rejected["report_execution_receipt"]["claim_remediation"][0]["claim"]) == 1600
+        retry = node_orchestrator_failure_arbitration({**state, **rejected})
+        recovered = node_orchestrator_review({**state, **rejected, **retry})
+
+        retry_prompt = structured.invoke.call_args.args[0][1].content
+        assert "do not copy any listed claim verbatim" not in retry_prompt
+        assert "revision_action=replace" in retry_prompt
+        assert recovered["final_report"]
+        claims = json.loads(recovered["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert recovered["report_execution_receipt"]["deterministic_claim_revision_ids"] == [
+            "report_partial"]
+        assert structured.invoke.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_exact_replacement_overrides_model_derivation_in_temporary_handoff(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        state["audit_result"]["audit_findings"][0].update({
+            "revision_action": "replace",
+            "revision_claim": "MRI shows enhancement.",
+        })
+        response = _claim_revision_response(derived=False)
+        response["parsed"].model_dump.return_value["claim_citations"][0]["claim"] = (
+            "Another model-derived interpretation.")
+        structured = MagicMock()
+        structured.invoke.return_value = response
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"]
+        claims = json.loads(result["final_report"])["claim_citations"]
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert result["report_execution_receipt"]["unapplied_claim_revision_ids"] == []
+        assert result["report_execution_receipt"]["deterministic_claim_revision_ids"] == [
+            "report_partial"]
+        handoff = result["report_request_receipts"][-1]["claim_revision_handoffs"][0]
+        assert handoff["submitted_claim_forms"] == ["other_text"]
+        assert handoff["handoff_status"] == "normalized_existing_ref"
+        assert structured.invoke.call_count == 1
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_partial_deterministic_repair_is_visible_in_failure_receipts(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        for finding, replacement in zip(
+                state["audit_result"]["audit_findings"],
+                ["MRI shows enhancement.", "Only a narrower statement is supported."]):
+            finding.update({"revision_action": "replace", "revision_claim": replacement})
+        response = _claim_revision_response(derived=False)
+        structured = MagicMock()
+        structured.invoke.return_value = response
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"] is None
+        assert result["report_execution_receipt"]["unapplied_claim_revision_ids"] == [
+            "report_withdraw"]
+        assert result["report_execution_receipt"]["deterministic_claim_revision_ids"] == [
+            "report_partial"]
+        assert result["report_request_receipts"][-1][
+            "deterministic_claim_revision_ids"] == ["report_partial"]
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_stale_claim_audit_report_identity_stops_before_model_execution(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        state["audit_result"]["audited_report_sha256"] = "0" * 64
+        structured = MagicMock()
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"] is None
+        assert result["report_execution_receipt"]["error_kind"] == (
+            "claim_revision_feedback_delivery_failure")
+        assert "different report identity" in result[
+            "report_execution_receipt"]["schema_remediation"]
+        structured.invoke.assert_not_called()
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_unchanged_claim_gets_one_bounded_retry_then_derives_or_withdraws(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration,
+        )
+
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            _claim_revision_response(derived=False),
+            _claim_revision_response(derived=True),
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_claim_revision_state()
+
+        rejected = node_orchestrator_review(state)
+
+        assert rejected["final_report"] is None
+        assert rejected["revision_count"] == 1
+        receipt = rejected["report_execution_receipt"]
+        assert receipt["error_kind"] == "structured_report_contract_failure"
+        assert receipt["unapplied_claim_revision_ids"] == ["report_partial"]
+        assert receipt["retryable"] is True
+        assert len(receipt["claim_remediation"]) == 2
+        retry = node_orchestrator_failure_arbitration({**state, **rejected})
+        assert retry["failure_arbitration_decision"]["action"] == "revise_report"
+        assert route_after_failure_arbitration({**state, **rejected, **retry}) == "node_orchestrator_review"
+
+        recovered = node_orchestrator_review({**state, **rejected, **retry})
+
+        retry_prompt = structured.invoke.call_args.args[0][1].content
+        assert "PRESERVED CLAIM REVISION FEEDBACK" in retry_prompt
+        assert "Narrow or withdraw report_partial." in retry_prompt
+        assert "Narrow or withdraw report_withdraw." in retry_prompt
+        assert recovered["final_report"]
+        assert recovered["citation_ref_postprocess_errors"] == []
+        claims = json.loads(recovered["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert claims[0]["claim_origin"] == "derived"
+        assert claims[0]["derived_from_claim_ids"] == ["partial"]
+        assert claims[0]["source_output_id"] == "test/imaging/0"
+        assert claims[0]["source_revision"] == 0
+        assert all(claim["source_claim_id"] != "withdraw" for claim in claims)
+        assert structured.invoke.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_legacy_merge_cannot_reinsert_unchanged_or_withdrawn_required_claims(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+        )
+
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            _claim_revision_response(derived=False),
+            _claim_revision_response(derived=True),
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_claim_revision_state()
+        state["run_contract_context"] = {}
+        rejected = node_orchestrator_review(state)
+        assert rejected["final_report"] is None
+        assert rejected["report_execution_receipt"]["unapplied_claim_revision_ids"] == [
+            "report_partial"]
+        retry = node_orchestrator_failure_arbitration({**state, **rejected})
+
+        recovered = node_orchestrator_review({**state, **rejected, **retry})
+
+        assert recovered["final_report"]
+        claims = json.loads(recovered["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert claims[0]["claim_origin"] == "derived"
+        assert all(claim["source_claim_id"] != "withdraw" for claim in claims)
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_legacy_missing_prior_generation_rebinds_unique_current_source(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+        )
+
+        state = _make_claim_revision_state()
+        state["run_contract_context"] = {}
+        previous_report = json.loads(state["final_report"])
+        for claim in previous_report["claim_citations"]:
+            claim.pop("source_output_id", None)
+            claim.pop("source_revision", None)
+        state["final_report"] = json.dumps(previous_report)
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            _claim_revision_response(derived=False),
+            _claim_revision_response(derived=True),
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        rejected = node_orchestrator_review(state)
+        assert rejected["final_report"] is None
+        retry = node_orchestrator_failure_arbitration({**state, **rejected})
+        recovered = node_orchestrator_review({**state, **rejected, **retry})
+
+        assert recovered["final_report"]
+        claims = json.loads(recovered["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["claim"] == "MRI shows enhancement."
+        assert claims[0]["source_output_id"] == "test/imaging/0"
+        assert claims[0]["source_revision"] == 0
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_legacy_missing_prior_generation_allows_complete_withdrawal(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        state["run_contract_context"] = {}
+        previous_report = json.loads(state["final_report"])
+        for claim in previous_report["claim_citations"]:
+            claim.pop("source_output_id", None)
+            claim.pop("source_revision", None)
+        state["final_report"] = json.dumps(previous_report)
+        report = _mock_mdt_final_report(claim_citations=[])
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": report, "parsing_error": None, "raw": AIMessage(content=""),
+        }
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"]
+        assert json.loads(result["final_report"])["claim_citations"] == []
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_same_source_id_from_another_sa_is_not_mistaken_for_target(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _add_same_id_radiation_source(_make_claim_revision_state())
+        report = _mock_mdt_final_report(claim_citations=[{
+            "claim": "MRI shows enhancement; active disease.",
+            "citation": "REF-3", "evidence_level": "N/A",
+        }])
+        structured = MagicMock()
+        structured.invoke.return_value = {
+            "parsed": report, "parsing_error": None, "raw": AIMessage(content=""),
+        }
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"]
+        claims = json.loads(result["final_report"])["claim_citations"]
+        assert len(claims) == 1
+        assert claims[0]["source_agent"] == "radiation-oncology-specialist"
+        assert claims[0]["source_output_id"] == "test/radiation/0"
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_legacy_exclusion_is_scoped_to_exact_source_generation(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review, node_inline_citation_audit
+
+        state = _add_same_id_radiation_source(_make_claim_revision_state())
+        state["run_contract_context"] = {}
+        structured = MagicMock()
+        structured.invoke.return_value = _claim_revision_response(derived=True)
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        result = node_orchestrator_review(state)
+
+        assert result["final_report"]
+        claims = json.loads(result["final_report"])["claim_citations"]
+        assert len(claims) == 2
+        assert {(claim["source_agent"], claim["source_output_id"]) for claim in claims} == {
+            ("imaging-specialist", "test/imaging/0"),
+            ("radiation-oncology-specialist", "test/radiation/0"),
+        }
+        assert len({claim["claim_id"] for claim in claims}) == 2
+        assert {claim["source_claim_id"] for claim in claims} == {"partial"}
+        inline = node_inline_citation_audit({
+            "final_report": result["final_report"],
+            "citation_ref_postprocess_errors": result["citation_ref_postprocess_errors"],
+        })
+        assert inline["inline_citation_audit_status"] != "fatal_structure_issue"
+        assert not any(error.get("reason") == "duplicate_claim_id"
+                       for error in inline["inline_citation_audit_structured_errors"])
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_truncated_feedback_uses_full_claim_hash_across_retry(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+        )
+
+        state = _make_claim_revision_state()
+        long_claim = "MRI shows enhancement; active disease. " + "x" * 2000
+        state["sa_outputs"][0]["output"]["imaging_citations"][0]["claim"] = long_claim
+        previous_report = json.loads(state["final_report"])
+        previous_report["claim_citations"][0]["claim"] = long_claim
+        previous_report["claim_citations"][0]["source_claim"] = long_claim
+        state["final_report"] = json.dumps(previous_report)
+        state["audit_result"]["audit_findings"][0]["claim"] = long_claim
+        responses = []
+        for _ in range(2):
+            response = _claim_revision_response(derived=False)
+            response["parsed"].model_dump.return_value["claim_citations"][0]["claim"] = long_claim
+            responses.append(response)
+        structured = MagicMock()
+        structured.invoke.side_effect = responses
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        first = node_orchestrator_review(state)
+        assert first["final_report"] is None
+        assert first["report_execution_receipt"]["unapplied_claim_revision_ids"] == [
+            "report_partial"]
+        feedback_row = first["report_execution_receipt"]["claim_remediation"][0]
+        assert len(feedback_row["claim"]) == 1600
+        assert len(feedback_row["claim_sha256"]) == 64
+        retry = node_orchestrator_failure_arbitration({**state, **first})
+        second = node_orchestrator_review({**state, **first, **retry})
+
+        assert second["final_report"] is None
+        assert second["report_execution_receipt"]["entry_retry_authorized"] is True
+        assert second["report_execution_receipt"]["unapplied_claim_revision_ids"] == [
+            "report_partial"]
+        stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **second})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+        assert structured.invoke.call_count == 2
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_oversized_prompt_feedback_does_not_disable_machine_guard(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import node_orchestrator_review
+
+        state = _make_claim_revision_state()
+        template = state["audit_result"]["audit_findings"][0]
+        for index in range(29):
+            state["audit_result"]["audit_findings"].append({
+                **template, "claim_id": f"extra_{index}",
+                "claim": f"Additional unsupported claim {index}.",
+            })
+        structured = MagicMock()
+        structured.invoke.return_value = _claim_revision_response(derived=False)
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+
+        rejected = node_orchestrator_review(state)
+
+        assert rejected["final_report"] is None
+        assert rejected["report_execution_receipt"]["unapplied_claim_revision_ids"] == [
+            "report_partial"]
+        assert len(rejected["report_execution_receipt"]["claim_remediation"]) == 31
+        human_prompt = structured.invoke.call_args.args[0][1].content
+        assert "AUDIT FEEDBACK DELIVERY INCOMPLETE" in human_prompt
+
+    @patch("core.v9_orchestrator_graph.get_brain_client_langchain")
+    def test_repeated_unchanged_claim_stops_without_third_synthesis(self, mock_llm_factory):
+        from core.v9_orchestrator_graph import (
+            node_orchestrator_review, node_orchestrator_failure_arbitration,
+            route_after_failure_arbitration, END,
+        )
+
+        structured = MagicMock()
+        structured.invoke.side_effect = [
+            _claim_revision_response(derived=False),
+            _claim_revision_response(derived=False),
+        ]
+        mock_llm_factory.return_value.with_structured_output.return_value = structured
+        state = _make_claim_revision_state()
+        first = node_orchestrator_review(state)
+        retry = node_orchestrator_failure_arbitration({**state, **first})
+        second = node_orchestrator_review({**state, **first, **retry})
+
+        assert second["final_report"] is None
+        assert second["report_execution_receipt"]["entry_retry_authorized"] is True
+        stopped = node_orchestrator_failure_arbitration({**state, **first, **retry, **second})
+        assert stopped["failure_arbitration_decision"]["action"] == "stop"
+        assert route_after_failure_arbitration({
+            **state, **first, **retry, **second, **stopped}) == END
+        assert structured.invoke.call_count == 2
 
 
 if __name__ == "__main__":

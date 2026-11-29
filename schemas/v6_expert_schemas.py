@@ -17,6 +17,23 @@ from schemas.systemic_therapy import SystemicAssessmentV1, CnsExposureAssessment
 # 通用基础类型
 # ===========================================================
 
+ClaimType = Literal[
+    "patient_observation",
+    "gene_drug_response",
+    "drug_safety",
+    "clinical_trial_option",
+    "molecular_testing_recommendation",
+    "dose_regimen",
+    "surgical_indication",
+    "radiation_modality",
+    "meta_analysis_finding",
+    "epidemiology_data",
+    "guideline_recommendation",
+    "safety_contraindication",
+    "prognostic_score",
+]
+
+
 class CitedClaim(BaseModel):
     """一条带物理引用且具备支撑一致性校验的临床声明 (v7.0 升级)"""
     claim_id: str | None = None
@@ -105,24 +122,11 @@ class CitedClaim(BaseModel):
     )
 
     # ─── v8.2: 自描述可验证声明 (Self-Describing Verifiable Claim) ────
-    claim_type: Literal[
-        "gene_drug_response",
-        "drug_safety",
-        "clinical_trial_option",
-        "molecular_testing_recommendation",
-        "dose_regimen",
-        "surgical_indication",
-        "radiation_modality",
-        "meta_analysis_finding",
-        "epidemiology_data",
-        "guideline_recommendation",
-        "safety_contraindication",
-        "prognostic_score",
-    ] = Field(
+    claim_type: ClaimType = Field(
         default="guideline_recommendation",
         description=(
             "声明的临床语义类型，用于验证路由和审计分级。"
-            "gene_drug_response=基因-药物-效应; drug_safety=药品说明书安全信息; "
+            "patient_observation=患者客观病历事实; gene_drug_response=基因-药物-效应; drug_safety=药品说明书安全信息; "
             "clinical_trial_option=临床试验参考选项; molecular_testing_recommendation=分子检测建议; dose_regimen=剂量方案; "
             "surgical_indication=手术指征; radiation_modality=放疗技术选择; "
             "meta_analysis_finding=Meta分析结论; epidemiology_data=流行病学数据; "
@@ -131,17 +135,19 @@ class CitedClaim(BaseModel):
         )
     )
 
-    citation_type: Literal[
+    citation_type: Optional[Literal[
         "oncokb",
         "pubmed",
         "local_guideline",
         "drug_label",
         "clinical_trials_gov",
         "vlm_visual",
-    ] = Field(
-        default="pubmed",
+        "patient_record",
+        "cns_drug_db",
+    ]] = Field(
+        default=None,
         description=(
-            "引用来源类型: oncokb=OncoKB分子肿瘤库; pubmed=PubMed文献; "
+            "引用来源类型: None=未指定; patient_record=原始病历; oncokb=OncoKB分子肿瘤库; pubmed=PubMed文献; "
             "local_guideline=本地指南; drug_label=DailyMed/openFDA药品说明书; "
             "clinical_trials_gov=ClinicalTrials.gov试验登记; vlm_visual=VLM视觉证据"
         )
@@ -157,6 +163,8 @@ class CitedClaim(BaseModel):
         "vlm_dual_track",
         "safety_invariant",
         "formula_calc",
+        "patient_record",
+        "cns_drug_db",
     ]] = Field(
         default=None,
         description="SA 用于验证该声明的方法。None=尚未执行验证"
@@ -267,7 +275,10 @@ class ImagingOutput(BaseModel):
     hydrocephalus: bool
     is_eloquent_area: bool
     location_details: str
-    edema_index: float
+    edema_index: Optional[float] = Field(
+        default=None,
+        description="Edema diameter / lesion diameter only when both measurements are explicit; otherwise null.",
+    )
     hemorrhage_present: bool
     imaging_citations: List[CitedClaim]
     local_rejected_alternatives: List[str] = Field(
@@ -316,7 +327,7 @@ class PrimaryOncologyOutput(BaseModel):
         description="KPS score only if explicitly stated or directly convertible from a stated ECOG; otherwise null."
     )
     has_targetable_mutation: bool
-    cns_penetrance_level: Literal["high", "medium", "low", "none"]
+    cns_penetrance_level: Literal["high", "medium", "low", "none", "unknown"]
     recommended_systemic_drug: Optional[str]
     treatment_line: Optional[int] = Field(
         default=None,
@@ -485,7 +496,12 @@ class NeurosurgeryOutput(BaseModel):
     surgical_urgency: Literal["emergency", "elective", "not_recommended"]
     surgical_goal: Literal["decompression", "resection", "biopsy", "none"]
     surgical_rationale: List[CitedClaim]
-    anesthesia_risk_asa: int
+    anesthesia_risk_asa: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=4,
+        description="ASA physical status I-IV only when clinically supportable; otherwise null.",
+    )
     bleeding_risk_concern: bool
     medication_holding: List[str]
     local_rejected_alternatives: List[str] = Field(
@@ -567,7 +583,6 @@ class RadiationOutput(BaseModel):
     is_radioresistant_histology: bool
     radiation_modality: Literal["SRS", "fSRT", "WBRT", "Hippocampal-sparing WBRT", "none"]
     dose_fractionation: str
-    dose_dual_track_verified: bool
     radionecrosis_risk_score: Optional[float] = Field(
         default=None,
         ge=0.0,
@@ -615,7 +630,7 @@ class RadiationOutput(BaseModel):
         default=0.75,
         ge=0.0,
         le=1.0,
-        description="放疗方案置信度（剂量经双轨验证时+0.05，放射敏感性不确定时低）"
+        description="放疗方案置信度（剂量证据清楚且适用时高，放射敏感性或剂量证据不确定时低）"
     )
 
 
@@ -798,3 +813,72 @@ def read_primary_oncology_output(payload: dict):
     if version == "1.0.0":
         return PrimaryOncologyOutput.model_validate(payload)
     raise ValueError("unsupported_contract_version")
+
+
+class CitedClaimDraft(BaseModel):
+    """Clinical citation input; execution-owned replay fields are hydrated later."""
+
+    claim_id: str | None = None
+    evidence_handle: str | None = Field(
+        default=None,
+        description="Exact execution-returned evidence handle for an external source; null for a patient-record fact.",
+    )
+    claim: str = Field(description="Specific clinical statement supported by this source.")
+    citation: str = Field(description="Readable source label or patient-record location, without placeholder brackets.")
+    source_core_summary: str = Field(
+        description="Supporting source text. For patient facts, use an exact clinically informative patient-record substring with date and units when present; isolated words or punctuation are insufficient."
+    )
+    evidence_level: str = Field(
+        description="Source evidence level; N/A only for objective patient-record facts, never for external evidence."
+    )
+    claim_type: ClaimType = Field(
+        default="guideline_recommendation",
+        description="Clinical audit category; use patient_observation only for objective patient-record facts.",
+    )
+
+
+def _citation_list(field_info):
+    return List[CitedClaimDraft], field_info
+
+
+def specialist_output_draft_schema(output_schema):
+    """Keep the public Output name while hiding execution-owned citation fields."""
+    name = output_schema.__name__
+    if name == "MolecularOutput":
+        safety_draft = create_model(
+            "DrugSafetyDisclosure",
+            __base__=DrugSafetyDisclosure,
+            citation=(Optional[CitedClaimDraft], Field(default=None)),
+        )
+        trial_draft = create_model(
+            "ClinicalTrialOption",
+            __base__=ClinicalTrialOption,
+            citation=(Optional[CitedClaimDraft], Field(default=None)),
+        )
+        return create_model(
+            name,
+            __base__=output_schema,
+            molecular_citations=_citation_list(Field(default_factory=list)),
+            drug_safety_disclosures=(List[safety_draft], Field(default_factory=list)),
+            clinical_trial_options=(List[trial_draft], Field(default_factory=list)),
+        )
+    citation_fields = {
+        "ImagingOutput": "imaging_citations",
+        "PrimaryOncologyOutput": "oncology_citations",
+        "PrimaryOncologyOutputV2": "oncology_citations",
+        "NeurosurgeryOutput": "surgical_rationale",
+        "RadiationOutput": "radiation_citations",
+    }
+    field_name = citation_fields.get(name)
+    if field_name is None:
+        return output_schema
+    original = output_schema.model_fields[field_name]
+    field = Field(
+        default_factory=list if original.default_factory is list else None,
+        description=original.description,
+    ) if original.default_factory is list else Field(..., description=original.description)
+    return create_model(
+        name,
+        __base__=output_schema,
+        **{field_name: _citation_list(field)},
+    )

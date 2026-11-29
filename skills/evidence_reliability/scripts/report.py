@@ -53,7 +53,7 @@ def audit_findings_schema_errors(findings):
     values stay visible and fail closed rather than becoming model judgments.
     """
     errors = []
-    physical = {True, False, 'satisfied', 'unsatisfied', 'verified', 'replayable',
+    physical = {'satisfied', 'unsatisfied', 'verified', 'replayable',
                 'failed', 'not_traceable'}
     semantics = {None, 'direct', 'direct_with_scope_limit',
                  'partial', 'unsupported', 'uncertain'}
@@ -73,9 +73,27 @@ def audit_findings_schema_errors(findings):
         for field, allowed in [('physical_traceability', physical),
                                ('semantic_support_status', semantics),
                                ('patient_applicability', applicability)]:
-            if finding.get(field) not in allowed:
-                errors.append(f'audit_findings[{index}].{field}: invalid_value={finding.get(field)!r}')
+            value = finding.get(field)
+            valid = (
+                type(value) is bool or type(value) is str and value in allowed
+                if field == 'physical_traceability' else value in allowed)
+            if not valid:
+                errors.append(f'audit_findings[{index}].{field}: invalid_value={value!r}')
     return errors
+
+
+def claim_evidence_domain(claim):
+    from core.specialist_output_hydration import has_external_source_marker
+    from .binding import is_patient_record_claim
+    unbound_patient_observation = (
+        claim.get('claim_type') == 'patient_observation'
+        and not (claim.get('evidence_handle') or claim.get('evidence_receipt_id'))
+        and claim.get('tool_name') in {None, '', 'patient_record'}
+        and not has_external_source_marker(claim)
+    )
+    return ('patient_record'
+            if is_patient_record_claim(claim) or unbound_patient_observation
+            else 'external_evidence')
 
 
 def audit_metrics(report, audit_output):
@@ -89,7 +107,8 @@ def audit_metrics(report, audit_output):
             duplicate_ids.add(cid)
         if cid:
             table[cid] = finding
-    external = [c for c in claims if c.get('tool_name') != 'patient_record']
+    patient_facts = [c for c in claims if claim_evidence_domain(c) == 'patient_record']
+    external = [c for c in claims if claim_evidence_domain(c) == 'external_evidence']
     def reviewed(c):
         return c.get('claim_id') in table and c.get('claim_id') not in duplicate_ids
     def supported(c):
@@ -97,12 +116,21 @@ def audit_metrics(report, audit_output):
         return (reviewed(c) and f.get('support_consistency') is True
                 and f.get('semantic_support_status') == 'direct'
                 and f.get('patient_applicability') in {'applicable','extrapolated'})
-    grounded = sum(c.get('verified') is True and reviewed(c)
-                   and table[c['claim_id']].get('physical_traceability') is True for c in external)
-    egr = grounded / len(external) if external else 0.0
-    scr = sum(supported(c) for c in claims) / len(claims) if claims else 0.0
+    def grounded(c):
+        return c.get('verified') is True and reviewed(c)
+    grounded_external = [c['claim_id'] for c in external if grounded(c)]
+    grounded_patient_facts = [c['claim_id'] for c in patient_facts if grounded(c)]
+    egr = len(grounded_external) / len(external) if external else None
+    patient_fact_traceability = (
+        len(grounded_patient_facts) / len(patient_facts) if patient_facts else None)
+    scr = sum(supported(c) for c in claims) / len(claims) if claims else None
     missing = [c.get('claim_id') for c in claims if not reviewed(c)]
     violations = bool(audit_output.get('detected_violations'))
+    material_clinical_findings = bool(audit_output.get('clinical_findings'))
+    egr_passed = egr is None or egr >= 0.85
+    patient_fact_traceability_passed = (
+        patient_fact_traceability is None or patient_fact_traceability >= 0.85)
+    support_passed = scr is not None and scr >= 0.85
     origin_metrics = {
         origin: {'total': 0, 'supported': 0, 'failed': 0}
         for origin in ('verbatim', 'derived', 'unclassified')
@@ -119,15 +147,26 @@ def audit_metrics(report, audit_output):
         origin_metrics[origin]['supported' if supported(claim) else 'failed'] += 1
     claim_origin_metrics = {'total_claims': len(claims), **origin_metrics}
     return {'egr':egr,'support_consistency_rate':scr,'auditor_pass_threshold':audit_output.get('pass_threshold'),
+            'patient_fact_traceability_rate':patient_fact_traceability,
             'claim_origin_metrics':claim_origin_metrics,
             'derived_claim_count':origin_metrics['derived']['total'],
             'derived_claim_support_failures':origin_metrics['derived']['failed'],
             'audit_findings_support_failures':sum(not supported(c) for c in claims),
             'audit_findings_count':len(claims),'has_detected_violations':violations,
-            'egr_passed':egr>=0.85,'support_passed':scr>=0.85,
-            'auditor_passed':not violations and not missing,
-            'passed':egr>=0.85 and scr>=0.85 and not violations and not missing,
-            'basis':'active_claims_and_per_claim_judgments_v1','external_count':len(external),
+            'has_material_clinical_findings':material_clinical_findings,
+            'egr_passed':egr_passed,'support_passed':support_passed,
+            'patient_fact_traceability_passed':patient_fact_traceability_passed,
+            'auditor_passed':not violations and not material_clinical_findings and not missing,
+            'passed':(egr_passed and patient_fact_traceability_passed and support_passed
+                      and not violations and not material_clinical_findings and not missing),
+            'basis':'source_separated_deterministic_physical_and_semantic_claims_v2',
+            'external_count':len(external),'grounded_external_count':len(grounded_external),
+            'patient_fact_count':len(patient_facts),
+            'grounded_patient_fact_count':len(grounded_patient_facts),
+            'external_claim_ids':[c['claim_id'] for c in external],
+            'grounded_external_claim_ids':grounded_external,
+            'patient_fact_claim_ids':[c['claim_id'] for c in patient_facts],
+            'grounded_patient_fact_claim_ids':grounded_patient_facts,
             'missing_audit_claim_ids':missing,'duplicate_audit_claim_ids':sorted(x for x in duplicate_ids if x)}
 
 

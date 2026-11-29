@@ -26,9 +26,8 @@ Output:
     is_radioresistant_histology: bool
     radiation_modality: "SRS" | "fSRT" | "WBRT" | "Hippocampal-sparing WBRT" | "none"
     dose_fractionation: str                  # e.g. "24Gy/1f", "30Gy/10f"
-    dose_dual_track_verified: bool           # True only after independent traceable evidence confirms dose
     radionecrosis_risk_score: float | null  # 0.0–1.0, or null = "not computed, no score" (see limitations)
-    radiation_citations: List[CitedClaim]    # NCCN-grounded, self-verified
+    radiation_citations: List[CitedClaim]    # Evidence-grounded; Python hydrates execution metadata
     recommended_regimens: List[RecommendedRegimen]   # Structured dose records for guardrail
     historical_treatments: List[HistoricalTreatment] # Prior therapy — exempt from guardrail
     local_rejected_alternatives: List[str]
@@ -54,7 +53,7 @@ result = llm.invoke([
 
 print(result.radiation_modality)         # "SRS"
 print(result.dose_fractionation)         # "24Gy/1f"
-print(result.dose_dual_track_verified)   # True only if independent traceable evidence confirmed dose
+print(result.recommended_regimens)       # Structured input to deterministic dose guardrails
 ```
 
 ## Dose Evidence Protocol
@@ -67,15 +66,15 @@ print(result.dose_dual_track_verified)   # True only if independent traceable ev
 4. Use `pubmed_search_skill(queries=[...], max_results_per_query=...)` only to
    supplement or fill gaps when guideline evidence is insufficient.
 
-Set `dose_dual_track_verified = true` only when independent traceable evidence
-confirms the same dose/fractionation. If verification is incomplete, set it to
-false and disclose the gap.
+Use a complete, applicable passage for each recommended or alternative dose.
+Do not repeat retrieval solely to self-certify it. If support is incomplete,
+disclose the gap instead of asserting a dose.
 
 ## Known Limits
 
 - The local guideline corpus must be current. If no guideline passage supports
-  the selected dose, use PubMed only as supplement/fallback and mark
-  `dose_dual_track_verified = false` unless independent traceable support is found.
+  the selected dose, use PubMed only as supplement/fallback and disclose any
+  remaining evidence gap rather than writing an unsupported dose.
 - Maximum 35 tool calls — complex multi-lesion cases with multiple alternative regimens
   may exhaust the budget before all alternatives are verified. The SA will verify the
   primary recommendation and skip secondary alternatives.

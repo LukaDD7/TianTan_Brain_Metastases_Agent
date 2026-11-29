@@ -1,4 +1,4 @@
-"""Exact report-claim reuse across drafts; no clinical verdict inference."""
+"""Reuse exact claim/evidence/patient audits across report drafts."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -6,15 +6,7 @@ import hashlib
 import json
 
 
-AUDIT_POLICY_VERSION = 'conditional-applicability-v1'
-
-
-AUDIT_CLAIM_PROJECTION_FIELDS = (
-    'claim_id', 'claim', 'citation', 'source_core_summary', 'evidence_level',
-    'evidence_handle', 'evidence_receipt_id', 'verified', 'source_agent',
-    'source_claim_id', 'source_output_id', 'source_revision', 'claim_origin',
-    'derived_from_claim_ids',
-)
+AUDIT_POLICY_VERSION = 'minimal-claim-evidence-v1'
 
 
 def _canonical(value):
@@ -25,29 +17,17 @@ def _digest(value):
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
-def _report_projection(report):
-    """Hash clinical wording, not output revision/audit bookkeeping."""
-    return {
-        key: value for key, value in (report or {}).items()
-        if key not in {
-            'claim_citations', 'systemic_assessment', 'pharmacy_assessment',
-            'proposed_actions', 'workflow_validation', 'systemic_contract_warnings',
-            'evidence_policy_events', 'report_metadata',
-        }
-    }
-
-
-def audit_claim_fingerprint(report, claim):
-    """Bind a judgment to its exact evidence and report wording context."""
+def audit_claim_fingerprint(claim, patient_input):
+    """Bind reuse to the exact claim evidence and patient record shown to the model."""
+    from core.audit_identity import audit_claim_projection
     return _digest({
         'audit_policy_version': AUDIT_POLICY_VERSION,
-        'report_context': _report_projection(report),
-        'claim': {key: deepcopy(claim.get(key))
-                  for key in AUDIT_CLAIM_PROJECTION_FIELDS},
+        'patient_input': patient_input,
+        'claim': audit_claim_projection(claim),
     })
 
 
-def audit_findings_match_current_policy(report, findings):
+def audit_findings_match_current_policy(report, findings, patient_input):
     """Require every preserved judgment to use the current semantic policy."""
     from core.audit_identity import active_claims
     by_id = {claim['claim_id']: claim for claim in active_claims(report)}
@@ -57,12 +37,12 @@ def audit_findings_match_current_policy(report, findings):
         isinstance(row, dict)
         and row.get('claim_id') in by_id
         and row.get('audit_context_fingerprint') == audit_claim_fingerprint(
-            report, by_id[row['claim_id']])
+            by_id[row['claim_id']], patient_input)
         for row in findings
     )
 
 
-def audit_reuse_plan(previous, report):
+def audit_reuse_plan(previous, report, patient_input):
     """Select completed judgments whose exact context/evidence is unchanged.
 
     A missing or partial old audit cannot authorize a new request. An empty
@@ -79,7 +59,7 @@ def audit_reuse_plan(previous, report):
         return {
             'reusable': [], 'pending': list(map(deepcopy, claims)),
             'reused_findings': [], 'fingerprints': {
-                claim['claim_id']: audit_claim_fingerprint(report, claim) for claim in claims},
+                claim['claim_id']: audit_claim_fingerprint(claim, patient_input) for claim in claims},
             'previous_complete_for_pending': False,
             'previous_audit_incomplete': previous.get('audit_execution_status') == 'incomplete',
             'manifest': audit_context_manifest(report),
@@ -101,7 +81,7 @@ def audit_reuse_plan(previous, report):
     fingerprints = {}
     for claim in claims:
         claim_id = claim['claim_id']
-        fingerprint = audit_claim_fingerprint(report, claim)
+        fingerprint = audit_claim_fingerprint(claim, patient_input)
         fingerprints[claim_id] = fingerprint
         row = by_claim.get(claim_id)
         if (claim_id not in duplicate_ids and claim_id not in duplicates
@@ -166,7 +146,14 @@ def merge_reused_audit(previous, plan, fresh, report, report_sha256):
         [by_id[finding['claim_id']] for finding in fresh.get('audit_findings') or []],
         {'audit_findings': fresh.get('audit_findings') or []},
     ) if fresh.get('audit_findings') else []
-    reused = bind_reused_findings(plan['reusable'], report_sha256)
+    validated_reused = validate_batch_judgments(
+        [row['claim'] for row in plan['reusable']],
+        {'audit_findings': [row['finding'] for row in plan['reusable']]},
+    ) if plan['reusable'] else []
+    reused = bind_reused_findings([
+        {**row, 'finding': finding}
+        for row, finding in zip(plan['reusable'], validated_reused)
+    ], report_sha256)
     fresh_bound = attach_fresh_fingerprints(fresh_findings, plan['fingerprints'], report_sha256)
     by_id = {row['claim_id']: row for row in [*reused, *fresh_bound]}
     missing = [claim_id for claim_id in expected if claim_id not in by_id]
@@ -180,7 +167,7 @@ def merge_reused_audit(previous, plan, fresh, report, report_sha256):
             'reused_claim_ids': [row['claim']['claim_id'] for row in plan['reusable']],
             'freshly_audited_claim_ids': [row['claim_id'] for row in fresh_bound],
             'previous_audit_incomplete': plan['previous_audit_incomplete'],
-            'unchanged_evidence_and_report_context_only': True,
+            'unchanged_claim_evidence_and_patient_only': True,
             'fingerprints': plan['fingerprints'],
         },
     })

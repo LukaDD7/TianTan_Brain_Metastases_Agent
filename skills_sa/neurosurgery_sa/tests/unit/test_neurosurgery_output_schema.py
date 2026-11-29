@@ -75,6 +75,17 @@ class TestNeurosurgeryOutputValid:
         assert obj.anesthesia_risk_asa == 2
         assert obj.bleeding_risk_concern is False
 
+    def test_unknown_asa_is_null_not_a_guessed_score(self):
+        obj = NeurosurgeryOutput.model_validate(
+            _valid_neurosurgery_output(anesthesia_risk_asa=None))
+        assert obj.anesthesia_risk_asa is None
+
+    @pytest.mark.parametrize("score", [0, 5, 6])
+    def test_asa_score_outside_one_to_four_is_rejected(self, score):
+        with pytest.raises(Exception):
+            NeurosurgeryOutput.model_validate(
+                _valid_neurosurgery_output(anesthesia_risk_asa=score))
+
     def test_surgical_urgency_elective(self):
         obj = NeurosurgeryOutput.model_validate(
             _valid_neurosurgery_output(surgical_urgency="elective", surgical_goal="biopsy")

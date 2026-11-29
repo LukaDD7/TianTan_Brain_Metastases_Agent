@@ -1,6 +1,6 @@
 # Evidence reliability 1.0.0-rc.1
 
-Engineering rc1.engineering.7.1 (core implementation7 plus ACI compatibility patch), 2026-10-19. The library fixes evidence transport and identity, not medical truth. CLI --pharmacy-review-v1 --evidence-reliability v1 activates handoff1.0.0, orchestration contract1.1.0-rc.1 and final payload3.1.0. Existing specialist source payload versions remain compatible. --evidence-reliability legacy preserves prior behavior; different source/context fingerprints require a new thread.
+Engineering rc1.engineering.7.1 (core implementation7 plus ACI compatibility patch), 2026-10-19. The library fixes evidence transport and identity, not medical truth. CLI --pharmacy-review-v1 --evidence-reliability v1 activates handoff1.0.0, orchestration contract1.1.0-rc.1 and final payload3.1.0. Existing specialist source payload versions remain compatible. Since 2026-11-27 the CLI supports only --evidence-reliability v1; citation verification reads saved receipts and never reruns tools. Historical behavior requires the frozen source snapshot. Different source/context fingerprints require a new thread.
 
 ## Receipt handoff
 
