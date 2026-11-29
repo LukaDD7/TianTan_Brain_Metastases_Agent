@@ -226,3 +226,18 @@ M2 代表病例/重复运行和 M3 医生独立盲审尚未开展。LLM reviewer
 Prepare、Synthesize、Revise 和 Review 的来源完整性纳入同一 StructuredLLM 验证边界；每阶段的 Schema、输出截断和来源错误共用最多一次结构重试（最多2次实际请求），不加第三次。具体错误返回模型，不猜测不存在的来源。原始 provider 响应和每次失败/成功候选保存为内部诊断文件，来源错误候选不能成为临床稿。临床重审仍仅一次，hash 相同稿不重审；有效新稿将前次重大 findings 一同交给 reviewer。
 
 压缩 Synthesize/Revise 指令和重复 Prepare 字段，不删除十章、临床状态、治疗方向/时序/分支、参数来源、药学前提或待补资料。没有新增生成模型、专科 Agent、兼容层或 Claim Identity。针对性回归检查 P 直引、domain 渲染、具体来源错误的一次修复和混合结构/引用错误共享一次额度；现有全部 V10 测试一并执行。现有与针对性 V10 工程测试共 **80 项通过，1.52s，退出码 0**。生产 `pipeline.py + review.py` 从 1,256 降为 1,216 行；这只说明删除了部分关系维护逻辑，不代表临床能力验收。完成一次独立上下文有界生产代码复核，未发现新增 P0/P1 阻断问题；此结论不是医学验收。冻结运行源码 fingerprint：`c807998a0c9dc3374723ac21602e86de2c1a2436241bde72e7cf81dfeb0b31f8`。
+
+## 连续实施 Phase 2：M1 复验与固定证据对照
+
+Phase 1 运行提交 `aa2c816d7f8fbc05924b35335121a065ffe1c5da`，源码 fingerprint `c807998a0c9dc3374723ac21602e86de2c1a2436241bde72e7cf81dfeb0b31f8`。M1 沿用原脱敏输入 hash `cbf26611836c4c19e82897e2d60e5390c6e75949790126e770ec0edad92757f4`，已确认是 Set-1/Case2。时间字段仍 null/null，模型 deepseek-v4.1-flash/low、temperature0、16000输出、150s/600s、8请求/20工具/250k输入均不变。本轮仅一次 M1 全链路，没有针对其结果改 prompt 或重跑。
+
+M1 run `20261129T170045_df3f0e8ac432`：实际6请求、18工具、430.756s；Prepare/Synthesize 各一次，首次 Review 到16000 length，使用既有一次结构重试后审核成功，Revise/Re-review各一次。输入98,702、输出63,056、reasoning45,744 tokens，usage均为真实返回。选定稿9facts/8actions/10sections，来源关联有效，`draft_evaluable=true`、`draft_review_available=true`。科研HTML字节 SHA-256 `1dadf75e921a613b0d90a78aa7bfbd1702983a0d820a935eb413a51106cb8140`。
+
+18工具为目录1、指南搜索4、指南读取9、PubMed搜索2/摘要读取2；13条E（9指南/4摘要），实际工具失败0，三次补读读取前复用，不增加预算。label/OncoKB没有实际计划，不以“已启用”冒称获得这些来源。
+
+初审1 major适用性、2 minor及表示minor；一次修订后仍有1 major适用性、2 minor及表示minor。重大意见涉及同一证据中的条件性治疗分支未在结构化行动完整体现；这是自动筛查意见，需结合患者背景与来源由独立医生裁决。重审另列影像时间归属不确定和随访证据语义不匹配；没有把表示minor作为临床重大错误。默认为`partial / unresolved_material_findings`、actions=[]、decision_report_available=false、clinical_approval=false、退出码2。初稿、修订稿、对应两次审核、原始候选及真实响应均仅本地保留。
+
+固定证据对照与M2的实际结果见 `PILOT_EVALUATION.md`，以完整预登记运行分母统计；不会将本例受限状态作为停止M2的理由。
+
+
+Phase 2 两次固定证据实验已执行并停止：Flash以2请求、0工具、132.035s生成8facts/7actions/10sections，输入30,403/输出18,158 tokens，审核2major/1minor，默认受限且科研稿可读；Pro-0813只有1次Synthesize请求，150.050s总期限超时，无响应usage/有效草稿/Review，不把未知tokens写0，不再探测重跑。同一旧Prepare/14E/输入/时点已在实验前冻结；M2继续固定Flash，没有模型路由或临床强弱结论。此阶段共3次实验（1完整+2固定证据），计9次实际模型请求；其中文本/语义评价只可针对实际取得的两份完整稿。
