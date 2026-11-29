@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import hashlib
-import time
 from datetime import datetime, timezone
 from typing import Protocol
 
-from .llm import RequestBudget
+from .llm import RequestBudget, BudgetExhausted
 from .models import (
     DecisionGap,
     EvidenceCandidate,
+    RetrievalBatch,
     EvidenceItem,
     RetrievalFailure,
     RetrievalQuery,
@@ -19,8 +19,9 @@ from .models import (
 
 class EvidenceProvider(Protocol):
     def retrieve(
-        self, query: RetrievalQuery, *, timeout_seconds: float
-    ) -> list[EvidenceCandidate]: ...
+        self, query: RetrievalQuery, *, budget: RequestBudget,
+        clinical_as_of: str | None, knowledge_cutoff: str | None,
+    ) -> RetrievalBatch: ...
 
 
 class EvidenceRegistry:
@@ -68,54 +69,62 @@ def retrieve_once(
     provider: EvidenceProvider,
     config: RunConfig,
     request_budget: RequestBudget | None = None,
+    *,
+    clinical_as_of: str | None = None,
+    knowledge_cutoff: str | None = None,
 ) -> RetrievalResult:
     request_budget = request_budget or RequestBudget(config)
     registry = EvidenceRegistry()
     gaps: list[DecisionGap] = []
     failures: list[RetrievalFailure] = []
     seen_queries: set[str] = set()
+    unique = []
     duplicated_queries = 0
-    tool_calls = 0
-
     for query in queries[:5]:
         normalized = " ".join(query.query.casefold().split())
         if normalized in seen_queries:
             duplicated_queries += 1
             continue
         seen_queries.add(normalized)
-        if tool_calls >= config.max_tool_calls:
-            failures.append(
-                RetrievalFailure(query=query.query, error="tool call budget exhausted")
-            )
-            gaps.append(_gap_for_query(query.query, "检索预算已耗尽，未执行"))
-            continue
-        timeout = request_budget.remaining_seconds()
-        if timeout <= 0:
-            failures.append(
-                RetrievalFailure(query=query.query, error="wall clock budget exhausted")
-            )
-            gaps.append(_gap_for_query(query.query, "运行时间预算已耗尽，未执行"))
-            continue
-        tool_calls += 1
-        try:
-            started = time.monotonic()
-            candidates = provider.retrieve(query, timeout_seconds=timeout)
-            if time.monotonic() - started > timeout:
-                raise TimeoutError("evidence provider returned after its deadline")
-            if not candidates:
-                gaps.append(_gap_for_query(query.query, "未读取到可登记原文"))
+        unique.append(query)
+
+    # All local questions run first so an external timeout cannot consume their budget.
+    for local_pass in (True, False):
+        for query in unique:
+            source_types = [kind for kind in query.source_types if (kind == "guideline") == local_pass]
+            if not source_types:
                 continue
-            for candidate in candidates:
+            planned = query.model_copy(update={"source_types": source_types})
+            try:
+                batch = provider.retrieve(
+                    planned, budget=request_budget,
+                    clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
+                )
+            except Exception as exc:
+                kind = "budget_exhausted" if isinstance(exc, BudgetExhausted) else "source_error"
+                batch = RetrievalBatch(failures=[RetrievalFailure(query=query.query, kind=kind, error=f"{type(exc).__name__}: {exc}")])
+            for failure in batch.failures:
+                gaps.append(_gap_for_query(query.query, failure.error))
+                failures.append(failure)
+            if not batch.candidates and not batch.failures:
+                gaps.append(_gap_for_query(query.query, "未读取到可登记原文"))
+            for candidate in batch.candidates:
+                if knowledge_cutoff:
+                    from .dates import latest_date
+                    published = latest_date(candidate.publication_date)
+                    if published is None or published > latest_date(knowledge_cutoff):
+                        failure = RetrievalFailure(
+                            query=query.query, kind="time_boundary",
+                            error="source excluded: publication date unknown or beyond knowledge_cutoff",
+                        )
+                        failures.append(failure)
+                        gaps.append(_gap_for_query(query.query, failure.error))
+                        continue
                 registry.register(candidate)
-        except Exception as exc:
-            failures.append(RetrievalFailure(query=query.query, error=str(exc)))
-            gaps.append(_gap_for_query(query.query, f"读取失败：{type(exc).__name__}"))
 
     return RetrievalResult(
-        evidence=registry.items,
-        gaps=gaps,
-        failures=failures,
-        tool_calls=tool_calls,
+        evidence=registry.items, gaps=gaps, failures=failures,
+        tool_calls=len(request_budget.tool_operations),
         deduplicated_queries=duplicated_queries,
         deduplicated_sources=registry.duplicated_sources,
     )

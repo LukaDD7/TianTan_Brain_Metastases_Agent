@@ -9,10 +9,13 @@ from .models import (
     ProviderResponse,
     ReportDraft,
     RetrievalQuery,
+    RetrievalBatch,
+    RetrievalFailure,
     ReviewerOutput,
     TokenUsage,
 )
 from .review import SECTION_KEYS
+from .llm import BudgetExhausted
 
 
 def _payload(prompt: str):
@@ -28,6 +31,7 @@ def _strip_action_ids(value):
 
 
 class FakeLLMProvider:
+    test_only = True
     """Deterministic engineering double; not a clinical model or provider."""
 
     def __init__(self):
@@ -140,24 +144,30 @@ class FakeLLMProvider:
 
 
 class FakeEvidenceProvider:
+    test_only = True
     """Returns synthetic excerpts that stand in for actually read passages in M0."""
 
     def __init__(self, *, empty: bool = False):
         self.empty = empty
         self.queries: list[str] = []
 
-    def retrieve(
-        self, query: RetrievalQuery, *, timeout_seconds: float
-    ) -> list[EvidenceCandidate]:
+    def retrieve(self, query: RetrievalQuery, *, budget, clinical_as_of=None, knowledge_cutoff=None):
+        try:
+            candidates = budget.run_tool(
+                "synthetic_retrieve", lambda timeout: self._retrieve(query, timeout_seconds=timeout)
+            )
+            return RetrievalBatch(candidates=candidates)
+        except Exception as exc:
+            kind = "budget_exhausted" if isinstance(exc, BudgetExhausted) else "timeout" if isinstance(exc, TimeoutError) else "source_error"
+            return RetrievalBatch(failures=[RetrievalFailure(query=query.query, error=str(exc), kind=kind)])
+
+    def _retrieve(self, query: RetrievalQuery, *, timeout_seconds: float):
         self.queries.append(query.query)
         if self.empty:
             return []
-        return [
-            EvidenceCandidate(
-                source_type="guideline",
-                title="Synthetic M0 evidence passage",
-                locator="synthetic://guideline/m0#passage-1",
-                excerpt="SYNTHETIC PASSAGE: engineering fixture only; not medical guidance.",
-                publication_date="2026-01-01",
-            )
-        ]
+        return [EvidenceCandidate(
+            source_type="guideline", title="Synthetic M0 evidence passage",
+            locator="synthetic://guideline/m0#passage-1",
+            excerpt="SYNTHETIC PASSAGE: engineering fixture only; not medical guidance.",
+            publication_date="2026-01-01",
+        )]

@@ -3,16 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date
 from pathlib import Path
 
 from .llm import LLMCallError, StructuredLLM
+from .dates import latest_date
 from .models import (
     Action,
     ClinicalDraft,
     EvidenceItem,
     PatientFact,
-    PreparedCase,
     ReportDraft,
     ReviewAssessment,
     ReviewerOutput,
@@ -35,10 +34,6 @@ SECTION_KEYS = (
     "evidence_limitations",
 )
 INLINE_ID = re.compile(r"(?<![A-Z0-9])([PEFA]\d{4})(?![A-Z0-9])")
-CONCRETE_PARAMETER = re.compile(
-    r"(?<![\w.])\d+(?:\.\d+)?\s*(?:mg\s*/\s*(?:kg|m2)|mcg|µg|ug|mg|gy|cgy|ml|g|l|fractions?|fx|次)(?![\w])",
-    re.IGNORECASE,
-)
 
 
 class DraftValidationError(ValueError):
@@ -53,24 +48,18 @@ def _require_ids(values: list[str], known: set[str], label: str):
 
 def hydrate_draft(
     draft: ReportDraft,
-    prepared: PreparedCase,
+    patient_spans: list[SourceSpan],
     evidence: list[EvidenceItem],
+    *,
+    warning_signals=None,
 ) -> ClinicalDraft:
-    prepared_facts = {item.id: item for item in prepared.facts}
-    if len(prepared_facts) != len(prepared.facts):
-        raise DraftValidationError("prepared fact IDs are not unique")
     evidence_ids = {item.id for item in evidence}
     if len(evidence_ids) != len(evidence):
         raise DraftValidationError("evidence IDs are not unique")
-
-    valid_patient_sources = {
-        source_id
-        for item in [*prepared.facts, *prepared.warning_signals]
-        for source_id in item.source_ids
-    }
-    warning_ids = [item.id for item in prepared.warning_signals]
-    if len(warning_ids) != len(set(warning_ids)):
-        raise DraftValidationError("warning signal IDs are not unique")
+    valid_patient_sources = {span.id for span in patient_spans}
+    warnings = warning_signals or []
+    for warning in warnings:
+        _require_ids(warning.source_ids, valid_patient_sources, "warning source IDs")
     seen_facts: set[str] = set()
     for fact in draft.facts:
         if fact.id in seen_facts:
@@ -80,10 +69,6 @@ def hydrate_draft(
         if unknown_sources:
             raise DraftValidationError(
                 f"unknown source IDs: {', '.join(sorted(unknown_sources))}"
-            )
-        if prepared_facts.get(fact.id) != fact:
-            raise DraftValidationError(
-                f"{fact.id} is absent from preparation or its content was changed"
             )
 
     actions: list[Action] = []
@@ -105,7 +90,7 @@ def hydrate_draft(
 
     return ClinicalDraft(
         facts=draft.facts,
-        warning_signals=prepared.warning_signals,
+        warning_signals=warnings,
         actions=actions,
         gaps=draft.gaps,
         sections=draft.sections,
@@ -118,66 +103,6 @@ def draft_digest(draft: ClinicalDraft) -> str:
         draft.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _target_snapshot(draft: ClinicalDraft, target: str):
-    if target.startswith("A"):
-        return next(
-            (item.model_dump(mode="json") for item in draft.actions if item.id == target),
-            None,
-        )
-    if target in SECTION_KEYS:
-        return next(
-            (item.model_dump(mode="json") for item in draft.sections if item.key == target),
-            None,
-        )
-    if target.startswith("F"):
-        return next(
-            (item.model_dump(mode="json") for item in draft.facts if item.id == target),
-            None,
-        )
-    if target == "decision_gap":
-        return [item.model_dump(mode="json") for item in draft.gaps]
-    if target.startswith("limitations[") and target.endswith("]"):
-        try:
-            index = int(target.removeprefix("limitations[").removesuffix("]")) - 1
-            return draft.limitations[index]
-        except (ValueError, IndexError):
-            return None
-    return None
-
-
-def material_targets_changed(
-    original: ClinicalDraft,
-    candidate: ClinicalDraft,
-    findings: list[ReviewFinding],
-) -> bool:
-    material = [item for item in findings if item.severity in {"critical", "major"}]
-    if not material:
-        return False
-    for finding in material:
-        target = finding.target
-        valid_target = (
-            target in SECTION_KEYS
-            or target == "decision_gap"
-            or target.startswith(("A", "F", "limitations["))
-        )
-        if not valid_target:
-            return False
-        if target.startswith("A"):
-            original_action = _target_snapshot(original, target)
-            if original_action is not None:
-                original_content = {
-                    key: value for key, value in original_action.items() if key != "id"
-                }
-                for action in candidate.actions:
-                    candidate_content = action.model_dump(mode="json")
-                    candidate_content.pop("id", None)
-                    if candidate_content == original_content:
-                        return False
-        if _target_snapshot(original, target) == _target_snapshot(candidate, target):
-            return False
-    return True
 
 
 def _finding(
@@ -201,15 +126,6 @@ def _finding(
     )
 
 
-def _iso_date(value: str | None) -> date | None:
-    if not value:
-        return None
-    try:
-        return date.fromisoformat(value[:10])
-    except ValueError:
-        return None
-
-
 def deterministic_findings(
     draft: ClinicalDraft,
     evidence: list[EvidenceItem],
@@ -226,7 +142,7 @@ def deterministic_findings(
         for source in item.source_ids
     }
     all_known_ids = fact_ids | set(evidence_by_id) | action_ids | patient_ids
-    as_of_date = _iso_date(clinical_as_of)
+    as_of_date = latest_date(clinical_as_of)
 
     for item in evidence:
         digest = hashlib.sha256(item.excerpt.encode("utf-8")).hexdigest()
@@ -263,7 +179,7 @@ def deterministic_findings(
             later = [
                 evidence_id
                 for evidence_id in action_evidence
-                if (published := _iso_date(evidence_by_id[evidence_id].publication_date))
+                if (published := latest_date(evidence_by_id[evidence_id].publication_date))
                 and published > as_of_date
             ]
             if later:
@@ -309,7 +225,7 @@ def deterministic_findings(
             later = [
                 evidence_id
                 for evidence_id in section.evidence_ids
-                if (published := _iso_date(evidence_by_id[evidence_id].publication_date))
+                if (published := latest_date(evidence_by_id[evidence_id].publication_date))
                 and published > as_of_date
             ]
             if later and not section.evidence_time_context:
@@ -403,66 +319,7 @@ def deterministic_findings(
                 )
             )
 
-    parameter_text = [
-        (section.key, text)
-        for section in draft.sections
-        for text in [section.content, section.evidence_time_context or ""]
-    ] + [
-        (action.id, text)
-        for action in draft.actions
-        for text in [
-            action.intervention,
-            action.rationale,
-            *action.prerequisites,
-            *action.limitations,
-            action.evidence_time_context or "",
-            *(
-                text
-                for parameter in action.parameters
-                for text in [
-                    parameter.name,
-                    parameter.value,
-                    parameter.unit or "",
-                    *parameter.conditions,
-                ]
-            ),
-        ]
-    ]
-    parameter_text.extend(
-        (warning.id, warning.statement) for warning in draft.warning_signals
-    )
-    parameter_text.extend(
-        (f"limitations[{index}]", text)
-        for index, text in enumerate(draft.limitations, start=1)
-    )
-    parameter_text.extend(
-        ("decision_gap", text)
-        for gap in draft.gaps
-        for text in [
-            gap.missing,
-            gap.responsible_role,
-            gap.decision_affected,
-            gap.if_available,
-        ]
-    )
-    for target, text in parameter_text:
-        matches = sorted(set(CONCRETE_PARAMETER.findall(text)))
-        if matches:
-            findings.append(
-                _finding(
-                    severity="major",
-                    category="evidence",
-                    target=target,
-                    description=f"自由文本包含 {len(matches)} 处具体剂量/分割/单位",
-                    required_change="删除自由文本数值；每个确需保留的参数必须使用带真实 E 来源和条件的 Parameter",
-                    repairable=bool(evidence_by_id),
-                )
-            )
     return findings
-
-
-def safe_for_restricted_text(text: str) -> bool:
-    return not INLINE_ID.search(text) and not CONCRETE_PARAMETER.search(text)
 
 
 def review_status(assessment: ReviewAssessment) -> ReviewStatus:
@@ -484,6 +341,8 @@ def assess(
     stage: str = "review",
     context_complete: bool = True,
     clinical_as_of: str | None = None,
+    knowledge_cutoff: str | None = None,
+    prior_material_findings: list[ReviewFinding] | None = None,
 ) -> ReviewAssessment:
     deterministic = deterministic_findings(draft, evidence, clinical_as_of)
     digest = draft_digest(draft)
@@ -502,6 +361,10 @@ def assess(
         )
         payload = {
             "clinical_as_of": clinical_as_of,
+            "knowledge_cutoff": knowledge_cutoff,
+            "prior_material_findings": [
+                item.model_dump(mode="json") for item in prior_material_findings or []
+            ],
             "patient_spans": [item.model_dump(mode="json") for item in spans],
             "evidence": [item.model_dump(mode="json") for item in evidence],
             "draft": draft.model_dump(mode="json"),

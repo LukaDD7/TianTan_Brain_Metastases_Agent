@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,9 +36,7 @@ from .review import (
     assess,
     draft_digest,
     hydrate_draft,
-    material_targets_changed,
     review_status,
-    safe_for_restricted_text,
 )
 
 
@@ -56,6 +55,17 @@ def _current_commit() -> str:
         ).strip()
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _source_fingerprint() -> str:
+    root = Path(__file__).parent
+    paths = [p for p in root.rglob("*.py") if "tests" not in p.relative_to(root).parts]
+    paths += list((root / "prompts").glob("*.md")) + [root / "guidelines.json"]
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(root)).encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 def parse_source_spans(text: str) -> list[SourceSpan]:
@@ -113,13 +123,17 @@ def source_mirror_preparation(
 
 
 def _prepare(
-    spans: list[SourceSpan], llm: StructuredLLM
+    spans: list[SourceSpan], llm: StructuredLLM, *, clinical_as_of=None, knowledge_cutoff=None
 ) -> tuple[PreparedCase, StageRecord]:
     try:
         instruction = (Path(__file__).parent / "prompts" / "prepare.md").read_text(
             encoding="utf-8"
         )
-        payload = {"patient_spans": [item.model_dump(mode="json") for item in spans]}
+        payload = {
+            "patient_spans": [item.model_dump(mode="json") for item in spans],
+            "clinical_as_of": clinical_as_of,
+            "knowledge_cutoff": knowledge_cutoff,
+        }
         prompt = f"{instruction}\n\n输入：\n{json.dumps(payload, ensure_ascii=False)}"
         output = llm.generate(
             stage="prepare", response_model=PreparationDraft, prompt=prompt
@@ -160,11 +174,16 @@ def _synthesis_prompt(
     prompt_name: str,
     revision: ClinicalDraft | None = None,
     findings=None,
+    *,
+    clinical_as_of=None,
+    knowledge_cutoff=None,
 ) -> str:
     instruction = (Path(__file__).parent / "prompts" / prompt_name).read_text(
         encoding="utf-8"
     )
     payload = {
+        "clinical_as_of": clinical_as_of,
+        "knowledge_cutoff": knowledge_cutoff,
         "patient_spans": [item.model_dump(mode="json") for item in spans],
         "prepared": prepared.model_dump(mode="json"),
         "evidence": [item.model_dump(mode="json") for item in retrieval.evidence],
@@ -182,11 +201,17 @@ def _synthesize(
     prepared: PreparedCase,
     retrieval: RetrievalResult,
     llm: StructuredLLM,
+    *,
+    clinical_as_of=None,
+    knowledge_cutoff=None,
 ) -> tuple[ClinicalDraft | None, StageRecord]:
     try:
-        prompt = _synthesis_prompt(spans, prepared, retrieval, "synthesize.md")
+        prompt = _synthesis_prompt(
+            spans, prepared, retrieval, "synthesize.md",
+            clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
+        )
         output = llm.generate(stage="synthesize", response_model=ReportDraft, prompt=prompt)
-        draft = hydrate_draft(output, prepared, retrieval.evidence)
+        draft = hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals)
         return draft, StageRecord(name="synthesize", status="completed")
     except (LLMCallError, DraftValidationError, ValueError, OSError) as exc:
         return None, StageRecord(name="synthesize", status="failed", detail=str(exc))
@@ -199,6 +224,9 @@ def _revise(
     prepared: PreparedCase,
     retrieval: RetrievalResult,
     llm: StructuredLLM,
+    *,
+    clinical_as_of=None,
+    knowledge_cutoff=None,
 ) -> tuple[ClinicalDraft | None, StageRecord]:
     try:
         prompt = _synthesis_prompt(
@@ -208,9 +236,10 @@ def _revise(
             "revise.md",
             revision=draft,
             findings=assessment.findings,
+            clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
         )
         output = llm.generate(stage="revise", response_model=ReportDraft, prompt=prompt)
-        candidate = hydrate_draft(output, prepared, retrieval.evidence)
+        candidate = hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals)
         return candidate, StageRecord(name="revise", status="completed")
     except (LLMCallError, DraftValidationError, ValueError, OSError) as exc:
         return None, StageRecord(name="revise", status="failed", detail=str(exc))
@@ -222,7 +251,6 @@ def _combined_gaps(
     result: list[DecisionGap] = []
     seen: set[tuple[str, str, str, str]] = set()
     for gap in [
-        *prepared.gaps,
         *retrieval.gaps,
         *(draft.gaps if draft else []),
     ]:
@@ -247,7 +275,7 @@ def _attach_run_context(
         ),
         *[
             f"检索未完成：{item.query}（{item.error}）"
-            for item in retrieval.failures
+            for item in retrieval.failures if item.kind != "no_results"
         ],
     ]
     return ClinicalDraft(
@@ -269,7 +297,7 @@ def _operational_errors(
     errors: list[str] = []
     if prepared.preparation_error:
         errors.append(f"prepare: {prepared.preparation_error}")
-    errors.extend(f"retrieve: {item.query}: {item.error}" for item in retrieval.failures)
+    errors.extend(f"retrieve: {item.query}: {item.error}" for item in retrieval.failures if item.kind != "no_results")
     errors.extend(
         f"{stage.name}: {stage.detail}"
         for stage in stages
@@ -297,6 +325,7 @@ def _full_report(
     *,
     run_id: str,
     clinical_as_of: str | None,
+    knowledge_cutoff: str | None,
     draft: ClinicalDraft,
     prepared: PreparedCase,
     retrieval: RetrievalResult,
@@ -316,6 +345,7 @@ def _full_report(
         title="天坛脑转移 MDT AI 辅助研究报告",
         generation_mode="full",
         clinical_as_of=clinical_as_of,
+        knowledge_cutoff=knowledge_cutoff,
         execution_status=execution_status,
         review_status=status,
         decision_report_available=status
@@ -338,6 +368,7 @@ def _restricted_report(
     *,
     run_id: str,
     clinical_as_of: str | None,
+    knowledge_cutoff: str | None,
     spans: list[SourceSpan],
     prepared: PreparedCase,
     retrieval: RetrievalResult,
@@ -351,39 +382,31 @@ def _restricted_report(
     findings = assessment.findings if assessment else []
     safety_notes = [
         f"内部审核存在第 {index} 项 {item.severity}/{item.category} 未闭合问题；"
-        "具体描述和目标保存在授权内部 review.json，须由临床人员核查。"
+        "完整描述保存在内部 review.json，须由临床人员核查。"
         for index, item in enumerate(
-            (item for item in findings if item.severity in {"critical", "major"}),
-            start=1,
+            (item for item in findings if item.severity in {"critical", "major"}), start=1
         )
     ]
-    candidate_gaps = _combined_gaps(prepared, retrieval, draft)
-    safe_gaps = [
-        gap
-        for gap in candidate_gaps
-        if all(
-            safe_for_restricted_text(text)
-            for text in [
-                gap.missing,
-                gap.responsible_role,
-                gap.decision_affected,
-                gap.if_available,
-            ]
+    # A warning flag only selects raw source text. No unaudited clinical instruction is copied.
+    warning_source_ids = {sid for item in prepared.warning_signals for sid in item.source_ids}
+    facts_by_id = {fact.id: fact for fact in draft.facts} if draft else {}
+    for finding in findings:
+        if finding.category == "clinical_safety" and finding.severity in {"critical", "major"}:
+            for sid in finding.supporting_ids:
+                if sid.startswith("P"):
+                    warning_source_ids.add(sid)
+                elif sid in facts_by_id:
+                    warning_source_ids.update(facts_by_id[sid].source_ids)
+    grounded_warnings = [
+        WarningSignal(
+            id=f"W{index:04d}",
+            statement="待人工核实的风险原文，请及时由临床团队评估：\n" + span.text,
+            source_ids=[span.id],
+        )
+        for index, span in enumerate(
+            (span for span in spans if span.id in warning_source_ids), start=1
         )
     ]
-    safe_limitations = [
-        item for item in (draft.limitations if draft else []) if safe_for_restricted_text(item)
-    ]
-    safe_errors = [item for item in errors if safe_for_restricted_text(item)]
-    safe_warnings = [
-        item for item in prepared.warning_signals if safe_for_restricted_text(item.statement)
-    ]
-    if (
-        len(safe_gaps) != len(candidate_gaps)
-        or len(safe_errors) != len(errors)
-        or len(safe_warnings) != len(prepared.warning_signals)
-    ):
-        safety_notes.append("部分含具体参数或未绑定引用的内部文本未进入公开受限版。")
     sections = [
         ReportSection(
             key="executive_summary",
@@ -411,15 +434,13 @@ def _restricted_report(
         ReportSection(
             key="evidence_limitations",
             status="assessed",
-            content="审阅未闭合，不能将本报告视为合格决策报告。已识别的重大安全或事实问题在下方限制中明确保留。",
+            content="审阅未闭合；请核对患者原文及内部审阅记录后，由临床团队重新作出决策。",
         )
     )
     limitations = [
         reason,
         *safety_notes,
-        *safe_limitations,
         "自动审阅不能替代真实医生独立审批。",
-        *safe_errors,
     ]
     return Report(
         run_id=run_id,
@@ -427,13 +448,14 @@ def _restricted_report(
         generation_mode="facts_only" if assessment is None else "restricted",
         restricted_reason=reason,
         clinical_as_of=clinical_as_of,
+        knowledge_cutoff=knowledge_cutoff,
         execution_status="partial",
         review_status=status,
         decision_report_available=False,
         facts=mirror.facts,
-        warning_signals=safe_warnings,
+        warning_signals=grounded_warnings,
         actions=[],
-        gaps=safe_gaps,
+        gaps=[],
         sections=sections,
         limitations=list(dict.fromkeys(limitations)),
         patient_sources=spans,
@@ -495,11 +517,18 @@ def run_mdt(
     llm_provider: LLMProvider,
     evidence_provider: EvidenceProvider,
     clinical_as_of: str | None = None,
+    knowledge_cutoff: str | None = None,
 ) -> RunResult:
+    if config.provider != "fake" and any(
+        getattr(provider, "test_only", False) for provider in (llm_provider, evidence_provider)
+    ):
+        raise ValueError("fake providers require explicit provider='fake' test configuration")
     started_at = _utc_now()
+    started_clock = time.monotonic()
+    fingerprint = _source_fingerprint()
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:12]}"
     run_dir = output_root / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
     input_hash = hashlib.sha256(case_input.encode("utf-8")).hexdigest()
     llm = StructuredLLM(llm_provider, config)
     stages: list[StageRecord] = []
@@ -515,6 +544,10 @@ def run_mdt(
     errors: list[str] = []
 
     try:
+        for value in (clinical_as_of, knowledge_cutoff):
+            if value is not None:
+                from datetime import date
+                date.fromisoformat(value)
         spans = parse_source_spans(case_input)
     except ValueError as exc:
         metadata = RunMetadata(
@@ -532,19 +565,20 @@ def run_mdt(
         _write_json(run_dir / "run.json", metadata)
         return RunResult(run_dir=run_dir, metadata=metadata, report=None, exit_code=1)
 
-    prepared, stage = _prepare(spans, llm)
+    prepared, stage = _prepare(spans, llm, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
     stages.append(stage)
     retrieval = retrieve_once(
-        prepared.queries, evidence_provider, config, request_budget=llm.budget
+        prepared.queries, evidence_provider, config, request_budget=llm.budget,
+        clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff
     )
     stages.append(
         StageRecord(
             name="retrieve",
-            status="partial" if retrieval.failures else "completed",
+            status="partial" if any(f.kind != "no_results" for f in retrieval.failures) else "completed",
             detail=f"{retrieval.tool_calls} tool calls; {len(retrieval.evidence)} evidence items",
         )
     )
-    draft, stage = _synthesize(spans, prepared, retrieval, llm)
+    draft, stage = _synthesize(spans, prepared, retrieval, llm, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
     stages.append(stage)
     if draft is not None:
         draft = _attach_run_context(draft, prepared, retrieval)
@@ -552,7 +586,7 @@ def run_mdt(
     if draft is not None:
         initial_draft = draft
         assessment = assess(
-            draft, spans, retrieval.evidence, llm, clinical_as_of=clinical_as_of
+            draft, spans, retrieval.evidence, llm, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff
         )
         initial_assessment = assessment
         stages.append(
@@ -571,7 +605,8 @@ def run_mdt(
         ):
             revision_attempted = True
             candidate, revision_stage = _revise(
-                draft, assessment, spans, prepared, retrieval, llm
+                draft, assessment, spans, prepared, retrieval, llm,
+                clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
             )
             stages.append(revision_stage)
             if candidate is not None:
@@ -588,17 +623,6 @@ def run_mdt(
                     errors.append(
                         "revise: candidate was unchanged; original material findings retained"
                     )
-                elif not material_targets_changed(draft, candidate, assessment.findings):
-                    stages.append(
-                        StageRecord(
-                            name="re_review",
-                            status="skipped",
-                            detail="material finding targets unchanged; original findings retained",
-                        )
-                    )
-                    errors.append(
-                        "revise: not every material finding target changed; revision rejected"
-                    )
                 else:
                     candidate_assessment = assess(
                         candidate,
@@ -607,6 +631,8 @@ def run_mdt(
                         llm,
                         stage="re_review",
                         clinical_as_of=clinical_as_of,
+                        knowledge_cutoff=knowledge_cutoff,
+                        prior_material_findings=[f for f in assessment.findings if f.severity in {"critical", "major"}],
                     )
                     revision_assessment = candidate_assessment
                     stages.append(
@@ -633,6 +659,7 @@ def run_mdt(
         report = _full_report(
             run_id=run_id,
             clinical_as_of=clinical_as_of,
+            knowledge_cutoff=knowledge_cutoff,
             draft=draft,
             prepared=prepared,
             retrieval=retrieval,
@@ -644,6 +671,7 @@ def run_mdt(
             report = _restricted_report(
                 run_id=run_id,
                 clinical_as_of=clinical_as_of,
+                knowledge_cutoff=knowledge_cutoff,
                 spans=spans,
                 prepared=prepared,
                 retrieval=retrieval,
@@ -658,6 +686,7 @@ def run_mdt(
         report = _restricted_report(
             run_id=run_id,
             clinical_as_of=clinical_as_of,
+            knowledge_cutoff=knowledge_cutoff,
             spans=spans,
             prepared=prepared,
             retrieval=retrieval,
@@ -680,12 +709,21 @@ def run_mdt(
         stages=stages,
         model_calls=llm.budget.calls,
         tool_calls=retrieval.tool_calls,
+        tool_operations=llm.budget.tool_operations,
+        clinical_as_of=clinical_as_of,
+        knowledge_cutoff=knowledge_cutoff,
+        source_sha256=fingerprint,
+        wall_time_seconds=time.monotonic() - started_clock,
         revision_attempted=revision_attempted,
         errors=list(dict.fromkeys(errors)),
         report_sha256=_report_digest(report),
     )
 
     try:
+        if hasattr(llm_provider, "responses"):
+            atomic_write_text(run_dir / "provider_responses.internal.json", json.dumps(llm_provider.responses, ensure_ascii=False, indent=2))
+        _write_json(run_dir / "preparation.json", prepared)
+        _write_json(run_dir / "retrieval.json", retrieval)
         _write_json(run_dir / "facts.json", report.facts)
         evidence_dump = json.dumps(
             [item.model_dump(mode="json") for item in retrieval.evidence],

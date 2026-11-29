@@ -1,0 +1,43 @@
+"""One HTTP request, verified TLS, no retries, bounded body and total deadline."""
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+
+
+class HTTPRequestError(RuntimeError):
+    def __init__(self, message, *, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def request(method: str, url: str, *, timeout_seconds: float, **kwargs) -> httpx.Response:
+    async def send():
+        transport = httpx.AsyncHTTPTransport(retries=0)
+        async with httpx.AsyncClient(
+            transport=transport, timeout=timeout_seconds, follow_redirects=False,
+        ) as client:
+            async with client.stream(method, url, **kwargs) as response:
+                if not 200 <= response.status_code < 300:
+                    # Do not log response bodies, credentials or query strings.
+                    raise HTTPRequestError(f"HTTP {response.status_code} from {response.url.host}", status_code=response.status_code)
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 8 * 1024 * 1024:
+                        raise HTTPRequestError("HTTP response exceeds 8 MiB")
+                # aiter_bytes() already decoded Content-Encoding. Preserve only headers
+                # that still describe these bytes, preventing a second gzip decode.
+                headers = {k: v for k, v in response.headers.items() if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}}
+                return httpx.Response(response.status_code, headers=headers, content=bytes(body))
+
+    async def bounded():
+        try:
+            return await asyncio.wait_for(send(), timeout=timeout_seconds)
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            raise TimeoutError("HTTP total request deadline exceeded") from exc
+        except httpx.RequestError as exc:
+            raise HTTPRequestError(f"HTTP transport failed: {type(exc).__name__}") from exc
+
+    return asyncio.run(bounded())

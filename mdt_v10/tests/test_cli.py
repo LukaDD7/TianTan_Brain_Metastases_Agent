@@ -16,6 +16,7 @@ def test_cli_generates_report_and_returns_zero(tmp_path):
             sys.executable,
             "-m",
             "mdt_v10.cli",
+            "--test-mode",
             "-f",
             str(FIXTURE),
             "--out",
@@ -42,7 +43,7 @@ def test_cli_returns_one_for_unrecoverable_input(tmp_path):
     output = tmp_path / "output"
 
     completed = subprocess.run(
-        [sys.executable, "-m", "mdt_v10.cli", "-f", str(empty), "--out", str(output)],
+        [sys.executable, "-m", "mdt_v10.cli", "--test-mode", "-f", str(empty), "--out", str(output)],
         cwd=ROOT,
         text=True,
         capture_output=True,

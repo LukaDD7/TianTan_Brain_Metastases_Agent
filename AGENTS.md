@@ -3,11 +3,11 @@
 > **当前分支**: `v10-minimal-mdt`
 > **最高实施契约**: `TTBM_V10_MINIMAL_REBUILD_CONTRACT.md`
 
-当前主线是独立 `mdt_v10/` 最小顺序链路。M0 只提供 synthetic case、fake LLM/tool 和工程可靠性验证；不得把 fake 结果描述为真实临床验证。V10 不导入 V9 graph/state、Gate、仲裁、返源修订、claim identity 或 checkpoint recovery，也不以证据评分控制发布。
+当前主线是独立 `mdt_v10/` 最小顺序链路。M0 的 synthetic case/fake LLM/tool 仅用于工程验证（CLI 显式 `--test-mode`）。M1 已接入 Boyue 和真实检索，实际运行状态见 `docs/v10/IMPLEMENTATION_RECEIPT.md`；不得把 fake 结果描述为真实临床验证。V10 不导入 V9 graph/state、Gate、仲裁、返源修订、claim identity 或 checkpoint recovery，也不以证据评分控制发布。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
-  -f mdt_v10/tests/fixtures/synthetic_case.txt --out /tmp/mdt-v10-runs
+  -f mdt_v10/tests/fixtures/synthetic_case.txt --out /tmp/mdt-v10-runs --test-mode
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q mdt_v10/tests
 ```
 

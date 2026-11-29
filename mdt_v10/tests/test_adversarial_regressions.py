@@ -120,23 +120,17 @@ def test_unknown_id_in_limitations_blocks_full_publication(tmp_path):
     assert result.report is not None and result.report.actions == []
 
 
-def test_free_text_dose_cannot_bypass_parameter_checks(tmp_path):
-    def add_dose(value):
-        value["actions"][0]["intervention"] = "给予 synthetic-drug 100 mg"
-        value["actions"][0]["intent"] = "recommend"
-
-    result = run_case(
-        tmp_path,
-        llm=MutatingProvider("synthesize", add_dose),
-        config=RunConfig(allow_revision=False),
-    )
-
-    assert result.exit_code == 2
-    assert result.report is not None and result.report.actions == []
-    public_report = (result.run_dir / "report.md").read_text()
-    assert "100 mg" not in public_report
-    assert "自由文本包含 1 处具体剂量" in (result.run_dir / "review.json").read_text()
-
+def test_history_and_valid_structured_parameter_do_not_trigger_dose_regex(tmp_path):
+    def add_history_and_parameter(value):
+        value["sections"][1]["content"] = "既往接受SRS 24 Gy；已完成 3 次治疗。"
+        value["actions"][0]["parameters"] = [{
+            "name": "synthetic parameter", "value": "24 Gy", "unit": "Gy",
+            "evidence_ids": ["E0001"], "conditions": ["synthetic applicability"],
+        }]
+    result = run_case(tmp_path, llm=MutatingProvider("synthesize", add_history_and_parameter))
+    assert result.exit_code == 0
+    assert "24 Gy" in (result.run_dir / "report.md").read_text()
+    assert not json.loads((result.run_dir / "review.json").read_text())["deterministic_findings"]
 
 def test_persistent_metadata_write_failure_leaves_no_false_success(tmp_path, monkeypatch):
     import mdt_v10.pipeline as pipeline
@@ -184,9 +178,9 @@ def test_zero_tool_budget_is_partial_not_completed(tmp_path):
 
 def test_late_evidence_result_is_rejected():
     class SlowEvidence(FakeEvidenceProvider):
-        def retrieve(self, query, *, timeout_seconds):
+        def _retrieve(self, query, *, timeout_seconds):
             time.sleep(0.03)
-            return super().retrieve(query, timeout_seconds=timeout_seconds)
+            return super()._retrieve(query, timeout_seconds=timeout_seconds)
 
     config = RunConfig(wall_time_seconds=0.01, finalize_reserve_seconds=0)
     query = RetrievalQuery(
@@ -224,7 +218,7 @@ def test_post_as_of_evidence_requires_explicit_time_context(tmp_path):
 
     restricted = run_mdt(
         SYNTHETIC_CASE,
-        RunConfig(allow_revision=False),
+        RunConfig(provider="fake", allow_revision=False),
         output_root=tmp_path / "restricted",
         llm_provider=FakeLLMProvider(),
         evidence_provider=FakeEvidenceProvider(),
@@ -242,7 +236,7 @@ def test_post_as_of_evidence_requires_explicit_time_context(tmp_path):
 
     reviewed = run_mdt(
         SYNTHETIC_CASE,
-        RunConfig(),
+        RunConfig(provider="fake"),
         output_root=tmp_path / "reviewed",
         llm_provider=MutatingProvider("synthesize", add_time_context),
         evidence_provider=FakeEvidenceProvider(),
@@ -281,8 +275,8 @@ def test_prepare_warning_survives_review_unavailable(tmp_path):
 
     assert result.exit_code == 2
     assert result.report is not None
-    assert result.report.warning_signals[0].statement.startswith("SYNTHETIC urgent")
-    assert "SYNTHETIC urgent specialist review warning" in (result.run_dir / "report.md").read_text()
+    assert "Synthetic MRI report" in result.report.warning_signals[0].statement
+    assert "SYNTHETIC urgent specialist review warning" not in (result.run_dir / "report.md").read_text()
     assert "P0002" not in (result.run_dir / "report.md").read_text()
 
 
@@ -304,31 +298,11 @@ class LimitationOnlyRevisionProvider(UnchangedRevisionProvider):
 def test_limitation_only_revision_cannot_clear_action_finding(tmp_path):
     llm = LimitationOnlyRevisionProvider()
     llm.queue("review", material_review())
-
+    llm.queue("re_review", material_review())
     result = run_case(tmp_path, llm=llm)
-
     assert result.exit_code == 2
     assert result.metadata.review_status == "unresolved_material_findings"
-    assert "not every material finding target changed" in " ".join(result.metadata.errors)
-
-
-@pytest.mark.parametrize("field", ["action_limitations", "draft_limitations"])
-def test_free_text_dose_is_blocked_in_all_limitations(tmp_path, field):
-    def add_dose(value):
-        if field == "action_limitations":
-            value["actions"][0]["limitations"].append("直接给予 synthetic-drug 100 mg")
-        else:
-            value["limitations"].append("直接给予 synthetic-drug 100 mg")
-
-    result = run_case(
-        tmp_path,
-        llm=MutatingProvider("synthesize", add_dose),
-        config=RunConfig(allow_revision=False),
-    )
-
-    assert result.exit_code == 2
-    assert result.report is not None and result.report.actions == []
-    assert "100 mg" not in (result.run_dir / "report.md").read_text()
+    assert len(result.metadata.model_calls) == 5
 
 
 def test_restricted_report_does_not_echo_reviewer_treatment_instruction(tmp_path):
@@ -362,7 +336,7 @@ def test_missing_usage_uses_estimate_instead_of_real_zero():
         def complete(self, *, stage, response_model, prompt, timeout_seconds):
             return ProviderResponse(value=ReviewerOutput(findings=[]))
 
-    llm = StructuredLLM(NoUsageProvider(), RunConfig(max_input_tokens=10))
+    llm = StructuredLLM(NoUsageProvider(), RunConfig(max_input_tokens=2000))
     prompt = "x" * 40
     llm.generate(stage="review", response_model=ReviewerOutput, prompt=prompt)
     with pytest.raises(BudgetExhausted, match="input token budget"):
@@ -370,7 +344,8 @@ def test_missing_usage_uses_estimate_instead_of_real_zero():
 
     assert len(llm.budget.calls) == 1
     assert llm.budget.calls[0].input_tokens is None
-    assert llm.budget.input_tokens == 10
+    assert llm.budget.input_tokens == llm.budget.calls[0].estimated_input_tokens
+    assert llm.budget.input_tokens > len(prompt)
 
 
 def test_synthesize_prompt_read_failure_still_writes_failed_safe_terminal(tmp_path, monkeypatch):
@@ -398,7 +373,7 @@ def test_section_only_post_as_of_evidence_requires_time_context(tmp_path):
 
     result = run_mdt(
         SYNTHETIC_CASE,
-        RunConfig(allow_revision=False),
+        RunConfig(provider="fake", allow_revision=False),
         output_root=tmp_path,
         llm_provider=MutatingProvider("synthesize", move_evidence_to_section),
         evidence_provider=FakeEvidenceProvider(),
@@ -409,17 +384,17 @@ def test_section_only_post_as_of_evidence_requires_time_context(tmp_path):
     assert "章节使用了晚于病例资料时点" in (result.run_dir / "review.json").read_text()
 
 
-def test_restricted_report_preserves_safe_draft_gaps_and_limitations(tmp_path):
+def test_restricted_report_withholds_unaudited_directives_without_numeric_filter(tmp_path):
     def add_safe_context(value):
         value["gaps"].append(
             {
-                "missing": "SYNTHETIC unique draft-only gap",
+                "missing": "立即停用所有抗肿瘤治疗",
                 "responsible_role": "synthetic clinician",
                 "decision_affected": "synthetic decision",
                 "if_available": "synthetic branch",
             }
         )
-        value["limitations"].append("SYNTHETIC unique draft-only limitation")
+        value["limitations"].append("未经审核的危险用药指令")
 
     llm = MutatingProvider("synthesize", add_safe_context)
     llm.queue(
@@ -443,8 +418,9 @@ def test_restricted_report_preserves_safe_draft_gaps_and_limitations(tmp_path):
     public = (result.run_dir / "report.md").read_text()
 
     assert result.exit_code == 2
-    assert "SYNTHETIC unique draft-only gap" in public
-    assert "SYNTHETIC unique draft-only limitation" in public
+    assert "立即停用所有抗肿瘤治疗" not in public
+    assert "未经审核的危险用药指令" not in public
+    assert "立即停用所有抗肿瘤治疗" in (result.run_dir / "draft.json").read_text()
     assert result.report is not None and result.report.actions == []
 
 
@@ -526,13 +502,16 @@ def test_target_action_cannot_survive_by_renumbering_or_reordering(tmp_path, reo
         ),
     )
 
+    repeated = material_review().model_dump(mode="json")
+    repeated["findings"][0]["target"] = "A0001"
+    llm.queue("re_review", ReviewerOutput.model_validate(repeated))
     result = run_case(tmp_path, llm=llm)
 
     assert result.exit_code == 2
     assert result.metadata.review_status == "unresolved_material_findings"
     assert "SYNTHETIC UNSAFE SECOND ACTION" not in (result.run_dir / "report.md").read_text()
     assert any(
-        stage.name == "re_review" and stage.status == "skipped"
+        stage.name == "re_review" and stage.status == "completed"
         for stage in result.metadata.stages
     )
 
@@ -557,10 +536,11 @@ def test_restricted_report_filters_dose_from_warning_statement(tmp_path):
         ],
     )
     llm.queue("prepare", prepared)
+    llm.queue("review", TimeoutError("synthetic review unavailable"))
 
     result = run_case(tmp_path, llm=llm, config=RunConfig(allow_revision=False))
 
     assert result.exit_code == 2
-    assert result.report is not None and result.report.warning_signals == []
+    assert result.report is not None
     assert "100 mg" not in (result.run_dir / "report.md").read_text()
-    assert "部分含具体参数" in (result.run_dir / "report.md").read_text()
+    assert "SYNTHETIC CASE" in result.report.warning_signals[0].statement

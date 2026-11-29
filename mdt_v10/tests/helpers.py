@@ -22,7 +22,7 @@ def run_case(
 ):
     return run_mdt(
         text,
-        config or RunConfig(),
+        (config or RunConfig()).model_copy(update={"provider": "fake", "model_name": "m0-fake-model"}),
         output_root=tmp_path / "runs",
         llm_provider=llm or FakeLLMProvider(),
         evidence_provider=evidence or FakeEvidenceProvider(),

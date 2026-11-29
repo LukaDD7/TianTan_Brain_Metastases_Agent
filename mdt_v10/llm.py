@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import math
 import time
+import logging
+import json
 from typing import Generic, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from .models import ModelCallRecord, ProviderResponse, RunConfig
+from .models import ModelCallRecord, ProviderResponse, RunConfig, ToolCallRecord
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -37,6 +38,7 @@ class RequestBudget:
         self.started = time.monotonic()
         self.deadline = self.started + config.wall_time_seconds
         self.calls: list[ModelCallRecord] = []
+        self.tool_operations: list[ToolCallRecord] = []
 
     @property
     def input_tokens(self) -> int:
@@ -60,10 +62,36 @@ class RequestBudget:
             and self.input_tokens < self.config.max_input_tokens
         )
 
-    def before_request(self, prompt: str) -> tuple[int, float]:
-        estimated = max(1, math.ceil(len(prompt) / 4))
+    def run_tool(self, operation: str, function):
+        if len(self.tool_operations) >= self.config.max_tool_calls:
+            raise BudgetExhausted("tool call budget exhausted")
+        timeout = min(self.config.tool_timeout_seconds, self.remaining_seconds())
+        if timeout <= 0:
+            raise BudgetExhausted("wall clock budget exhausted before tool call")
+        started = time.monotonic()
+        record = ToolCallRecord(operation=operation, status="completed", elapsed_seconds=0)
+        self.tool_operations.append(record)
+        try:
+            result = function(timeout)
+            if time.monotonic() - started > timeout:
+                raise TimeoutError("evidence provider returned after its deadline")
+            return result
+        except Exception as exc:
+            record.status = "failed"
+            record.error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            record.elapsed_seconds = time.monotonic() - started
+
+    def before_request(self, prompt: str, estimated: int) -> tuple[int, float]:
         if len(self.calls) >= self.config.max_model_requests:
             raise BudgetExhausted("model request budget exhausted")
+        input_limit = min(
+            self.config.max_request_input_tokens,
+            self.config.context_window_tokens - self.config.max_output_tokens,
+        )
+        if estimated > input_limit:
+            raise BudgetExhausted("input token bound exceeds safe model context")
         if self.input_tokens + estimated > self.config.max_input_tokens:
             raise BudgetExhausted("input token budget exhausted before provider request")
         if len(prompt) > self.config.max_prompt_chars:
@@ -83,6 +111,7 @@ class RequestBudget:
         started: float,
         usage=None,
         error: str | None = None,
+        model_name: str | None = None,
     ):
         self.calls.append(
             ModelCallRecord(
@@ -93,6 +122,7 @@ class RequestBudget:
                 output_tokens=usage.output_tokens if usage else None,
                 elapsed_seconds=max(0.0, time.monotonic() - started),
                 error=error,
+                model_name=model_name,
             )
         )
 
@@ -104,6 +134,9 @@ class StructuredLLM(Generic[T]):
         self.config = config
 
     def generate(self, *, stage: str, response_model: type[T], prompt: str) -> T:
+        validator = getattr(self.provider, "validate_configuration", None)
+        if validator:
+            validator()
         retry_prompt = prompt
         validation_error: ValidationError | None = None
         for attempt in range(2):
@@ -113,10 +146,16 @@ class StructuredLLM(Generic[T]):
                     f"{prompt}\n\n上一次输出未通过结构校验：{validation_error}。"
                     "只返回符合指定 schema 的完整结果，不要解释错误。"
                 )
-            estimated, timeout = self.budget.before_request(current_prompt)
+            estimator = getattr(self.provider, "estimate_input_tokens", None)
+            estimated = (
+                estimator(response_model=response_model, prompt=current_prompt)
+                if estimator else len(current_prompt.encode("utf-8")) + len(json.dumps(response_model.model_json_schema(), ensure_ascii=False).encode("utf-8")) + 512
+            )
+            estimated, timeout = self.budget.before_request(current_prompt, estimated)
             started = time.monotonic()
             response: ProviderResponse | None = None
             try:
+                logging.getLogger(__name__).info("model request %s: %s", len(self.budget.calls) + 1, stage)
                 response = self.provider.complete(
                     stage=stage,
                     response_model=response_model,
@@ -128,12 +167,17 @@ class StructuredLLM(Generic[T]):
                     raise TimeoutError(
                         f"provider returned after {timeout:.3f}s request deadline"
                     )
-                validated = response_model.model_validate(response.value)
+                validated = (
+                    response_model.model_validate_json(response.value)
+                    if isinstance(response.value, str)
+                    else response_model.model_validate(response.value)
+                )
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,
                     started=started,
                     usage=response.usage,
+                    model_name=response.model_name,
                 )
                 if self.budget.input_tokens > self.config.max_input_tokens:
                     raise BudgetExhausted("provider usage exceeded the input token budget")
@@ -147,6 +191,7 @@ class StructuredLLM(Generic[T]):
                     started=started,
                     usage=response.usage if response is not None else None,
                     error=f"invalid structured output: {exc}",
+                    model_name=response.model_name if response else None,
                 )
                 if attempt == 1:
                     raise LLMCallError("structured output invalid after one retry") from exc
@@ -157,6 +202,8 @@ class StructuredLLM(Generic[T]):
                     estimated=estimated,
                     started=started,
                     error=f"{type(exc).__name__}: {exc}",
+                    usage=response.usage if response else None,
+                    model_name=response.model_name if response else None,
                 )
                 if isinstance(exc, LLMCallError):
                     raise

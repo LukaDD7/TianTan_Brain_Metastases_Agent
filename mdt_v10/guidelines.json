@@ -1,0 +1,39 @@
+{
+  "corpora": [
+    {
+      "corpus_id": "asco_sno_astro_bm",
+      "text_path": "../workspace/sandbox/Guidelines/ASCO_SNO_ASTRO_Brain_Metastases/ASCO_SNO_ASTRO_Brain_Metastases.md",
+      "text_sha256": "fde3d7233962fa855b89a9ad9d3972f18e21cdbf7e1888048037ca63f2932f84",
+      "title": "Treatment for Brain Metastases: ASCO-SNO-ASTRO Guideline",
+      "published_at": "2021-12-21",
+      "tier": "practice"
+    },
+    {
+      "corpus_id": "eano_esmo_bm",
+      "text_path": "../workspace/sandbox/Guidelines/EANOeESMO_Clinical_Practice_Guidelines_for_diagnosis_treatment_and_follow_up_of_patients_with_brain_metastasis_from_solid_tumours/EANOeESMO_Clinical_Practice_Guidelines_for_diagnosis_treatment_and_follow_up_of_patients_with_brain_metastasis_from_solid_tumours.md",
+      "text_sha256": "a144e6b3d63da31c8725cb54505aa2c8ccab7df127ee794b88600658d95f2f52",
+      "title": "EANO-ESMO brain metastasis guideline",
+      "published_at": null,
+      "tier": "practice"
+    },
+    {
+      "corpus_id": "esmo_nsclc_oncogene",
+      "text_path": "../workspace/sandbox/Guidelines/Oncogene-addicted_metastatic_non-small-cell_lung_cancer_ESMO_Clinical_Practice_Guideline_for_diagnosis,_treatment_and_follow-up/Oncogene-addicted_metastatic_non-small-cell_lung_cancer_ESMO_Clinical_Practice_Guideline_for_diagnosis,_treatment_and_follow-up.md",
+      "text_sha256": "9c66d31d1b6a20a4ccb63d3ce5bd2f9553232ca956de3401fe5c82147a5f943f",
+      "title": "ESMO oncogene-addicted metastatic NSCLC guideline",
+      "published_at": null,
+      "tier": "practice"
+    },
+    {
+      "corpus_id": "esmo_breast",
+      "text_path": "../workspace/sandbox/Guidelines/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer/ESMO_Clinical_Practice_Guideline_for_the_diagnosis,_staging_and_treatment_of_patients_with_metastatic_breast_cancer.md",
+      "text_sha256": "6a2e2f11b10f1ed18d578bbd9f3ab2a2f9d3b55b6eb602781c4ae1713da220cd",
+      "title": "ESMO metastatic breast cancer guideline",
+      "published_at": null,
+      "tier": "practice"
+    }
+  ],
+  "include_manifests": [
+    "../workspace/references/doctor_brain_metastasis_20261007/runtime_manifest.json"
+  ]
+}

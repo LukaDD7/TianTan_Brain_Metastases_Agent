@@ -85,6 +85,7 @@ def render_markdown(report: Report) -> str:
         f"- 决策报告可用：{'是' if report.decision_report_available else '否'}",
         f"- 临床批准：{'是' if report.clinical_approval else '否'}",
         f"- 资料时点：{report.clinical_as_of or '未提供；仅基于所输入资料'}",
+        f"- 知识检索截止：{report.knowledge_cutoff or '未指定'}",
     ]
     if report.restricted_reason:
         lines.append(f"- 受限原因：{report.restricted_reason}")
@@ -190,7 +191,7 @@ def render_html(report: Report) -> str:
         f'<p class="notice">{html.escape(report.research_notice)}</p>',
         f"<p>执行状态：{report.execution_status}；审阅状态：{report.review_status}；"
         f"决策报告可用：{'是' if report.decision_report_available else '否'}；临床批准：否</p>",
-        f"<p>资料时点：{html.escape(report.clinical_as_of or '未提供；仅基于所输入资料')}</p>",
+        f"<p>资料时点：{html.escape(report.clinical_as_of or '未提供；仅基于所输入资料')}；知识检索截止：{html.escape(report.knowledge_cutoff or '未指定')}</p>",
     ]
     if report.restricted_reason:
         parts.append(f"<p><strong>受限原因：</strong>{html.escape(report.restricted_reason)}</p>")

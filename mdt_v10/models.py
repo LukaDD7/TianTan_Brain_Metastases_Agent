@@ -64,9 +64,40 @@ class DecisionGap(StrictModel):
     if_available: str = Field(min_length=1)
 
 
+PublicTerm = Literal[
+    "brain metastases", "symptomatic", "asymptomatic", "local therapy", "surgery",
+    "stereotactic radiosurgery", "whole brain radiotherapy", "radiation necrosis",
+    "edema", "seizures", "corticosteroids", "leptomeningeal metastases",
+    "non-small cell lung cancer", "small cell lung cancer", "breast cancer",
+    "melanoma", "colorectal cancer", "renal cell carcinoma", "EGFR", "ALK",
+    "ROS1", "BRAF", "KRAS", "HER2", "MET", "RET", "NTRK", "L858R", "T790M",
+    "exon 19 deletion", "V600E", "G12C", "CNS efficacy", "progression-free survival",
+    "overall survival", "duration of response", "drug interactions", "perioperative",
+    "osimertinib", "alectinib", "lorlatinib", "crizotinib", "gefitinib", "erlotinib", "afatinib",
+    "tucatinib", "trastuzumab", "capecitabine", "trastuzumab deruxtecan",
+    "dabrafenib", "trametinib", "nivolumab", "ipilimumab", "pembrolizumab",
+    "dexamethasone", "levetiracetam", "bevacizumab", "memantine",
+]
+LabelDrug = Literal[
+    "osimertinib", "alectinib", "lorlatinib", "crizotinib", "gefitinib", "erlotinib", "afatinib",
+    "tucatinib", "trastuzumab", "capecitabine", "trastuzumab deruxtecan",
+    "dabrafenib", "trametinib", "nivolumab", "ipilimumab", "pembrolizumab",
+    "dexamethasone", "levetiracetam", "bevacizumab", "memantine",
+]
+
+
+class MolecularQuery(StrictModel):
+    gene: Literal["EGFR", "ALK", "ROS1", "BRAF", "KRAS", "ERBB2", "MET", "RET", "NTRK1"]
+    alteration: Literal["L858R", "T790M", "exon 19 deletion", "V600E", "G12C", "amplification", "fusion", "exon 14 skipping"]
+    tumor_type: Literal["Non-Small Cell Lung Cancer", "Breast Cancer", "Melanoma", "Colorectal Cancer"]
+
+
 class RetrievalQuery(StrictModel):
     query: str = Field(min_length=1, max_length=500)
     intent: str = Field(min_length=1)
+    external_terms: list[PublicTerm] = Field(default_factory=list, max_length=10)
+    label_drug: LabelDrug | None = None
+    molecular: MolecularQuery | None = None
     source_types: list[Literal["guideline", "paper", "label", "database"]] = Field(
         min_length=1
     )
@@ -117,6 +148,19 @@ class EvidenceItem(EvidenceCandidate):
 class RetrievalFailure(StrictModel):
     query: str
     error: str
+    kind: Literal["network_error", "budget_exhausted", "timeout", "no_results", "privacy_denied", "source_error", "unavailable", "time_boundary"] = "source_error"
+
+
+class RetrievalBatch(StrictModel):
+    candidates: list[EvidenceCandidate] = Field(default_factory=list)
+    failures: list[RetrievalFailure] = Field(default_factory=list)
+
+
+class ToolCallRecord(StrictModel):
+    operation: str
+    status: Literal["completed", "failed"]
+    elapsed_seconds: float = Field(ge=0)
+    error: str | None = None
 
 
 class RetrievalResult(StrictModel):
@@ -225,6 +269,7 @@ class Report(StrictModel):
     generation_mode: Literal["full", "facts_only", "restricted"]
     restricted_reason: str | None = None
     clinical_as_of: str | None = None
+    knowledge_cutoff: str | None = None
     execution_status: ExecutionStatus
     review_status: ReviewStatus
     decision_report_available: bool
@@ -258,7 +303,7 @@ class ReviewFinding(StrictModel):
 
 
 class ReviewerOutput(StrictModel):
-    findings: list[ReviewFinding] = Field(default_factory=list)
+    findings: list[ReviewFinding]
 
 
 class ReviewAssessment(StrictModel):
@@ -288,10 +333,17 @@ class ReviewAssessment(StrictModel):
 
 
 class RunConfig(StrictModel):
-    provider: Literal["fake"] = "fake"
-    model_name: str = "m0-fake-model"
+    provider: Literal["boyue", "fake"] = "boyue"
+    model_name: str = "deepseek-v4.1-flash"
+    api_base: str | None = Field(default=None, exclude=True)
+    max_output_tokens: int = Field(default=16_000, ge=256)
+    context_window_tokens: int = Field(default=131_072, ge=1024)
+    max_request_input_tokens: int = Field(default=110_000, ge=1)
+    guideline_manifest: str = "mdt_v10/guidelines.json"
+    external_tools: list[Literal["pubmed", "label", "oncokb"]] = Field(default_factory=list)
+    tool_timeout_seconds: float = Field(default=20.0, gt=0)
     temperature: float = 0.0
-    request_timeout_seconds: float = Field(default=60.0, gt=0)
+    request_timeout_seconds: float = Field(default=150.0, gt=0)
     wall_time_seconds: float = Field(default=600.0, gt=0)
     finalize_reserve_seconds: float = Field(default=5.0, ge=0)
     max_model_requests: int = Field(default=8, ge=1, le=8)
@@ -314,6 +366,8 @@ class ModelCallRecord(StrictModel):
     output_tokens: int | None = Field(default=None, ge=0)
     elapsed_seconds: float = Field(ge=0)
     error: str | None = None
+    model_name: str | None = None
+    token_count_method: str = "utf8_upper_bound"
 
 
 class StageRecord(StrictModel):
@@ -336,6 +390,11 @@ class RunMetadata(StrictModel):
     stages: list[StageRecord] = Field(default_factory=list)
     model_calls: list[ModelCallRecord] = Field(default_factory=list)
     tool_calls: int = Field(default=0, ge=0)
+    tool_operations: list[ToolCallRecord] = Field(default_factory=list)
+    clinical_as_of: str | None = None
+    knowledge_cutoff: str | None = None
+    wall_time_seconds: float = Field(default=0, ge=0)
+    source_sha256: str = ""
     revision_attempted: bool = False
     errors: list[str] = Field(default_factory=list)
     report_sha256: str | None = None
@@ -351,3 +410,4 @@ class RunResult(StrictModel):
 class ProviderResponse(StrictModel):
     value: object
     usage: TokenUsage | None = None
+    model_name: str | None = None

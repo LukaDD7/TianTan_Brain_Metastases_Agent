@@ -8,3 +8,8 @@
 - clinical_as_of 之后发表的证据是否已明确历史可用性与时间适用范围，未被伪装成当时已可用证据。
 
 每条 finding 必须给出 severity、category、target、description、supporting_ids、repairable_with_current_sources 和 required_change。只有当前 P/E 来源足以直接修复时才标记 repairable=true。不要枚举没有决策价值的低风险措辞问题。没有发现问题时返回空 findings。按指定 schema 输出。
+
+- 明确区分历史治疗记录与当前治疗指令；检查剂量、单位、分割、疗程及适用条件是否正确，检查自由文本与结构化 actions 是否一致，不能仅根据有数值或剂量字样判错。
+- 除了独立检查新报告，还必须逐项确认 prior_material_findings 中上一版重大问题是否实际解决；措辞变化、ID 变化不等同于临床问题解决。对尚未解决的问题，按新稿当前行动或章节给出 finding。
+- clinical_as_of 是患者决策时点，knowledge_cutoff 是允许检索的知识上限，两者不能混淆。null 表示未指定。
+- target 只能使用当前 action ID 或十个固定 section key；事实错误可定位 patient_course 等章节并在 supporting_ids 引用 F/P ID。
