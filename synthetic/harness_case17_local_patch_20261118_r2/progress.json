@@ -1,0 +1,107 @@
+{
+  "probe": "case17_saved_pharmacy_local_patch_and_exact_review",
+  "source_thread_id": "harness-live-case17-20261118-r1",
+  "thread_id": "harness-case17-local-patch-20261118-r2",
+  "source_session_read_only": true,
+  "new_full_case": false,
+  "new_triage_or_other_sa": false,
+  "new_pharmacy_deepagent_or_evidence_retrieval": false,
+  "clinical_approval": false,
+  "started_at_utc": "2026-11-18T03:26:43.271274+00:00",
+  "source_fingerprint": "d2ea54efbd82334f57404f3e8734f2c2a1ad055a854f121cb2fbb5766220ae26",
+  "tracked_working_tree_clean": false,
+  "selected_tasks": [
+    {
+      "finding_id": "binding_ph_08",
+      "target_field": "ph_08",
+      "kind": "evidence_handle",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "target_field": "fact_checks.neutrophils",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "target_field": "fact_checks.prior_toxicity",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    }
+  ],
+  "attempts": [
+    {
+      "finding_id": "binding_ph_08",
+      "kind": "evidence_handle",
+      "prompt_chars": 14888,
+      "started_at_utc": "2026-11-18T03:26:43.276681+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "evidence_handle",
+        "evidence_handle": "E045c0b8098eaedfd",
+        "evidence_receipt_id": "er_2309344841d2fc283a0b14ab54723dbe20a156746bb947623d51de78e729b059",
+        "source_quote": null
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2",
+      "ended_at_utc": "2026-11-18T03:26:56.361752+00:00"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "kind": "source_quote",
+      "prompt_chars": 1028,
+      "started_at_utc": "2026-11-18T03:26:56.365548+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "第3周期化疗后IV度中性粒细胞、血小板减少"
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/3",
+      "ended_at_utc": "2026-11-18T03:27:00.065744+00:00"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "kind": "source_quote",
+      "prompt_chars": 1077,
+      "started_at_utc": "2026-11-18T03:27:00.068973+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "粒缺性发热"
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/4",
+      "ended_at_utc": "2026-11-18T03:27:03.725792+00:00"
+    }
+  ]
+}

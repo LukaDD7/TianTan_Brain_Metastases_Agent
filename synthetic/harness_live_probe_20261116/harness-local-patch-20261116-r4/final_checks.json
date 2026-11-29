@@ -1,0 +1,129 @@
+{
+  "final_artifact_status": "unresolved",
+  "clinical_approval": false,
+  "graph_gates": {
+    "gate_1_passed": null,
+    "gate_2_passed": null,
+    "gate_3_passed": null
+  },
+  "final_report_present": false,
+  "pre_repair_draft_sha256": null,
+  "pre_repair_draft_audited_sha256": null,
+  "final_report_execution_status": "not_recorded",
+  "final_report_request_id": null,
+  "report_transport_retry_attempts": null,
+  "submitted_revision_review_status": "complete",
+  "source_revision_task_counts": {
+    "total": 1,
+    "open": 1,
+    "resolved": 0,
+    "by_status": {
+      "unresolved": 1
+    }
+  },
+  "submitted_revision_unresolved_identities": [
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_1",
+      "status": "unresolved",
+      "checked_revision": 4
+    }
+  ],
+  "report_source_snapshot_present": false,
+  "report_source_snapshot_current": true,
+  "report_source_output_identities": null,
+  "current_source_output_identities": [
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "output_id": "harness-local-patch-20261116-r4/oncology-pharmacy-specialist/4",
+      "source_revision": 4
+    },
+    {
+      "owner": "primary-oncology-specialist",
+      "output_id": "harness-local-patch-20261116-r4/primary/0",
+      "source_revision": 0
+    }
+  ],
+  "latest_checkpoint_id": null,
+  "execution_reasons": [
+    "submitted_revision_unresolved"
+  ],
+  "harness_observability": {
+    "node_executions": {
+      "node_workflow_validation": {
+        "execution_count": 2,
+        "total_duration_ms": 0.767,
+        "last_duration_ms": 0.343
+      },
+      "node_orchestrator_sa_preflight_review": {
+        "execution_count": 1,
+        "total_duration_ms": 0.02,
+        "last_duration_ms": 0.02
+      },
+      "node_local_pharmacy_evidence_patch": {
+        "execution_count": 1,
+        "total_duration_ms": 2678.3,
+        "last_duration_ms": 2678.3
+      },
+      "node_submitted_revision_review": {
+        "execution_count": 1,
+        "total_duration_ms": 3374.569,
+        "last_duration_ms": 3374.569
+      }
+    },
+    "llm_request_count": 2,
+    "llm_requests": [
+      {
+        "node_label": "node_local_pharmacy_evidence_patch",
+        "request_text_chars": 1363,
+        "duration_ms": 2549.614,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_text_chars": 3384,
+        "duration_ms": 3354.119,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      }
+    ],
+    "sa_generation_counts": {
+      "primary-oncology-specialist": 1,
+      "oncology-pharmacy-specialist": 2
+    },
+    "sa_tool_call_counts": {
+      "primary-oncology-specialist": 0,
+      "oncology-pharmacy-specialist": 0
+    },
+    "local_pharmacy_patch_count": 1,
+    "sa_revision_count": 0,
+    "sa_preflight_revision_count": 0,
+    "report_revision_count": 0,
+    "evidence_receipt_count": 2
+  },
+  "report_request_receipts": [],
+  "submitted_revision_request_receipts": [
+    {
+      "batch_id": "submitted_revision_review_001",
+      "status": "complete",
+      "expected_task_identities": [
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_1"
+        ]
+      ],
+      "reviewed_submission_identities": [
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_1",
+          "checked_output_id": "harness-local-patch-20261116-r4/oncology-pharmacy-specialist/4",
+          "checked_revision": 4
+        }
+      ],
+      "error_diagnostic": null
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+name: node_orchestrator_review
+description: >
+  Synthesises all SA outputs and structured debate outcomes into a single
+  9-module MDTFinalReport via a single LLM call with with_structured_output.
+  Extracts and preserves SA citations for the EGR evidence audit pipeline.
+  SYNTHESIS ONLY — must never be refactored into a deep agent (CLAUDE.md §5.3).
+type: node
+phase: Phase 2
+status: active
+involves_llm: true
+llm_calls: 1
+llm_client: get_brain_client_langchain
+structured_output: MDTFinalReport
+state_reads:
+  - messages
+  - sa_outputs
+  - conflict_records
+state_writes:
+  - final_report
+  - messages
+upstream_node: node_debate
+downstream_node: node_evidence_audit
+constraints:
+  - CLAUDE.md §5.3: single LLM call only, never a deep agent
+  - synthesis_only: must not introduce clinical facts not in SA outputs
+  - citation_integrity: claim_citations always forwarded to EGR pipeline

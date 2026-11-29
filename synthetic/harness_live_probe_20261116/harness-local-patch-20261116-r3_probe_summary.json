@@ -1,0 +1,45 @@
+{
+  "probe": "bounded_live_local_patch_and_exact_review",
+  "research_only": true,
+  "source": "fully_synthetic_no_patient_data",
+  "thread_id": "harness-local-patch-20261116-r3",
+  "model_route": {
+    "brain": {
+      "model": "deepseek-v4.1-flash",
+      "endpoint_sha256": "0617345893e4ad38c4d284478cce8aef2eda2ee9dd498c4cd0d70f5c7fed5690",
+      "api_version": null,
+      "compatibility": {}
+    },
+    "subagent": {
+      "model": "deepseek-v4.1-flash",
+      "endpoint_sha256": "0617345893e4ad38c4d284478cce8aef2eda2ee9dd498c4cd0d70f5c7fed5690",
+      "api_version": null,
+      "compatibility": {}
+    },
+    "vlm": {
+      "model": "gpt-4o-mini",
+      "endpoint_sha256": "50bce69c84f39121e0f1c334ba8c3f13f1a826ac056e545d165e6a7f24887ec2",
+      "api_version": "2024-12-01-preview",
+      "compatibility": {}
+    }
+  },
+  "pharmacy_output_id": "harness-local-patch-20261116-r3/oncology-pharmacy-specialist/4",
+  "local_evidence_patch": {
+    "finding_id": "binding_ph_1",
+    "kind": "evidence_handle",
+    "source_output_id": "harness-local-patch-20261116-r3/oncology-pharmacy-specialist/3",
+    "source_revision": 3
+  },
+  "binding_findings": [],
+  "workflow_status": "clear",
+  "review_status": "complete",
+  "task_status": "unresolved",
+  "terminal_execution_reasons": [
+    "submitted_revision_unresolved"
+  ],
+  "checks_path": "synthetic/harness_live_probe_20261116/harness-local-patch-20261116-r3/final_checks.json",
+  "untouched_fact_checks_preserved": true,
+  "git_head": "2491adb25b580bc45dd3664c9314f6f107a3768e",
+  "working_tree_contains_uncommitted_harness_changes": true,
+  "completed_at": "2026-11-16T12:17:32.573750+00:00"
+}

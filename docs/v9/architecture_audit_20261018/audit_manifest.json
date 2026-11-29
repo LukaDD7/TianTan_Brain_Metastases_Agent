@@ -1,0 +1,41 @@
+{
+  "audit_date": "2026-10-18",
+  "scope": "current uncommitted runtime + prior two-case pilot; static audit and three offline probes",
+  "runtime_modified_by_this_audit": false,
+  "new_live_model_calls": 0,
+  "patient_cases_rerun": false,
+  "git_head": "1f2edc572f272ecdd51826dc3b59577f08080b4b",
+  "source_sha256": {
+    "core/v9_orchestrator_graph.py": "dad0fe6a676916a6787d8056e20ee88666fe49b7b7c6c82a38a54a0146e78d57",
+    "core/v9_state.py": "a2b055102265faff7c002b30393c05677df2bef769cb7e761c7e9dae5211525c",
+    "core/sa_configs.py": "e0e6ebf972d75df28518b4afc4412dcb1a715488ebe33f99e0f434f26f616c44",
+    "core/safety_invariants.py": "c3f45d1f70c42921a7ed167ab67ff390be6788192981695ec88bcf98367f6297",
+    "schemas/systemic_therapy.py": "4505d0cc0833e73406a348e31243c2ec636d592e4d7f3694b43d642b292eafd2",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "a76ffa2b3e719283defd6d0ecb4c9a94c6fad2ce9410f6598fcad687d1516f16"
+  },
+  "exact_graph": {
+    "path": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/docs/v9/architecture_audit_20261018/runtime_graph_exact.mmd",
+    "sha256": "d01d9eb4802459b2fb2aad48da0e02671e95c98da368a9fac880d3bc0f87d689",
+    "nodes_including_start_end": 25,
+    "edges": 48,
+    "method": "build_v9_mdt_graph().get_graph().draw_mermaid()"
+  },
+  "offline_probes": {
+    "path": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/architecture_audit_20261018/offline_branch_probes.json",
+    "sha256": "216822fbf1d89767b06852cbc43e1412ef47c666184c9ed72bef7832a8766972",
+    "gate3_fixture": "real deterministic SI-002 rule on synthetic text, auditor list empty vs absent",
+    "preflight_fixture": "scanner stub returns empty; brain invocation forbidden by mock",
+    "routing_fixture": "gate1 fail revision_count=1 returns report review"
+  },
+  "findings": [
+    "A-01 P1 deterministic safety bypass",
+    "A-02 P1 source repair routing delayed",
+    "A-03 P1 semantic preflight scanner-triggered",
+    "A-04 P1 receipt metadata not bound",
+    "A-05 P2 task load and staged context",
+    "A-06 P2 auditor resources and acceptance scope"
+  ],
+  "full_regression_rerun": false,
+  "readme_sha256": "db4be0647ff77e01fadf9b4ad32c702b452ba1f84f676ad38115d8e53359fd36"
+}

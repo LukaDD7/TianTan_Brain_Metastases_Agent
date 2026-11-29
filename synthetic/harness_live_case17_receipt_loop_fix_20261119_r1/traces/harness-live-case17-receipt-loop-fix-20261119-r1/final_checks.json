@@ -1,0 +1,2832 @@
+{
+  "final_artifact_status": "unresolved",
+  "clinical_approval": false,
+  "graph_gates": {
+    "gate_1_passed": null,
+    "gate_2_passed": null,
+    "gate_3_passed": null
+  },
+  "final_report_present": false,
+  "pre_repair_draft_sha256": null,
+  "pre_repair_draft_audited_sha256": null,
+  "final_report_execution_status": "not_recorded",
+  "final_report_request_id": null,
+  "report_transport_retry_attempts": null,
+  "submitted_revision_review_status": "complete",
+  "source_revision_task_counts": {
+    "total": 71,
+    "open": 39,
+    "resolved": 32,
+    "by_status": {
+      "resolved": 32,
+      "unresolved": 15,
+      "pending": 24
+    }
+  },
+  "submitted_revision_unresolved_identities": [
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_04",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_05",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_06",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_09",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_10",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_11",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_12",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_13",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_14",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_15",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_16",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_17",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_18",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_19",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "binding_ph_20",
+      "status": "unresolved",
+      "checked_revision": 3
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_033c4314989fb1a0",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_060071eca024038d",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_165e044262f7e7a0",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_316680e7b12a3058",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_3347581c626be232",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_3b72dee6c23c4e4a",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_5190d9219ffb0367",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_553ae02ff621cafa",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_5690cddfe60ca8d0",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_56afeb4b8c1af21d",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_56eff1ed3a9854d1",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_5b22173cd9d424cd",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_63b03d9808c99282",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_6c5602c880740a33",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_720148b1bfb26d64",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_77c3562c3b59a01a",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_80f8fb819b62ca7a",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_838827f5f5c824e9",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_83b81994a3b416e5",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_9be4026f1916c926",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_c411eb443fcf577c",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_dc3b2a4556347751",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_ef43a43da68b8ef5",
+      "status": "pending",
+      "checked_revision": null
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "finding_id": "wv_f6f0f7ffff7687cb",
+      "status": "pending",
+      "checked_revision": null
+    }
+  ],
+  "report_source_snapshot_present": false,
+  "report_source_snapshot_current": true,
+  "report_source_output_identities": null,
+  "current_source_output_identities": [
+    {
+      "owner": "imaging-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/imaging-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "molecular-pathology-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/molecular-pathology-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "neurosurgery-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/neurosurgery-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "oncology-pharmacy-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+      "source_revision": 3
+    },
+    {
+      "owner": "primary-oncology-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/primary-oncology-specialist/1",
+      "source_revision": 1
+    },
+    {
+      "owner": "radiation-oncology-specialist",
+      "output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/radiation-oncology-specialist/0",
+      "source_revision": 0
+    }
+  ],
+  "latest_checkpoint_id": "1f1e3750-78c3-69e6-801e-836b0ace2721",
+  "execution_reasons": [
+    "submitted_revision_unresolved"
+  ],
+  "harness_observability": {
+    "node_executions": {
+      "node_triage": {
+        "execution_count": 1,
+        "total_duration_ms": 5119.309,
+        "last_duration_ms": 5119.309
+      },
+      "call_specialist_stage_1": {
+        "execution_count": 3,
+        "total_duration_ms": 1093195.64,
+        "last_duration_ms": 505254.511
+      },
+      "call_specialist_stage_2": {
+        "execution_count": 2,
+        "total_duration_ms": 483865.397,
+        "last_duration_ms": 333740.893
+      },
+      "node_sa_completion_gate": {
+        "execution_count": 4,
+        "total_duration_ms": 1.658,
+        "last_duration_ms": 0.499
+      },
+      "node_prepare_sa_revisions": {
+        "execution_count": 4,
+        "total_duration_ms": 5.774,
+        "last_duration_ms": 2.855
+      },
+      "call_specialist_revision": {
+        "execution_count": 3,
+        "total_duration_ms": 1126033.881,
+        "last_duration_ms": 325000.265
+      },
+      "node_submitted_revision_review": {
+        "execution_count": 4,
+        "total_duration_ms": 138484.636,
+        "last_duration_ms": 62772.113
+      },
+      "node_pharmacy_review": {
+        "execution_count": 2,
+        "total_duration_ms": 1064965.6430000002,
+        "last_duration_ms": 677921.366
+      },
+      "node_workflow_validation": {
+        "execution_count": 2,
+        "total_duration_ms": 73.499,
+        "last_duration_ms": 31.576
+      },
+      "node_orchestrator_sa_preflight_review": {
+        "execution_count": 1,
+        "total_duration_ms": 0.066,
+        "last_duration_ms": 0.066
+      },
+      "node_prepare_quality_repair": {
+        "execution_count": 2,
+        "total_duration_ms": 0.652,
+        "last_duration_ms": 0.499
+      }
+    },
+    "llm_request_count": 162,
+    "llm_requests": [
+      {
+        "node_label": "node_triage",
+        "request_id": "01a1ef80-9fed-76a2-ac1d-be9f76e2fd1f",
+        "request_text_chars": 8168,
+        "duration_ms": 4918.02,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 766,
+          "prompt_tokens": 4480,
+          "total_tokens": 5246
+        }
+      },
+      {
+        "node_label": "node_triage",
+        "request_id": null,
+        "request_text_chars": 8168,
+        "duration_ms": 4921.077,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef80-b41a-7641-ba05-a7b768d0781d",
+        "request_text_chars": 17400,
+        "duration_ms": 21690.603,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 3436,
+          "prompt_tokens": 12330,
+          "total_tokens": 15766
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef81-0937-7512-b85c-332c2d3a9931",
+        "request_text_chars": 29041,
+        "duration_ms": 14469.831,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2475,
+          "prompt_tokens": 16026,
+          "total_tokens": 18501
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef81-4bbc-7713-b7ba-d08bfdb454cf",
+        "request_text_chars": 29380,
+        "duration_ms": 13911.143,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2550,
+          "prompt_tokens": 16223,
+          "total_tokens": 18773
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef82-08df-7c61-bd65-24b1085b883b",
+        "request_text_chars": 42419,
+        "duration_ms": 14189.006,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2348,
+          "prompt_tokens": 19925,
+          "total_tokens": 22273
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef82-4091-71a2-a17c-da3e7c8b054d",
+        "request_text_chars": 47678,
+        "duration_ms": 14933.141,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2392,
+          "prompt_tokens": 21361,
+          "total_tokens": 23753
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef82-9919-7b50-b7e2-41c7478e7725",
+        "request_text_chars": 59309,
+        "duration_ms": 13899.666,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2449,
+          "prompt_tokens": 25783,
+          "total_tokens": 28232
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef82-cf9d-73a2-b001-4413a241ea07",
+        "request_text_chars": 55435,
+        "duration_ms": 12792.225,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2286,
+          "prompt_tokens": 24819,
+          "total_tokens": 27105
+        }
+      },
+      {
+        "node_label": "imaging-specialist",
+        "request_id": "01a1ef83-0a24-7252-9cd9-21be11ac86ec",
+        "request_text_chars": 55919,
+        "duration_ms": 35701.401,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 7922,
+          "prompt_tokens": 25067,
+          "total_tokens": 32989
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef80-b3eb-7913-b839-84f42ada35fa",
+        "request_text_chars": 16001,
+        "duration_ms": 8508.037,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1414,
+          "prompt_tokens": 19007,
+          "total_tokens": 20421
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef81-060f-7172-b10c-de7d5212cd0e",
+        "request_text_chars": 30387,
+        "duration_ms": 3286.224,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 327,
+          "prompt_tokens": 23650,
+          "total_tokens": 23977
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef81-6492-7d60-aa7b-41b644b6eacf",
+        "request_text_chars": 58319,
+        "duration_ms": 8653.913,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1315,
+          "prompt_tokens": 31481,
+          "total_tokens": 32796
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef82-0929-7a51-9c20-ddec5ffefc15",
+        "request_text_chars": 93405,
+        "duration_ms": 10412.185,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1749,
+          "prompt_tokens": 42331,
+          "total_tokens": 44080
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef82-3236-74c2-b880-d76634725aa8",
+        "request_text_chars": 93133,
+        "duration_ms": 5107.633,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 553,
+          "prompt_tokens": 42184,
+          "total_tokens": 42737
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef83-5ec8-7750-931e-b6b125cfc3a0",
+        "request_text_chars": 76041,
+        "duration_ms": 4317.755,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 398,
+          "prompt_tokens": 38425,
+          "total_tokens": 38823
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef83-7006-7150-8dd3-abffcdc2b0a8",
+        "request_text_chars": 87756,
+        "duration_ms": 13270.252,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2186,
+          "prompt_tokens": 41464,
+          "total_tokens": 43650
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef83-a441-70e1-8b96-ff94d6cf599a",
+        "request_text_chars": 117067,
+        "duration_ms": 6790.093,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1013,
+          "prompt_tokens": 50090,
+          "total_tokens": 51103
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef83-bf48-7501-b341-acf19d87a6ad",
+        "request_text_chars": 127296,
+        "duration_ms": 13468.532,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2121,
+          "prompt_tokens": 52904,
+          "total_tokens": 55025
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef84-36da-78e0-a688-67ae79c9d73a",
+        "request_text_chars": 127964,
+        "duration_ms": 7357.571,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 77,
+          "prompt_tokens": 53625,
+          "total_tokens": 53702
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef84-53ee-7e53-ac4a-33f86d3724e2",
+        "request_text_chars": 130561,
+        "duration_ms": 20424.756,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 3166,
+          "prompt_tokens": 54427,
+          "total_tokens": 57593
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef84-a40a-7373-b82c-a5d80186c106",
+        "request_text_chars": 139780,
+        "duration_ms": 7103.111,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 889,
+          "prompt_tokens": 57253,
+          "total_tokens": 58142
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef84-c5bd-7ff1-b1d9-a90d4bd0fa15",
+        "request_text_chars": 139125,
+        "duration_ms": 11428.119,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1812,
+          "prompt_tokens": 57679,
+          "total_tokens": 59491
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef85-112f-72e3-b509-7fd857ff7cda",
+        "request_text_chars": 149558,
+        "duration_ms": 4389.685,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 246,
+          "prompt_tokens": 61036,
+          "total_tokens": 61282
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef85-22a2-77a1-b115-cc18d9934834",
+        "request_text_chars": 157793,
+        "duration_ms": 15798.427,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2905,
+          "prompt_tokens": 63110,
+          "total_tokens": 66015
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist",
+        "request_id": "01a1ef85-60a3-78f0-ac2a-2989c42a78ac",
+        "request_text_chars": 141410,
+        "duration_ms": 3337.009,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 345,
+          "prompt_tokens": 59112,
+          "total_tokens": 59457
+        }
+      },
+      {
+        "node_label": "call_specialist_stage_1",
+        "request_id": "01a1ef85-6de1-7a90-b063-69f644f78e17",
+        "request_text_chars": 50113,
+        "duration_ms": 88863.428,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 18840,
+          "prompt_tokens": 26281,
+          "total_tokens": 45121
+        }
+      },
+      {
+        "node_label": "molecular-pathology-specialist:structured_completion",
+        "request_id": null,
+        "request_text_chars": 50113,
+        "duration_ms": 88879.432,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef80-b3ad-7652-a7a3-491cf15f31b0",
+        "request_text_chars": 17141,
+        "duration_ms": 18705.933,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2755,
+          "prompt_tokens": 18043,
+          "total_tokens": 20798
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef80-fde9-7f30-8a1f-571d0e12cf74",
+        "request_text_chars": 28545,
+        "duration_ms": 5544.035,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 607,
+          "prompt_tokens": 21623,
+          "total_tokens": 22230
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef81-64db-7072-b219-a5c9d65bcebc",
+        "request_text_chars": 53780,
+        "duration_ms": 3314.082,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 163,
+          "prompt_tokens": 28716,
+          "total_tokens": 28879
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef81-721f-7f62-9cc5-388c3a6ffbd1",
+        "request_text_chars": 61745,
+        "duration_ms": 2092.353,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 114,
+          "prompt_tokens": 30845,
+          "total_tokens": 30959
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef81-7a97-7292-acef-cdf3409b66cb",
+        "request_text_chars": 75368,
+        "duration_ms": 4689.514,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 680,
+          "prompt_tokens": 34281,
+          "total_tokens": 34961
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-0936-7bd3-ae89-b8b080a30327",
+        "request_text_chars": 101891,
+        "duration_ms": 7123.948,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 688,
+          "prompt_tokens": 42166,
+          "total_tokens": 42854
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-521f-7231-befe-a7e754643fbd",
+        "request_text_chars": 117209,
+        "duration_ms": 6951.127,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 200,
+          "prompt_tokens": 47038,
+          "total_tokens": 47238
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-6d92-72c2-903b-630033aff4bd",
+        "request_text_chars": 112668,
+        "duration_ms": 3922.368,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 390,
+          "prompt_tokens": 45857,
+          "total_tokens": 46247
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-7dc6-7ed2-be75-9768a8f96562",
+        "request_text_chars": 114973,
+        "duration_ms": 2775.82,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 182,
+          "prompt_tokens": 46417,
+          "total_tokens": 46599
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-88ef-7f83-8cba-0be657ca0ce0",
+        "request_text_chars": 111952,
+        "duration_ms": 4404.7,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 470,
+          "prompt_tokens": 45861,
+          "total_tokens": 46331
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-9a85-7222-8dc6-423b28e8ec67",
+        "request_text_chars": 112969,
+        "duration_ms": 11434.502,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1035,
+          "prompt_tokens": 46318,
+          "total_tokens": 47353
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef82-c779-74c2-8bea-6b2d48266ef7",
+        "request_text_chars": 101946,
+        "duration_ms": 5279.352,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 741,
+          "prompt_tokens": 43174,
+          "total_tokens": 43915
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef83-3866-78c1-bd4c-9cd8b47a81ff",
+        "request_text_chars": 92316,
+        "duration_ms": 7337.446,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 173,
+          "prompt_tokens": 40866,
+          "total_tokens": 41039
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef83-5563-7861-a394-2884094271b2",
+        "request_text_chars": 111122,
+        "duration_ms": 13220.934,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1973,
+          "prompt_tokens": 46484,
+          "total_tokens": 48457
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef83-8973-7371-9d40-a4575bb690bd",
+        "request_text_chars": 117362,
+        "duration_ms": 21745.28,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1188,
+          "prompt_tokens": 48459,
+          "total_tokens": 49647
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef83-e877-7b63-b67a-ab9407edb2ad",
+        "request_text_chars": 125892,
+        "duration_ms": 13431.284,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 63,
+          "prompt_tokens": 50814,
+          "total_tokens": 50877
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef84-1d38-7083-b4b0-3f4ee4665b34",
+        "request_text_chars": 139905,
+        "duration_ms": 26415.679,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1778,
+          "prompt_tokens": 54573,
+          "total_tokens": 56351
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef84-84d0-7071-9883-a097411c0696",
+        "request_text_chars": 147936,
+        "duration_ms": 3988.427,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 138,
+          "prompt_tokens": 56697,
+          "total_tokens": 56835
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef84-94be-7c10-9e79-4b0f0ad0e9f6",
+        "request_text_chars": 134750,
+        "duration_ms": 9304.839,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1253,
+          "prompt_tokens": 53267,
+          "total_tokens": 54520
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef84-da1b-7351-901d-ef7e3e320f76",
+        "request_text_chars": 134765,
+        "duration_ms": 14839.754,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2210,
+          "prompt_tokens": 54721,
+          "total_tokens": 56931
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef85-2ff9-7811-b9d2-7277411976f0",
+        "request_text_chars": 142179,
+        "duration_ms": 4874.615,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 406,
+          "prompt_tokens": 57572,
+          "total_tokens": 57978
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef85-4356-7562-a5be-fb34ee80e6f0",
+        "request_text_chars": 138759,
+        "duration_ms": 4957.924,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 535,
+          "prompt_tokens": 56824,
+          "total_tokens": 57359
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef85-5705-7222-8e4c-4947814f26d0",
+        "request_text_chars": 142859,
+        "duration_ms": 4958.797,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 717,
+          "prompt_tokens": 58167,
+          "total_tokens": 58884
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef85-6aae-7dc1-9759-cd931c30c507",
+        "request_text_chars": 148719,
+        "duration_ms": 4524.69,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 300,
+          "prompt_tokens": 60036,
+          "total_tokens": 60336
+        }
+      },
+      {
+        "node_label": "call_specialist_stage_1",
+        "request_id": "01a1ef85-7cad-7630-8737-7c421af597a3",
+        "request_text_chars": 50758,
+        "duration_ms": 191503.977,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 46573,
+          "prompt_tokens": 24824,
+          "total_tokens": 71397
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_id": null,
+        "request_text_chars": 50758,
+        "duration_ms": 191529.008,
+        "status": "error",
+        "error_type": "ValidationError",
+        "token_usage": {}
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-6973-71c3-a5d0-7beca19bae7b",
+        "request_text_chars": 71076,
+        "duration_ms": 4915.623,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 671,
+          "prompt_tokens": 31105,
+          "total_tokens": 31776
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-7dc7-7883-aabc-1ca9fc972016",
+        "request_text_chars": 85082,
+        "duration_ms": 3541.35,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 485,
+          "prompt_tokens": 35863,
+          "total_tokens": 36348
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-b263-72c0-b5e2-7be141a13a35",
+        "request_text_chars": 99730,
+        "duration_ms": 4020.922,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 216,
+          "prompt_tokens": 40995,
+          "total_tokens": 41211
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-c269-74a2-b169-b6992d4b103e",
+        "request_text_chars": 105844,
+        "duration_ms": 3537.789,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 363,
+          "prompt_tokens": 43186,
+          "total_tokens": 43549
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-d082-7be2-846a-1d297e410202",
+        "request_text_chars": 111512,
+        "duration_ms": 1963.565,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 126,
+          "prompt_tokens": 45340,
+          "total_tokens": 45466
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef88-d870-7343-9f81-c510f6b28c3f",
+        "request_text_chars": 117423,
+        "duration_ms": 6490.058,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 719,
+          "prompt_tokens": 47593,
+          "total_tokens": 48312
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-14bc-7cd1-959a-4848f6491894",
+        "request_text_chars": 123150,
+        "duration_ms": 12859.168,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1867,
+          "prompt_tokens": 47976,
+          "total_tokens": 49843
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-4727-7bc2-82fd-6228d48cf978",
+        "request_text_chars": 115204,
+        "duration_ms": 4538.081,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 446,
+          "prompt_tokens": 45515,
+          "total_tokens": 45961
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-5939-7b72-83ae-799b3172e29e",
+        "request_text_chars": 116730,
+        "duration_ms": 2245.13,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 146,
+          "prompt_tokens": 46337,
+          "total_tokens": 46483
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-6244-7303-9319-92c024fdcddd",
+        "request_text_chars": 117079,
+        "duration_ms": 6549.57,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1071,
+          "prompt_tokens": 46316,
+          "total_tokens": 47387
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-ae7c-7870-a24e-ba0d119c8c0d",
+        "request_text_chars": 128447,
+        "duration_ms": 6283.512,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 519,
+          "prompt_tokens": 50651,
+          "total_tokens": 51170
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-c75e-76c1-9823-7601a8d1723a",
+        "request_text_chars": 122665,
+        "duration_ms": 2235.498,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 109,
+          "prompt_tokens": 50558,
+          "total_tokens": 50667
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-d088-7650-bb7f-3e8cb1cf6859",
+        "request_text_chars": 130089,
+        "duration_ms": 2449.155,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 164,
+          "prompt_tokens": 51792,
+          "total_tokens": 51956
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef89-da54-7280-adfa-69504a82c6f8",
+        "request_text_chars": 143906,
+        "duration_ms": 12150.499,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2326,
+          "prompt_tokens": 53796,
+          "total_tokens": 56122
+        }
+      },
+      {
+        "node_label": "neurosurgery-specialist",
+        "request_id": "01a1ef8a-0a0d-7671-a531-83e805109128",
+        "request_text_chars": 142024,
+        "duration_ms": 43299.515,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 9094,
+          "prompt_tokens": 53170,
+          "total_tokens": 62264
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef88-6948-7311-9318-0b1e2d655eb0",
+        "request_text_chars": 74277,
+        "duration_ms": 6936.727,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 679,
+          "prompt_tokens": 33183,
+          "total_tokens": 33862
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef88-84bc-7782-adbe-6382a01d9241",
+        "request_text_chars": 85681,
+        "duration_ms": 6144.668,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 892,
+          "prompt_tokens": 36772,
+          "total_tokens": 37664
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef88-c2be-7372-8f4b-4d37eee5fa81",
+        "request_text_chars": 110939,
+        "duration_ms": 4472.397,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 334,
+          "prompt_tokens": 43608,
+          "total_tokens": 43942
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef88-f701-7c51-92f8-f886fbcb40f1",
+        "request_text_chars": 134562,
+        "duration_ms": 7846.767,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 257,
+          "prompt_tokens": 49216,
+          "total_tokens": 49473
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef89-46ba-70a3-9bba-543f53d960bf",
+        "request_text_chars": 161282,
+        "duration_ms": 16174.819,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2182,
+          "prompt_tokens": 56482,
+          "total_tokens": 58664
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef89-b0e0-74e3-9214-bd61f173d81b",
+        "request_text_chars": 175652,
+        "duration_ms": 14455.76,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1986,
+          "prompt_tokens": 59137,
+          "total_tokens": 61123
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8a-0c10-74a1-8c4d-14e56bd84d65",
+        "request_text_chars": 183895,
+        "duration_ms": 10509.57,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1523,
+          "prompt_tokens": 62133,
+          "total_tokens": 63656
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8a-7317-7781-ad15-1b4d59e274e9",
+        "request_text_chars": 191763,
+        "duration_ms": 17983.261,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 3323,
+          "prompt_tokens": 64841,
+          "total_tokens": 68164
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8a-e775-7520-baf6-491ef54483f1",
+        "request_text_chars": 204044,
+        "duration_ms": 13980.06,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2614,
+          "prompt_tokens": 68489,
+          "total_tokens": 71103
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8b-44c3-7990-b04e-64e1e79cebe7",
+        "request_text_chars": 215333,
+        "duration_ms": 14027.191,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1777,
+          "prompt_tokens": 72459,
+          "total_tokens": 74236
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8b-991d-73f2-bb9d-702619785791",
+        "request_text_chars": 219332,
+        "duration_ms": 20445.514,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 4104,
+          "prompt_tokens": 73639,
+          "total_tokens": 77743
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8c-09e1-7a11-b526-3dd0af374403",
+        "request_text_chars": 232804,
+        "duration_ms": 9457.637,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1534,
+          "prompt_tokens": 78513,
+          "total_tokens": 80047
+        }
+      },
+      {
+        "node_label": "radiation-oncology-specialist",
+        "request_id": "01a1ef8c-4f10-7cd3-86e6-e68ff4ad11dd",
+        "request_text_chars": 242408,
+        "duration_ms": 78155.859,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 17078,
+          "prompt_tokens": 82149,
+          "total_tokens": 99227
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef8d-8270-79e1-963a-0edc15e7b02a",
+        "request_text_chars": 205216,
+        "duration_ms": 161015.482,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 36447,
+          "prompt_tokens": 85167,
+          "total_tokens": 121614
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist",
+        "request_id": "01a1ef8f-f7b2-70e1-a1b3-ce0484f1f681",
+        "request_text_chars": 192269,
+        "duration_ms": 57809.43,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 7829,
+          "prompt_tokens": 67284,
+          "total_tokens": 75113
+        }
+      },
+      {
+        "node_label": "call_specialist_revision",
+        "request_id": "01a1ef90-d9a0-7741-b417-582c9e13e561",
+        "request_text_chars": 62267,
+        "duration_ms": 71421.587,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 23013,
+          "prompt_tokens": 28052,
+          "total_tokens": 51065
+        }
+      },
+      {
+        "node_label": "primary-oncology-specialist:schema_repair",
+        "request_id": null,
+        "request_text_chars": 62267,
+        "duration_ms": 71426.767,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": "01a1ef91-f116-7d11-9385-680a49911f1a",
+        "request_text_chars": 51202,
+        "duration_ms": 4014.1,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 419,
+          "prompt_tokens": 23644,
+          "total_tokens": 24063
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": null,
+        "request_text_chars": 51202,
+        "duration_ms": 4040.798,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-0156-7911-8029-d9478298c2d0",
+        "request_text_chars": 88731,
+        "duration_ms": 4447.168,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 400,
+          "prompt_tokens": 49685,
+          "total_tokens": 50085
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-1337-74f3-9c7f-ed30ca1b0a03",
+        "request_text_chars": 94387,
+        "duration_ms": 3138.413,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 346,
+          "prompt_tokens": 52017,
+          "total_tokens": 52363
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-31d4-7eb0-88fd-f0514bfbd97b",
+        "request_text_chars": 98918,
+        "duration_ms": 2197.89,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 189,
+          "prompt_tokens": 53730,
+          "total_tokens": 53919
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-3ac4-7082-a7e3-60abc16ec403",
+        "request_text_chars": 119392,
+        "duration_ms": 2569.473,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 194,
+          "prompt_tokens": 59296,
+          "total_tokens": 59490
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-451a-7a53-8027-32f72c03eb1a",
+        "request_text_chars": 135487,
+        "duration_ms": 4726.632,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 744,
+          "prompt_tokens": 63840,
+          "total_tokens": 64584
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-649c-7253-bac1-5d38e4d2ac26",
+        "request_text_chars": 143811,
+        "duration_ms": 3790.323,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 464,
+          "prompt_tokens": 66485,
+          "total_tokens": 66949
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-886c-7253-b7d8-0338c5222b62",
+        "request_text_chars": 136604,
+        "duration_ms": 7606.771,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 555,
+          "prompt_tokens": 65665,
+          "total_tokens": 66220
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-a66d-7960-9a67-be041dafda90",
+        "request_text_chars": 127706,
+        "duration_ms": 5241.166,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 694,
+          "prompt_tokens": 63648,
+          "total_tokens": 64342
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-bb2f-7302-b474-d51e010e1abe",
+        "request_text_chars": 125041,
+        "duration_ms": 9587.517,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1638,
+          "prompt_tokens": 63167,
+          "total_tokens": 64805
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef92-f793-79c2-ace8-d452985a1edc",
+        "request_text_chars": 134004,
+        "duration_ms": 8968.509,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1364,
+          "prompt_tokens": 65632,
+          "total_tokens": 66996
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef93-1ae4-7a82-9891-9d1a6e58ae28",
+        "request_text_chars": 144222,
+        "duration_ms": 7185.222,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1033,
+          "prompt_tokens": 68391,
+          "total_tokens": 69424
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef93-6853-7fe3-9288-ed066a4e29b7",
+        "request_text_chars": 169542,
+        "duration_ms": 4646.477,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 335,
+          "prompt_tokens": 76170,
+          "total_tokens": 76505
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef93-7ad6-7c90-8607-34441e9e12e6",
+        "request_text_chars": 189542,
+        "duration_ms": 15128.443,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2785,
+          "prompt_tokens": 81593,
+          "total_tokens": 84378
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef94-044b-7d72-a1fd-ebd716b9ecef",
+        "request_text_chars": 190964,
+        "duration_ms": 34463.808,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 6288,
+          "prompt_tokens": 83333,
+          "total_tokens": 89621
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef94-a0a7-7aa3-bb7c-1f133ccf82dc",
+        "request_text_chars": 177809,
+        "duration_ms": 10045.144,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1127,
+          "prompt_tokens": 80089,
+          "total_tokens": 81216
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef94-c82c-73b0-9359-841a76e229a0",
+        "request_text_chars": 172599,
+        "duration_ms": 3012.544,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 105,
+          "prompt_tokens": 78947,
+          "total_tokens": 79052
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef94-d43b-7ea0-bbb2-75f1f4803c70",
+        "request_text_chars": 181995,
+        "duration_ms": 5467.233,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 760,
+          "prompt_tokens": 81487,
+          "total_tokens": 82247
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef94-e9e1-7b20-9d47-195ed188e4dc",
+        "request_text_chars": 186331,
+        "duration_ms": 3702.946,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 385,
+          "prompt_tokens": 82593,
+          "total_tokens": 82978
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef95-1c65-74a2-9a28-90affd6d3a82",
+        "request_text_chars": 203704,
+        "duration_ms": 5625.69,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 520,
+          "prompt_tokens": 87666,
+          "total_tokens": 88186
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef95-32b7-7810-bdab-8dbfb891dc93",
+        "request_text_chars": 214215,
+        "duration_ms": 7589.07,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1144,
+          "prompt_tokens": 90702,
+          "total_tokens": 91846
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef95-50b0-7052-958e-997e383e3dd2",
+        "request_text_chars": 216195,
+        "duration_ms": 9932.395,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1506,
+          "prompt_tokens": 91504,
+          "total_tokens": 93010
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef95-77ea-74e0-a1af-386c76d40c0f",
+        "request_text_chars": 215651,
+        "duration_ms": 3841.683,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 450,
+          "prompt_tokens": 91705,
+          "total_tokens": 92155
+        }
+      },
+      {
+        "node_label": "node_pharmacy_review",
+        "request_id": "01a1ef95-8729-7a83-98e9-bb9e5ddd7e9c",
+        "request_text_chars": 133448,
+        "duration_ms": 155967.481,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 36604,
+          "prompt_tokens": 58798,
+          "total_tokens": 95402
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist:structured_completion",
+        "request_id": null,
+        "request_text_chars": 133448,
+        "duration_ms": 155985.171,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef97-e9f1-74a1-a19a-40b4de1100c6",
+        "request_text_chars": 220319,
+        "duration_ms": 10134.755,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 294,
+          "prompt_tokens": 93443,
+          "total_tokens": 93737
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef98-11d5-7cc1-93f9-4ea4d8320462",
+        "request_text_chars": 294724,
+        "duration_ms": 5520.94,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 162,
+          "prompt_tokens": 131161,
+          "total_tokens": 131323
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef98-27a6-7af3-acd5-4c7e2f1f7f62",
+        "request_text_chars": 293509,
+        "duration_ms": 75019.091,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 11659,
+          "prompt_tokens": 119448,
+          "total_tokens": 131107
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-4cd3-7c42-bec6-31c18a5468e2",
+        "request_text_chars": 109031,
+        "duration_ms": 7279.997,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 144,
+          "prompt_tokens": 51683,
+          "total_tokens": 51827
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-69a3-7c92-bbf9-217d8f8765b4",
+        "request_text_chars": 131788,
+        "duration_ms": 7024.837,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 527,
+          "prompt_tokens": 61293,
+          "total_tokens": 61820
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-8566-7400-a56c-7cac8eaaaf56",
+        "request_text_chars": 132732,
+        "duration_ms": 8414.513,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 256,
+          "prompt_tokens": 61597,
+          "total_tokens": 61853
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-a691-7363-af38-043f824001c3",
+        "request_text_chars": 212732,
+        "duration_ms": 11061.354,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1194,
+          "prompt_tokens": 100922,
+          "total_tokens": 102116
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-d217-7532-9fff-9c884c4b4b5e",
+        "request_text_chars": 292732,
+        "duration_ms": 6084.386,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 148,
+          "prompt_tokens": 135769,
+          "total_tokens": 135917
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef99-ea18-7f93-ad8d-bb118caafdfb",
+        "request_text_chars": 282573,
+        "duration_ms": 55718.043,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 7426,
+          "prompt_tokens": 124065,
+          "total_tokens": 131491
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9a-c3df-7f20-b7d2-295d3b105190",
+        "request_text_chars": 39541,
+        "duration_ms": 5443.201,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 98,
+          "prompt_tokens": 20542,
+          "total_tokens": 20640
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9a-d97d-7453-9c36-73ccf65dc39d",
+        "request_text_chars": 64494,
+        "duration_ms": 3710.297,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 268,
+          "prompt_tokens": 31233,
+          "total_tokens": 31501
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9a-e849-79d3-a411-9a467056ce8a",
+        "request_text_chars": 143927,
+        "duration_ms": 6645.278,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 143,
+          "prompt_tokens": 66171,
+          "total_tokens": 66314
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9b-028c-76f3-8270-aa4710c099f5",
+        "request_text_chars": 143981,
+        "duration_ms": 5390.614,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 143,
+          "prompt_tokens": 66280,
+          "total_tokens": 66423
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9b-17ed-7f00-afdc-48b19e02f01f",
+        "request_text_chars": 223981,
+        "duration_ms": 18989.048,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 3400,
+          "prompt_tokens": 105411,
+          "total_tokens": 108811
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9b-629e-7cf1-a351-ceef6f5cc085",
+        "request_text_chars": 213822,
+        "duration_ms": 73947.472,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 13964,
+          "prompt_tokens": 93716,
+          "total_tokens": 107680
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9c-839b-7d40-ba70-68782a2c9294",
+        "request_text_chars": 62341,
+        "duration_ms": 4139.358,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 724,
+          "prompt_tokens": 27316,
+          "total_tokens": 28040
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9c-cfc2-71c2-9adb-06267cf01d7b",
+        "request_text_chars": 88487,
+        "duration_ms": 10872.783,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1999,
+          "prompt_tokens": 34762,
+          "total_tokens": 36761
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9c-fa93-74e0-a5e3-45dc49b83f77",
+        "request_text_chars": 79769,
+        "duration_ms": 5115.527,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 740,
+          "prompt_tokens": 33155,
+          "total_tokens": 33895
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9d-0ee7-7dd3-883c-1a46c0a9d430",
+        "request_text_chars": 88605,
+        "duration_ms": 4285.985,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 783,
+          "prompt_tokens": 35970,
+          "total_tokens": 36753
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1ef9d-1ffc-7f83-903f-b25f02714b17",
+        "request_text_chars": 96213,
+        "duration_ms": 168282.935,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 39398,
+          "prompt_tokens": 39041,
+          "total_tokens": 78439
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": "01a1ef9f-b234-7961-92b5-0a1311cf610e",
+        "request_text_chars": 58475,
+        "duration_ms": 55481.843,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 11231,
+          "prompt_tokens": 26490,
+          "total_tokens": 37721
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": null,
+        "request_text_chars": 58475,
+        "duration_ms": 55498.707,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa0-8ba2-7a80-aed0-f69ff1b50d59",
+        "request_text_chars": 204816,
+        "duration_ms": 46528.926,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 8295,
+          "prompt_tokens": 77851,
+          "total_tokens": 86146
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa1-4185-7621-91b1-8d16c1aef599",
+        "request_text_chars": 226172,
+        "duration_ms": 13553.771,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2039,
+          "prompt_tokens": 106605,
+          "total_tokens": 108644
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa1-76e1-7132-8486-9377152ce416",
+        "request_text_chars": 228995,
+        "duration_ms": 7446.452,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1099,
+          "prompt_tokens": 107702,
+          "total_tokens": 108801
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa1-ba09-7ad0-b644-8123a4842cfe",
+        "request_text_chars": 214991,
+        "duration_ms": 53174.333,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 9872,
+          "prompt_tokens": 94900,
+          "total_tokens": 104772
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa2-89dc-7e93-9289-6819f63d8ab6",
+        "request_text_chars": 43760,
+        "duration_ms": 5769.008,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 862,
+          "prompt_tokens": 22832,
+          "total_tokens": 23694
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa2-a0c1-7943-95c6-c8ffbc565d8d",
+        "request_text_chars": 44182,
+        "duration_ms": 10330.137,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1933,
+          "prompt_tokens": 23108,
+          "total_tokens": 25041
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa2-d775-77c3-93b5-e39c1995643d",
+        "request_text_chars": 52240,
+        "duration_ms": 158837.68,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 38790,
+          "prompt_tokens": 25941,
+          "total_tokens": 64731
+        }
+      },
+      {
+        "node_label": "call_specialist_revision",
+        "request_id": "01a1efa5-443f-7822-8f97-744a53fc857e",
+        "request_text_chars": 76453,
+        "duration_ms": 15411.911,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 4167,
+          "prompt_tokens": 31843,
+          "total_tokens": 36010
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist:schema_repair",
+        "request_id": null,
+        "request_text_chars": 76453,
+        "duration_ms": 15414.705,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": "01a1efa5-80e6-7613-9713-973c802d84b4",
+        "request_text_chars": 58786,
+        "duration_ms": 16002.655,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2550,
+          "prompt_tokens": 26318,
+          "total_tokens": 28868
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": null,
+        "request_text_chars": 58786,
+        "duration_ms": 16011.488,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa5-c0b8-7b53-819c-e4f7681fa6bc",
+        "request_text_chars": 212146,
+        "duration_ms": 18530.851,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 3823,
+          "prompt_tokens": 121038,
+          "total_tokens": 124861
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa6-097b-77d1-9247-5bf892b0af37",
+        "request_text_chars": 275787,
+        "duration_ms": 41352.96,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 8254,
+          "prompt_tokens": 109447,
+          "total_tokens": 117701
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa6-ab24-79a3-a600-a114b753fbfe",
+        "request_text_chars": 55679,
+        "duration_ms": 4776.015,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 608,
+          "prompt_tokens": 25757,
+          "total_tokens": 26365
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa6-be47-7353-b830-97359b40b81e",
+        "request_text_chars": 63271,
+        "duration_ms": 9516.94,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2129,
+          "prompt_tokens": 28386,
+          "total_tokens": 30515
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa6-e3d3-7820-88eb-934ce2191fb2",
+        "request_text_chars": 77390,
+        "duration_ms": 7903.276,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1853,
+          "prompt_tokens": 32763,
+          "total_tokens": 34616
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa7-0318-7461-ad2f-b2a51ef795d0",
+        "request_text_chars": 66025,
+        "duration_ms": 20320.096,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 4548,
+          "prompt_tokens": 30210,
+          "total_tokens": 34758
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa7-52d5-7982-9590-feaa1aa6bc00",
+        "request_text_chars": 86034,
+        "duration_ms": 3536.487,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 210,
+          "prompt_tokens": 36803,
+          "total_tokens": 37013
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa7-6117-70b0-ac72-7cfaadd6d6f4",
+        "request_text_chars": 83959,
+        "duration_ms": 2709.763,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 238,
+          "prompt_tokens": 37090,
+          "total_tokens": 37328
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa7-6c29-7173-866b-b541bb5dae98",
+        "request_text_chars": 91188,
+        "duration_ms": 30421.927,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 4098,
+          "prompt_tokens": 39977,
+          "total_tokens": 44075
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa7-e362-7161-8942-158dd8ec0635",
+        "request_text_chars": 94103,
+        "duration_ms": 43062.94,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 769,
+          "prompt_tokens": 41048,
+          "total_tokens": 41817
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa8-8c2d-77a0-a6a4-300d99fc177d",
+        "request_text_chars": 94295,
+        "duration_ms": 38762.951,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 2468,
+          "prompt_tokens": 41290,
+          "total_tokens": 43758
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efa9-23f3-7873-b785-d780056de4d5",
+        "request_text_chars": 85773,
+        "duration_ms": 62379.614,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 1163,
+          "prompt_tokens": 38482,
+          "total_tokens": 39645
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efaa-182b-7692-ba0e-6dbf87480c55",
+        "request_text_chars": 92744,
+        "duration_ms": 86032.417,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 5829,
+          "prompt_tokens": 41318,
+          "total_tokens": 47147
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efab-781c-7a70-a659-01a750266577",
+        "request_text_chars": 95101,
+        "duration_ms": 2670.486,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 238,
+          "prompt_tokens": 42219,
+          "total_tokens": 42457
+        }
+      },
+      {
+        "node_label": "oncology-pharmacy-specialist",
+        "request_id": "01a1efab-82ec-7b53-afdc-5df17e818ca9",
+        "request_text_chars": 106792,
+        "duration_ms": 299975.586,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 47389,
+          "prompt_tokens": 45594,
+          "total_tokens": 92983
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": "01a1efb0-17e5-7ba1-a93f-135742f459bf",
+        "request_text_chars": 74217,
+        "duration_ms": 62697.123,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {
+          "completion_tokens": 8924,
+          "prompt_tokens": 33338,
+          "total_tokens": 42262
+        }
+      },
+      {
+        "node_label": "node_submitted_revision_review",
+        "request_id": null,
+        "request_text_chars": 74217,
+        "duration_ms": 62719.493,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      }
+    ],
+    "sa_generation_counts": {
+      "imaging-specialist": 1,
+      "molecular-pathology-specialist": 1,
+      "primary-oncology-specialist": 2,
+      "neurosurgery-specialist": 1,
+      "radiation-oncology-specialist": 1,
+      "oncology-pharmacy-specialist": 4
+    },
+    "sa_tool_call_counts": {
+      "imaging-specialist": 12,
+      "molecular-pathology-specialist": 40,
+      "primary-oncology-specialist": 36,
+      "neurosurgery-specialist": 27,
+      "radiation-oncology-specialist": 23,
+      "oncology-pharmacy-specialist": 120
+    },
+    "local_pharmacy_patch_count": 0,
+    "sa_schema_recovery_count": 0,
+    "sa_revision_count": 3,
+    "sa_base_revision_count": 2,
+    "sa_reviewed_revision_count": 1,
+    "sa_preflight_revision_count": 0,
+    "report_revision_count": 0,
+    "evidence_receipt_count": 194
+  },
+  "report_request_receipts": [],
+  "submitted_revision_request_receipts": [
+    {
+      "batch_id": "submitted_revision_review_001",
+      "status": "complete",
+      "expected_task_identities": [
+        [
+          "primary-oncology-specialist",
+          "repair_475d28db5de96d81"
+        ]
+      ],
+      "reviewed_submission_identities": [
+        {
+          "owner": "primary-oncology-specialist",
+          "finding_id": "repair_475d28db5de96d81",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/primary-oncology-specialist/1",
+          "checked_revision": 1
+        }
+      ],
+      "error_diagnostic": null
+    },
+    {
+      "batch_id": "submitted_revision_review_002",
+      "status": "complete",
+      "expected_task_identities": [
+        [
+          "oncology-pharmacy-specialist",
+          "wv_01d89967725d6166"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_ee12c52c643b23d8"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_1bfaf21d448f905e"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_e62c6cceb2ea2571"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_bfba083e50eb2171"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_683e464c5d9fa351"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_cdc9f3251ba932e1"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_efc6b29727a0cbae"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_fc8da44cfe895866"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_0709eeec275e715f"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_8b66004ea1844264"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_873092c8ac965510"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_2e15b591eeabfc3c"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_f08e55a85c434e91"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_fb39f177ac807970"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_cac335d71e6a3fd8"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_a9c6f97cd46f5499"
+        ]
+      ],
+      "reviewed_submission_identities": [
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_01d89967725d6166",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_ee12c52c643b23d8",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_1bfaf21d448f905e",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_e62c6cceb2ea2571",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_bfba083e50eb2171",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_683e464c5d9fa351",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_cdc9f3251ba932e1",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_efc6b29727a0cbae",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_fc8da44cfe895866",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_0709eeec275e715f",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_8b66004ea1844264",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_873092c8ac965510",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_2e15b591eeabfc3c",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_f08e55a85c434e91",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_fb39f177ac807970",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_cac335d71e6a3fd8",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_a9c6f97cd46f5499",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/1",
+          "checked_revision": 1
+        }
+      ],
+      "error_diagnostic": null
+    },
+    {
+      "batch_id": "submitted_revision_review_003",
+      "status": "complete",
+      "expected_task_identities": [
+        [
+          "oncology-pharmacy-specialist",
+          "wv_fb39f177ac807970"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_cac335d71e6a3fd8"
+        ]
+      ],
+      "reviewed_submission_identities": [
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_fb39f177ac807970",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/2",
+          "checked_revision": 2
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_cac335d71e6a3fd8",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/2",
+          "checked_revision": 2
+        }
+      ],
+      "error_diagnostic": null
+    },
+    {
+      "batch_id": "submitted_revision_review_004",
+      "status": "complete",
+      "expected_task_identities": [
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_01"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_02"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_03"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_07"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "binding_ph_08"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_a3352d201885cf5c"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_8d89fec5a80564b8"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_68ab7f4d6b79ff39"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_359fd45561a174f9"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_2d06011f62102fca"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_694b3bd2d18d299c"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_13262da188dcd594"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_a1186dad4fd14add"
+        ],
+        [
+          "oncology-pharmacy-specialist",
+          "wv_d86f759990df9732"
+        ]
+      ],
+      "reviewed_submission_identities": [
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_01",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_02",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_03",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_07",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "binding_ph_08",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_a3352d201885cf5c",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_8d89fec5a80564b8",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_68ab7f4d6b79ff39",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_359fd45561a174f9",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_2d06011f62102fca",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_694b3bd2d18d299c",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_13262da188dcd594",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_a1186dad4fd14add",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        },
+        {
+          "owner": "oncology-pharmacy-specialist",
+          "finding_id": "wv_d86f759990df9732",
+          "checked_output_id": "harness-live-case17-receipt-loop-fix-20261119-r1/oncology-pharmacy-specialist/3",
+          "checked_revision": 3
+        }
+      ],
+      "error_diagnostic": null
+    }
+  ]
+}

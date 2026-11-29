@@ -13,6 +13,7 @@ from schemas.subagent_outputs import (
     CitedClaim,
     AuditFinding,
     ConflictFlag,
+    SafetyViolation,
 )
 
 __all__ = [
@@ -29,4 +30,5 @@ __all__ = [
     "CitedClaim",
     "AuditFinding",
     "ConflictFlag",
+    "SafetyViolation",
 ]

@@ -43,7 +43,7 @@ author: Claude Code
 ### Phase 1: 准备阶段
 
 **输入文件**:
-- 患者输入: `patient_input/Set-1/patient_{id}_input.txt`
+- 患者输入: `patient_input/demo_set_a_field_packets/case_{case_id}_patient_{patient_id}_input.txt`
 - BM Agent报告: `analysis/samples/{id}/MDT_Report_{id}.md`
 - 真实临床路径: `workspace/test_cases_wide.xlsx`
 
@@ -287,25 +287,25 @@ for oncokb_citation in oncokb_citations:
 ```bash
 # 1. 准备患者信息
 python tools/clinical_expert_review/scripts/extract_patient_context.py \
-    --patient-id 605525 \
-    --input patient_input/Set-1/patient_605525_input.txt
+    --patient-id DEMO_PATIENT_001 \
+    --input patient_input/demo_set_a_field_packets/case_Case8_patient_demo_001_input.txt
 
 # 2. 提取报告引用
 python tools/clinical_expert_review/scripts/extract_citations.py \
-    --report analysis/samples/605525/MDT_Report_605525.md
+    --report analysis/samples/DEMO_PATIENT_001/MDT_Report_DEMO_PATIENT_001.md
 
 # 3. 验证引用（本地指南）
 python tools/clinical_expert_review/scripts/verify_local_citations.py \
-    --citations work_605525/citations_to_verify.json \
+    --citations work_DEMO_PATIENT_001/citations_to_verify.json \
     --guidelines-dir Guidelines/
 
 # 4. 验证引用（PubMed）
 python tools/clinical_expert_review/scripts/verify_pubmed_citations.py \
-    --citations work_605525/citations_to_verify.json
+    --citations work_DEMO_PATIENT_001/citations_to_verify.json
 
 # 5. 生成完整审查报告
 python tools/clinical_expert_review/scripts/generate_review.py \
-    --patient-id 605525 \
+    --patient-id DEMO_PATIENT_001 \
     --verification-results work_60525/citation_verification_report.json \
     --output analysis/reviews/
 ```
@@ -320,7 +320,7 @@ python tools/clinical_expert_review/scripts/generate_review.py \
 |------|------|
 | SKILL主文件 | `tools/clinical_expert_review/SKILL.md` |
 | 量化指标定义 | `CLAUDE.md` Section 2 |
-| 患者输入数据 | `patient_input/Set-1/` |
+| 患者输入数据 | `patient_input/demo_set_a/` |
 | BM Agent报告 | `analysis/samples/{id}/` |
 | 本地指南 | `workspace/sandbox/Guidelines/` |
 

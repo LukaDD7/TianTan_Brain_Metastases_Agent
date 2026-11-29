@@ -69,8 +69,8 @@ class AgentKDPVote(BaseModel):
         description="选择理由，50字以内，必须引用证据等级"
     )
     evidence_level: Literal["Level 1", "Level 2", "Level 3", "Level 4"] = Field(
-        description="支持该投票的最高证据等级"
-    )
+         description="支持该投票的最高证据等级"
+     )
 
 
 # ===========================================================

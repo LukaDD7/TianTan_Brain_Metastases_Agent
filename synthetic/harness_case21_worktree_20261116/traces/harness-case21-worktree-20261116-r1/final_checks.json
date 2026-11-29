@@ -1,0 +1,199 @@
+{
+  "final_artifact_status": "unresolved",
+  "clinical_approval": false,
+  "graph_gates": {
+    "gate_1_passed": null,
+    "gate_2_passed": null,
+    "gate_3_passed": null
+  },
+  "final_report_present": false,
+  "pre_repair_draft_sha256": null,
+  "pre_repair_draft_audited_sha256": null,
+  "final_report_execution_status": "not_recorded",
+  "final_report_request_id": null,
+  "report_transport_retry_attempts": null,
+  "submitted_revision_review_status": "not_required",
+  "source_revision_task_counts": {
+    "total": 2,
+    "open": 2,
+    "resolved": 0,
+    "by_status": {
+      "unresolved": 2
+    }
+  },
+  "submitted_revision_unresolved_identities": [
+    {
+      "owner": "primary-oncology-specialist",
+      "finding_id": "repair_77b168aa86f99ce0",
+      "status": "unresolved",
+      "checked_revision": 2
+    },
+    {
+      "owner": "primary-oncology-specialist",
+      "finding_id": "repair_eab6ef3b64227a85",
+      "status": "unresolved",
+      "checked_revision": 2
+    }
+  ],
+  "report_source_snapshot_present": false,
+  "report_source_snapshot_current": true,
+  "report_source_output_identities": null,
+  "current_source_output_identities": [
+    {
+      "owner": "imaging-specialist",
+      "output_id": "harness-case21-worktree-20261116-r1/imaging-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "molecular-pathology-specialist",
+      "output_id": "harness-case21-worktree-20261116-r1/molecular-pathology-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "neurosurgery-specialist",
+      "output_id": "harness-case21-worktree-20261116-r1/neurosurgery-specialist/0",
+      "source_revision": 0
+    },
+    {
+      "owner": "primary-oncology-specialist",
+      "output_id": "harness-case21-worktree-20261116-r1/primary-oncology-specialist/2",
+      "source_revision": 2
+    },
+    {
+      "owner": "radiation-oncology-specialist",
+      "output_id": "harness-case21-worktree-20261116-r1/radiation-oncology-specialist/0",
+      "source_revision": 0
+    }
+  ],
+  "latest_checkpoint_id": "1f1e1dda-06b2-6198-800f-c6f42d40760d",
+  "execution_reasons": [
+    "missing_clinical_execution_provenance"
+  ],
+  "harness_observability": {
+    "node_executions": {
+      "node_triage": {
+        "execution_count": 1,
+        "total_duration_ms": 12955.617,
+        "last_duration_ms": 12955.617
+      },
+      "call_specialist_stage_1": {
+        "execution_count": 3,
+        "total_duration_ms": 3919082.05,
+        "last_duration_ms": 3563001.388
+      },
+      "call_specialist_stage_2": {
+        "execution_count": 2,
+        "total_duration_ms": 379732.253,
+        "last_duration_ms": 229920.386
+      },
+      "node_sa_completion_gate": {
+        "execution_count": 3,
+        "total_duration_ms": 0.595,
+        "last_duration_ms": 0.106
+      },
+      "node_prepare_sa_revisions": {
+        "execution_count": 2,
+        "total_duration_ms": 12.019,
+        "last_duration_ms": 11.948
+      },
+      "call_specialist_revision": {
+        "execution_count": 2,
+        "total_duration_ms": 3660676.233,
+        "last_duration_ms": 1150577.751
+      },
+      "node_orchestrator_failure_arbitration": {
+        "execution_count": 1,
+        "total_duration_ms": 40114.38,
+        "last_duration_ms": 40114.38
+      }
+    },
+    "llm_request_count": 8,
+    "llm_requests": [
+      {
+        "node_label": "node_triage",
+        "request_text_chars": 7354,
+        "duration_ms": 12814.409,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 68753,
+        "duration_ms": 375187.418,
+        "status": "error",
+        "error_type": "LLMStallTimeout",
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 68753,
+        "duration_ms": 364978.796,
+        "status": "error",
+        "error_type": "LLMStallTimeout",
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 68753,
+        "duration_ms": 354059.99,
+        "status": "error",
+        "error_type": "LLMStallTimeout",
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 73809,
+        "duration_ms": 238787.273,
+        "status": "error",
+        "error_type": "APIConnectionError",
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 73809,
+        "duration_ms": 364918.458,
+        "status": "error",
+        "error_type": "LLMStallTimeout",
+        "token_usage": {}
+      },
+      {
+        "node_label": "primary-oncology-specialist:structured_completion",
+        "request_text_chars": 73809,
+        "duration_ms": 417683.019,
+        "status": "error",
+        "error_type": "ValidationError",
+        "token_usage": {}
+      },
+      {
+        "node_label": "node_orchestrator_failure_arbitration",
+        "request_text_chars": 192629,
+        "duration_ms": 40070.285,
+        "status": "complete",
+        "error_type": null,
+        "token_usage": {}
+      }
+    ],
+    "sa_generation_counts": {
+      "imaging-specialist": 1,
+      "molecular-pathology-specialist": 1,
+      "primary-oncology-specialist": 3,
+      "neurosurgery-specialist": 1,
+      "radiation-oncology-specialist": 1
+    },
+    "sa_tool_call_counts": {
+      "imaging-specialist": 17,
+      "molecular-pathology-specialist": 35,
+      "primary-oncology-specialist": 231,
+      "neurosurgery-specialist": 14,
+      "radiation-oncology-specialist": 17
+    },
+    "local_pharmacy_patch_count": 0,
+    "sa_revision_count": 2,
+    "sa_preflight_revision_count": 0,
+    "report_revision_count": 0,
+    "evidence_receipt_count": 284
+  },
+  "report_request_receipts": [],
+  "submitted_revision_request_receipts": []
+}

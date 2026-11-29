@@ -1,0 +1,173 @@
+{
+  "probe": "case17_saved_pharmacy_local_patch_and_exact_review",
+  "source_thread_id": "harness-live-case17-20261118-r1",
+  "thread_id": "harness-case17-local-patch-20261118-r8",
+  "source_session_read_only": true,
+  "new_full_case": false,
+  "new_triage_or_other_sa": false,
+  "new_pharmacy_deepagent_or_evidence_retrieval": false,
+  "clinical_approval": false,
+  "started_at_utc": "2026-11-18T04:14:32.568702+00:00",
+  "source_fingerprint": "6e8bd9df01bdf79f0abe754362f8a8a863562fddc8445691e31b289dc4d5507d",
+  "tracked_working_tree_clean": false,
+  "selected_tasks": [
+    {
+      "finding_id": "binding_ph_08",
+      "target_field": "ph_08",
+      "kind": "evidence_handle",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "target_field": "fact_checks.neutrophils",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "target_field": "fact_checks.prior_toxicity",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    }
+  ],
+  "attempts": [
+    {
+      "finding_id": "binding_ph_08",
+      "kind": "evidence_handle",
+      "prompt_chars": 14888,
+      "started_at_utc": "2026-11-18T04:14:32.580809+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "evidence_handle",
+        "evidence_handle": "E045c0b8098eaedfd",
+        "evidence_receipt_id": "er_2309344841d2fc283a0b14ab54723dbe20a156746bb947623d51de78e729b059",
+        "source_quote": null
+      },
+      "continuation_receipt_count": 0,
+      "binding_findings": [
+        {
+          "claim_id": "ph_05b",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E56538f72b56b0b23",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        },
+        {
+          "claim_id": "ph_11",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "Ea04634ff710d0b76",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_11c",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E3b34730f4041fed3",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2",
+      "ended_at_utc": "2026-11-18T04:14:38.987037+00:00"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "kind": "source_quote",
+      "prompt_chars": 1028,
+      "started_at_utc": "2026-11-18T04:14:38.987756+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "第3周期化疗后IV度中性粒细胞、血小板减少"
+      },
+      "continuation_receipt_count": 0,
+      "binding_findings": [
+        {
+          "claim_id": "ph_05b",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E56538f72b56b0b23",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        },
+        {
+          "claim_id": "ph_11",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "Ea04634ff710d0b76",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_11c",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E3b34730f4041fed3",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/3",
+      "ended_at_utc": "2026-11-18T04:14:45.655022+00:00"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "kind": "source_quote",
+      "prompt_chars": 1077,
+      "started_at_utc": "2026-11-18T04:14:45.655830+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "粒缺性发热"
+      },
+      "continuation_receipt_count": 0,
+      "binding_findings": [
+        {
+          "claim_id": "ph_05b",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E56538f72b56b0b23",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        },
+        {
+          "claim_id": "ph_11",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "Ea04634ff710d0b76",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        },
+        {
+          "claim_id": "ph_11c",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "claim_handle_owned_by_another_specialist",
+          "source_handle": "E3b34730f4041fed3",
+          "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/4",
+      "ended_at_utc": "2026-11-18T04:14:49.111542+00:00"
+    }
+  ]
+}

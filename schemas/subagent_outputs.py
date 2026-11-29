@@ -295,7 +295,19 @@ class AuditFinding(BaseModel):
     )
     recommendation: str = Field(description="具体修正建议")
 
+
+class SafetyViolation(BaseModel):
+    """安全不变量违反"""
+    rule_id: str = Field(description="违反的规则ID (例如: SI-001)")
+    rule_name: str = Field(description="违反的规则名称 (例如: KRAS_anti_EGFR_prohibition)")
+    severity: str = Field(description="严重等级: 'critical' / 'major' / 'minor'")
+    description: str = Field(description="违反场景描述")
+    remediation: str = Field(description="修复建议")
+    clinical_reason: str = Field(description="临床实际不匹配的事实依据或违规发生上下文的分析说明，例如：患者存在KRAS突变但在方案中却被推荐了抗EGFR单抗")
+
+
 class AuditorOutput(BaseModel):
+
     """证据审计 SubAgent 的结构化返回"""
 
     # 统计摘要
@@ -344,4 +356,8 @@ class AuditorOutput(BaseModel):
     priority_corrections: List[str] = Field(
         default_factory=list,
         description="Orchestrator 修正报告时应优先处理的项目（按 critical → major 排序）"
+    )
+    detected_violations: List[SafetyViolation] = Field(
+        default_factory=list,
+        description="审计发现的所有安全不变量违规列表。若无违规，返回空列表。必须根据患者具体病例和临床报告内容进行语义判断，评估所有 15 条安全规则 (SI-001 到 SI-015)。"
     )

@@ -1,0 +1,11 @@
+{
+  "phase": "contract-before-runtime-edit",
+  "date": "2026-10-18",
+  "contract_version": "1.0.0-rc.1",
+  "documents": {
+    "VERSION_SEMANTICS_DIFF.md": "e321259db6cbbc15f572523deab9cb5e74653f99813598942370ab8080029060",
+    "ALGORITHM_CONTRACT.md": "11653a9978d3c7e2f29aee23984aacd8a9c5b98c871a9774f3ba0622749254f1",
+    "IMPLEMENTATION_PLAN.md": "b33a961bb25d978a2ee2f3706fceb55faf9dffde007d7bfdfb55121879ead6e5"
+  },
+  "baseline_manifest": "workspace/traces/pharmacy_contract_v1/development_baseline_20261018/manifest.json"
+}

@@ -1,11 +1,8 @@
 ---
 name: cns-drug-db
-description: CNS penetration evidence for systemic therapy. Use when comparing or recommending drugs for brain metastases and BBB/CSF penetration or intracranial response data is needed.
+description: "Deterministic local database lookup returning CNS penetrance class (high/medium/low/none), CSF/plasma ratio, and intracranial ORR. MUST be called before recommending any systemic agent for CNS metastases — never infer CNS penetrance from training data."
 ---
 
-# CNS Drug DB
+Query once per drug being considered for CNS metastases. Do not estimate penetrance class or iORR from memory.
 
-Use the deterministic CNS drug database script for CNS penetration and
-intracranial efficacy parameters. Do not estimate these values from memory.
-
-For command details, read `/skills/cns_drug_db_skill/SKILL.md`.
+Full protocol: `/skills/cns_drug_db_skill/SKILL.md`

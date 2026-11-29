@@ -23,7 +23,7 @@ import math
 
 
 # ===========================================================
-# 高风险 claim_type（与 audit_sampler.py 对齐）
+# 高风险 claim_type（与 V9 evidence-audit sampling policy 对齐）
 # ===========================================================
 HIGH_RISK_CLAIM_TYPES = {
     "dose_regimen",

@@ -1,0 +1,3 @@
+name: oncology_pharmacy_sa
+type: skill
+involves_llm: true

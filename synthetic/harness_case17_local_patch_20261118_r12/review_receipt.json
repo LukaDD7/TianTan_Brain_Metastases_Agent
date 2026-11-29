@@ -1,0 +1,2132 @@
+{
+  "output": {
+    "payload_version": "1.0.0",
+    "contract_id": "TTBM-MDT-PHARMACY",
+    "contract_version": "1.0.0-rc.1",
+    "reasoning": "按当前 7 个 source option 与病历实际用药逐项做药学实施审查，并逐条处理上一轮退回意见。\n\n一、退回意见的处置（不重复取证，只做可执行的收窄或状态更正）\n1. ph_08 原引用替莫唑胺剂量章节的 6000 字窗口（continuation 未读完）却声称整节规则 → 已撤回该主张，改写为仅引用「警告与注意事项」整节读完的内容（骨髓抑制低谷时点、治疗前后查血常规并监测 ANC/血小板、重度骨髓抑制暂停后原剂量或减量恢复或永久停药），原剂量章节的 ANC≥1.5×10^9/L、血小板≥100×10^9/L 绝对值门槛与第 1/22 天血常规时点改为「窗口内未完成全节续读」的限制说明写入 ES-01/ES-11/PH-F09，不再作为 CitedClaim。OB-05 状态改为 partial_content。\n2. ph_11 原引用 olaparib 剂量章节窗口（continuation 未读完）却混入剂量梯度 → 已撤回剂量数值主张，改写为仅引用「特殊人群」整节读完的肾/肝功能分层；另立 ph_11b（药物相互作用整节）与 ph_11c（禁忌章节），CYP3A 与无绝对禁忌各自单独成 claim。OB-06 改为 partial_content，剂量梯度与血液 gBRCA 患者选择条款列入待补读（PH-F09）。\n3. ph_17（激素/PJP）原引用的是被截断的页面读取 → 该 claim 已整条撤回，不再有任何 CitedClaim 表达激素剂量原则与 PJP 预防；ES-10 的 rule_evidence_ids 置空、ES-10 与支持矩阵 PO-06 明确标注 unsupported/partial，并新增 PH-F08 记录该段未完成读取。抗癫痫部分保留来自完整段落读取的 ph_16。\n4. fact_checks 原句不是原始病历子串 → 已改为病历中真实存在的连续子串：中性粒细胞用「IV度中性粒细胞」（出现在「第3周期化疗后IV度中性粒细胞、血小板减少」），既往毒性用「粒缺性发热」（出现在「化疗后出现粒缺性发热及IV度血小板下降」），血小板用「血小板减少」，当前用药用「阿帕替尼250mg qd」，偏好用「患者拒绝」；不再引用任何其他专科的输出改写。\n5. evidence_obligations 身份与章节回读 → OB-01/OB-02 分别列出剂量+特殊人群、警告+禁忌的完整回执（含 offset 6000 的续读回执，continuation 已为 null），并注明 SG 身份检索回执的 identity.route 为空、给药途径依正文，属需人工确认项；OB-04 的 canonical_drug 改为说明书实际身份 eribulin mesylate（通用名查询报错，改用 HALAVEN 商品名取证）；OB-06 列出四个整节读完的章节回执；OB-11 因文档 full_document_unverified 且一段读取被截断而改为 partial_content；OB-07/OB-08/OB-09/OB-10 保持 attempted_failed 并如实说明无正文与无回执。\n\n二、事实层（原始病历，不借用其他 SA 改写）\n2023-04-16 只是末次给药记录，不等于方案终止；末次替莫唑胺给药不能证明阿帕替尼/卡瑞利珠单抗已停，也不能证明三联自动继续。本次入院前后无 ANC/血小板绝对值、无肝肾功能、无体重与 KPS，故所有细胞毒/ADC 只给条件性给药规则，不给绝对剂量，不判定「当前可给药」。既往 IV 度中性粒细胞/血小板减少、粒缺性发热、鼻衄与输血史决定 SG 必须首周期起 G-CSF 一级预防，并前置复查血象。左乙拉西坦剂量、途径与相互作用未记录/未核实，状态 unknown。\n\n三、证据能力边界\nDailyMed/openFDA 无阿帕替尼与卡瑞利珠单抗收录；talazoparib 与左乙拉西坦标签版本晚于知识截止；本例药对相互作用查询未返回可用结果（unknown ≠ 无相互作用）。指南仅做页级读取，文档 quality_status 为 full_document_unverified，且无 clinical_as_of，历史决策时点未确认——引用只能作回顾性讨论依据。SG 在活动性多发脑转移属稳定脑转移人群外推，疗效比较交肿瘤内科，药学只负责给药资格、支持与监测；不自行开局部治疗处方。",
+    "pharmacy_assessment": {
+      "review_version": "1.0.0",
+      "source_context_sha256": "8a6a17b51f9ce171d9373f43eb49c360297cf6525ec78e26b0582b5ca3326ffc",
+      "evidence_support_matrix": [
+        {
+          "clinical_question": "活动性多发脑转移的 TNBC 多线治疗后，sacituzumab govitecan 单药的给药与安全实施条件是否可核对？",
+          "option_ids": [
+            "PO-02"
+          ],
+          "component_names": [
+            "sacituzumab govitecan"
+          ],
+          "evidence_ids": [
+            "ph_01",
+            "ph_02",
+            "ph_03",
+            "ph_04",
+            "ph_05",
+            "ph_05b",
+            "ph_13",
+            "ph_18",
+            "ph_19"
+          ],
+          "support": "partial",
+          "patient_applicability": "适应人群（TNBC、≥2 线后）成立，实施方案可按标签核对；活动性 CNS 病灶与既往 IV 度骨髓抑制使 G-CSF 一级预防为必需、颅内疗效判定须外推。",
+          "limitations_and_next_step": "标签实施规则（剂量、减量、ANC 门槛、G-CSF、UGT1A1、药物相互作用、肝损限制、禁忌）已整节读取；但 ASCENT 脑转移亚组为稳定脑转移人群，本例活动性多发+脑干受累属外推（ph_13）。下一步：取得给药当日血常规、肝肾功能、体重与 UGT1A1（可选），并确认中国可及性。"
+        },
+        {
+          "clinical_question": "继续第六线阿帕替尼+卡瑞利珠单抗+替莫唑胺的药学实施条件是否成立？",
+          "option_ids": [
+            "PO-01"
+          ],
+          "component_names": [
+            "apatinib",
+            "camrelizumab",
+            "temozolomide"
+          ],
+          "evidence_ids": [
+            "ph_08",
+            "ph_09",
+            "ph_10",
+            "ph_14",
+            "ph_16"
+          ],
+          "support": "partial",
+          "patient_applicability": "替莫唑胺的骨髓抑制/肝毒性/PCP 监测与达卡巴嗪超敏禁忌可核对；患者当前无血常规与肝肾功能，无法判定可否给药。",
+          "limitations_and_next_step": "三药中仅替莫唑胺取得可用说明书正文，且其剂量章节未完成全节续读；阿帕替尼与卡瑞利珠单抗无任何说明书正文，相互作用状态 unknown。下一步：药师调取两药 NMPA 说明书并补读替莫唑胺剂量章节，之后再确认剂量上限与监测阈值。"
+        },
+        {
+          "clinical_question": "eribulin 作为 SG 不可及或不耐受时的替代，剂量与器官功能分层规则是否可执行？",
+          "option_ids": [
+            "PO-03"
+          ],
+          "component_names": [
+            "eribulin"
+          ],
+          "evidence_ids": [
+            "ph_06",
+            "ph_07",
+            "ph_14",
+            "ph_18"
+          ],
+          "support": "partial",
+          "patient_applicability": "后线单药地位有指南支持（ph_18），但需血象与器官功能达标；本例既往 IV 度骨髓抑制属再暴露高风险。",
+          "limitations_and_next_step": "剂量与减量/延迟规则、禁忌（None）、肝肾功能分层均已整节读取；缺直接颅内疗效证据，指南亦指出传统细胞毒单药对脑转移证据不足（ph_14）。下一步：取得 BSA、Child-Pugh 与 CLcr 以确定 1.4/1.1/0.7 mg/m² 起始量。"
+        },
+        {
+          "clinical_question": "PARPi（olaparib/talazoparib）能否用于本例？",
+          "option_ids": [
+            "PO-04"
+          ],
+          "component_names": [
+            "olaparib"
+          ],
+          "evidence_ids": [
+            "ph_11",
+            "ph_11b",
+            "ph_11c",
+            "ph_12",
+            "ph_13"
+          ],
+          "support": "uncertain",
+          "patient_applicability": "患者选择条件（血液 gBRCA）当前不满足；GRCA 阴性则该路径关闭。",
+          "limitations_and_next_step": "olaparib 的 MDS/AML、血液学恢复要求、肾/肝功能分层、CYP3A 限制与无绝对禁忌已整节读取；剂量必须依赖的剂量章节未完成续读，且 gBRCA 未检测——当前不可执行。talazoparib 无可用说明书正文（OB-07）。下一步：先送检血液胚系 BRCA1/2，并补读 olaparib 剂量章节后再审。"
+        },
+        {
+          "clinical_question": "贝伐珠单抗+优替德隆（U-Brain）能否作为可执行方案？",
+          "option_ids": [
+            "PO-05"
+          ],
+          "component_names": [
+            "bevacizumab",
+            "utidelone"
+          ],
+          "evidence_ids": [
+            "ph_15"
+          ],
+          "support": "unsupported",
+          "patient_applicability": "研究性/条件性；不可表述为标准方案。",
+          "limitations_and_next_step": "仅有单臂 II 期转述（n=47、颅内 ORR 42.6%、HR 阴性亚组 55%），无对照；两药说明书未取得，剂量调整/禁忌/监测未核对；本例多次鼻衄与多程 SRS 使抗血管风险需个体化。下一步：取得两药 NMPA 说明书并评估出血风险后再讨论，仅在试验或知情条件下使用。"
+        },
+        {
+          "clinical_question": "支持与姑息治疗的药学要点（抗癫痫、激素、随访）是什么？",
+          "option_ids": [
+            "PO-06"
+          ],
+          "component_names": [
+            "levetiracetam"
+          ],
+          "evidence_ids": [
+            "ph_16",
+            "ph_20"
+          ],
+          "support": "partial",
+          "patient_applicability": "有发作史者维持左乙拉西坦、不常规预防的指征层面适用；激素指征与剂量属临床判断。",
+          "limitations_and_next_step": "抗癫痫药选择与随访间隔有已读来源支持；激素与 PJP 预防段落的读取被截断，未作为 CitedClaim，属未支持项（见 PH-F08）。左乙拉西坦制剂层面（剂量、静脉转换、相互作用）取证失败。下一步：补读激素/PJP 原文并调取左乙拉西坦可核对来源。"
+        },
+        {
+          "clinical_question": "在血象与体能未复核前暂缓细胞毒治疗是否可接受？",
+          "option_ids": [
+            "PO-07"
+          ],
+          "component_names": [],
+          "evidence_ids": [
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ],
+          "support": "direct",
+          "patient_applicability": "可接受：本例无任何带日期的血常规，任一细胞毒方案均不应在无当日血象下给药。",
+          "limitations_and_next_step": "暂缓依据来自三药各自的血象门槛与监测要求；PO-07 本身无药物组件，故 component_names 为空。需明确复核时点（血常规+体能评分）与症状进展时的处理路径。"
+        }
+      ],
+      "medication_reconciliation": [
+        {
+          "drug_name": "apatinib",
+          "raw_drug_name": "阿帕替尼",
+          "route": "oral",
+          "status": "recent",
+          "observed_at": "2023-04-16",
+          "fact_ref": "fact_current_medications",
+          "dose_value": 250.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "qd（每日一次，连续口服）",
+          "cycle": "第六线（2023-02-15 起，末次给药记录 2023-04-16）",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "camrelizumab",
+          "raw_drug_name": "卡瑞利珠单抗",
+          "route": "intravenous",
+          "status": "recent",
+          "observed_at": "2023-04-16",
+          "fact_ref": "fact_current_medications",
+          "dose_value": 200.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1，每 3 周",
+          "cycle": "第六线（2023-02-15 起，末次给药记录 2023-04-16）",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "temozolomide",
+          "raw_drug_name": "替莫唑胺",
+          "route": "oral",
+          "status": "recent",
+          "observed_at": "2023-04-16",
+          "fact_ref": "fact_current_medications",
+          "dose_value": 240.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1-5，每 4 周",
+          "cycle": "第六线（2023-02-15 起，共 3 周期；末次给药记录 2023-04-16）",
+          "evidence_ids": [
+            "ph_08",
+            "ph_09",
+            "ph_10"
+          ]
+        },
+        {
+          "drug_name": "levetiracetam",
+          "raw_drug_name": "左乙拉西坦",
+          "route": null,
+          "status": "unknown",
+          "observed_at": null,
+          "fact_ref": "fact_current_medications",
+          "dose_value": null,
+          "dose_basis": null,
+          "dose_unit": null,
+          "administration_days": null,
+          "cycle": null,
+          "evidence_ids": [
+            "ph_16"
+          ]
+        },
+        {
+          "drug_name": "nab-paclitaxel",
+          "raw_drug_name": "白蛋白紫杉醇",
+          "route": "intravenous",
+          "status": "stopped",
+          "observed_at": "2022-10-31",
+          "fact_ref": "fact_prior_toxicity",
+          "dose_value": 300.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1，每 3 周",
+          "cycle": "第五线（2022-10-31 起加用；III 度胃肠道毒性后患者拒绝继续化疗）",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "gemcitabine",
+          "raw_drug_name": "吉西他滨",
+          "route": "intravenous",
+          "status": "historical",
+          "observed_at": "2021-12-17",
+          "fact_ref": "fact_prior_toxicity",
+          "dose_value": 1600.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1、d8，每 3 周",
+          "cycle": "三线（2021-12-17 起 3 周期，另于外院自行补 1 周期）",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "cisplatin",
+          "raw_drug_name": "顺铂",
+          "route": "intravenous",
+          "status": "historical",
+          "observed_at": "2021-12-17",
+          "fact_ref": "fact_prior_toxicity",
+          "dose_value": 60.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1-2",
+          "cycle": "三线（与吉西他滨同期）",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "capecitabine",
+          "raw_drug_name": "卡培他滨",
+          "route": "oral",
+          "status": "historical",
+          "observed_at": "2020-08-12",
+          "fact_ref": "fact_current_medications",
+          "dose_value": 1500.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1-14，每 3 周",
+          "cycle": "一线（2020-08-12 至 2020-12-02 共 6 周期）及 2021-01 术后 2 周期",
+          "evidence_ids": []
+        },
+        {
+          "drug_name": "vinorelbine",
+          "raw_drug_name": "长春瑞滨",
+          "route": "intravenous",
+          "status": "stopped",
+          "observed_at": "2021-03-30",
+          "fact_ref": "fact_prior_toxicity",
+          "dose_value": 90.0,
+          "dose_basis": "patient_record",
+          "dose_unit": "mg",
+          "administration_days": "d1、d8",
+          "cycle": "二线（2021-03-30 起，因不可耐受胃肠道毒性停用）",
+          "evidence_ids": []
+        }
+      ],
+      "option_reviews": [
+        {
+          "source_option_id": "PO-01",
+          "status": "conditional",
+          "assessment": "可核对部分：替莫唑胺的骨髓抑制/肝毒性/PCP/继发肿瘤监测与达卡巴嗪严重超敏禁忌已整节读取（ph_08、ph_09、ph_10），其暂停—恢复—减量规则可写入医嘱。不可核对部分：阿帕替尼与卡瑞利珠单抗无任何说明书正文（no_hits），具体药对相互作用状态 unknown，故剂量上限、血压/尿蛋白/出血/创口愈合与免疫相关不良反应监测无法核对（PH-F02）。此外该三联无指南级推荐，共识指出传统细胞毒单药对脑转移的缓解率有限、PFS 多不足 4 个月（ph_14）。实施前提：2023-04-16 仅为末次给药记录，续用前必须取得带日期的血常规与肝肾功能（PH-F01、PH-F05、PH-F09）。",
+          "limitations": "两药说明书缺失、相互作用 unknown、替莫唑胺剂量章节未完成全节续读；无当前血象/肝肾功能/血压/尿蛋白。本审阅不评价该三联相对其他方案的疗效优劣。",
+          "evidence_ids": [
+            "ph_08",
+            "ph_09",
+            "ph_10",
+            "ph_14"
+          ]
+        },
+        {
+          "source_option_id": "PO-02",
+          "status": "conditional",
+          "assessment": "实施规则完整可核对：10 mg/kg 静注 d1、d8 q21d，单剂不超过 10 mg/kg，减量梯度 7.5→5 mg/kg，无法耐受 5 mg/kg 永久停药且不得回升；每次给药前预防止吐与输注反应，首剂输注 3 小时并观察≥30 分钟（ph_01）。ANC 门槛（D1≥1500/mm³、D8≥1000/mm³）、中性粒细胞减少性发热处置与腹泻处置规则（ph_02）；既往中性粒细胞减少史属标签所列 FN 高危，首周期起 G-CSF 一级预防（ph_01、ph_02）；UGT1A1*28 纯合子风险分层与监测要求（ph_03）；避免 UGT1A1 抑制剂/诱导剂（ph_04）；中重度肝损安全性未确立（ph_05）；禁忌为既往严重超敏（ph_05b）。疾病层面：ASCENT 脑转移亚组仅 61 例稳定脑转移（ph_13），SEOM 将 SG 列为蒽环/紫杉后首选（ph_18）。若拟联用帕博利珠单抗须 FDA 授权 PD-L1 检测（ph_19），本例拟议为单药。",
+          "limitations": "活动性多发脑转移属标签试验人群外推（PH-F06）；无 ANC/血小板/肝功能/体重，无法换算实际剂量或判定当日可否给药；UGT1A1 未检测；中国可及性与费用未确认。",
+          "evidence_ids": [
+            "ph_01",
+            "ph_02",
+            "ph_03",
+            "ph_04",
+            "ph_05",
+            "ph_05b",
+            "ph_13",
+            "ph_18",
+            "ph_19"
+          ]
+        },
+        {
+          "source_option_id": "PO-03",
+          "status": "conditional",
+          "assessment": "HALAVEN 1.4 mg/m² 静注 d1、d8 q21d；轻（Child-Pugh A）1.1、中（B）0.7 mg/m²，Child-Pugh C 未研究；CLcr 15–49 mL/min 减至 1.1 mg/m²；任一给药日 ANC<1000/mm³、血小板<75,000/mm³ 或 3–4 级非血液学毒性不给药；需永久减量事件（ANC<500/mm³ 持续>7 天、伴发热/感染的 ANC<1000/mm³、血小板<25,000/mm³ 或需输血、3–4 级非血液学毒性）按 1.4→1.1→0.7 递减，减量后不得回升（ph_06）；禁忌为「无」（ph_07）。指南支持 eribulin 作为蒽环/紫杉后有效单药（ph_18），但传统细胞毒单药在脑转移的疗效证据有限（ph_14）。",
+          "limitations": "无肝功能、CLcr、BSA 与血象，无法确定起始剂量与当日可否给药；缺直接颅内疗效证据；通用名查询报错，已改用商品名 HALAVEN 说明书取证（OB-04）。",
+          "evidence_ids": [
+            "ph_06",
+            "ph_07",
+            "ph_14",
+            "ph_18"
+          ]
+        },
+        {
+          "source_option_id": "PO-04",
+          "status": "conditional",
+          "assessment": "olaparib 的 MDS/AML（2219 例中累计约 1.2%，54% 致死，均有铂类/其他 DNA 损伤剂或放疗史）、起始前须恢复至≤1 级血液学毒性、基线及每月血常规、肺炎/VTE/肝毒性监测已整节读取（ph_12）；中度肾损减至 200 mg bid、重度无数据、轻中度肝损无需调整起始剂量（ph_11）；应避免强或中度 CYP3A 抑制剂（ph_11b）；说明书无绝对禁忌（ph_11c）。但两支点缺失：gBRCA1/2 未检测（患者曾拒绝，拒绝≠阴性），且剂量章节（300 mg bid 与 250→200 mg 下调、血液 gBRCA 患者选择条款）本次未完成全节续读（PH-F09）。talazoparib 无可用说明书正文（OB-07）。",
+          "limitations": "无 gBRCA 结果 → 患者选择条件不满足，当前不可执行；olaparib 剂量数值待补读；talazoparib 剂量/监测规则缺失；PARPi 在 HER2 阴性脑转移仅温和活性、以局部治疗为主（ph_13），疗效判断交肿瘤内科。",
+          "evidence_ids": [
+            "ph_11",
+            "ph_11b",
+            "ph_11c",
+            "ph_12",
+            "ph_13"
+          ]
+        },
+        {
+          "source_option_id": "PO-05",
+          "status": "unresolved",
+          "assessment": "仅取得指南对 U-Brain 单臂多中心 II 期的转述：贝伐珠单抗 15 mg/kg d1 + 优替德隆 30 mg/m² d1-5 至不可耐受或进展，47 例颅内 ORR 42.6%（20/47）、HR 阴性亚组 55%（11/20）、全组中位 PFS 7.7 个月（ph_15）。药学实施层面本轮未取得优替德隆与贝伐珠单抗说明书，剂量调整、禁忌、蛋白尿/高血压/出血监测与创口愈合条款均未核对（OB-12）；本例多程 SRS、既往鼻衄与 IV 度血小板减少背景下抗血管生成风险需个体化。",
+          "limitations": "单臂无对照、样本 47 例；两药本地说明书缺失；无血压、尿蛋白、凝血与血象。故为研究性/条件路径，不作为当前可直接执行的标准方案。",
+          "evidence_ids": [
+            "ph_15"
+          ]
+        },
+        {
+          "source_option_id": "PO-06",
+          "status": "conditional",
+          "assessment": "支持治疗中可核对的要点：抗癫痫药不降低无发作史患者的发作风险，仅用于有活动性发作者、不推荐常规预防，应选与全身抗肿瘤药相互作用少者（左乙拉西坦、拉莫三嗪、拉考沙胺）（ph_16）；随访按 1–2 个月一次，颅内病灶稳定后可延长至 3–6 个月（ph_20）。激素（最低有效剂量/最短疗程）与糖皮质激素相关 PJP 预防的指南段落本次读取被截断，未生成 CitedClaim（PH-F08）；左乙拉西坦剂量、静脉转换与相互作用仍未核实（PH-F03）。",
+          "limitations": "激素/PJP 条目无已完整读取的来源；左乙拉西坦制剂层面取证失败；激素指征与剂量属临床判断，不由药学单方决定。",
+          "evidence_ids": [
+            "ph_16",
+            "ph_20"
+          ]
+        },
+        {
+          "source_option_id": "PO-07",
+          "status": "conditional",
+          "assessment": "在缺少带日期血常规、肝肾功能与体能评分时暂缓细胞毒给药，与三药各自规则一致：SG 第 1 天 ANC<1500/mm³ 或第 8 天<1000/mm³ 暂停（ph_02）；eribulin ANC<1000/mm³ 或血小板<75,000/mm³ 不给药（ph_06）；替莫唑胺按骨髓抑制事件暂停并在恢复后原剂量或减量恢复（ph_08）。此为桥接策略而非长期方案，须与放疗科/神经外科的局部治疗时间表同步。",
+          "limitations": "缺所有当前实验室与体能数据；无法给出确切复核期限，仅建议取得结果后立即复评；本选项无药物组件，故不支持矩阵 component_names 为空。",
+          "evidence_ids": [
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ]
+        }
+      ],
+      "eligibility_and_safety": [
+        {
+          "condition_id": "ES-01-ANC",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03"
+          ],
+          "parameter": "中性粒细胞绝对计数（ANC）给药门槛",
+          "rule_statement": "SG 第 1 天 ANC<1500/mm³ 或第 8 天 ANC<1000/mm³ 应暂停给药，中性粒细胞减少性发热须暂停（ph_02）；eribulin 任一给药日 ANC<1000/mm³ 不给药（ph_06）；替莫唑胺治疗前及治疗期间应按临床需要查血常规并监测 ANC（ph_08）；给药前替莫唑胺的 ANC≥1.5×10^9/L 绝对值门槛载于其剂量章节，本次仅读取该章节前段窗口、未完成全节续读，须由药师补读后写入医嘱。",
+          "rule_evidence_ids": [
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ],
+          "patient_fact": {
+            "statement": "本次入院（2023-04-18）前后无带日期、带单位的 ANC 绝对值；病历仅有 2022-03「第3周期化疗后IV度中性粒细胞、血小板减少」与 2022-04「化疗后出现粒缺性发热」等毒性分级描述，不能反推当前 ANC。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "fact_neutrophils"
+          },
+          "prerequisite_action": "请提供 2023-04-16 至 2023-04-18 的血常规（ANC 绝对值 ×10^9/L，含采血时间），由主管医师在下一剂细胞毒药物前 24–48 小时内核对；未达门槛时延迟给药而非经验性减量。",
+          "toxicity_adjustment_or_support": "若继续 PO-01：替莫唑胺按骨髓抑制事件暂停、其后原剂量或减量恢复或永久停药（ph_08）。若启动 PO-02：首周期起 G-CSF 一级预防，发热性中性粒细胞减少或持续 3–4 级中性粒细胞减少每次事件降一级（ph_01、ph_02）。若用 PO-03：按 ANC 门槛延迟给药，减量后不得回升（ph_06）。"
+        },
+        {
+          "condition_id": "ES-02-PLT",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-07"
+          ],
+          "parameter": "血小板计数与出血风险",
+          "rule_statement": "eribulin 任一给药日血小板<75,000/mm³ 不给药；出现 ANC<500/mm³ 持续>7 天、需输血的血小板减少（<50,000/mm³）或血小板<25,000/mm³ 须永久减量（ph_06）。替莫唑胺可致全血细胞减少与贫血，血小板中位最低点约第 26 天（ph_08）。",
+          "rule_evidence_ids": [
+            "ph_06",
+            "ph_08"
+          ],
+          "patient_fact": {
+            "statement": "无带日期、带单位的血小板数值；病历记载第 3 周期后「血小板减少」并鼻衄，2022-04 补第 4 周期后 IV 度血小板下降，经输血恢复。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "fact_platelets"
+          },
+          "prerequisite_action": "请提供最近血小板计数（×10^9/L）与凝血功能；eribulin 给药日血小板<75,000/mm³ 不给药（ph_06），由主管医师核对并明确是否备血小板。",
+          "toxicity_adjustment_or_support": "既往 IV 度血小板减少、输血及鼻衄史属再暴露高风险：即使本次达门槛也须每次给药前复查，出现出血即停药评估；不得用上一周期结果放行下一剂。"
+        },
+        {
+          "condition_id": "ES-03-GCSF",
+          "option_ids": [
+            "PO-02"
+          ],
+          "parameter": "G-CSF 一级预防",
+          "rule_statement": "SG 说明书建议对发热性中性粒细胞减少风险升高者（含既往中性粒细胞减少、体能差、器官功能不全、多合并症）自第 1 周期起给予 G-CSF 一级预防，并自第 1 周期起即可能出现严重中性粒细胞减少（ph_01、ph_02）。",
+          "rule_evidence_ids": [
+            "ph_01",
+            "ph_02"
+          ],
+          "patient_fact": {
+            "statement": "既往含铂方案后出现 IV 度中性粒细胞减少与粒缺性发热，属标签所列发热性中性粒细胞减少高危特征（既往中性粒细胞减少史）。",
+            "value": "既往粒缺性发热 + IV 度中性粒细胞减少",
+            "observed_at": "2022-04-03",
+            "fact_ref": "fact_prior_toxicity"
+          },
+          "prerequisite_action": "若启动 SG，自第 1 周期起按医嘱给予 G-CSF 一级预防，并在药历标注既往粒缺性发热史。",
+          "toxicity_adjustment_or_support": "首剂可按 10 mg/kg 起始但须联合 G-CSF；发生中性粒细胞减少性发热或持续 3–4 级中性粒细胞减少，每次事件降一个剂量级（7.5→5 mg/kg），不得回升（ph_01）。"
+        },
+        {
+          "condition_id": "ES-04-UGT1A1",
+          "option_ids": [
+            "PO-02"
+          ],
+          "parameter": "UGT1A1 活性与 SN-38 暴露",
+          "rule_statement": "UGT1A1*28 纯合子者 3–4 级中性粒细胞减少 57%、3–4 级贫血 17%，中性粒细胞减少首现更早（中位 9 天）；对已知 UGT1A1 活性降低者应密切监测，出现急性早发或异常严重毒性时暂停或永久停药；SG 应避免与 UGT1A1 抑制剂或诱导剂合用（ph_03、ph_04）。",
+          "rule_evidence_ids": [
+            "ph_03",
+            "ph_04"
+          ],
+          "patient_fact": {
+            "statement": "病历未记载 UGT1A1*28 基因型检测。",
+            "value": "未检测",
+            "observed_at": null,
+            "fact_ref": null
+          },
+          "prerequisite_action": "非强制前置项；如条件允许于首周期前送检 UGT1A1*28，用于风险沟通与监测强度；未检测不构成 SG 禁忌。",
+          "toxicity_adjustment_or_support": "未检测时按高于野生型的风险处理：首周期加强第 8–21 天血象；不得以「未检测」为由延迟处理早发严重毒性。"
+        },
+        {
+          "condition_id": "ES-05-HEPATIC",
+          "option_ids": [
+            "PO-02",
+            "PO-03",
+            "PO-04"
+          ],
+          "parameter": "肝功能对剂量与适用性的影响",
+          "rule_statement": "SG 在中度（总胆红素>1.5–3×ULN）或重度（>3×ULN）肝损者安全性未确立，亦未在无肝转移者 AST/ALT>3×ULN 或肝转移者>5×ULN 人群中评估（ph_05）；eribulin 轻（Child-Pugh A）1.1 mg/m²、中（B）0.7 mg/m²，重度未研究（ph_06）；olaparib 需基线及全程监测胆红素与转氨酶（ph_11、ph_12）。",
+          "rule_evidence_ids": [
+            "ph_05",
+            "ph_06",
+            "ph_11"
+          ],
+          "patient_fact": {
+            "statement": "本次无 ALT、AST、总胆红素、白蛋白记录，无法计算 Child-Pugh 分级。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "fact_hepatic_function"
+          },
+          "prerequisite_action": "请提供 2023-04 前后肝功能（ALT、AST、总胆红素、白蛋白、凝血酶原时间），由主管医师在给药前核对。",
+          "toxicity_adjustment_or_support": "总胆红素>1.5×ULN 时不宜启动 SG；eribulin 须按 Child-Pugh 分层起始，不得沿用 1.4 mg/m² 全量。"
+        },
+        {
+          "condition_id": "ES-06-GBRCA",
+          "option_ids": [
+            "PO-04"
+          ],
+          "parameter": "gBRCA1/2 状态作为 PARPi 前置条件",
+          "rule_statement": "olaparib 在乳腺癌的患者选择依据为血液 gBRCA1/2 突变（本次仅读取剂量章节前段窗口，详见 limitations）；起始前须使前次化疗所致血液学毒性恢复至≤1 级，基线及此后每月监测血常规（ph_12）；CSCO 共识亦将 PARPi 在 HER2 阴性脑转移中列为温和活性、以局部治疗为主（ph_13）。",
+          "rule_evidence_ids": [
+            "ph_12",
+            "ph_13"
+          ],
+          "patient_fact": {
+            "statement": "病历仅记 2021-11 建议 BRCA1/2 与 PD-L1 检测后「患者拒绝」；无 gBRCA1/2 结果，拒绝不等于阴性。",
+            "value": "未检测",
+            "observed_at": null,
+            "fact_ref": null
+          },
+          "prerequisite_action": "处方 PARPi 前须取得血液胚系 BRCA1/2 报告（含大片段重排）；体系 BRCA 或 HRD 不替代标签要求的血液 gBRCA。",
+          "toxicity_adjustment_or_support": "无 gBRCA 结果时该选项药学上不可执行；若阳性，须同时评估 MDS/AML 累积风险（累计约 1.2%，54% 致死，均有铂类/DNA 损伤剂或放疗史）与既往多线骨髓抑制史（ph_12）。"
+        },
+        {
+          "condition_id": "ES-07-PDL1",
+          "option_ids": [
+            "PO-02"
+          ],
+          "parameter": "PD-L1 检测与含免疫检查点抑制剂联合的适用性",
+          "rule_statement": "SG 联合帕博利珠单抗（或帕博利珠单抗/透明质酸酶）治疗不可切除局部晚期或转移性 TNBC 时，须依据 FDA 授权检测证实的 PD-L1 表达选择患者（ph_19）。",
+          "rule_evidence_ids": [
+            "ph_19"
+          ],
+          "patient_fact": {
+            "statement": "无 PD-L1 CPS 与克隆号记录；2021-11 建议检测后患者拒绝。",
+            "value": "未检测",
+            "observed_at": null,
+            "fact_ref": null
+          },
+          "prerequisite_action": "若考虑 SG 联合帕博利珠单抗，须先以 FDA 授权检测确认肿瘤 PD-L1 表达；SG 单药不以 PD-L1 为门槛。",
+          "toxicity_adjustment_or_support": "本例拟议为 SG 单药，该条款不适用；不得以既往卡瑞利珠单抗暴露替代 PD-L1 结果，也不得据此推断免疫获益。"
+        },
+        {
+          "condition_id": "ES-08-ANTIVEGF",
+          "option_ids": [
+            "PO-01",
+            "PO-05"
+          ],
+          "parameter": "抗血管生成药的出血、血压与创口愈合核对",
+          "rule_statement": null,
+          "rule_evidence_ids": [],
+          "patient_fact": {
+            "statement": "阿帕替尼 250 mg qd 为方案组成（末次记录 2023-04-16）；既往 2021-11-29 左额开颅、5 程伽玛刀、2022 年鼻衄伴 IV 度血小板减少。",
+            "value": "阿帕替尼 250 mg qd",
+            "observed_at": "2023-04-16",
+            "fact_ref": "fact_current_medications"
+          },
+          "prerequisite_action": "阿帕替尼、卡瑞利珠单抗、贝伐珠单抗本地说明书未取得（见 OB-08/OB-09/OB-12），须由药师调取 NMPA 说明书核对血压、尿蛋白、出血、创口愈合与手术间隔条款；同时提供当前血压与尿常规。",
+          "toxicity_adjustment_or_support": "在无可核对说明书正文前，仅保留「既往出血事件+多程 SRS+开颅史需谨慎」的定性风险；不给具体停药天数或阈值，围手术期用药由神经外科、麻醉与肿瘤内科共同决定。"
+        },
+        {
+          "condition_id": "ES-09-AED",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-06"
+          ],
+          "parameter": "抗癫痫药的用药指征与相互作用",
+          "rule_statement": "抗癫痫药未证实可降低无发作史患者的发作风险，仅用于有活动性发作者、不推荐常规预防；应选用与全身抗肿瘤药相互作用少者，如左乙拉西坦、拉莫三嗪、拉考沙胺（ph_16）。",
+          "rule_evidence_ids": [
+            "ph_16"
+          ],
+          "patient_fact": {
+            "statement": "病历记载癫痫后予左乙拉西坦并长期服用，但未记录剂量、起始日期与末次给药；与替莫唑胺/SG/阿帕替尼的相互作用查询未能完成（状态 unknown）。",
+            "value": "左乙拉西坦（剂量未记录）",
+            "observed_at": null,
+            "fact_ref": "fact_current_medications"
+          },
+          "prerequisite_action": "请提供左乙拉西坦当前医嘱（剂量、频次、末次给药）与发作史；由药师以可核对来源补完相互作用与不能口服时的静脉转换剂量。",
+          "toxicity_adjustment_or_support": "维持已有指征的左乙拉西坦，不因启动化疗停药；避免换用酶诱导或肝毒性更强的抗癫痫药。相互作用状态为 unknown，不得表述为无相互作用。"
+        },
+        {
+          "condition_id": "ES-10-STEROID-PJP",
+          "option_ids": [
+            "PO-06"
+          ],
+          "parameter": "糖皮质激素指征、疗程与 PJP 预防",
+          "rule_statement": null,
+          "rule_evidence_ids": [],
+          "patient_fact": {
+            "statement": "无当前地塞米松剂量、疗程或激素相关不良反应记录。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": null
+          },
+          "prerequisite_action": "如拟用激素控制脑水肿，由主管医师明确指征、起始剂量与计划疗程，并同步评估血糖、胃黏膜保护与 PJP 预防指征；本专科对该条目的指南原文本次仅取得被截断的读取结果，未作为 CitedClaim，须补读后确认。",
+          "toxicity_adjustment_or_support": "在补读前只能给出一般性药学提示：激素限明确指征、最低有效剂量与最短疗程，长期使用需监测血糖、消化道与感染风险；不据此开具处方。"
+        },
+        {
+          "condition_id": "ES-11-CBC-MONITOR",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03"
+          ],
+          "parameter": "血常规监测时点",
+          "rule_statement": "SG 治疗期间监测 ANC，第 1 天与第 8 天给药前均需核对（ph_02）；eribulin 每次给药前查血象并评估周围神经病变（ph_06）；替莫唑胺治疗前及治疗期间按临床需要查血常规、监测 ANC 与血小板（ph_08）。",
+          "rule_evidence_ids": [
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ],
+          "patient_fact": {
+            "statement": "无任何本次治疗周期内的血常规记录。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "fact_neutrophils"
+          },
+          "prerequisite_action": "由医师/护士按方案开具：替莫唑胺每周期治疗前与治疗中按临床需要（28 天方案第 1、22 天依据其剂量章节，本次该章节未完成全节续读）；SG 与 eribulin 每次给药前。",
+          "toxicity_adjustment_or_support": "既往 IV 度骨髓抑制者把复查前置到给药前 24–48 小时；不得以历史「已恢复」放行。"
+        },
+        {
+          "condition_id": "ES-12-RENAL-WEIGHT",
+          "option_ids": [
+            "PO-02",
+            "PO-03",
+            "PO-04"
+          ],
+          "parameter": "肾功能与体重（决定 mg/kg 与 CLcr 分层剂量）",
+          "rule_statement": "SG 按患者当前体重计算剂量（ph_01）；eribulin 在中度或重度肾功能不全（CLcr 15–49 mL/min）减至 1.1 mg/m²（ph_06）；olaparib 在中度肾功能不全（CLcr 31–50 mL/min）减至 200 mg 每日两次，重度/终末期无数据（ph_11）。",
+          "rule_evidence_ids": [
+            "ph_01",
+            "ph_06",
+            "ph_11"
+          ],
+          "patient_fact": {
+            "statement": "无肌酐、eGFR、CrCl 与体重记录，无法计算 CrCl 或按体重换算 SG 剂量。",
+            "value": null,
+            "observed_at": null,
+            "fact_ref": "fact_renal_function"
+          },
+          "prerequisite_action": "给药前测体重、查肌酐并计算 CrCl；eribulin 在 CLcr 15–49 mL/min 减至 1.1 mg/m²（ph_06），SG 按当前体重计算 mg/kg（ph_01）。",
+          "toxicity_adjustment_or_support": "肌酐、CrCl、eGFR 不可互换；缺体重/BSA 时不给绝对剂量，保持条件式表述。"
+        }
+      ],
+      "monitoring_and_reassessment": [
+        {
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03"
+          ],
+          "monitoring": "血常规（含 ANC 与血小板）：替莫唑胺每周期治疗前与治疗中按临床需要（28 天方案第 1、22 天依据其剂量章节，本次未完成全节续读）；SG 与 eribulin 每次给药前；出现 3–4 级骨髓抑制时加密至每周 1–2 次。",
+          "timing": "每个给药日前；出现毒性时加密",
+          "evidence_ids": [
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ],
+          "continue_condition": "每次给药前 24–48 小时内 ANC 与血小板达该药门槛，且无活动性出血、无未控制感染。",
+          "hold_or_switch_trigger": "ANC 或血小板低于门槛；出现粒缺性发热、需输血的血小板减少或任何出血事件。"
+        },
+        {
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-04"
+          ],
+          "monitoring": "ALT、AST、总胆红素、白蛋白：替莫唑胺基线、首周期中、每周期前及末次给药后 2–4 周；olaparib 基线及全程；SG 启动前至少一次。",
+          "timing": "基线、每周期前、末次给药后 2–4 周",
+          "evidence_ids": [
+            "ph_05",
+            "ph_09",
+            "ph_12"
+          ],
+          "continue_condition": "肝功能在基线可接受范围，且无新发黄疸或转氨酶进行性升高。",
+          "hold_or_switch_trigger": "总胆红素>1.5×ULN（不启动 SG）；ALT/AST 明显升高或疑药物性肝损伤（olaparib 停药、替莫唑胺按肝毒性处置）。"
+        },
+        {
+          "option_ids": [
+            "PO-02"
+          ],
+          "monitoring": "腹泻频次与性状（SG 腹泻 62%、3–4 级 10%）：起始即备洛哌丁胺 4 mg 后每次 2 mg、每日上限 16 mg，腹泻缓解 12 小时后停；每次给药前评估恶心呕吐分级并给 2–3 药止吐预防。",
+          "timing": "每周期、每剂前后",
+          "evidence_ids": [
+            "ph_01",
+            "ph_02"
+          ],
+          "continue_condition": "胃肠道毒性≤1 级且预防用药到位（2–3 药止吐方案）。",
+          "hold_or_switch_trigger": "3–4 级腹泻或呕吐经最佳支持治疗不缓解、需住院补液、疑中性粒细胞减少性小肠结肠炎。"
+        },
+        {
+          "option_ids": [
+            "PO-02"
+          ],
+          "monitoring": "SG 首剂输注 3 小时、后续 1–2 小时；输注中及输毕至少 30 分钟监测生命体征与过敏表现；给药前预用退热药与 H1/H2 拮抗剂。",
+          "timing": "每次输注",
+          "evidence_ids": [
+            "ph_01",
+            "ph_02"
+          ],
+          "continue_condition": "首次输注耐受且无≥2 级输注相关反应。",
+          "hold_or_switch_trigger": "4 级输注相关反应永久停药；1–3 级则减慢或中断输注并对症处理。"
+        },
+        {
+          "option_ids": [
+            "PO-01",
+            "PO-05"
+          ],
+          "monitoring": "抗 VEGF 药（阿帕替尼）/贝伐珠单抗的血压、尿常规（尿蛋白）、出血征象与创口愈合：本地说明书未取得，频次与阈值待药师核对后确定；现阶段每周期至少记录一次血压与尿蛋白并登记鼻衄等出血事件。",
+          "timing": "每周期；围手术期按神经外科计划另行核对",
+          "evidence_ids": [],
+          "continue_condition": "血压、尿蛋白与出血风险在可接受范围，且无近期计划性神经外科操作。",
+          "hold_or_switch_trigger": "新发或加重神经系统症状、颅内出血征象、血压不可控、创口愈合不良。"
+        },
+        {
+          "option_ids": [
+            "PO-06"
+          ],
+          "monitoring": "维持有指征的抗癫痫治疗（优先左乙拉西坦等相互作用少者），不常规预防加药；随访按 1–2 个月一次（病史、体检、肿瘤标志物与影像），颅内病灶稳定后可延长至 3–6 个月；激素仅在明确指征下用最低有效剂量最短疗程（该条目原文未完整读取，见 PH-F08）。",
+          "timing": "每次随访；影像 1–2 个月",
+          "evidence_ids": [
+            "ph_16",
+            "ph_20"
+          ],
+          "continue_condition": "无新发神经症状，癫痫控制稳定。",
+          "hold_or_switch_trigger": "新发癫痫、意识改变、颅高压表现（头痛加重、呕吐、视乳头水肿）。"
+        }
+      ],
+      "fact_checks": [
+        {
+          "parameter": "current_medications",
+          "status": "present",
+          "source_quote": "阿帕替尼250mg qd",
+          "observed_at": "2023-04-16",
+          "assessment": "病历记载第六线为阿帕替尼 250 mg qd + 卡瑞利珠单抗 200 mg d1 q3w + 替莫唑胺 240 mg d1-5 q4w，共 3 周期；末次化疗记录 2023-04-16（末次给药记录，非确证停药），入院 2023-04-18。不能据末次替莫唑胺给药推断阿帕替尼/卡瑞利珠单抗已停用，也不能默认三联自动继续。病历另载抗癫痫药左乙拉西坦，剂量/起始/末次给药未记录。"
+        },
+        {
+          "parameter": "neutrophils",
+          "status": "missing",
+          "source_quote": "IV度中性粒细胞",
+          "observed_at": null,
+          "assessment": "无 ANC 绝对值（×10^9/L）及采血日期。病历记载「第3周期化疗后IV度中性粒细胞、血小板减少」与 2022-04「化疗后出现粒缺性发热」等毒性分级事件；均为历史描述，不能当作当前值，也不能由百分比或无单位描述反推 ANC。"
+        },
+        {
+          "parameter": "platelets",
+          "status": "missing",
+          "source_quote": "血小板减少",
+          "observed_at": null,
+          "assessment": "无血小板计数数值与日期。病历记载第 3 周期后「血小板减少」并鼻衄，2022-04 补第 4 周期后 IV 度血小板下降、经输血恢复；属历史事件，当前血小板未知。"
+        },
+        {
+          "parameter": "renal_function",
+          "status": "missing",
+          "source_quote": null,
+          "observed_at": null,
+          "assessment": "无肌酐、eGFR、CrCl 或尿检记录；亦无体重，无法计算 CrCl。eribulin 的 CLcr 15–49 mL/min 减量与 olaparib 中度肾损减量均不能判定。"
+        },
+        {
+          "parameter": "hepatic_function",
+          "status": "missing",
+          "source_quote": null,
+          "observed_at": null,
+          "assessment": "无 ALT、AST、总胆红素、白蛋白与凝血指标，无法计算 Child-Pugh；SG 中重度肝损限制、eribulin 肝损起始剂量、替莫唑胺肝毒性监测与 olaparib 的肝损规则均无法落地。"
+        },
+        {
+          "parameter": "prior_toxicity",
+          "status": "present",
+          "source_quote": "粒缺性发热",
+          "observed_at": "2022-04-03",
+          "assessment": "有明确记录的既往毒性：第 3 周期后 IV 度中性粒细胞与血小板减少并鼻衄、因贫血停化疗；外院补第 4 周期后粒缺性发热及 IV 度血小板下降需输血；白蛋白紫杉醇后 III 度胃肠道毒性并拒绝继续化疗；长春瑞滨因不可耐受胃肠道毒性停用；现方案仅 I 度腹泻、II 度恶心呕吐。缺原始化验值与 CTCAE 分级对应数值。"
+        },
+        {
+          "parameter": "patient_preferences",
+          "status": "uncertain",
+          "source_quote": "患者拒绝",
+          "observed_at": null,
+          "assessment": "病历有两次明确拒绝记录（BRCA1/2 与 PD-L1 检测；III 度胃肠道毒性后继续化疗），并持续接受并完成多次伽玛刀；但未见对当前第六线方案、ADC/静脉治疗、临床试验或再检测的书面偏好，也未记录以生活质量为优先的取舍。故偏好记录不完整，不能视为不适用。"
+        }
+      ],
+      "evidence_obligations": [
+        {
+          "obligation_id": "OB-01",
+          "option_ids": [
+            "PO-02"
+          ],
+          "drug_or_regimen": "sacituzumab govitecan 单药 10 mg/kg d1、d8 q21d（含特殊人群限制）",
+          "purpose": "implementation",
+          "status": "fulfilled",
+          "canonical_drug": "sacituzumab govitecan",
+          "expected_route": "intravenous",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "sacituzumab govitecan"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "special_populations"
+          ],
+          "receipt_ids": [
+            "er_48b97f9490d5de429dfa0416fe7a05e29c8a92232387c6bff216718e576cfa48b97f94",
+            "er_5ec6be4739eb84075fc6138af4bb12bac7b13fb456ddf90a3189159c65cffab5",
+            "er_554881724fb3208f38e86b8fc597fb7f49219167a41c9ab7622db75fa0f4fbd9"
+          ],
+          "explanation": "剂量章节分两个窗口读完全节（0–6000 与 6000 至结尾，continuation 已为 null），特殊人群章节整节读完：获得预给药、G-CSF 一级预防、减量梯度、D1/D8 ANC 门槛、肝损未确立与胚胎-胎儿毒性。给药途径由正文明确为静脉输注；说明书身份检索回执的 identity.route 字段为空，属需人工确认项，故 expected_route 依正文而非 identity 字段。"
+        },
+        {
+          "obligation_id": "OB-02",
+          "option_ids": [
+            "PO-02"
+          ],
+          "drug_or_regimen": "sacituzumab govitecan 骨髓抑制、腹泻、输注反应与禁忌",
+          "purpose": "safety",
+          "status": "fulfilled",
+          "canonical_drug": "sacituzumab govitecan",
+          "expected_route": "intravenous",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "sacituzumab govitecan"
+          ],
+          "required_sections": [
+            "warnings_precautions",
+            "contraindications"
+          ],
+          "receipt_ids": [
+            "er_1e98445d5a9fd402c957a137ddd16d7d0edcc5cca613a12e5d583f82e0a6368d",
+            "er_aa3ef9ff5dcd23a9d26295fed98942babb4eecda2b071b5ea4178a8ce509547e",
+            "er_790bbf3f763206b13ebef27b4f5cbdd6ee37298f69d7d209a443c784ac778108"
+          ],
+          "explanation": "警告与注意事项章节分两个窗口读完全节（0–6000 与 6000 至结尾），禁忌章节整节读完：获得中性粒细胞减少 64%（3–4 级 48%、FN 6%）、腹泻 62%（3–4 级 10%）的处置规则、UGT1A1*28 分层数据、超敏/输注反应监测与禁忌（既往严重超敏）。"
+        },
+        {
+          "obligation_id": "OB-03",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-06"
+          ],
+          "drug_or_regimen": "sacituzumab govitecan 与 UGT1A1 抑制剂/诱导剂及本例合并用药",
+          "purpose": "interaction",
+          "status": "partial_content",
+          "canonical_drug": "sacituzumab govitecan",
+          "expected_route": "intravenous",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "sacituzumab govitecan",
+            "levetiracetam",
+            "apatinib",
+            "temozolomide"
+          ],
+          "required_sections": [
+            "drug_interactions"
+          ],
+          "receipt_ids": [
+            "er_3ea9f73ae7b9c9b3f74ae0d0a32bba7d4192c7c91ce41964fefee309750da58a"
+          ],
+          "explanation": "标签药物相互作用章节整节读完（避免 UGT1A1 抑制剂与诱导剂）。但本例具体药对（左乙拉西坦、阿帕替尼、替莫唑胺）的相互作用查询接口未能返回可用结果，状态为 unknown；不将 unknown 记为「无相互作用」，故本任务保持 partial_content。"
+        },
+        {
+          "obligation_id": "OB-04",
+          "option_ids": [
+            "PO-03"
+          ],
+          "drug_or_regimen": "eribulin（HALAVEN）1.4 mg/m² d1、d8 q21d",
+          "purpose": "implementation",
+          "status": "fulfilled",
+          "canonical_drug": "eribulin mesylate",
+          "expected_route": "intravenous",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "eribulin"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "contraindications",
+            "special_populations"
+          ],
+          "receipt_ids": [
+            "er_fce8ff3c37d951df289c0cb28a3500d08d7b0c37cbc4c1a2a5b4ec005ed958a3",
+            "er_cb599a36ac13db8a3e49a2e6c3c640bcc328020350270a020475e97e419baebf",
+            "er_019f7531ddcbb122ef1d5fca472c42704294a721c4f2dc88adae9365e547f6c4",
+            "er_211594a70e70714acad3d774b0145e5f0ae5c8f3f3b9d9d5a131130665303358"
+          ],
+          "explanation": "通用名 eribulin 的标签查询返回版本超出知识截止的 error，改用商品名 HALAVEN（eribulin mesylate）成功；剂量与减量/延迟规则章节、禁忌章节（None）、特殊人群章节均已读取。因此 canonical_drug 记为 eribulin mesylate（说明书身份），component 与源方案 drug_name 仍为 eribulin。"
+        },
+        {
+          "obligation_id": "OB-05",
+          "option_ids": [
+            "PO-01",
+            "PO-07"
+          ],
+          "drug_or_regimen": "temozolomide 240 mg d1-5 q4w（第六线组件）",
+          "purpose": "safety",
+          "status": "partial_content",
+          "canonical_drug": "temozolomide",
+          "expected_route": "oral",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "temozolomide"
+          ],
+          "required_sections": [
+            "warnings_precautions",
+            "contraindications",
+            "dosage_administration"
+          ],
+          "receipt_ids": [
+            "er_a76dc757853d9fea037417629c6c8c39b0fa07340f1983be081bc59105565903",
+            "er_776823470bfa946d5482eb85682b7876cf97f5b299bd1396839ec963c3fa4e0c",
+            "er_7481cdd3db5ef2245063de2594c9cd40127db2699d69a35762918057a9e69c1a"
+          ],
+          "explanation": "警告与注意事项、禁忌章节整节读完（骨髓抑制低谷时点与暂停/减量规则、肝毒性监测时点、PCP、继发肿瘤、胶囊不得打开；达卡巴嗪严重超敏禁忌）。剂量章节本次仅读到前段窗口，continuation 未完成，故其中给药前 ANC/血小板绝对值门槛与周期血常规时点未作 CitedClaim，本任务保持 partial_content 并列入待补读项。"
+        },
+        {
+          "obligation_id": "OB-06",
+          "option_ids": [
+            "PO-04"
+          ],
+          "drug_or_regimen": "olaparib 300 mg bid（gBRCA 条件路径）",
+          "purpose": "implementation",
+          "status": "partial_content",
+          "canonical_drug": "olaparib",
+          "expected_route": "oral",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "olaparib"
+          ],
+          "required_sections": [
+            "warnings_precautions",
+            "special_populations",
+            "drug_interactions",
+            "contraindications"
+          ],
+          "receipt_ids": [
+            "er_f1fb1fa706323f2661585dd45c51587d45a961e087de4027fecc62fd07714eaf",
+            "er_c1d597ae6c45ca83602e65d658fc626e14d71b5b095dc4b7c6425cc98994442e",
+            "er_2682743a379ef93b2865e960199778fc07884d5ee0ee4b7b59a3eca64cb2cd25",
+            "er_d1bed06145faaa92a757b2a9f87b7bb38f5b8788527578db4a04746ae7a71cb2",
+            "er_b62b4cf6dcb91aa24dc848ab031a74580be7da6753cdb6d7b5a02f24150c2abc"
+          ],
+          "explanation": "警告与注意事项、特殊人群、药物相互作用、禁忌四个章节整节读完（MDS/AML 与前次化疗血液学恢复要求、肾/肝功能分层、CYP3A 限制、无绝对禁忌）。剂量章节（含 300 mg bid 与 250→200 mg 下调、患者选择条款）本次仅读到 6000 字窗口、未完成续读，故剂量数值未作 CitedClaim，本任务保持 partial_content 并列入待补读项。"
+        },
+        {
+          "obligation_id": "OB-07",
+          "option_ids": [
+            "PO-04"
+          ],
+          "drug_or_regimen": "talazoparib（gBRCA 条件路径备选）",
+          "purpose": "implementation",
+          "status": "attempted_failed",
+          "canonical_drug": "talazoparib",
+          "expected_route": "oral",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "talazoparib"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "warnings_precautions"
+          ],
+          "receipt_ids": [],
+          "explanation": "本轮未取得可用的 talazoparib 说明书正文：该品种标签版本日期晚于本次知识截止（2026-10-20），工具返回版本不接受状态，未返回任何章节 handle。因此剂量、减量与骨髓毒性规则不能核对；该缺口保留为 attempted_failed，不生成支持性 CitedClaim。"
+        },
+        {
+          "obligation_id": "OB-08",
+          "option_ids": [
+            "PO-01",
+            "PO-05"
+          ],
+          "drug_or_regimen": "阿帕替尼 250 mg qd（第六线组件）",
+          "purpose": "safety",
+          "status": "attempted_failed",
+          "canonical_drug": "apatinib",
+          "expected_route": "oral",
+          "jurisdiction": "CN",
+          "regimen_components": [
+            "apatinib"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "warnings_precautions"
+          ],
+          "receipt_ids": [],
+          "explanation": "DailyMed/openFDA 未收录阿帕替尼（中国原研药），CN 辖区亦无可检索的本地说明书正文，返回 no_hits / 未注册状态，未取得任何章节正文。故剂量上限、血压/尿蛋白/出血/创口愈合监测与停药条款均未核对；属证据缺口而非「无风险」，不生成 CitedClaim。"
+        },
+        {
+          "obligation_id": "OB-09",
+          "option_ids": [
+            "PO-01"
+          ],
+          "drug_or_regimen": "卡瑞利珠单抗 200 mg d1 q3w（第六线组件）",
+          "purpose": "safety",
+          "status": "attempted_failed",
+          "canonical_drug": "camrelizumab",
+          "expected_route": "intravenous",
+          "jurisdiction": "CN",
+          "regimen_components": [
+            "camrelizumab"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "warnings_precautions"
+          ],
+          "receipt_ids": [],
+          "explanation": "DailyMed/openFDA 未收录卡瑞利珠单抗，返回 no_hits；免疫相关不良反应的监测口径、激素处理与再挑战条件无法从说明书核对。属 attempted_failed，不生成 CitedClaim。"
+        },
+        {
+          "obligation_id": "OB-10",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-06"
+          ],
+          "drug_or_regimen": "左乙拉西坦（抗癫痫，剂量与途径待确认）",
+          "purpose": "interaction",
+          "status": "attempted_failed",
+          "canonical_drug": "levetiracetam",
+          "expected_route": "oral",
+          "jurisdiction": "US",
+          "regimen_components": [
+            "levetiracetam"
+          ],
+          "required_sections": [
+            "dosage_administration",
+            "warnings_precautions",
+            "drug_interactions"
+          ],
+          "receipt_ids": [],
+          "explanation": "口服与静脉制剂查询均返回标签版本日期超出知识截止的 error，未取得剂量、相互作用章节；围手术期「不能口服时等量静脉转换」规则亦未核实。仅以 CSCO 共识的抗癫痫药选择建议（ph_16）覆盖指征层面，制剂层面的实施规则保持 attempted_failed。"
+        },
+        {
+          "obligation_id": "OB-11",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-04",
+            "PO-05",
+            "PO-06"
+          ],
+          "drug_or_regimen": "乳腺癌脑转移全身治疗与随访（指南层面）",
+          "purpose": "monitoring",
+          "status": "partial_content",
+          "canonical_drug": null,
+          "expected_route": null,
+          "jurisdiction": "CN/ES",
+          "regimen_components": [
+            "sacituzumab govitecan",
+            "eribulin",
+            "olaparib",
+            "bevacizumab",
+            "utidelone"
+          ],
+          "required_sections": [],
+          "receipt_ids": [
+            "er_e5571cdf9d45792aacb95cbf2b3cc669e5b6556332f13e724fe353ced74fc759",
+            "er_e3bbda2a3f561a0864922ccf3b9aee64126abf23f5dffe4547ff4a00b486d6ac",
+            "er_f183574e2cd8df929738581b46fa8f18d2a09585a38711d15b15957d25da814c",
+            "er_d22c98494955b9e0e7a9925d890752a2b93d761ca6119ba2697f8db69477f292",
+            "er_5da258d2ba5ad2bdce6e7308e57a67c6c7373c5a0d8a0a6336d71fa359b557c7"
+          ],
+          "explanation": "CSCO BCBM 2025（p9、p12、p14、p16）与 SEOM 2025（p13）按页读取成功并定位到原文：化疗在脑转移的疗效局限、SG 稳定脑转移亚组、U-Brain、抗癫痫药选择、随访间隔、术后后线单药与 SG 优先。限制：文档 quality_status 为 full_document_unverified（未经临床认证），且激素/PJP 段落的一次读取被截断、未用于 CitedClaim，故整体保持 partial_content。"
+        },
+        {
+          "obligation_id": "OB-12",
+          "option_ids": [
+            "PO-05"
+          ],
+          "drug_or_regimen": "优替德隆 + 贝伐珠单抗（U-Brain 方案）",
+          "purpose": "implementation",
+          "status": "partial_content",
+          "canonical_drug": "utidelone",
+          "expected_route": "intravenous",
+          "jurisdiction": "CN",
+          "regimen_components": [
+            "utidelone",
+            "bevacizumab"
+          ],
+          "required_sections": [],
+          "receipt_ids": [
+            "er_e3bbda2a3f561a0864922ccf3b9aee64126abf23f5dffe4547ff4a00b486d6ac"
+          ],
+          "explanation": "仅取得 CSCO 共识对 U-Brain 给药方案与疗效数据的转述（贝伐珠单抗 15 mg/kg d1 + 优替德隆 30 mg/m² d1-5，颅内 ORR 42.6%），未取得两药本地说明书，剂量调整、禁忌、蛋白尿/高血压/出血监测与创口愈合条款未核对。"
+        }
+      ],
+      "findings": [
+        {
+          "finding_id": "PH-F01",
+          "kind": "patient_fact",
+          "owner": "patient_data",
+          "severity": "major",
+          "location": "fact_checks.neutrophils / fact_checks.platelets / eligibility_and_safety[ES-01,ES-02,ES-11]",
+          "description": "既往 IV 度中性粒细胞减少、粒缺性发热、IV 度血小板减少需输血及鼻衄，属再暴露高风险；SG 需首周期起 G-CSF 一级预防，eribulin/替莫唑胺亦须按各自门槛延迟或减量。当前病历无任何带日期血常规，无法判定「当前可给药」。",
+          "repair_instruction": "请提供 2023-04-16 至 2023-04-18 的血常规（ANC、血小板绝对值，含单位与采血时间）与凝血功能，由主管医师在下一剂抗肿瘤药前 24–48 小时内核对，用于给药资格与 G-CSF/输血支持决策。",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-07"
+          ],
+          "evidence_ids": [
+            "ph_01",
+            "ph_02",
+            "ph_06",
+            "ph_08"
+          ]
+        },
+        {
+          "finding_id": "PH-F02",
+          "kind": "missing_evidence",
+          "owner": "oncology-pharmacy-specialist",
+          "severity": "major",
+          "location": "option_reviews[PO-01] / evidence_obligations[OB-08,OB-09]",
+          "description": "阿帕替尼与卡瑞利珠单抗在 DailyMed/openFDA 均无收录（no_hits），未取得任何说明书正文；本例具体药对的相互作用查询亦未返回可用结果（unknown）。因此第六线的剂量上限、血压/尿蛋白/出血/创口愈合监测与免疫相关不良反应处理均未核实，属证据缺口而非「无风险」。",
+          "repair_instruction": "由药师调取阿帕替尼与卡瑞利珠单抗 NMPA 批准说明书（剂量、肝功能、血压/尿蛋白/出血、免疫相关不良反应章节）后补审，并在药历登记核对日期与版本；在此之前保持条件性表述。",
+          "option_ids": [
+            "PO-01"
+          ],
+          "evidence_ids": [
+            "ph_14"
+          ]
+        },
+        {
+          "finding_id": "PH-F03",
+          "kind": "missing_evidence",
+          "owner": "oncology-pharmacy-specialist",
+          "severity": "minor",
+          "location": "eligibility_and_safety[ES-09] / option_reviews[PO-06] / evidence_obligations[OB-10]",
+          "description": "左乙拉西坦口服与静脉制剂查询均返回标签版本超出知识截止的 error；与替莫唑胺、SG 的相互作用查询亦失败/无法编码，状态 unknown；围手术期「不能口服时等量静脉转换」规则未取得来源。",
+          "repair_instruction": "由药师用可核对的本地说明书或权威数据库补完左乙拉西坦与替莫唑胺/SG/阿帕替尼的相互作用评估及静脉转换剂量，并在下一次处方前完成；当前按「未知、需核对」记录。",
+          "option_ids": [
+            "PO-01",
+            "PO-02",
+            "PO-03",
+            "PO-06"
+          ],
+          "evidence_ids": [
+            "ph_16"
+          ]
+        },
+        {
+          "finding_id": "PH-F04",
+          "kind": "source_plan",
+          "owner": "primary-oncology-specialist",
+          "severity": "major",
+          "location": "option_reviews[PO-02,PO-04] / eligibility_and_safety[ES-06,ES-07]",
+          "description": "gBRCA1/2 与 PD-L1 CPS 均未检测（2021-11 建议后患者拒绝，拒绝≠阴性）。PARPi（olaparib 血液 gBRCA 患者选择）与 SG 联合帕博利珠单抗（须 FDA 授权 PD-L1 检测）的患者选择条款因此不可满足；SG 单药则不以二者为门槛。",
+          "repair_instruction": "在 PO-04 与任何含免疫检查点抑制剂的组合路径上标注「需前置检测」；取得血液胚系 BRCA1/2 与 PD-L1（注明克隆号）结果后再行方案比较，不要把「未检测」写成「阴性」。",
+          "option_ids": [
+            "PO-02",
+            "PO-04"
+          ],
+          "evidence_ids": [
+            "ph_12",
+            "ph_19"
+          ]
+        },
+        {
+          "finding_id": "PH-F05",
+          "kind": "report_expression",
+          "owner": "primary-oncology-specialist",
+          "severity": "major",
+          "location": "medication_reconciliation / option_reviews[PO-01,PO-07]",
+          "description": "2023-04-16 系末次给药记录，病历未载方案终止、减量或因毒性停药。把它解读为已永久停药会错误关闭 PO-01，并影响线次与再挑战判断。",
+          "repair_instruction": "在方案描述中区分「末次给药日期」与「方案终止/停药原因」；如确认停药，请补记停用日期、原因与末次疗效评估结论。",
+          "option_ids": [
+            "PO-01",
+            "PO-07"
+          ],
+          "evidence_ids": []
+        },
+        {
+          "finding_id": "PH-F06",
+          "kind": "source_plan",
+          "owner": "primary-oncology-specialist",
+          "severity": "minor",
+          "location": "option_reviews[PO-02]",
+          "description": "SG 的颅内证据来自 ASCENT 脑转移亚组（61 例稳定脑转移）与真实世界研究；本例为 2023-02 新发活动性多发病灶并累及脑干、丘脑、大脑脚，属外推。中位 PFS/DOR 不是固定疗程或继续给药资格，不能由时长差推断获益或耐药突变。",
+          "repair_instruction": "在方案比较中把 SG 的脑转移适用性写成「外推/证据有限」，疗效评估交由肿瘤内科与影像科按统一时点判定；药学侧只负责给药资格与安全实施。",
+          "option_ids": [
+            "PO-02"
+          ],
+          "evidence_ids": [
+            "ph_13"
+          ]
+        },
+        {
+          "finding_id": "PH-F07",
+          "kind": "missing_evidence",
+          "owner": "oncology-pharmacy-specialist",
+          "severity": "minor",
+          "location": "option_reviews[PO-04] / evidence_obligations[OB-07]",
+          "description": "talazoparib 说明书版本日期晚于知识截止（2026-10-20），本轮未取得剂量/警告正文；即使将来 gBRCA 阳性，也无法给出经核对的剂量调整规则。",
+          "repair_instruction": "由药师以知识截止内版本或本地批准说明书补核 talazoparib 剂量与骨髓毒性调整规则，再纳入 gBRCA 阳性后的方案比较。",
+          "option_ids": [
+            "PO-04"
+          ],
+          "evidence_ids": []
+        },
+        {
+          "finding_id": "PH-F08",
+          "kind": "missing_evidence",
+          "owner": "oncology-pharmacy-specialist",
+          "severity": "minor",
+          "location": "eligibility_and_safety[ES-10] / evidence_support_matrix[PO-06]",
+          "description": "激素（地塞米松）最低有效剂量/最短疗程及糖皮质激素相关 PJP 预防的指南段落，本次读取返回被截断的内容，未能读到完整段落，故未生成 CitedClaim；PO-06 中该部分目前无外部规则支持，仅有一般性药学提示。",
+          "repair_instruction": "由药师对 CSCO BCBM 2025 p14 症状与支持治疗段落做完整段落读取（含 PJP 预防条件与激素剂量原则），取得完整 read handle 后再写支持性 claim；在补齐前 ES-10 保持无规则来源状态。",
+          "option_ids": [
+            "PO-06"
+          ],
+          "evidence_ids": []
+        },
+        {
+          "finding_id": "PH-F09",
+          "kind": "missing_evidence",
+          "owner": "oncology-pharmacy-specialist",
+          "severity": "minor",
+          "location": "evidence_obligations[OB-05,OB-06] / eligibility_and_safety[ES-01,ES-11,ES-06]",
+          "description": "替莫唑胺剂量章节与 olaparib 剂量章节均只读到 6000 字窗口、continuation 未完成，因此两药的给药前绝对值门槛、周期血常规时点与 300→250→200 mg 剂量梯度未作为 CitedClaim，相关 OB 保持 partial_content。",
+          "repair_instruction": "由药师用同一 receipt 与 continuation_offset 续读至 continuation_offset 为 null，补齐后把剂量数值写入医嘱并在药历注明核对版本与日期；未补齐前剂量表述保持条件式。",
+          "option_ids": [
+            "PO-01",
+            "PO-04"
+          ],
+          "evidence_ids": [
+            "ph_08",
+            "ph_12"
+          ]
+        }
+      ],
+      "limitations": "1) 本次无 clinical_as_of，历史决策时点未确认；引用文献为知识截止前可得的后续版本（CSCO 2026-04-28、SEOM 2025-11-03），只能作回顾性讨论依据，不能视为 2023-04 当时已可获得。2) 阿帕替尼、卡瑞利珠单抗（DailyMed/openFDA no_hits）与 talazoparib、左乙拉西坦（标签版本晚于知识截止 2026-10-20）的说明书正文均未取得，故第六线的剂量上限、抗 VEGF 出血/血压监测、免疫相关不良反应与 talazoparib 剂量规则未核实。3) 本例具体药对的相互作用查询未返回可用结果，状态为 unknown，不能解释为无相互作用。4) 替莫唑胺与 olaparib 的剂量章节只读到前段窗口，未完成全节续读：替莫唑胺给药前 ANC/血小板绝对值门槛与周期血常规时点、olaparib 300/250/200 mg 剂量梯度与血液 gBRCA 患者选择条款的原文细节未作 CitedClaim，须补读后写入医嘱。5) 激素与 PJP 预防的指南段落读取被截断，未作 CitedClaim（PH-F08）。6) 无当前血常规、肝肾功能、电解质、体重、KPS/ECOG，所有细胞毒与 ADC 方案仅能给条件性给药规则，不能判定当前可否给药，也不给绝对剂量。7) SG 在活动性多发脑转移属稳定脑转移人群外推（PH-F06）；gBRCA、PD-L1、HER2-low 均未检测，PARPi 与含免疫联合路径当前不可执行。8) 全文库文档 quality_status 为 full_document_unverified，指南数值按所在页正文表述，不视为整篇已验收。9) 本审阅不涉及局部治疗方案（放疗/手术由放疗科与神经外科决定），药学只就同期用药与围手术期用药提供实施意见。",
+      "source_sa_output_id": null,
+      "source_revision": null
+    },
+    "pharmacy_citations": [
+      {
+        "claim_id": "ph_01",
+        "evidence_handle": "Ee38a75ad1d9a5c9a",
+        "evidence_receipt_id": "er_48b97f9490d5de429dfa0416fe7a05e29c8a92232387c6bff216718e576cfa42",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "SG 单药推荐剂量为 10 mg/kg 静脉输注，每 21 天周期第 1、8 天给药，不得给予超过 10 mg/kg；因不良反应减量顺序为 7.5 mg/kg 后 5 mg/kg，无法耐受 5 mg/kg 者永久停药，减量后不得回升；每次给药前应预防止吐与输注反应，对发热性中性粒细胞减少风险升高者自第 1 周期起给予 G-CSF 一级预防；首剂输注 3 小时并观察至少 30 分钟。",
+        "citation": "DailyMed TRODELVY (sacituzumab govitecan-hziy) §2.1-2.4 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "2 DOSAGE AND ADMINISTRATION\n \n2.1 Important Use Information and Premedication\n Do NOT substitute TRODELVY for or use with other drugs containing irinotecan or its active metabolite SN-38. \n Premedication \n Prior to each dose of TRODELVY, premedication for prevention of infusion reactions and of chemotherapy-induced nausea and vomiting (CINV) is recommended. \n Premedicate with antipyretics, H1 and H2 blockers prior to infusion, and corticosteroids may be used for patients who had prior infusion reactions. \n Premedicate with a 2 or 3 drug combination regimen (e.g., dexamethasone with either a 5-HT3 receptor antagonist or an NK 1 receptor antagonist, as well as other drugs as indicated). \n \n Prophylaxis for Neutropenia \n Primary prophylaxis with granulocyte colony-stimulating factor (G-CSF) is recommended starting in the first cycle for all patients at increased risk of febrile neutropenia [see Warnings and Precautions (5.1) ] . \n \n2.2 Patient Selection for Combination Therapy\n Select patients for treatment of unresectable locally advanced or metastatic TNBC with TRODELVY in combination with pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, based on the tumor expression of PD-L1 as confirmed by an FDA-authorized test [see Clinical Studies (14.1) ] . \n Information on FDA-authorized tests is available at http://www.fda.gov/companiondiagnostics . \n \n2.3 Recommended Dosage\n The recommended dosage of TRODELVY as a single agent or in combination with pembrolizumab is 10 mg/kg administered as an intravenous infusion on Days 1 and 8 of each 21-day cycle. Continue TRODELVY until disease progression or unacceptable toxicity. Do not administer TRODELVY at doses greater than 10 mg/kg. \n When TRODELVY is administered in combination with pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, discontinue pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, after approximately 24 months. \n Refer to the Prescribing Information for pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph for the recommended dosing information. \n \n2.4 Dosage Modifications for Adverse Reactions\n Management of adverse reactions may require temporary interruption, dose reduction, or permanent discontinuation of TRODELVY as described in Tables 1 and 2. Do not re-escalate the TRODELVY dose after a dose reduction for adverse reactions has been made. \n Table 1: Dosage Reduction Levels Dose Reduction Permanently discontinue TRODELVY in patients unable to tolerate 5 mg/kg. \n  |  Dosage and Schedule  |  \n First  |  Reduce to 7.5 mg/kg  |  \n Second  |  Reduce to 5 mg/kg  |  \n The recommended dosage modifications for adverse reactions are provided in Table 2. \n Table 2: Dosage Modifications for Adverse Reactions Adverse reactions  |  Severity  |  Dose Modification  |  \n Neutropenia [see Warnings and Precautions (5.1) ]  |  Grade 3-4 neutropenia (Absolute Neutrophil Count [ANC] <1,000/mm 3 ) or febrile neutropenia  |  Withhold TRODELVY until ANC ≥1500/mm 3 for Day 1 dose or ANC ≥1000/mm 3 for Day 8 Dose \n Administer G-CSF during treatment as clinically indicated. \n Reduce one dose level for each occurrence of febrile neutropenia or prolonged Grade 3-4 neutropenia, or permanently discontinue according to Table 1. \n \n  |  \n Nausea/Vomiting/ Diarrhea [see Warnings and Precautions (5.2 , 5.4) ]  |  Grade 3-4 nausea, vomiting or diarrhea that is not controlled with antiemetics or anti-diarrheal agents  |  Withhold TRODELVY until resolved to ≤ Grade 1 \n Reduce one dose level with each occurrence, or permanently discontinue according to Table 1. \n \n  |  \n Infusion-Related Reaction [see Warnings and Precautions (5.3) ]  |  Grade 1-3 infusion-related reactions  |  Slow infusion rate or interrupt the infusion \n \n  |  \n Grade 4 infusion-related reactions  |  Permanently discontinue TRODELVY. \n \n  |  \n Other Toxicities  |  Other Grade 3-4 toxicities of any duration despite optimal medical management  |  Withhold TRODELVY until resolved to ≤ Grade 1 \n Reduce one dose level with each occurrence or permanently discontinue according to Table 1. \n \n  |  \n Dosage Modifications for Adverse Reactions for TRODELVY in Combination with Pembrolizumab or Pembrolizumab and berahyaluronidase alfa-pmph \n Interrupt or discontinue one or both drugs of the combination or reduce the dose of TRODELVY to manage adverse reactions as appropriate. Refer to the prescribing information for pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph for recommendations on dosage interruption or discontinuation due to adverse reactions. For TRODELVY dosage modifications, refer to Table 1 and Table 2. \n \n2.5 Preparation and Administration\n Reconstitution \n TRODELVY is a hazardous drug. Follow applicable special handling and disposal procedures 1 . \n Calculate the required dose (mg) of TRODELVY based on the patient's current body weight [see Dosage and Administration (2.2) ] . \n Using a sterile syringe, slowly inject 20 mL of 0.9% Sodium Chloride Injection, USP, into each 180 mg TRODELVY vial. Each vial contains overfill to compensate for liquid loss during preparation and after reconstitution, the total resulting volume delivers a concentration of 10 mg/mL . \n Gently swirl vials and allow to dissolve for up to 15 minutes. Do not shake . Parenteral drug products should be inspected visually for particulate matter and discoloration prior to administration, whenever solution and container permit. The solution should be free of visible particulates, clear and yellow. Do not use the reconstituted solution if it is cloudy or discolored. \n Use reconstituted TRODELVY immediately to prepare a diluted TRODELVY infusion solution. \n \n Dilution \n Calculate the required amount of the reconstituted TRODELVY solution needed to obtain the appropriate dose according to the patient's body weight. \n Determine the final volume of the infusion solution to deliver the appropriate dose at a TRODELVY concentration range of 1.1 mg/mL to 3.4 mg/mL. \n Use 0.9% Sodium Chloride Injection, USP only since the stability of the reconstituted TRODELVY solution has not been determined with other infusion-based solutions. Use a polyvinyl chloride, polypropylene/polyethylene, polyolefin, or ethylene vinyl acetate infusion bag. \n Withdraw and discard the volume of 0.9% Sodium Chloride Injection, USP from the final infusion bag that is necessary to achieve the indicated TRODELVY concentration following the addition of the calculated amount of reconstituted TRODELVY solution. \n Withdraw the calculated amount of the reconstituted TRODELVY solution from the vial(s) using a syringe. Discard any unused portion remaining in the vial(s). \n To minimize foaming, slowly inject the calculated amount of reconstituted TRODELVY solution into the infusion bag. Do not shake the contents. \n If not used immediately, the infusion bag containing TRODELVY solution can be stored refrigerated at 2°C to 8°C (36°F to 46°F) for up to 24 hours protected from light. After refrigeration, administer diluted solution at room temperature up to 25°C (77°F) within 8 hours (including infusion time). Do Not Freeze or Shake. \n \n Administration \n Administer TRODELVY as an intravenous infusion. First infusion: Administer over 3 hours. Observe patients during the infusion and for at least 30 minutes following the initial dose, for signs or symptoms of infusion-related reactions [see Warning and Precautions (5.3) ] . \n Second and subsequent infusions : Administer over 1 to 2 hours if prior infusions were tolerated. Observe patients during the infusion and for at least 30 minutes after infusion. \n \n \n Protect infusion bag from light. The infusion bag should be covered during administration to the patient until dosing is complete. It is not necessary to cover the infusion tubing or to use light-protective tubing during the infusion. \n An infusion pump may be used. \n Do not mix TRODELVY, or administer in the same intravenous line, with other medicinal products. \n Upon completion of the infusion, flush the intravenous line with 20 mL 0.9% Sodium Chloride Injection, USP.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "dosage_administration",
+          "selector": "section:dosage_administration"
+        },
+        "verified": false,
+        "claim_type": "dose_regimen",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_02",
+        "evidence_handle": "E99d50d1745e82c2c",
+        "evidence_receipt_id": "er_1e98445d5a9fd402c957a137ddd16d7d0edcc5cca613a12e5d583f82e0a6368d",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "SG 可自首周期即引起严重/危及生命的中性粒细胞减少（总体 64%，3–4 级 48%，中性粒细胞减少性发热 6%）；第 1 天 ANC<1500/mm³ 或第 8 天 ANC<1000/mm³ 应暂停给药，中性粒细胞减少性发热须暂停，每次中性粒细胞减少性发热或持续 3–4 级中性粒细胞减少降一个剂量级；腹泻发生率 62%（3–4 级 10%），3–4 级腹泻应暂停至≤1 级，起始即用洛哌丁胺 4 mg 后每次 2 mg、每日上限 16 mg。",
+        "citation": "DailyMed TRODELVY §5.1-5.2 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "5 WARNINGS AND PRECAUTIONS\n \n5.1 Neutropenia\n TRODELVY can cause severe, life-threatening, or fatal neutropenia as early as the first cycle of treatment.  Neutropenia occurred in 64% of patients treated with TRODELVY. Grade 3-4 neutropenia occurred in 48% of patients. Febrile neutropenia occurred in 6% of patients. The median time to first onset of neutropenia (including febrile neutropenia) was 19 days (range: 1 to 1022 days). Neutropenia occurred earlier in patients with reduced UGT1A1 activity [see Warnings and Precautions (5.5) ] . Neutropenic colitis occurred in 1.4% of patients. \n Primary prophylaxis with G-CSF is recommended starting in the first cycle of treatment in all patients at increased risk of febrile neutropenia, including older patients, patients with previous neutropenia, poor performance status, organ dysfunction, or multiple comorbidities [see Dosage and Administration (2.1) ] . \n Monitor absolute neutrophil count (ANC) during treatment. Withheld TRODELVY for ANC below 1500/mm 3 on Day 1 of any cycle or below 1000/mm 3 on Day 8 of any cycle. Withhold TRODELVY for neutropenic fever. Dose modifications may be required due to neutropenia. Treat neutropenia with G-CSF and administer prophylaxis in subsequent cycles as clinically indicated or indicated in Table 2 [see Dosage and Administration (2.4) ] . \n \n5.2 Diarrhea\n TRODELVY can cause severe diarrhea. Diarrhea occurred in 62% of all patients treated with TRODELVY. Grade 3-4 diarrhea occurred in 10% of all patients treated with TRODELVY. One patient had intestinal perforation following diarrhea. Diarrhea that led to dehydration and subsequent acute kidney injury occurred in 0.6% of all patients. \n Withhold TRODELVY for Grade 3-4 diarrhea at the time of scheduled treatment administration and resume when resolved to ≤ Grade 1 [see Dosage and Administration (2.4) ]. \n At the onset of diarrhea, evaluate for infectious causes and if negative, promptly initiate loperamide, 4 mg initially followed by 2 mg with every episode of diarrhea for a maximum of 16 mg daily. Discontinue loperamide 12 hours after diarrhea resolves. Additional supportive measures (e.g., fluid and electrolyte replacement) may also be employed as clinically indicated. \n Patients who exhibit an excessive cholinergic response to treatment with TRODELVY (e.g., abdominal cramping, diarrhea, salivation, etc.) can receive appropriate premedication (e.g., atropine) for subsequent treatments. \n \n5.3 Hypersensitivity and Infusion-Related Reactions\n TRODELVY can cause serious hypersensitivity reactions including life-threatening anaphylactic reactions. Severe signs and symptoms included cardiac arrest, hypotension, wheezing, angioedema, swelling, and skin reactions [see Contraindications (4) ] . \n Hypersensitivity reactions occurred in 28% of patients treated with TRODELVY with 13% occurring within 24 hours of dosage. Grade 3-4 hypersensitivity occurred in 1.5% of patients treated with TRODELVY with 0.4% of these occurring within 24 hours of dosage. The incidence of hypersensitivity reactions leading to permanent discontinuation of TRODELVY was 0.4%. The incidence of anaphylactic reaction was <0.1%. \n Premedication for infusion reactions in patients receiving TRODELVY is recommended . Have medications and emergency equipment to treat infusion-related reactions, including anaphylaxis, available for immediate use when administering TRODELVY [see Dosage and Administration (2.1) ]. \n Closely monitor patients for hypersensitivity and infusion-related reactions during each TRODELVY infusion and for at least 30 minutes after completion of each infusion [see Dosage and Administration (2.3) ] . \n Permanently discontinue TRODELVY for Grade 4 infusion-related reactions [see Dosage and Administration (2.4) ] . \n \n5.4 Nausea and Vomiting\n TRODELVY is emetogenic and can cause severe nausea and vomiting. Nausea occurred in 63% of all patients treated with TRODELVY. Grade 3-4 nausea occurred in 3% of patients. \n Vomiting occurred in 33% of all patients treated with TRODELVY. Grade 3-4 vomiting occurred in 2% of these patients. \n Premedicate with a two or three drug combination regimen (e.g., dexamethasone with either a 5-HT3 receptor antagonist or an NK 1 receptor antagonist as well as other drugs as indicated) for prevention of chemotherapy-induced nausea and vomiting (CINV) [ see Dosage and Administration (2.1) ]. \n Withhold TRODELVY doses for Grade 3 nausea or Grade 3-4 vomiting at the time of scheduled treatment administration and resume with additional supportive measures when resolved to ≤Grade 1 [see Dosage and Administration (2.4) ]. \n Additional antiemetics and other supportive measures may also be employed as clinically indicated. All patients should be given take-home medications with clear instructions for prevention and treatment of nausea and vomiting. \n \n5.5 Increased Risk of Adverse Reactions in Patients with Reduced UGT1A1 Activity\n Patients homozygous for the uridine diphosphate-glucuronosyl transferase 1A1 (UGT1A1)*28 allele are at increased risk for neutropenia, febrile neutropenia, and anemia; and may be at increased risk for other adverse reactions when treated with TRODELVY. \n The incidence of neutropenia and anemia was analyzed in 1202 patients who received TRODELVY and had UGT1A1 genotype results. In patients homozygous for the UGT1A1 *28 allele (n=138), the incidence of Grade 3-4 neutropenia was 57%. In patients heterozygous for the UGT1A1*28 allele (n=531), the incidence of Grade 3-4 neutropenia was 48%. In patients homozygous for the wild-type allele (n=533), the incidence of Grade 3-4 neutropenia was 41% [see Clinical Pharmacology (12.5) ] . In patients homozygous for the UGT1A1 *28 allele, the incidence of Grade 3-4 anemia was 17%. In patients heterozygous for the UGT1A1*28 allele, the incidence of Grade 3-4 anemia was 9%. In patients homozygous for the wild-type allele, the incidence of Grade 3-4 anemia was 8%. \n The median time to first neutropenia including febrile neutropenia was 9 days in patients homozygous for the UGT1A1*28 allele, 19 days in patients heterozygous for the UGT1A1*28 allele, and 21 days in patients homozygous for the wild-type allele. The median time to first anemia was 22 days in patients homozygous for the UGT1A1*28 allele, 29 days in patients heterozygous for the UGT1A1*28 allele, and 29 days in patients homozygous for the wild-type allele. \n Closely monitor patients with known reduced UGT1A1 activity for adverse reactions. Withhold or permanently discontinue TRODELVY based on clinical assessment of the onset, duration and severity of the observed adverse reactions in patients with evidence of acute early-onset or unusually severe adverse reactions, which may indicate reduced UGT1A1 enzyme activity [see Dosage and Administration (2.4) ]. \n \n5.6 Embryo-Fetal Toxicity\n Based on its mechanism of action, TRODELVY can cause teratogenicity and/or embryo-fetal lethality when administered to a pregnant woman. TRODELVY contains a genotoxic component, SN-38, and targets rapidly dividing cells [see Clinical Pharmacology (12.1) and Nonclinical Toxicology (13.1) ]. Advise pregnant women and females of reproductive potential of the potential risk to a fetus. Advise females of reproductive potential to use effective contraception during treatment with TRODELVY and for 6 months after the last dose. Advise male patients with female partners of reproductive potential to use effective contraception during treatment with TRODELVY and for 3 months after the last dose [see Use in Specific Populations (8.1 , 8.3) ] .",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "warnings_precautions",
+          "selector": "section:warnings_precautions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_03",
+        "evidence_handle": "Eda3fc74a89d69f29",
+        "evidence_receipt_id": "er_aa3ef9ff5dcd23a9d26295fed98942babb4eecda2b071b5ea4178a8ce509547e",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "UGT1A1*28 纯合子患者接受 SG 时 3–4 级中性粒细胞减少发生率为 57%（杂合子 48%、野生型 41%），3–4 级贫血 17%（杂合子 9%、野生型 8%），中性粒细胞减少首现更早（纯合子中位 9 天、杂合子 19 天、野生型 21 天）；对已知 UGT1A1 活性降低者应密切监测，出现急性早发或异常严重不良反应时应暂停或永久停药。",
+        "citation": "DailyMed TRODELVY §5.5 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "5 WARNINGS AND PRECAUTIONS\n \n5.1 Neutropenia\n TRODELVY can cause severe, life-threatening, or fatal neutropenia as early as the first cycle of treatment.  Neutropenia occurred in 64% of patients treated with TRODELVY. Grade 3-4 neutropenia occurred in 48% of patients. Febrile neutropenia occurred in 6% of patients. The median time to first onset of neutropenia (including febrile neutropenia) was 19 days (range: 1 to 1022 days). Neutropenia occurred earlier in patients with reduced UGT1A1 activity [see Warnings and Precautions (5.5) ] . Neutropenic colitis occurred in 1.4% of patients. \n Primary prophylaxis with G-CSF is recommended starting in the first cycle of treatment in all patients at increased risk of febrile neutropenia, including older patients, patients with previous neutropenia, poor performance status, organ dysfunction, or multiple comorbidities [see Dosage and Administration (2.1) ] . \n Monitor absolute neutrophil count (ANC) during treatment. Withheld TRODELVY for ANC below 1500/mm 3 on Day 1 of any cycle or below 1000/mm 3 on Day 8 of any cycle. Withhold TRODELVY for neutropenic fever. Dose modifications may be required due to neutropenia. Treat neutropenia with G-CSF and administer prophylaxis in subsequent cycles as clinically indicated or indicated in Table 2 [see Dosage and Administration (2.4) ] . \n \n5.2 Diarrhea\n TRODELVY can cause severe diarrhea. Diarrhea occurred in 62% of all patients treated with TRODELVY. Grade 3-4 diarrhea occurred in 10% of all patients treated with TRODELVY. One patient had intestinal perforation following diarrhea. Diarrhea that led to dehydration and subsequent acute kidney injury occurred in 0.6% of all patients. \n Withhold TRODELVY for Grade 3-4 diarrhea at the time of scheduled treatment administration and resume when resolved to ≤ Grade 1 [see Dosage and Administration (2.4) ]. \n At the onset of diarrhea, evaluate for infectious causes and if negative, promptly initiate loperamide, 4 mg initially followed by 2 mg with every episode of diarrhea for a maximum of 16 mg daily. Discontinue loperamide 12 hours after diarrhea resolves. Additional supportive measures (e.g., fluid and electrolyte replacement) may also be employed as clinically indicated. \n Patients who exhibit an excessive cholinergic response to treatment with TRODELVY (e.g., abdominal cramping, diarrhea, salivation, etc.) can receive appropriate premedication (e.g., atropine) for subsequent treatments. \n \n5.3 Hypersensitivity and Infusion-Related Reactions\n TRODELVY can cause serious hypersensitivity reactions including life-threatening anaphylactic reactions. Severe signs and symptoms included cardiac arrest, hypotension, wheezing, angioedema, swelling, and skin reactions [see Contraindications (4) ] . \n Hypersensitivity reactions occurred in 28% of patients treated with TRODELVY with 13% occurring within 24 hours of dosage. Grade 3-4 hypersensitivity occurred in 1.5% of patients treated with TRODELVY with 0.4% of these occurring within 24 hours of dosage. The incidence of hypersensitivity reactions leading to permanent discontinuation of TRODELVY was 0.4%. The incidence of anaphylactic reaction was <0.1%. \n Premedication for infusion reactions in patients receiving TRODELVY is recommended . Have medications and emergency equipment to treat infusion-related reactions, including anaphylaxis, available for immediate use when administering TRODELVY [see Dosage and Administration (2.1) ]. \n Closely monitor patients for hypersensitivity and infusion-related reactions during each TRODELVY infusion and for at least 30 minutes after completion of each infusion [see Dosage and Administration (2.3) ] . \n Permanently discontinue TRODELVY for Grade 4 infusion-related reactions [see Dosage and Administration (2.4) ] . \n \n5.4 Nausea and Vomiting\n TRODELVY is emetogenic and can cause severe nausea and vomiting. Nausea occurred in 63% of all patients treated with TRODELVY. Grade 3-4 nausea occurred in 3% of patients. \n Vomiting occurred in 33% of all patients treated with TRODELVY. Grade 3-4 vomiting occurred in 2% of these patients. \n Premedicate with a two or three drug combination regimen (e.g., dexamethasone with either a 5-HT3 receptor antagonist or an NK 1 receptor antagonist as well as other drugs as indicated) for prevention of chemotherapy-induced nausea and vomiting (CINV) [ see Dosage and Administration (2.1) ]. \n Withhold TRODELVY doses for Grade 3 nausea or Grade 3-4 vomiting at the time of scheduled treatment administration and resume with additional supportive measures when resolved to ≤Grade 1 [see Dosage and Administration (2.4) ]. \n Additional antiemetics and other supportive measures may also be employed as clinically indicated. All patients should be given take-home medications with clear instructions for prevention and treatment of nausea and vomiting. \n \n5.5 Increased Risk of Adverse Reactions in Patients with Reduced UGT1A1 Activity\n Patients homozygous for the uridine diphosphate-glucuronosyl transferase 1A1 (UGT1A1)*28 allele are at increased risk for neutropenia, febrile neutropenia, and anemia; and may be at increased risk for other adverse reactions when treated with TRODELVY. \n The incidence of neutropenia and anemia was analyzed in 1202 patients who received TRODELVY and had UGT1A1 genotype results. In patients homozygous for the UGT1A1 *28 allele (n=138), the incidence of Grade 3-4 neutropenia was 57%. In patients heterozygous for the UGT1A1*28 allele (n=531), the incidence of Grade 3-4 neutropenia was 48%. In patients homozygous for the wild-type allele (n=533), the incidence of Grade 3-4 neutropenia was 41% [see Clinical Pharmacology (12.5) ] . In patients homozygous for the UGT1A1 *28 allele, the incidence of Grade 3-4 anemia was 17%. In patients heterozygous for the UGT1A1*28 allele, the incidence of Grade 3-4 anemia was 9%. In patients homozygous for the wild-type allele, the incidence of Grade 3-4 anemia was 8%. \n The median time to first neutropenia including febrile neutropenia was 9 days in patients homozygous for the UGT1A1*28 allele, 19 days in patients heterozygous for the UGT1A1*28 allele, and 21 days in patients homozygous for the wild-type allele. The median time to first anemia was 22 days in patients homozygous for the UGT1A1*28 allele, 29 days in patients heterozygous for the UGT1A1*28 allele, and 29 days in patients homozygous for the wild-type allele. \n Closely monitor patients with known reduced UGT1A1 activity for adverse reactions. Withhold or permanently discontinue TRODELVY based on clinical assessment of the onset, duration and severity of the observed adverse reactions in patients with evidence of acute early-onset or unusually severe adverse reactions, which may indicate reduced UGT1A1 enzyme activity [see Dosage and Administration (2.4) ]. \n \n5.6 Embryo-Fetal Toxicity\n Based on its mechanism of action, TRODELVY can cause teratogenicity and/or embryo-fetal lethality when administered to a pregnant woman. TRODELVY contains a genotoxic component, SN-38, and targets rapidly dividing cells [see Clinical Pharmacology (12.1) and Nonclinical Toxicology (13.1) ]. Advise pregnant women and females of reproductive potential of the potential risk to a fetus. Advise females of reproductive potential to use effective contraception during treatment with TRODELVY and for 6 months after the last dose. Advise male patients with female partners of reproductive potential to use effective contraception during treatment with TRODELVY and for 3 months after the last dose [see Use in Specific Populations (8.1 , 8.3) ] .",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 6000,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "warnings_precautions",
+          "selector": "section:warnings_precautions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_04",
+        "evidence_handle": "E64fb8e266737b108",
+        "evidence_receipt_id": "er_3ea9f73ae7b9c9b3f74ae0d0a32bba7d4192c7c91ce41964fefee309750da58a",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "SN-38 为 UGT1A1 底物，SG 应避免与 UGT1A1 抑制剂合用（可能升高 SN-38 全身暴露、增加不良反应），也应避免与 UGT1A1 诱导剂合用（可能降低 SN-38 暴露）。",
+        "citation": "DailyMed TRODELVY §7.1 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "7 DRUG INTERACTIONS\n \n7.1 Effect of Other Drugs on TRODELVY\n UGT1A1 Inhibitors \n Avoid administering UGT1A1 inhibitors with TRODELVY. \n SN-38 is a UGT1A1 substrate. Concomitant administration of TRODELVY with inhibitors of UGT1A1 may increase the incidence of adverse reactions due to potential increase in systemic exposure to SN-38 [see Warnings and Precaution (5.5) and Clinical Pharmacology (12.3 , 12.5) ] . \n UGT1A1 Inducers \n Avoid administering UGT1A1 inducers with TRODELVY. \n SN-38 is a UGT1A1 substrate. Concomitant administration of TRODELVY with inducers of UGT1A1may reduce exposure to SN-38 [see Warnings and Precaution (5.5) and Clinical Pharmacology (12.3 , 12.5) ] .",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "drug_interactions",
+          "selector": "section:drug_interactions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_05",
+        "evidence_handle": "E053f43c4cf3d2b28",
+        "evidence_receipt_id": "er_554881724fb3208f38e86b8fc597fb7f49219167a41c9ab7622db75fa0f4fbd9",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "SG 在中度（总胆红素>1.5–3×ULN）或重度（>3×ULN）肝功能不全患者中的安全性尚未确立，也未在无肝转移者 AST/ALT>3×ULN 或肝转移者 AST/ALT>5×ULN 的患者中评估。",
+        "citation": "DailyMed TRODELVY §8.6 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "8 USE IN SPECIFIC POPULATIONS\n \n8.1 Pregnancy\n Risk Summary \n Based on its mechanism of action, TRODELVY can cause teratogenicity and/or embryo-fetal lethality when administered to a pregnant woman. There are no available data in pregnant women to inform the drug-associated risk. TRODELVY contains a genotoxic component, SN-38, and is toxic to rapidly dividing cells [see Clinical Pharmacology (12.1) and Nonclinical Toxicology (13.1) ] . Advise pregnant women and females of reproductive potential of the potential risk to a fetus. \n The estimated background risk of major birth defects and miscarriage for the indicated population is unknown. In the U.S. general population, the estimated background risk of major birth defects and miscarriage in clinically recognized pregnancies is 2 – 4% and 15 – 20%, respectively. \n Data \n Animal data \n There were no reproductive and developmental toxicology studies conducted with sacituzumab govitecan-hziy. \n \n8.2 Lactation\n Risk Summary \n There is no information regarding the presence of sacituzumab govitecan-hziy or SN-38 in human milk, the effects on the breastfed child, or the effects on milk production. Because of the potential for serious adverse reactions in a breastfed child, advise women not to breastfeed during treatment and for 1 month after the last dose of TRODELVY. \n \n8.3 Females and Males of Reproductive Potential\n Pregnancy Testing \n Verify the pregnancy status of females of reproductive potential prior to the initiation of TRODELVY. \n Contraception \n Females \n TRODELVY can cause fetal harm when administered to a pregnant woman [see Use in Specific Populations (8.1) ] . Advise females of reproductive potential to use effective contraception during treatment with TRODELVY and for 6 months after the last dose. \n Males \n Because of the potential for genotoxicity, advise male patients with female partners of reproductive potential to use effective contraception during treatment with TRODELVY and for 3 months after the last dose. \n Infertility \n Females \n Based on findings in animals, TRODELVY may impair fertility in females of reproductive potential [see Nonclinical Toxicology (13.1) ] . \n \n8.4 Pediatric Use\n Safety and effectiveness of TRODELVY have not been established in pediatric patients. \n \n8.5 Geriatric Use\n As a Single Agent \n Of the 641 patients with TNBC who were treated with TRODELVY in clinical studies, 20% of patients were 65 years and older and 5% were 75 years and older. No overall differences in effectiveness were observed between patients ≥ 65 years of age and younger adult patients. Patients 65 and older had an increased incidence of neutropenia with fatal outcomes. \n Of the 322 patients with HR+/HER2- breast cancer who were treated with TRODELVY, 26% of patients were 65 years and older and 6% were 75 years and older. No overall differences in effectiveness were observed between patients ≥ 65 years of age and younger patients. There was a higher discontinuation rate due to adverse reactions in patients aged 65 years or older (14%) compared with younger patients (3%). \n In Combination with Pembrolizumab \n Of the 221 patients with TNBC who were treated with TRODELVY in combination with pembrolizumab in ASCENT-04, 26% of patients were 65 years and older and 5% were 75 years and older. No overall differences in effectiveness were observed between patients ≥ 65 years of age and younger adult patients. There was a higher rate of serious adverse reactions in patients aged 65 years or older (31%) compared with younger adult patients (26%). \n \n8.6 Hepatic Impairment\n The safety of TRODELVY in patients with moderate (total bilirubin > 1.5 to 3 × ULN) or severe (total bilirubin > 3 × ULN) hepatic impairment has not been established. TRODELVY has not been evaluated in patients with AST or ALT > 3 ULN without liver metastases, or AST or ALT > 5 ULN with liver metastases.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "special_populations",
+          "selector": "section:special_populations"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_05b",
+        "evidence_handle": "E56538f72b56b0b23",
+        "evidence_receipt_id": "er_790bbf3f763206b13ebef27b4f5cbdd6ee37298f69d7d209a443c784ac778108",
+        "source_provenance": null,
+        "claim": "SG 的禁忌为既往对 sacituzumab govitecan 或其任一成分发生严重超敏反应；严重超敏反应（含危及生命的过敏反应）在用药患者中发生率 28%，其中 1.5% 为 3–4 级。",
+        "citation": "DailyMed TRODELVY §4 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "4 CONTRAINDICATIONS: TRODELVY is contraindicated in patients who have had a severe hypersensitivity reaction to TRODELVY or any of its components. (Section 5.3: Hypersensitivity reactions occurred in 28% of patients treated with TRODELVY ... Grade 3-4 hypersensitivity occurred in 1.5%.)",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_112ce664369d63c4b4494156bd5870cf912a711ec447a60dc599cb573521e043",
+          "section": "contraindications"
+        },
+        "verified": false,
+        "claim_type": "safety_contraindication",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_06",
+        "evidence_handle": "Ee26e5b609c7285dc",
+        "evidence_receipt_id": "er_fce8ff3c37d951df289c0cb28a3500d08d7b0c37cbc4c1a2a5b4ec005ed958a3",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:31ce4750-ded5-4a0b-95e9-f229fa6bc822",
+          "source_sha256": "1c407164a449faf89438143d533ca049346479353252d575b19828b97217c2e8",
+          "source_version": "20251107",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "eribulin 推荐剂量 1.4 mg/m² 静脉注射（2–5 分钟）d1、d8，每 21 天；轻（Child-Pugh A）1.1 mg/m²、中（B）0.7 mg/m²，重度未研究；中度或重度肾功能不全（CLcr 15–49 mL/min）1.1 mg/m²；任一给药日 ANC<1000/mm³、血小板<75,000/mm³ 或 3–4 级非血液学毒性则不给药；需永久减量事件按 1.4→1.1→0.7 mg/m² 递减，减量后不得回升。",
+        "citation": "DailyMed HALAVEN (eribulin mesylate) §2.1-2.2 (setid 31ce4750-ded5-4a0b-95e9-f229fa6bc822, version 20251107)",
+        "source_core_summary": "2  \n                   DOSAGE AND ADMINISTRATION\n \n2.1  \n                         Recommended Dose\n The recommended dose of HALAVEN is 1.4 mg/m 2 administered intravenously over 2 to 5 minutes on Days 1 and 8 of a 21-day cycle. \n The recommended dose of HALAVEN in patients with mild hepatic impairment (Child-Pugh A) is 1.1 mg/m 2 administered intravenously over 2 to 5 minutes on Days 1 and 8 of a 21-day cycle [ see Use in Specific Populations (8.6) ] . \n The recommended dose of HALAVEN in patients with moderate hepatic impairment (Child-Pugh B) is 0.7 mg/m 2 administered intravenously over 2 to 5 minutes on Days 1 and 8 of a 21-day cycle [ see Use in Specific Populations (8.6) ] . \n The recommended dose of HALAVEN in patients with moderate or severe renal impairment (creatinine clearance (CLcr) 15-49 mL/min) is 1.1 mg/m 2 administered intravenously over 2 to 5 minutes on Days 1 and 8 of a 21-day cycle [ see Use in Specific Populations (8.7) ] . \n \n2.2  \n                         Dose Modification\n Assess for peripheral neuropathy and obtain complete blood cell counts prior to each dose. \n Recommended dose delays \n Do not administer HALAVEN on Day 1 or Day 8 for any of the following: - ANC < 1,000/mm 3 - Platelets < 75,000/mm 3 - Grade 3 or 4 non-hematological toxicities. \n The Day 8 dose may be delayed for a maximum of 1 week. - If toxicities do not resolve or improve to ≤ Grade 2 severity by Day 15, omit the dose. - If toxicities resolve or improve to ≤ Grade 2 severity by Day 15, administer HALAVEN at a reduced dose and initiate the next cycle no sooner than 2 weeks later. \n \n Recommended dose reductions \n If a dose has been delayed for toxicity and toxicities have recovered to Grade 2 severity or less, resume HALAVEN at a reduced dose as set out in Table 1. \n Do not re-escalate HALAVEN dose after it has been reduced. \n \n Table 1:  Recommended Dose Reductions Event Description  |  Recommended HALAVEN Dose  |  \n Permanently reduce the 1.4 mg/m 2 HALAVEN dos e for any of the following:  |  1.1 mg/m 2  |  \n ANC <500/mm 3 for >7 days  |   |  \n ANC <1,000 /mm 3 with fever or infection  |   |  \n Platelets <25,000/mm 3  |   |  \n Platelets <50,000/mm 3 requiring transfusion  |   |  \n Non-hematologic Grade 3 or 4 toxicities  |   |  \n Omission or delay of Day 8 HALAVEN dose in previous cycle for toxicity  |   |  \n Occurrence of any event requiring permanent dose reduction while receiving 1.1 mg/m 2  |  0.7 mg/m 2  |  \n Occurrence of any event requiring permanent dose reduction  while receiving 0.7 mg/m 2  |  Discontinue HALAVEN  |  \n ANC = absolute neutrophil count. Toxicities graded in accordance with National Cancer Institute (NCI) Common Terminology Criteria for Adverse Events (CTCAE) version 3.0.  |  \n \n2.3  \n                         Instructions for Preparation and Administration\n Aseptically withdraw the required amount of HALAVEN from the single-dose vial and administer undiluted or diluted in 100 mL of 0.9% Sodium Chloride Injection, USP. \n Do not dilute in or administer through an intravenous line containing solutions with dextrose. Do not administer in the same intravenous line concurrent with the other medicinal products. \n Store undiluted HALAVEN in the syringe for up to 4 hours at room temperature or for up to 24 hours under refrigeration at 4°C (40°F).  Store diluted solutions of HALAVEN for up to 4 hours at room temperature or up to 24 hours under refrigeration at 4°C (40°F). \n Discard unused portions of the vial.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_ed233d36132c9ab7bdbefcbaa8be2617c6a01695890d957626f3083ea023854b",
+          "section": "dosage_administration",
+          "selector": "section:dosage_administration"
+        },
+        "verified": false,
+        "claim_type": "dose_regimen",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_07",
+        "evidence_handle": "E72be5ff45811813d",
+        "evidence_receipt_id": "er_cb599a36ac13db8a3e49a2e6c3c640bcc328020350270a020475e97e419baebf",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:31ce4750-ded5-4a0b-95e9-f229fa6bc822",
+          "source_sha256": "1c407164a449faf89438143d533ca049346479353252d575b19828b97217c2e8",
+          "source_version": "20251107",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "eribulin 说明书所列禁忌为「无」，即无绝对禁忌证；给药限制来自剂量调整章节的血象与非血液学毒性门槛，而不是禁忌条款。",
+        "citation": "DailyMed HALAVEN §4 (setid 31ce4750-ded5-4a0b-95e9-f229fa6bc822, version 20251107)",
+        "source_core_summary": "4  \n                   CONTRAINDICATIONS\n None.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_ed233d36132c9ab7bdbefcbaa8be2617c6a01695890d957626f3083ea023854b",
+          "section": "contraindications",
+          "selector": "section:contraindications"
+        },
+        "verified": false,
+        "claim_type": "safety_contraindication",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_08",
+        "evidence_handle": "E045c0b8098eaedfd",
+        "evidence_receipt_id": "er_2309344841d2fc283a0b14ab54723dbe20a156746bb947623d51de78e729b059",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:28fae355-e29a-4f76-9c83-bc44663ff7d4",
+          "source_sha256": "c445e12321b79d9109c547409b4ad7eba6dcd99a914998fe919365242c5940fb",
+          "source_version": "20260727",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "替莫唑胺可致骨髓抑制（含全血细胞减少、白细胞减少与贫血，部分致死），血小板与中性粒细胞中位最低点分别在约第 26 天与第 28 天；治疗开始前及治疗期间应按临床需要查血常规并监测 ANC 与血小板；出现重度骨髓抑制应暂停，其后按事件以原剂量或减量恢复、或永久停药。",
+        "citation": "DailyMed temozolomide capsules §5.1 (setid 28fae355-e29a-4f76-9c83-bc44663ff7d4, version 20260727)",
+        "source_core_summary": "5 WARNINGS AND PRECAUTIONS\n \n5.1 Myelosuppression\n Myelosuppression, including pancytopenia, leukopenia and anemia, some with fatal outcomes, have occurred with Temozolomide [see Adverse Reactions (6.1, 6.2)]. \n In MK-7365-006, myelosuppression usually occurred during the first few cycles of therapy and was generally not cumulative. The median nadirs occurred at 26 days for platelets (range: 21 to 40 days) and 28 days for neutrophils (range: 1 to 44 days). Approximately 10% of patients required hospitalization, blood transfusion, or discontinuation of therapy due to myelosuppression. Geriatric patients and women have been shown in clinical trials to have a higher risk of developing myelosuppression. \n Obtain a complete blood count and monitor ANC and platelet counts before initiation of treatment and as clinically indicated during treatment. When TEMOZOLOMIDE is used in combination with radiotherapy, obtain a complete blood count prior to initiation of treatment, weekly during treatment, and as clinically indicated [see Dosage and Administration (2.1, 2.2, 2.3)]. \n For severe myelosuppression, withhold TEMOZOLOMIDE and then resume at same or reduced dose, or permanently discontinue, based on occurrence [see Dosage and Administration (2.1, 2.2, 2.3)]. \n \n5.2 Hepatotoxicity\n Fatal and severe hepatotoxicity have been reported in patients receiving temozolomide. Perform liver tests at baseline, midway through the first cycle, prior to each subsequent cycle, and approximately two to four weeks after the last dose of temozolomide. \n \n5.3 Pneumocystis Pneumonia\n Pneumocystis pneumonia (PCP) has been reported in patients receiving Temozolomide. The risk of PCP is increased in patients receiving steroids or with longer treatment regimens of Temozolomide. \n For patients with newly diagnosed glioblastoma, provide PCP prophylaxis for all patients during the concomitant phase. Continue PCP prophylaxis in patients who experience lymphopenia, until resolution to Grade 1 or less [see Dosage and Administration (2.1)]. \n Monitor all patients receiving Temozolomide for the development of lymphopenia and PCP \n \n5.4 Secondary Malignancies\n The incidence of secondary malignancies is increased in patients treated with Temozolomide-containing regimens. Cases of myelodysplastic syndrome and secondary malignancies, including myeloid leukemia, have been observed following Temozolomide administration. \n \n5.5 Embryo-Fetal Toxicity\n Based on findings from animal studies and its mechanism of action, Temozolomide can cause fetal harm when administered to a pregnant woman. Adverse developmental outcomes have been reported in both pregnant patients and pregnant partners of male patients. Oral administration of temozolomide to rats and rabbits during the period of organogenesis resulted in embryolethality and polymalformations at doses less than the maximum human dose based on body surface area. \n Advise pregnant women and females of reproductive potential of the potential risk to a fetus. Advise females of reproductive potential to use effective contraception during treatment with Temozolomide and for 6 months after the last dose. Because of potential risk of genotoxic effects on sperm, advise male patients with female partners of reproductive potential to use condoms during treatment with Temozolomide and for 3 months after the last dose. Advise male patients not to donate semen during treatment with Temozolomide and for 3 months after the last dose [see Use in Specific Populations (8.1, 8.3)]. \n \n5.6 Exposure to Opened Capsules\n Advise patients not to open, chew or dissolve the contents of the Temozolomide capsules. Swallow capsules whole with a glass of water. If a capsule becomes damaged, avoid contact of the powder contents with skin or mucous membranes. In case of powder contact, wash affected area with water immediately [see Dosage and Administration (2.4)]. If Temozolomide capsules must be opened or the contents must be dissolved, this should be done by a professional trained in safe handling of hazardous drugs using appropriate equipment and safety procedures.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_30aa58f7fa1494b66c48a663e399fceb305538430e9c55af98ac37fadb169d0b",
+          "section": "warnings_precautions",
+          "selector": "section:warnings_precautions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_09",
+        "evidence_handle": "Eba8f0c590655e113",
+        "evidence_receipt_id": "er_a76dc757853d9fea037417629c6c8c39b0fa07340f1983be081bc59105565903",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:28fae355-e29a-4f76-9c83-bc44663ff7d4",
+          "source_sha256": "c445e12321b79d9109c547409b4ad7eba6dcd99a914998fe919365242c5940fb",
+          "source_version": "20260727",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "替莫唑胺可致致死性肝毒性，须在基线、首周期中、每周期前及末次给药后约 2–4 周查肝功能；可致肺孢子菌肺炎（合用激素或长疗程风险升高），需监测淋巴细胞减少与 PCP；可增加继发恶性肿瘤（含 MDS、髓系白血病）；胶囊不得打开、咀嚼或溶解。",
+        "citation": "DailyMed temozolomide capsules §5.2-5.6 (setid 28fae355-e29a-4f76-9c83-bc44663ff7d4, version 20260727)",
+        "source_core_summary": "5 WARNINGS AND PRECAUTIONS\n \n5.1 Myelosuppression\n Myelosuppression, including pancytopenia, leukopenia and anemia, some with fatal outcomes, have occurred with Temozolomide [see Adverse Reactions (6.1, 6.2)]. \n In MK-7365-006, myelosuppression usually occurred during the first few cycles of therapy and was generally not cumulative. The median nadirs occurred at 26 days for platelets (range: 21 to 40 days) and 28 days for neutrophils (range: 1 to 44 days). Approximately 10% of patients required hospitalization, blood transfusion, or discontinuation of therapy due to myelosuppression. Geriatric patients and women have been shown in clinical trials to have a higher risk of developing myelosuppression. \n Obtain a complete blood count and monitor ANC and platelet counts before initiation of treatment and as clinically indicated during treatment. When TEMOZOLOMIDE is used in combination with radiotherapy, obtain a complete blood count prior to initiation of treatment, weekly during treatment, and as clinically indicated [see Dosage and Administration (2.1, 2.2, 2.3)]. \n For severe myelosuppression, withhold TEMOZOLOMIDE and then resume at same or reduced dose, or permanently discontinue, based on occurrence [see Dosage and Administration (2.1, 2.2, 2.3)]. \n \n5.2 Hepatotoxicity\n Fatal and severe hepatotoxicity have been reported in patients receiving temozolomide. Perform liver tests at baseline, midway through the first cycle, prior to each subsequent cycle, and approximately two to four weeks after the last dose of temozolomide. \n \n5.3 Pneumocystis Pneumonia\n Pneumocystis pneumonia (PCP) has been reported in patients receiving Temozolomide. The risk of PCP is increased in patients receiving steroids or with longer treatment regimens of Temozolomide. \n For patients with newly diagnosed glioblastoma, provide PCP prophylaxis for all patients during the concomitant phase. Continue PCP prophylaxis in patients who experience lymphopenia, until resolution to Grade 1 or less [see Dosage and Administration (2.1)]. \n Monitor all patients receiving Temozolomide for the development of lymphopenia and PCP \n \n5.4 Secondary Malignancies\n The incidence of secondary malignancies is increased in patients treated with Temozolomide-containing regimens. Cases of myelodysplastic syndrome and secondary malignancies, including myeloid leukemia, have been observed following Temozolomide administration. \n \n5.5 Embryo-Fetal Toxicity\n Based on findings from animal studies and its mechanism of action, Temozolomide can cause fetal harm when administered to a pregnant woman. Adverse developmental outcomes have been reported in both pregnant patients and pregnant partners of male patients. Oral administration of temozolomide to rats and rabbits during the period of organogenesis resulted in embryolethality and polymalformations at doses less than the maximum human dose based on body surface area. \n Advise pregnant women and females of reproductive potential of the potential risk to a fetus. Advise females of reproductive potential to use effective contraception during treatment with Temozolomide and for 6 months after the last dose. Because of potential risk of genotoxic effects on sperm, advise male patients with female partners of reproductive potential to use condoms during treatment with Temozolomide and for 3 months after the last dose. Advise male patients not to donate semen during treatment with Temozolomide and for 3 months after the last dose [see Use in Specific Populations (8.1, 8.3)]. \n \n5.6 Exposure to Opened Capsules\n Advise patients not to open, chew or dissolve the contents of the Temozolomide capsules. Swallow capsules whole with a glass of water. If a capsule becomes damaged, avoid contact of the powder contents with skin or mucous membranes. In case of powder contact, wash affected area with water immediately [see Dosage and Administration (2.4)]. If Temozolomide capsules must be opened or the contents must be dissolved, this should be done by a professional trained in safe handling of hazardous drugs using appropriate equipment and safety procedures.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_30aa58f7fa1494b66c48a663e399fceb305538430e9c55af98ac37fadb169d0b",
+          "section": "warnings_precautions",
+          "selector": "section:warnings_precautions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_10",
+        "evidence_handle": "Ebbe59261124717b5",
+        "evidence_receipt_id": "er_776823470bfa946d5482eb85682b7876cf97f5b299bd1396839ec963c3fa4e0c",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:28fae355-e29a-4f76-9c83-bc44663ff7d4",
+          "source_sha256": "c445e12321b79d9109c547409b4ad7eba6dcd99a914998fe919365242c5940fb",
+          "source_version": "20260727",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "替莫唑胺禁用于对替莫唑胺或胶囊任一成分、以及对达卡巴嗪有严重超敏反应史者（两者代谢为同一活性产物 MTIC）；用药后曾报告过敏反应。",
+        "citation": "DailyMed temozolomide capsules §4 (setid 28fae355-e29a-4f76-9c83-bc44663ff7d4, version 20260727)",
+        "source_core_summary": "4 CONTRAINDICATIONS\n Temozolomide is contraindicated in patients with a history of serious hypersensitivity reactions to: \n • temozolomide or any other ingredients in Temozolomide capsules; and • dacarbazine, since both temozolomide and dacarbazine are metabolized to the same active metabolite 5-(3-methyltriazen-1-yl)-imidazole-4-carboxamide. \n Reactions to Temozolomide have included anaphylaxis [see Adverse Reactions (6.2)].",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_30aa58f7fa1494b66c48a663e399fceb305538430e9c55af98ac37fadb169d0b",
+          "section": "contraindications",
+          "selector": "section:contraindications"
+        },
+        "verified": false,
+        "claim_type": "safety_contraindication",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_11",
+        "evidence_handle": "Ea04634ff710d0b76",
+        "evidence_receipt_id": "er_b62b4cf6dcb91aa24dc848ab031a74580be7da6753cdb6d7b5a02f24150c2abc",
+        "source_provenance": null,
+        "claim": "olaparib 在中度肾功能不全（CLcr 31–50 mL/min）患者减量至 200 mg 每日两次，轻度无需调整，重度或终末期（CLcr ≤30 mL/min）无数据；轻中度肝功能不全（Child-Pugh A/B）无需调整起始剂量，重度（Child-Pugh C）无数据。",
+        "citation": "DailyMed LYNPARZA (olaparib) §8.6-8.7 (setid 741ff3e3-dc1a-45a6-84e5-2481b27131aa, version 20250710)",
+        "source_core_summary": "8.6 Hepatic Impairment: No dosage adjustment is recommended for patients with mild or moderate hepatic impairment (Child-Pugh A or B). There is no recommended dosage for patients with severe hepatic impairment (Child-Pugh C). 8.7 Renal Impairment: No dosage adjustment is recommended for patients with mild renal impairment. The recommended dosage is 200 mg twice daily in patients with moderate renal impairment (CLcr 31-50 mL/min). There is no recommended dosage for patients with severe renal impairment or end-stage renal disease (CLcr ≤30 mL/min).",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.85,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_b62b4cf6dcb91aa24dc848ab031a74580be7da6753cdb6d7b5a02f24150c2abc",
+          "section": "special_populations"
+        },
+        "verified": false,
+        "claim_type": "dose_regimen",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_11b",
+        "evidence_handle": "Eca9806050c120fe3",
+        "evidence_receipt_id": "er_2682743a379ef93b2865e960199778fc07884d5ee0ee4b7b59a3eca64cb2cd25",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:741ff3e3-dc1a-45a6-84e5-2481b27131aa",
+          "source_sha256": "e9d8a53fd857ca32a7bbeb95cf565e7ac56d9126d92f0f3ce88f6f9fda4a77c9",
+          "source_version": "20250710",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "应避免 olaparib 与强或中度 CYP3A 抑制剂合用；无法避免强抑制剂时须下调 olaparib 剂量，并避免与强或中度 CYP3A 诱导剂合用。",
+        "citation": "DailyMed LYNPARZA §7 (setid 741ff3e3-dc1a-45a6-84e5-2481b27131aa, version 20250710)",
+        "source_core_summary": "7 DRUG INTERACTIONS\n \n7.1 Use with Anticancer Agents\n Clinical studies of Lynparza with other myelosuppressive anticancer agents, including DNA damaging agents, indicate a potentiation and prolongation of myelosuppressive toxicity. \n \n7.2 Effect of Other Drugs on Lynparza\n Strong and Moderate CYP3A Inhibitors \n Coadministration of CYP3A inhibitors can increase olaparib concentrations, which may increase the risk for adverse reactions [see Clinical Pharmacology (12.3) ] . Avoid coadministration of strong or moderate CYP3A inhibitors. If the strong or moderate inhibitor must be coadministered, reduce the dose of Lynparza [see Dosage and Administration (2.4) ]. \n Strong and Moderate CYP3A Inducers \n Concomitant use with a strong or moderate CYP3A inducer decreased olaparib exposure, which may reduce Lynparza efficacy [see Clinical Pharmacology (12.3) ] . Avoid coadministration of strong or moderate CYP3A inducers.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.85,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 2000,
+          "offset": 0,
+          "receipt_id": "er_fe8fa3cd743e1e9d2ae5d39e12e0454c70309a38e99d6e87c1f33c9fd13356d0",
+          "section": "drug_interactions",
+          "selector": "section:drug_interactions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_11c",
+        "evidence_handle": "E3b34730f4041fed3",
+        "evidence_receipt_id": "er_d1bed06145faaa92a757b2a9f87b7bb38f5b8788527578db4a04746ae7a71cb2",
+        "source_provenance": null,
+        "claim": "olaparib 说明书未设禁忌证条目（本条仅说明该章节内容，不代表无风险；主要风险见 MDS/AML、肺炎、VTE 与肝毒性）。",
+        "citation": "DailyMed LYNPARZA §4 (setid 741ff3e3-dc1a-45a6-84e5-2481b27131aa, version 20250710)",
+        "source_core_summary": "4 CONTRAINDICATIONS: None.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.8,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_1c218e369026c1d9d15d664f73a65f669da3e87b10b1d0a47edead7dc69eb1da",
+          "section": "contraindications"
+        },
+        "verified": false,
+        "claim_type": "safety_contraindication",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_12",
+        "evidence_handle": "E2e5e0b7f1f745d96",
+        "evidence_receipt_id": "er_f1fb1fa706323f2661585dd45c51587d45a961e087de4027fecc62fd07714eaf",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:741ff3e3-dc1a-45a6-84e5-2481b27131aa",
+          "source_sha256": "e9d8a53fd857ca32a7bbeb95cf565e7ac56d9126d92f0f3ce88f6f9fda4a77c9",
+          "source_version": "20250710",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "olaparib 可致 MDS/AML（2219 例中累计发生率约 1.2%，其中 54% 致死，发生者均有铂类/其他 DNA 损伤剂或放疗史）；前次化疗所致血液学毒性未恢复至≤1 级前不得起始，基线及此后每月监测血常规，持续血细胞减少需中断并每周复查；另需监测肺炎（约 1.0%，含致死）、静脉血栓栓塞与药物性肝损伤（疑诊即停药）。",
+        "citation": "DailyMed LYNPARZA §5.1-5.4 (setid 741ff3e3-dc1a-45a6-84e5-2481b27131aa, version 20250710)",
+        "source_core_summary": "5 WARNINGS AND PRECAUTIONS\n \n5.1 Myelodysplastic Syndrome/Acute Myeloid Leukemia\n Myelodysplastic syndrome (MDS)/Acute Myeloid Leukemia (AML) has occurred in patients treated with Lynparza and some cases were fatal. \n In clinical studies, among 2219 patients with various BRCA m, g BRCA m, HRR gene-mutated or HRD-positive cancers who received Lynparza as a single agent or as part of combination regimen, consistent with approved indications, the cumulative incidence of MDS/AML was approximately 1.2% (26/2219) [see Adverse Reactions (6.1) ]. Of these, 54% (14/26) had a fatal outcome. The median duration of therapy with Lynparza in patients who developed MDS/AML was approximately 2 years (range: < 6 months to > 4 years). All of these patients had received previous chemotherapy with platinum agents and/or other DNA damaging agents including radiotherapy. \n In SOLO1, patients with newly diagnosed advanced BRCA m ovarian cancer, the incidence of MDS/AML was 1.9% (5/260) in patients who received Lynparza and 0.8% (1/130) in patients who received placebo based on an updated analysis. In PAOLA-1, of patients with newly diagnosed advanced ovarian cancer with HRD-positive status, the incidence of MDS/AML was 1.6% (4/255) in patients who received Lynparza and 2.3% (3/131) in the control arm. \n In SOLO2, patients with BRCA m platinum-sensitive relapsed ovarian cancer, the incidence of MDS/AML was 8% (15/195) in patients who received Lynparza and 4% (4/99) in patients who received placebo. The duration of Lynparza treatment prior to the diagnosis of MDS/AML ranged from 0.6 years to 4.5 years. \n Do not start Lynparza until patients have recovered from hematological toxicity caused by previous chemotherapy (≤ Grade 1). Monitor complete blood count for cytopenia at baseline and monthly thereafter for clinically significant changes during treatment. For prolonged hematological toxicities, interrupt Lynparza and monitor blood counts weekly until recovery. If the levels have not recovered to Grade 1 or less after 4 weeks, refer the patient to a hematologist for further investigations, including bone marrow analysis and blood sample for cytogenetics. If MDS/AML is confirmed, discontinue Lynparza. \n \n5.2 Pneumonitis\n Pneumonitis, including severe and fatal cases, has occurred in patients treated with Lynparza. \n In clinical studies, among patients who received Lynparza as a single agent or as part of a combination regimen [see Error! Hyperlink reference not valid. ] , the incidence of pneumonitis, including fatal cases, was 1.0% (29/2851). \n If patients present with new or worsening respiratory symptoms such as dyspnea, cough and fever, or a radiological abnormality occurs, interrupt Lynparza treatment and promptly assess the source of the symptoms. If pneumonitis is confirmed, discontinue Lynparza treatment and treat the patient appropriately . \n \n5.3 Venous Thromboembolism\n Venous thromboembolism (VTE), including severe or fatal pulmonary embolism (PE), occurred in patients treated with Lynparza [see Adverse Reactions (6.1) ] . \n In the combined data of two randomized, placebo-controlled clinical studies (PROfound and PROpel) in patients with metastatic castration-resistant prostate cancer (N=1180), VTE occurred in 8% of patients who received Lynparza, including pulmonary embolism in 6%.  In the control arms, VTE occurred in 2.5% including pulmonary embolism in 1.5%. \n Monitor patients for clinical signs and symptoms of venous thrombosis and pulmonary embolism and treat as medically appropriate, which may include long-term anticoagulation as clinically indicated. \n \n5.4 Hepatotoxicity, Including Drug-Induced Liver Injury\n Hepatotoxicity, including severe and potentially fatal cases of drug-induced liver injury (DILI), has occurred in patients treated with Lynparza [see Adverse Reactions (6.2) ] . \n Evaluate bilirubin and transaminases at baseline and throughout treatment with Lynparza. For patients who develop abnormal liver tests after Lynparza, monitor more frequently for liver test abnormalities and clinical signs and symptoms of hepatic toxicity. \n If DILI is suspected, withhold Lynparza. Upon confirmation of DILI, discontinue Lynparza. \n \n5.5 Embryo-Fetal Toxicity\n Lynparza can cause fetal harm when administered to a pregnant woman based on its mechanism of action and findings in animals. In an animal reproduction study, administration of olaparib to pregnant rats during the period of organogenesis caused teratogenicity and embryo-fetal toxicity at exposures below those in patients receiving the recommended human dose of 300 mg twice daily. Apprise pregnant women of the potential hazard to a fetus and the potential risk for loss of the pregnancy. Advise females of reproductive potential to use effective contraception during treatment and for 6 months following the last dose of Lynparza. Based on findings from genetic toxicity and animal reproduction studies, advise male patients with female partners of reproductive potential or who are pregnant to use effective contraception during treatment and for 3 months following the last dose of Lynparza [see Use in Specific Populations ( 8.1 , 8.3 )] .",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_fe8fa3cd743e1e9d2ae5d39e12e0454c70309a38e99d6e87c1f33c9fd13356d0",
+          "section": "warnings_precautions",
+          "selector": "section:warnings_precautions"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_13",
+        "evidence_handle": "E124cb6d8c10a1672",
+        "evidence_receipt_id": "er_e5571cdf9d45792aacb95cbf2b3cc669e5b6556332f13e724fe353ced74fc759",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_94f5c425a4ea",
+          "source_sha256": "94f5c425a4ea017ada4c7a61518fa75576050afcdf65ed224759dbae57f7dad9",
+          "source_version": "2026-04-28",
+          "published_at": "2026-04-28",
+          "text_sha256": "837b32edb41f925886fcd1337316e427ced6da899327791521ee2eb658b2e658",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_claim_level_flags",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            12
+          ],
+          "block_id": "doctor_full_94f5c425a4ea",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "line_range": [
+            707,
+            763
+          ]
+        },
+        "claim": "CSCO 乳腺癌脑转移专家共识（2025）指出：ASCENT III 期研究中 sacituzumab govitecan 的脑转移亚组仅纳入 61 例稳定脑转移患者，亚组分析显示其优于常规化疗（中位 PFS 2.8 vs 1.6 个月；3 个月与 9 个月 PFS 率 41% vs 28%、9% vs 0%），另有真实世界研究支持；该证据针对稳定脑转移人群。",
+        "citation": "CSCO BCBM consensus 2025, p.12 (corpus_id=doctor_full_94f5c425a4ea)",
+        "source_core_summary": "===== PDF PAGE 12: NATIVE TEXT =====\n===== PDF PAGE 12 =====\nPage 12 of 24                                                                          Translational Breast Cancer Research, 2026\n\n\npertuzumab in combination with high-dose trastuzumab             Furthermore, in a phase I trial, the combination of\nadministered at 6 mg/kg per week, resulting in a CNS-ORR         veliparib with WBRT demonstrated promising efficacy\nof11%, which did not reach statistical significance (99).        in BCBM, achieving a 6-month OS rate of 61% and\n(IV) ADC-TKI combination                                         an intracranial ORR of 41% (104). Similarly, iniparib,\nBoth ADC monotherapy and TKI monotherapy have                    which also exhibits BBB penetration, was evaluated\ndemonstrated breakthrough efficacy in the treatment              in a phase II trial in combination with irinotecan for\nof BCBM, while their combination has shown superior              TNBC with BMs. The study reported an intracranial\ntherapeutic outcomes. In the BM subgroup analysis of the         lesion response rate of 12%, with a CBR of 27%. In\nHER2CLIMB-02 trial, the combination of tucatinib with            contrast, extracranial lesions showed a lower response\nT-DM1 demonstrated significantly improved outcomes               rate of 5% and a CBR of 11% (105).\ncompared to placebo plus T-DM1 in BCBM patients. The             (II) TROP2 ADC\ntucatinib-containing regimen prolonged median PFS (7.8           Sacituzumab govitecan (SG) in BCBM: the phase III\nvs. 5.7 months; hazard ratio =0.64), corresponding to a 36%      ASCENT trial evaluating SG in metastatic TNBC\nreduction in disease progression risk (100). These results       enrolled 61 patients with stable BMs. Subgroup analysis\nprovide compelling evidence that ADC-TKI combinations            demonstrated superior efficacy of SG compared to\ncan enhance treatment efficacy for BM patients. The              conventional chemotherapy, with improved median PFS\nexploration of ADC-based combination therapies with              (2.8 vs. 1.6 months) and PFS rates at 3 and 9 months (41%\nother antitumor agents represents an emerging research           vs. 28% and 9% vs. 0%, respectively). Multiple real-world\ndirection in BM treatment, with several ongoing                  studies have further substantiated SG’s therapeutic potential\ninvestigations. Furthermore, the single-arm, open-label          in TNBC-BMs, consistently showing survival benefit in this\nphase II HER2CLIMB-04 study is currently evaluating              patient population (106,107).\nthe potential synergistic effects of T-DXd combined with            Datopotamab deruxtecan (Dato-DXd) in BCBM: Dato-\ntucatinib. This trial is anticipated to provide additional       DXd shares the same cytotoxic payload as T-DXd but targets\nevidence supporting ADC-TKI combination strategies               TROP-2 instead. The phase III TROPION-Breast01 trial\nwhile potentially advancing treatment outcomes for HER2-         compared this TROP-2-directed ADC with chemotherapy\npositive BM patients.                                            selected by the treating physician in individuals with\nOther targeted therapies                                         inoperable or metastatic HR-positive/HER2-negative\nFor patients with HER2-negative BMs, targeted                    BC. Prespecified subgroup analysis of patients with\ntherapies have limited value and there is a paucity              baseline BMs revealed a median PFS of 5.6 months\nof evidence. Local treatment of intracranial lesions             with Dato-DXd vs. 4.4 months with chemotherapy (hazard\nis preferred, and medical treatment options may be               ratio =0.73, 95% CI: 0.39–1.42) (108). Preliminary results\ncomprehensively considered based on the systemic                 from the phase II TUXEDO-2 study suggest potential\nconditions. Given that TNBC is characterized by the              efficacy in TNBC-BM, demonstrating an ORR of 37.5%\nabsence of ER, PR, and HER2 expression, it lacks                 and median PFS of 4.2 months (109).\nactionable targets for endocrine therapy and anti-               ICIs\nHER2 treatments. However, the emergence of novel                 Recent investigations have identified PD-L1 expression\ntargeted agents, including PARPi, ADCs, and ICIs,                in 53% of BCBM cases, independent of molecular\nhas provided new therapeutic opportunities for TNBC              subtypes, suggesting potential therapeutic utility of\npatients with BCBM. Further research is ongoing to               ICIs in this setting (110). This biological rationale has\nevaluate the intracranial efficacy of these agents in            prompted several clinical trials (e.g., NCT03483012,\nHER2-negative BCBM.                                              NCT03449238) currently evaluating the combined\n(I) PARPi                                                        efficacy of radiotherapy and immunotherapy regimens\nMultiple clinical studies have demonstrated the therapeutic      for BCBM management.\nbenefit of PARPi in TNBC patients with BMs. Two                  Other therapies\nphase III studies of PARPi enrolled patients with HER2-          The incidence of BMs is relatively low in patients\nnegative metastatic BC and a germline BRCA mutation              with HR-positive BC, and BMs usually appear late\n(101,102). Compared with standard therapy, olaparib and          in the process of tumor recurrence and metastasis.\ntalazoparib prolonged PFS in patients with BMs (103).            CDK4/6 inhibitors have become a standard of care for\n\n\n\n© AME Publishing Company.                                     Transl Breast Cancer Res 2026;7:20 | https://dx.doi.org/10.21037/tbcr-25-51",
+        "evidence_level": "Guideline/expert consensus (CSCO 2025)",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "read_evidence_page",
+        "tool_args": {
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "pdf_page": 12
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_14",
+        "evidence_handle": "E40a724bcdfec4ea3",
+        "evidence_receipt_id": "er_e3bbda2a3f561a0864922ccf3b9aee64126abf23f5dffe4547ff4a00b486d6ac",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_94f5c425a4ea",
+          "source_sha256": "94f5c425a4ea017ada4c7a61518fa75576050afcdf65ed224759dbae57f7dad9",
+          "source_version": "2026-04-28",
+          "published_at": "2026-04-28",
+          "text_sha256": "837b32edb41f925886fcd1337316e427ced6da899327791521ee2eb658b2e658",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_claim_level_flags",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            9
+          ],
+          "block_id": "doctor_full_94f5c425a4ea",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "line_range": [
+            516,
+            578
+          ]
+        },
+        "claim": "CSCO 乳腺癌脑转移专家共识（2025）指出：全身化疗因分子量大、带电结构及高血浆蛋白结合而血脑屏障穿透有限，卡培他滨、拓扑替康、铂类等在乳腺癌脑转移的客观缓解率约 4%–55%，中位 PFS 多不足 4 个月；目前无确证证据显示蒽环类或紫杉类可穿透血脑屏障，亦不足以支持将传统细胞毒单药作为脑转移的主要治疗手段。",
+        "citation": "CSCO BCBM consensus 2025, p.9 (corpus_id=doctor_full_94f5c425a4ea)",
+        "source_core_summary": "===== PDF PAGE 9: NATIVE TEXT =====\n===== PDF PAGE 9 =====\nTranslational Breast Cancer Research, 2026                                                                                      Page 9 of 24\n\n\n Table 1 (continued)\n\n                                                                                    Radiotherapy      Intracranial local\n Study                   n        Inclusion criteria            Groups                                                           OS\n                                                                                      dosage         control (RR or PFS)\n\n NRG ONCOLOGY          518     ≥18 y; KPS ≥70            HA-WBRT + memantine 30 Gy/10F                 5.0 vs. 5.3 m       6.3 vs. 7.6 m\n CC001 (54)                                              hydrochloride (N=261)                         (P=0.21)            (P=0.31)\n\n                                                         WBRT + memantine\n                                                         hydrochloride (N=257)\n †\n  , surgical cavity SRS (volume/dose): <4.2 cm 3/20–24 Gy; 4.2–7.9 cm 3/18 Gy; 8.0–14.3 cm 3/17 Gy; 14.4–19.9 cm 3/15 Gy; 20–\n 29.9 cm3/14 Gy; ≥30 cm3 and not exceeding 5 cm/12 Gy. BMs, brain metastases; F, fraction; HA-WBRT, hippocampal-avoidance whole-\n brain radiotherapy; KPS, Karnofsky Performance Status; m, months; OS, overall survival; PFS, progression-free survival; PS, performance\n status; RPA, recursive partitioning analysis; RR, regional recurrence; SRS, stereotactic radiosurgery; w, weeks; WBRT, whole-brain\n radiotherapy; y, years.\n\n\n\nshould follow that of the NCCTG N107C/CEC3 trial (47),                 Medical treatment\nwith a recommended regimen of 30 Gy delivered in 10 Fx                 Chemotherapy\n(Table 1).                                                             Chemotherapeutic agents exhibit limited BBB penetration\n   The QUARTZ trial (68) demonstrated that WBRT                        due to high molecular weight, charged structure, and\nprovides no survival benefit compared to best supportive               high plasma protein binding, particularly to albumin.\ncare in patients with poor prognostic profiles. For this               As a result, systemic chemotherapy alone generally\npopulation, appropriate management strategies include                  yields limited efficacy against BMs. To date, there is no\npalliative or end-of-life care; alternatively, those with              conclusive evidence demonstrating BBB penetration\nsymptomatic BMs may receive abbreviated-course WBRT                    of anthracyclines or taxanes (72). Moreover, due to the\n(e.g., 20 Gy in 5 Fx). Radiotherapeutic management for                 widespread use of anthracyclines and taxanes in adjuvant\nBMs may be especially critical in patients with a limited              or salvage therapy, their specific role in the management\nburden of disease, defined as 1 to 4 anatomically distinct             of BMs has been infrequently evaluated in clinical studies.\nmetastatic lesions. These patients have access to a broader            Other chemotherapeutic agents, including capecitabine,\nrange of therapeutic options. Treatment stratification                 topotecan, platinum, have demonstrated objective response\nand categorization can be performed according to their                 rates (ORRs) varying between 4% and 55% among\nperformance status, prognosis of BMs, and patient                      individuals with BCBM, with reported median progression-\npreferences. Figure 1 summarizes evidence-based strategies             free survival (PFS) typically under 4 months (73-79).\nfor local treatment in patients with limited BMs. Regardless              Utidelone Injection is a novel, China-developed\nof modality—SRS, fractionated SRT, or WBRT with                        epothilone-class microtubule inhibitor. Preclinical studies\nor without hippocampal-sparing techniques—the total                    demonstrated that following intravenous administration in\nbiologically effective dose administered to metastatic lesions         Sprague-Dawley (SD) rats, utidelone achieved substantial\nremains a consistent determinant of local tumor control.               drug concentrations in brain tissue, indicating its ability\n   Beyond treating established BMs, the prophylactic use               to cross the BBB. This pharmacokinetic property suggests\nof WBRT, known as prophylactic cranial irradiation (PCI),              potential antitumor activity against intracranial lesions.\nhas been evaluated in historical and small-scale studies for              The U-Brain study is a single-arm, multicenter phase\npreventing BMs in high-risk BC patients (69). While these              II clinical trial in which patients received bevacizumab\nstudies suggested a potential reduction in BM incidence,               (15 mg/kg IV, day 1) combined with utidelone (30 mg/m2\nPCI is not recommended in current clinical practice                    IV, days 1–5) until intolerable toxicity or disease\nguidelines. This is due to the lack of evidence for an OS              progression occurred. Between May 5, 2022 and October\nbenefit from large phase III trials, coupled with concerns             25, 2023, a total of 47 patients were enrolled, including\nabout potential neurocognitive toxicity. The focus for                 35 with untreated CNS lesions and 12 with progressive\npreventing BM in high-risk patients has shifted towards                BMs following local radiotherapy. With a median follow-\nthe use of modern systemic therapies with high intracranial            up of 14.6 months, the CNS ORR was 42.6% (20/47) in\nefficacy (e.g., certain HER2-targeted agents) (70,71).                 the overall population: 33.3% (9/27) in the HR-positive\n\n\n\n© AME Publishing Company.                                          Transl Breast Cancer Res 2026;7:20 | https://dx.doi.org/10.21037/tbcr-25-51",
+        "evidence_level": "Guideline/expert consensus (CSCO 2025)",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "read_evidence_page",
+        "tool_args": {
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "pdf_page": 9
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_15",
+        "evidence_handle": "E40a724bcdfec4ea3",
+        "evidence_receipt_id": "er_e3bbda2a3f561a0864922ccf3b9aee64126abf23f5dffe4547ff4a00b486d6ac",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_94f5c425a4ea",
+          "source_sha256": "94f5c425a4ea017ada4c7a61518fa75576050afcdf65ed224759dbae57f7dad9",
+          "source_version": "2026-04-28",
+          "published_at": "2026-04-28",
+          "text_sha256": "837b32edb41f925886fcd1337316e427ced6da899327791521ee2eb658b2e658",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_claim_level_flags",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            9
+          ],
+          "block_id": "doctor_full_94f5c425a4ea",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "line_range": [
+            516,
+            578
+          ]
+        },
+        "claim": "CSCO 乳腺癌脑转移专家共识（2025）报道 U-Brain 单臂多中心 II 期研究：贝伐珠单抗 15 mg/kg 静注 d1 联合优替德隆 30 mg/m² 静注 d1-5，直至不可耐受毒性或疾病进展；47 例（35 例未治疗 CNS 病灶、12 例放疗后进展）颅内 ORR 42.6%（20/47），HR 阴性亚组 55%（11/20），全组中位 PFS 7.7 个月；属小样本探索性单臂证据。",
+        "citation": "CSCO BCBM consensus 2025, p.9 (corpus_id=doctor_full_94f5c425a4ea)",
+        "source_core_summary": "===== PDF PAGE 9: NATIVE TEXT =====\n===== PDF PAGE 9 =====\nTranslational Breast Cancer Research, 2026                                                                                      Page 9 of 24\n\n\n Table 1 (continued)\n\n                                                                                    Radiotherapy      Intracranial local\n Study                   n        Inclusion criteria            Groups                                                           OS\n                                                                                      dosage         control (RR or PFS)\n\n NRG ONCOLOGY          518     ≥18 y; KPS ≥70            HA-WBRT + memantine 30 Gy/10F                 5.0 vs. 5.3 m       6.3 vs. 7.6 m\n CC001 (54)                                              hydrochloride (N=261)                         (P=0.21)            (P=0.31)\n\n                                                         WBRT + memantine\n                                                         hydrochloride (N=257)\n †\n  , surgical cavity SRS (volume/dose): <4.2 cm 3/20–24 Gy; 4.2–7.9 cm 3/18 Gy; 8.0–14.3 cm 3/17 Gy; 14.4–19.9 cm 3/15 Gy; 20–\n 29.9 cm3/14 Gy; ≥30 cm3 and not exceeding 5 cm/12 Gy. BMs, brain metastases; F, fraction; HA-WBRT, hippocampal-avoidance whole-\n brain radiotherapy; KPS, Karnofsky Performance Status; m, months; OS, overall survival; PFS, progression-free survival; PS, performance\n status; RPA, recursive partitioning analysis; RR, regional recurrence; SRS, stereotactic radiosurgery; w, weeks; WBRT, whole-brain\n radiotherapy; y, years.\n\n\n\nshould follow that of the NCCTG N107C/CEC3 trial (47),                 Medical treatment\nwith a recommended regimen of 30 Gy delivered in 10 Fx                 Chemotherapy\n(Table 1).                                                             Chemotherapeutic agents exhibit limited BBB penetration\n   The QUARTZ trial (68) demonstrated that WBRT                        due to high molecular weight, charged structure, and\nprovides no survival benefit compared to best supportive               high plasma protein binding, particularly to albumin.\ncare in patients with poor prognostic profiles. For this               As a result, systemic chemotherapy alone generally\npopulation, appropriate management strategies include                  yields limited efficacy against BMs. To date, there is no\npalliative or end-of-life care; alternatively, those with              conclusive evidence demonstrating BBB penetration\nsymptomatic BMs may receive abbreviated-course WBRT                    of anthracyclines or taxanes (72). Moreover, due to the\n(e.g., 20 Gy in 5 Fx). Radiotherapeutic management for                 widespread use of anthracyclines and taxanes in adjuvant\nBMs may be especially critical in patients with a limited              or salvage therapy, their specific role in the management\nburden of disease, defined as 1 to 4 anatomically distinct             of BMs has been infrequently evaluated in clinical studies.\nmetastatic lesions. These patients have access to a broader            Other chemotherapeutic agents, including capecitabine,\nrange of therapeutic options. Treatment stratification                 topotecan, platinum, have demonstrated objective response\nand categorization can be performed according to their                 rates (ORRs) varying between 4% and 55% among\nperformance status, prognosis of BMs, and patient                      individuals with BCBM, with reported median progression-\npreferences. Figure 1 summarizes evidence-based strategies             free survival (PFS) typically under 4 months (73-79).\nfor local treatment in patients with limited BMs. Regardless              Utidelone Injection is a novel, China-developed\nof modality—SRS, fractionated SRT, or WBRT with                        epothilone-class microtubule inhibitor. Preclinical studies\nor without hippocampal-sparing techniques—the total                    demonstrated that following intravenous administration in\nbiologically effective dose administered to metastatic lesions         Sprague-Dawley (SD) rats, utidelone achieved substantial\nremains a consistent determinant of local tumor control.               drug concentrations in brain tissue, indicating its ability\n   Beyond treating established BMs, the prophylactic use               to cross the BBB. This pharmacokinetic property suggests\nof WBRT, known as prophylactic cranial irradiation (PCI),              potential antitumor activity against intracranial lesions.\nhas been evaluated in historical and small-scale studies for              The U-Brain study is a single-arm, multicenter phase\npreventing BMs in high-risk BC patients (69). While these              II clinical trial in which patients received bevacizumab\nstudies suggested a potential reduction in BM incidence,               (15 mg/kg IV, day 1) combined with utidelone (30 mg/m2\nPCI is not recommended in current clinical practice                    IV, days 1–5) until intolerable toxicity or disease\nguidelines. This is due to the lack of evidence for an OS              progression occurred. Between May 5, 2022 and October\nbenefit from large phase III trials, coupled with concerns             25, 2023, a total of 47 patients were enrolled, including\nabout potential neurocognitive toxicity. The focus for                 35 with untreated CNS lesions and 12 with progressive\npreventing BM in high-risk patients has shifted towards                BMs following local radiotherapy. With a median follow-\nthe use of modern systemic therapies with high intracranial            up of 14.6 months, the CNS ORR was 42.6% (20/47) in\nefficacy (e.g., certain HER2-targeted agents) (70,71).                 the overall population: 33.3% (9/27) in the HR-positive\n\n\n\n© AME Publishing Company.                                          Transl Breast Cancer Res 2026;7:20 | https://dx.doi.org/10.21037/tbcr-25-51",
+        "evidence_level": "Guideline/expert consensus citing single-arm phase II",
+        "confidence": 0.65,
+        "uncertainty_type": null,
+        "tool_name": "read_evidence_page",
+        "tool_args": {
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "pdf_page": 9
+        },
+        "verified": false,
+        "claim_type": "clinical_trial_option",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_16",
+        "evidence_handle": "E650857463503168d",
+        "evidence_receipt_id": "er_f183574e2cd8df929738581b46fa8f18d2a09585a38711d15b15957d25da814c",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_94f5c425a4ea",
+          "source_sha256": "94f5c425a4ea017ada4c7a61518fa75576050afcdf65ed224759dbae57f7dad9",
+          "source_version": "2026-04-28",
+          "published_at": "2026-04-28",
+          "text_sha256": "837b32edb41f925886fcd1337316e427ced6da899327791521ee2eb658b2e658",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_claim_level_flags",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            14
+          ],
+          "block_id": "doctor_full_94f5c425a4ea",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "line_range": [
+            860,
+            877
+          ]
+        },
+        "claim": "CSCO 乳腺癌脑转移专家共识（2025）指出：抗癫痫药未证实可降低无癫痫发作史患者的发作风险，仅用于有活动性发作者、不推荐常规预防；应选用与全身抗肿瘤药相互作用少的抗癫痫药，如左乙拉西坦、拉莫三嗪、拉考沙胺。",
+        "citation": "CSCO BCBM consensus 2025, p.14, lines 860-877 (corpus_id=doctor_full_94f5c425a4ea)",
+        "source_core_summary": "Symptomatic and supportive treatment                               control in patients with symptomatic hydrocephalus.\nThroughout the diagnostic and treatment process,                   In cases of persistent headache, nausea, or vomiting\nindividuals with BCBM frequently experience diverse                refractory to prior interventions, adjunctive pharmacologic\nsymptoms that impair quality of life and may lead to               management with antiemetics and analgesics may be\nlife-threatening Thus, symptomatic and supportive                  indicated. Seizure management is a critical aspect of the\ncare constitutes a critical element in the whole-course            diagnosis and treatment of BMs. As antiepileptic drugs\nmanagement of BCBM.                                                have not been shown to reduce seizure risk in patients\n   Cerebral edema secondary to BMs increases intracranial          without prior epileptic manifestations, they are typically\npressure, potentially resulting in headache, nausea, and           reserved for individuals with active seizure symptoms and\nvomiting, and increasing seizure susceptibility. Initial           are not recommended for routine prophylaxis (131-134).\nmanagement should include intensive osmotic and diuretic           Antiepileptic drugs with minimal potential for interaction\ntherapies, such as mannitol, furosemide and glycerol               with systemic anticancer agents, such as levetiracetam,\nfructose, aimed at reducing elevated intracranial pressure.        lamotrigine, and lacosamide, should be used for seizure\nFor example, a 125 to 250 mL dose of 20% mannitol                  management, as they offer a more favorable pharmacokinetic\n\n\n\n© AME Publishing Company.                                       Transl Breast Cancer Res 2026;7:20 | https://dx.doi.org/10.21037/tbcr-25-51",
+        "evidence_level": "Guideline/expert consensus (CSCO 2025)",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_passage",
+        "tool_args": {
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "end_line": 877,
+          "start_line": 860
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_18",
+        "evidence_handle": "Ee40bc9cb9996fb78",
+        "evidence_receipt_id": "er_5da258d2ba5ad2bdce6e7308e57a67c6c7373c5a0d8a0a6336d71fa359b557c7",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_d6ae80f2580b",
+          "source_sha256": "d6ae80f2580b18b37be08961cb29c8c6f100f04b79aa480ee6c23792155ea5ad",
+          "source_version": "2025-11-03",
+          "published_at": "2025-11-03",
+          "text_sha256": "5c0228a68a30b150bf7527a91881ca3da2ad06d06235072d319fd48c63348d4f",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_version_metadata",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            13
+          ],
+          "block_id": "doctor_full_d6ae80f2580b",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_d6ae80f2580b",
+          "line_range": [
+            677,
+            732
+          ]
+        },
+        "claim": "SEOM 2025 晚期乳腺癌指南指出：对既往接受蒽环类与紫杉类的 TNBC，卡培他滨、eribulin、卡铂、吉西他滨、长春瑞滨单药均有效（I, A）；sacituzumab govitecan 较医师选择化疗显著改善中位 PFS 与 OS，应视为蒽环类与紫杉类之后的首选治疗（I, A）；序贯单药优于联合，联合保留给侵袭性、有症状或危及生命者。",
+        "citation": "SEOM-GEICAM-SOLTI advanced breast cancer update 2025, p.13 (corpus_id=doctor_full_d6ae80f2580b)",
+        "source_core_summary": "===== PDF PAGE 13: NATIVE TEXT =====\n===== PDF PAGE 13 =====\n138                                                                               Clinical and Translational Oncology (2026) 28:126–147\n\nPD‑L1‑positive metastatic TNBC                                    Second‑line and subsequent treatment\n\nThe addition of a checkpoint inhibitor to standard chemo-         Capecitabine, eribulin, carboplatin, gemcitabine, and\ntherapy has been evaluated in several phase 3 clinical tri-       vinorelbine are effective as monotherapies in patients pre-\nals. Atezolizumab, in combination with chemotherapy as            treated with anthracyclines and taxanes [61–64] [I, A]. Due\nfirst-line treatment for patients with PD-L1-positive TNBC,       to the lack of high-quality comparative data, the most effica-\nshowed conflicting results in two clinical trials (IMpas-         cious sequencing of chemotherapy agents in the treatment of\nsion130 and IMpassion131) [52, 53]. As a result, its use in       ABC has yet to be defined. The treatment decision should be\nclinical practice is now limited [II, A].                         individualized considering different toxicity profiles, previ-\n    Pembrolizumab, in combination with chemotherapy as            ous exposure, and patient preferences.\nfirst-line treatment for patients with PD-L1-positive TNBC,          Sacituzumab govitecan (SG), an ADC composed of a\nhas demonstrated significant improvements in PFS and OS           Trop-2 antibody coupled to an SN-38 payload, significantly\n[54, 55]. Therefore, it is considered the standard-of-care in     improved median PFS and OS compared with TPC [64,\nthis setting [I, A].                                              65]. Based on these results, SG should be considered the\n                                                                  preferred treatment after anthracyclines and taxanes [I, A].\nPD‑L1‑negative gBRCAm metastatic TNBC                             Although supported by less evidence, treatment with T-DXd\n                                                                  may also be an option in this setting [44] [I, B].\nFor the management of this type of ABC, see the sections on\ngenetic testing and BRCA-associated disease.\n                                                                  HER2‑positive ABC\n\nPD‑L1‑negative gBRCA wild‑type metastatic TNBC                    A high level of HER2 overexpression, as determined by\n                                                                  either 3 + staining by immunohistochemistry for the HER2\nThe choice of cytotoxic agent is influenced by several factors    protein or evidence of HER2 gene amplification by fluo-\n(previous exposure, disease-free interval, comorbidities) and     rescence in situ hybridization (FISH ratio ≥ 2.0 or HER2\nmust be considered individually. Although polychemother-          copy number ≥ 6.0), is a strong predictive factor for sensi-\napy provides higher rates of objective response and longer        tivity to HER2-targeted agents, and these criteria should be\ntime to progression, it is associated with higher toxicity and    used to select patients for these drugs [66]. For patients with\nthe OS benefit is small [54, 56]. Therefore, sequential use       metastatic HER2-positive breast cancer, anti-HER2-directed\nof single-agent chemotherapy is preferred; hence, combina-        therapy should be included in the treatment regimen [66] [I,\ntion therapies should be reserved for patients with aggres-       A]. Figure 4 shows the recommended first-line treatment\nsive, symptomatic, or life-threatening disease [I, A]. Longer     algorithm for patients with HER2-positive ABC.\nchemotherapy duration is associated with higher efficacy, as\nwell as an increased risk of toxicity [56, 57]. Therefore, with   First‑line therapy\nthe exception of conventional anthracyclines, chemotherapy\nshould be administered until disease progression or unac-         Newly diagnosed metastatic disease\nceptable toxicity [I, B].\n   In chemotherapy-naïve patients, taxanes or anthracyclines      First-line treatment with trastuzumab and pertuzumab\nare the preferred first-line treatment [I, A]. The TNT trial      in combination with taxanes is associated with improve-\nshowed similar efficacy of carboplatin compared with doc-         ment in PFS, ORR, and OS versus chemotherapy alone\netaxel, and docetaxel should be also considered an option         (CLEOPATRA trial) [67] [I, A]. In patients with contrain-\nirrespective of gBRCAm status and previous exposure to            dications to taxanes, vinorelbine may be considered as an\nanthracyclines and/or taxanes [58] [I, A]. Bevacizumab            alternative option [68] [III, C].\nimproves PFS and objective response rate (ORR) but not               In postmenopausal patients with HR-positive/HER2-\nOS when combined with taxanes or capecitabine in HER2-            positive tumors, the combination of AIs and an anti-HER2\nnegative ABC patients and may be considered for patients          agent (trastuzumab or lapatinib) has been shown to increase\nwith visceral crisis or high symptomatic disease [59] [I, C].     PFS and ORR but not OS versus ET alone [69–71]. Overall,\nMaintenance therapy with bevacizumab plus capecitabine            the efficacy with these combinations seems inferior to that\nafter induction first-line treatment with bevacizumab plus        reached with chemotherapy plus anti-HER therapy and their\ndocetaxel improves PFS and OS for HER2-negative ABC               use should be limited to low-risk or unfit patients [II, B].\npatients compared with bevacizumab alone and may be con-\nsidered for selected cases [60] [I, C].",
+        "evidence_level": "Guideline (ESMO-affiliated national guideline, 2025) [I,A]",
+        "confidence": 0.75,
+        "uncertainty_type": null,
+        "tool_name": "read_evidence_page",
+        "tool_args": {
+          "corpus_id": "doctor_full_d6ae80f2580b",
+          "pdf_page": 13
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_19",
+        "evidence_handle": "Ee38a75ad1d9a5c9a",
+        "evidence_receipt_id": "er_48b97f9490d5de429dfa0416fe7a05e29c8a92232387c6bff216718e576cfa42",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "dailymed_spl:57a597d2-03f0-472e-b148-016d7169169d",
+          "source_sha256": "203ed69f797ee24717646a67c28a6546db63f0a3aecbfffa758fe957388da51d",
+          "source_version": "20260624",
+          "published_at": null,
+          "text_sha256": null,
+          "quality_flags": [],
+          "pdf_pages": [],
+          "block_id": null,
+          "extraction_version": "hierarchical_spl_or_fda_sections_2",
+          "quality_status": "content_available",
+          "corpus_id": null,
+          "line_range": []
+        },
+        "claim": "若以 sacituzumab govitecan 联合帕博利珠单抗（或帕博利珠单抗/透明质酸酶）治疗不可切除局部晚期或转移性 TNBC，须依据 FDA 授权检测证实的肿瘤 PD-L1 表达选择患者；SG 单药方案不以 PD-L1 作为患者选择门槛。",
+        "citation": "DailyMed TRODELVY §2.2 (setid 57a597d2-03f0-472e-b148-016d7169169d, version 20260624)",
+        "source_core_summary": "2 DOSAGE AND ADMINISTRATION\n \n2.1 Important Use Information and Premedication\n Do NOT substitute TRODELVY for or use with other drugs containing irinotecan or its active metabolite SN-38. \n Premedication \n Prior to each dose of TRODELVY, premedication for prevention of infusion reactions and of chemotherapy-induced nausea and vomiting (CINV) is recommended. \n Premedicate with antipyretics, H1 and H2 blockers prior to infusion, and corticosteroids may be used for patients who had prior infusion reactions. \n Premedicate with a 2 or 3 drug combination regimen (e.g., dexamethasone with either a 5-HT3 receptor antagonist or an NK 1 receptor antagonist, as well as other drugs as indicated). \n \n Prophylaxis for Neutropenia \n Primary prophylaxis with granulocyte colony-stimulating factor (G-CSF) is recommended starting in the first cycle for all patients at increased risk of febrile neutropenia [see Warnings and Precautions (5.1) ] . \n \n2.2 Patient Selection for Combination Therapy\n Select patients for treatment of unresectable locally advanced or metastatic TNBC with TRODELVY in combination with pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, based on the tumor expression of PD-L1 as confirmed by an FDA-authorized test [see Clinical Studies (14.1) ] . \n Information on FDA-authorized tests is available at http://www.fda.gov/companiondiagnostics . \n \n2.3 Recommended Dosage\n The recommended dosage of TRODELVY as a single agent or in combination with pembrolizumab is 10 mg/kg administered as an intravenous infusion on Days 1 and 8 of each 21-day cycle. Continue TRODELVY until disease progression or unacceptable toxicity. Do not administer TRODELVY at doses greater than 10 mg/kg. \n When TRODELVY is administered in combination with pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, discontinue pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph, after approximately 24 months. \n Refer to the Prescribing Information for pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph for the recommended dosing information. \n \n2.4 Dosage Modifications for Adverse Reactions\n Management of adverse reactions may require temporary interruption, dose reduction, or permanent discontinuation of TRODELVY as described in Tables 1 and 2. Do not re-escalate the TRODELVY dose after a dose reduction for adverse reactions has been made. \n Table 1: Dosage Reduction Levels Dose Reduction Permanently discontinue TRODELVY in patients unable to tolerate 5 mg/kg. \n  |  Dosage and Schedule  |  \n First  |  Reduce to 7.5 mg/kg  |  \n Second  |  Reduce to 5 mg/kg  |  \n The recommended dosage modifications for adverse reactions are provided in Table 2. \n Table 2: Dosage Modifications for Adverse Reactions Adverse reactions  |  Severity  |  Dose Modification  |  \n Neutropenia [see Warnings and Precautions (5.1) ]  |  Grade 3-4 neutropenia (Absolute Neutrophil Count [ANC] <1,000/mm 3 ) or febrile neutropenia  |  Withhold TRODELVY until ANC ≥1500/mm 3 for Day 1 dose or ANC ≥1000/mm 3 for Day 8 Dose \n Administer G-CSF during treatment as clinically indicated. \n Reduce one dose level for each occurrence of febrile neutropenia or prolonged Grade 3-4 neutropenia, or permanently discontinue according to Table 1. \n \n  |  \n Nausea/Vomiting/ Diarrhea [see Warnings and Precautions (5.2 , 5.4) ]  |  Grade 3-4 nausea, vomiting or diarrhea that is not controlled with antiemetics or anti-diarrheal agents  |  Withhold TRODELVY until resolved to ≤ Grade 1 \n Reduce one dose level with each occurrence, or permanently discontinue according to Table 1. \n \n  |  \n Infusion-Related Reaction [see Warnings and Precautions (5.3) ]  |  Grade 1-3 infusion-related reactions  |  Slow infusion rate or interrupt the infusion \n \n  |  \n Grade 4 infusion-related reactions  |  Permanently discontinue TRODELVY. \n \n  |  \n Other Toxicities  |  Other Grade 3-4 toxicities of any duration despite optimal medical management  |  Withhold TRODELVY until resolved to ≤ Grade 1 \n Reduce one dose level with each occurrence or permanently discontinue according to Table 1. \n \n  |  \n Dosage Modifications for Adverse Reactions for TRODELVY in Combination with Pembrolizumab or Pembrolizumab and berahyaluronidase alfa-pmph \n Interrupt or discontinue one or both drugs of the combination or reduce the dose of TRODELVY to manage adverse reactions as appropriate. Refer to the prescribing information for pembrolizumab or pembrolizumab and berahyaluronidase alfa-pmph for recommendations on dosage interruption or discontinuation due to adverse reactions. For TRODELVY dosage modifications, refer to Table 1 and Table 2. \n \n2.5 Preparation and Administration\n Reconstitution \n TRODELVY is a hazardous drug. Follow applicable special handling and disposal procedures 1 . \n Calculate the required dose (mg) of TRODELVY based on the patient's current body weight [see Dosage and Administration (2.2) ] . \n Using a sterile syringe, slowly inject 20 mL of 0.9% Sodium Chloride Injection, USP, into each 180 mg TRODELVY vial. Each vial contains overfill to compensate for liquid loss during preparation and after reconstitution, the total resulting volume delivers a concentration of 10 mg/mL . \n Gently swirl vials and allow to dissolve for up to 15 minutes. Do not shake . Parenteral drug products should be inspected visually for particulate matter and discoloration prior to administration, whenever solution and container permit. The solution should be free of visible particulates, clear and yellow. Do not use the reconstituted solution if it is cloudy or discolored. \n Use reconstituted TRODELVY immediately to prepare a diluted TRODELVY infusion solution. \n \n Dilution \n Calculate the required amount of the reconstituted TRODELVY solution needed to obtain the appropriate dose according to the patient's body weight. \n Determine the final volume of the infusion solution to deliver the appropriate dose at a TRODELVY concentration range of 1.1 mg/mL to 3.4 mg/mL. \n Use 0.9% Sodium Chloride Injection, USP only since the stability of the reconstituted TRODELVY solution has not been determined with other infusion-based solutions. Use a polyvinyl chloride, polypropylene/polyethylene, polyolefin, or ethylene vinyl acetate infusion bag. \n Withdraw and discard the volume of 0.9% Sodium Chloride Injection, USP from the final infusion bag that is necessary to achieve the indicated TRODELVY concentration following the addition of the calculated amount of reconstituted TRODELVY solution. \n Withdraw the calculated amount of the reconstituted TRODELVY solution from the vial(s) using a syringe. Discard any unused portion remaining in the vial(s). \n To minimize foaming, slowly inject the calculated amount of reconstituted TRODELVY solution into the infusion bag. Do not shake the contents. \n If not used immediately, the infusion bag containing TRODELVY solution can be stored refrigerated at 2°C to 8°C (36°F to 46°F) for up to 24 hours protected from light. After refrigeration, administer diluted solution at room temperature up to 25°C (77°F) within 8 hours (including infusion time). Do Not Freeze or Shake. \n \n Administration \n Administer TRODELVY as an intravenous infusion. First infusion: Administer over 3 hours. Observe patients during the infusion and for at least 30 minutes following the initial dose, for signs or symptoms of infusion-related reactions [see Warning and Precautions (5.3) ] . \n Second and subsequent infusions : Administer over 1 to 2 hours if prior infusions were tolerated. Observe patients during the infusion and for at least 30 minutes after infusion. \n \n \n Protect infusion bag from light. The infusion bag should be covered during administration to the patient until dosing is complete. It is not necessary to cover the infusion tubing or to use light-protective tubing during the infusion. \n An infusion pump may be used. \n Do not mix TRODELVY, or administer in the same intravenous line, with other medicinal products. \n Upon completion of the infusion, flush the intravenous line with 20 mL 0.9% Sodium Chloride Injection, USP.",
+        "evidence_level": "Drug label (US prescribing information)",
+        "confidence": 0.9,
+        "uncertainty_type": null,
+        "tool_name": "fetch_evidence_receipt",
+        "tool_args": {
+          "max_chars": 6000,
+          "offset": 0,
+          "receipt_id": "er_4d37fda95a99dec3fe407486db1a5f07672c5fc398089e2e63b1f610be6ef5af",
+          "section": "dosage_administration",
+          "selector": "section:dosage_administration"
+        },
+        "verified": false,
+        "claim_type": "drug_safety",
+        "citation_type": "drug_label",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      },
+      {
+        "claim_id": "ph_20",
+        "evidence_handle": "E5bf9a2036bf48624",
+        "evidence_receipt_id": "er_d22c98494955b9e0e7a9925d890752a2b93d761ca6119ba2697f8db69477f292",
+        "source_provenance": {
+          "provenance_version": "2.0.0",
+          "document_id": "doctor_full_94f5c425a4ea",
+          "source_sha256": "94f5c425a4ea017ada4c7a61518fa75576050afcdf65ed224759dbae57f7dad9",
+          "source_version": "2026-04-28",
+          "published_at": "2026-04-28",
+          "text_sha256": "837b32edb41f925886fcd1337316e427ced6da899327791521ee2eb658b2e658",
+          "quality_flags": [
+            "full_text_not_clinically_certified",
+            "source_scope:eligible_with_claim_level_flags",
+            "source_note:资源层候选；未将整篇所有临床数值/表格当作已验收。"
+          ],
+          "pdf_pages": [
+            16
+          ],
+          "block_id": "doctor_full_94f5c425a4ea",
+          "extraction_version": "full-pdf-native-ocr-layout-1",
+          "quality_status": "full_document_unverified",
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "line_range": [
+            936,
+            1002
+          ]
+        },
+        "claim": "CSCO 乳腺癌脑转移专家共识（2025）建议：乳腺癌脑转移患者治疗后随访监测每 1–2 个月一次（含病史、体检、肿瘤标志物与影像），出现临床变化时立即评估；颅内病灶稳定者随访间隔可延长至 3–6 个月。",
+        "citation": "CSCO BCBM consensus 2025, p.16 (corpus_id=doctor_full_94f5c425a4ea)",
+        "source_core_summary": "===== PDF PAGE 16: NATIVE TEXT =====\n===== PDF PAGE 16 =====\nPage 16 of 24                                                                              Translational Breast Cancer Research, 2026\n\n\n Table 2 MD Anderson Cancer Center Graded Prognostic Assessment scoring system\n Prognostic factors                   0 point                  0.5 point                    1.0 point                    1.5 point\n\n KPS                                   ≤50                        60                         70–80                           90–100\n\n Molecular subtype                    TNBC                       HR+                       HER2+/HR−                    HER2+/HR+\n\n Age (years)                           >50                       ≤50                            –                              –\n\n No. of lesions                         >3                       1−3                            –                              –\n HER2, human epidermal growth factor receptor 2; HR, hormone receptor; KPS, Karnofsky Performance Status; TNBC, triple-negative\n breast cancer.\n\n\n\n Table 3 Updated Breast-GPA scoring system\n Prognostic factors                   0 point                  0.5 point                    1.0 point                    1.5 point\n\n KPS                                   ≤60                      70–80                        90–100                            –\n                                                                                                                         +\n Molecular subtype                    TNBC                     Luminal A                        –                  HER2 and Luminal B\n\n Age (years)                           >60                       ≤60                            –                              –\n\n No. of lesions                         >1                         1                            –                              –\n\n Extracranial metastasis               Yes                        No                            –                              –\n GPA, graded prognostic assessment; HER2, human epidermal growth factor receptor 2; KPS, Karnofsky Performance Status; TNBC,\n triple-negative breast cancer.\n\n\n\neffective intervention, median survival ranges from 6 weeks            with HER2+ BCBM succumb to CNS disease progression\nto 2 months. With the clinical treatment strategies,                   despite therapeutic intervention. Thus, owing to the\nthe median survival ranges from 3 to 6 months, and                     elevated prevalence of BMs in HER2-positive BC and the\napproximately 15% of individuals achieve survival beyond               intricate nature of therapeutic decision-making, brain MRI\none year. Death is frequently attributable to progressive              is indicated in a timely manner among individuals harboring\nneurological deterioration. Prognosis is associated with               this molecular subtype who present with neurologic\nhistological grade, CSF protein concentration, primary                 manifestations to facilitate timely diagnosis and prompt\ntumor molecular subtype, patient age, tumor size, presence             therapeutic intervention. However, current guidelines do\nof extracranial metastases, and KPS score at the time of               not recommend routine brain MRI screening for these\ndiagnosis (139).                                                       individuals. BCBM patients are generally recommended to\n                                                                       undergo regular follow-up after diagnosis and treatment,\n                                                                       including a comprehensive assessment comprising medical\nSurveillance and disease monitoring\n                                                                       history review, physical examination, serum tumor marker\nAlthough the annual incidence of BMs is increasing, existing           evaluation, and imaging studies. Post-treatment monitoring\nclinical practice guidelines for BC do not endorse universal           should occur every 1 to 2 months, with prompt medical\nimaging surveillance in patients at risk for BMs owing to              evaluation warranted upon detection of clinical changes. In\ninsufficient evidence of survival benefit. Consequently, the           cases of stable intracranial disease, follow-up intervals may\nmajority of BMs are diagnosed in response to neurological              be extended to a duration of 3 to 6 months (Table 4).\nsymptoms, necessitating prompt and proactive clinical\ninterventions. HER2 positivity is a well-established risk\n                                                                       Conclusions\nfactor for BM. Approximately half of patients with HER2+\nBC will develop BMs during the disease course. BMs in this             This updated consensus establishes a practical and\nsubtype represent a continuous risk and can occur even years           standardized framework for managing BCBM, marking\nafter diagnosis. Moreover, approximately 50% of patients               a shift towards evidence-based and individualized care. It\n\n\n\n© AME Publishing Company.                                         Transl Breast Cancer Res 2026;7:20 | https://dx.doi.org/10.21037/tbcr-25-51",
+        "evidence_level": "Guideline/expert consensus (CSCO 2025)",
+        "confidence": 0.7,
+        "uncertainty_type": null,
+        "tool_name": "read_evidence_page",
+        "tool_args": {
+          "corpus_id": "doctor_full_94f5c425a4ea",
+          "pdf_page": 16
+        },
+        "verified": false,
+        "claim_type": "guideline_recommendation",
+        "citation_type": "local_guideline",
+        "verification_method": null,
+        "verification_evidence": null,
+        "source_agent": "oncology-pharmacy-specialist",
+        "propagation_path": []
+      }
+    ]
+  },
+  "binding_findings": [
+    {
+      "claim_id": "ph_05b",
+      "owner": "oncology-pharmacy-specialist",
+      "reason": "claim_handle_owned_by_another_specialist",
+      "source_handle": "E56538f72b56b0b23",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "ph_08",
+      "owner": "oncology-pharmacy-specialist",
+      "reason": "read_remaining_section_before_citing_label_section",
+      "source_handle": "E045c0b8098eaedfd",
+      "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+    },
+    {
+      "claim_id": "ph_11",
+      "owner": "oncology-pharmacy-specialist",
+      "reason": "claim_handle_owned_by_another_specialist",
+      "source_handle": "Ea04634ff710d0b76",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    },
+    {
+      "claim_id": "ph_11c",
+      "owner": "oncology-pharmacy-specialist",
+      "reason": "claim_handle_owned_by_another_specialist",
+      "source_handle": "E3b34730f4041fed3",
+      "recovery": "Fix: call list_run_receipts to find the exact executed search/label receipt; then call fetch_evidence_receipt with that receipt_id (and the hit/section selector) to READ the source text; then set the claim's evidence_handle to the read receipt's returned evidence_handle. A search hit handle (…:hit:N) is not a read handle. If no supporting source exists, remove or qualify the claim and disclose that."
+    }
+  ],
+  "independent_review": {
+    "status": "not_required"
+  }
+}

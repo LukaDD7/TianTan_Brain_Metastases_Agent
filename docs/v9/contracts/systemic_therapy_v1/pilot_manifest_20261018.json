@@ -1,0 +1,129 @@
+{
+  "record_version": "1.0.0",
+  "date": "2026-10-18",
+  "contract_version": "1.0.0-rc.1",
+  "diagnostic_run_revision": "rc1.pilot-fix.2",
+  "payload_version": "2.0.0",
+  "application_release_bumped": false,
+  "v2_default_enabled": false,
+  "git_baseline": "1f2edc572f272ecdd51826dc3b59577f08080b4b",
+  "after_commit": null,
+  "clinical_quality_validated": false,
+  "clinical_acceptance": "not_passed_or_completed",
+  "evidence_mode": "standard_not_doctor_only",
+  "controlled_ablation_executed": false,
+  "model_connectivity": [
+    {
+      "requested_model": "gpt-5.4",
+      "returned_model": "gpt-5.4-2026-03-05",
+      "status": "success",
+      "finish_reason": "stop"
+    },
+    {
+      "requested_model": "gpt-5.4-nano",
+      "returned_model": "gpt-5.4-nano-2026-03-17",
+      "status": "success",
+      "finish_reason": "stop"
+    }
+  ],
+  "initial_receipt": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/execution_receipt.json",
+  "primary_only_receipt": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/after_fix2_primary/execution_receipt.json",
+  "changed_source_files_vs_initial_frozen_rc1": [
+    "core/sa_configs.py",
+    "core/evidence_policy.py",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py",
+    "skills/molecular_evidence_tools/scripts/api_tools.py",
+    "nodes/node_citation_verify/scripts/verify_citations.py"
+  ],
+  "initial_source_sha256": {
+    "core/v9_orchestrator_graph.py": "dad0fe6a676916a6787d8056e20ee88666fe49b7b7c6c82a38a54a0146e78d57",
+    "core/v9_state.py": "a2b055102265faff7c002b30393c05677df2bef769cb7e761c7e9dae5211525c",
+    "core/sa_configs.py": "965794fff0fc5f84e0ad49fe17430cd0e857ea68d672e39bc990c8882d739866",
+    "core/evidence_policy.py": "b98757e145a197e7313e7e29d54ab4b2cb8888de0979aaeefcc26cb87926b39c",
+    "schemas/v6_expert_schemas.py": "6e03ab14df5dae9d92d17222de17f10b00a9f8bc0df17f42561b13a677a2968f",
+    "schemas/systemic_therapy.py": "4505d0cc0833e73406a348e31243c2ec636d592e4d7f3694b43d642b292eafd2",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "ff7b349afbd7f2ff229fe77fd19793686166e8e75504ff658547c6055859ed62",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "4669b12392c36bca3a721c79308a9b899dae96cf5a61207efddc1960c6c298d3",
+    "skills/universal_bm_mdt_skill/SKILL.md": "5fcfa8e3e8566b7620ed54ebcb6c37ff540328994d32f42658eb3e1acf1938f8",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "949622c621dd8a9f7a53575f3586e393f4763a48b44bb351a5a646710accec86",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "c5722378cc5ba7eda33ee07adcb2bcc49ec85ae065009942164bf8935070a89a",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "2c8c05a49e0d6f8573d1e9964a04e93b10e6ab1b45b1651e6a312380de926eb2",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "095004cd71293e81f6c40fbd1e4f9f8e6d8a4ec2df8b02bec1537eec21571e83"
+  },
+  "final_source_sha256": {
+    "core/v9_orchestrator_graph.py": "dad0fe6a676916a6787d8056e20ee88666fe49b7b7c6c82a38a54a0146e78d57",
+    "core/v9_state.py": "a2b055102265faff7c002b30393c05677df2bef769cb7e761c7e9dae5211525c",
+    "core/sa_configs.py": "e0e6ebf972d75df28518b4afc4412dcb1a715488ebe33f99e0f434f26f616c44",
+    "core/evidence_policy.py": "74520841eeb87af17bdaad534ed614e276c36533cb2d3b6265657bc1936dcd75",
+    "schemas/v6_expert_schemas.py": "6e03ab14df5dae9d92d17222de17f10b00a9f8bc0df17f42561b13a677a2968f",
+    "schemas/systemic_therapy.py": "4505d0cc0833e73406a348e31243c2ec636d592e4d7f3694b43d642b292eafd2",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "4669b12392c36bca3a721c79308a9b899dae96cf5a61207efddc1960c6c298d3",
+    "skills/universal_bm_mdt_skill/SKILL.md": "5fcfa8e3e8566b7620ed54ebcb6c37ff540328994d32f42658eb3e1acf1938f8",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "bc100e68fb18d3e358dee3e9ed01fabff01ee7d5510f16ef0fcd74546f85e98f",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "eefb7b82e42340736b9481ca092d85c4d9a4d19fe9a7386d96907478dc6a311d",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "a76ffa2b3e719283defd6d0ecb4c9a94c6fad2ce9410f6598fcad687d1516f16",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "095004cd71293e81f6c40fbd1e4f9f8e6d8a4ec2df8b02bec1537eec21571e83"
+  },
+  "additional_test_source_sha256": {
+    "tests/unit/test_systemic_contract_v2.py": "8c09aefb17ec0f6f7c669ed5699267c489857b59a245ce1d5acd75edfd2ed00c",
+    "nodes/node_citation_verify/tests/unit/test_node_citation_verify.py": "7198c14dbb7f53cca06114ce6aff122d34c72aa0616291127a55089c04904381"
+  },
+  "engineering": {
+    "passed": 592,
+    "skipped": 1,
+    "failed": 0,
+    "errors": 0,
+    "junit": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/engineering_final.xml",
+    "junit_sha256": "15e12853bc9a7fe891d45dff900a8d866a3967b74c4ad66b9924fdf8e4a1dede",
+    "raw_testsuite": {
+      "name": "pytest",
+      "errors": "0",
+      "failures": "0",
+      "skipped": "1",
+      "tests": "593",
+      "time": "10.683",
+      "timestamp": "2026-10-18T10:05:31.651914+08:00",
+      "hostname": "LukaMac-4.local"
+    }
+  },
+  "historical_reports": [
+    {
+      "case_id": "Set-2_Case16",
+      "path": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/mdt_session_0ee6ea77/report.json",
+      "sha256_before": "c9316fea1b6ffc41f29a337cfa7c3fee2e0b2ec4fc76e5c81897c76436a0be70",
+      "sha256_after": "c9316fea1b6ffc41f29a337cfa7c3fee2e0b2ec4fc76e5c81897c76436a0be70",
+      "unchanged": true
+    },
+    {
+      "case_id": "Set-1_Case8",
+      "path": "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/mdt_session_45b23abd/report.json",
+      "sha256_before": "26b7ce302779e9ac800a81fedc0800298f2adbd94aa66b6a328931599507694e",
+      "sha256_after": "26b7ce302779e9ac800a81fedc0800298f2adbd94aa66b6a328931599507694e",
+      "unchanged": true
+    }
+  ],
+  "secret_handling_check": {
+    "checked_at": "2026-10-18T02:27:37.689599+00:00",
+    "env_file_mode": "0o600",
+    "env_git_ignored": true,
+    "env_tracked": false,
+    "plaintext_azure_key_found_in_review_or_pilot_text_artifacts": false,
+    "matching_artifact_count": 0,
+    "scan_scope": "pilot and contract files under 40MB, excluding db/sqlite/png/pdf; exact in-memory secret matching; no secret values emitted"
+  },
+  "artifacts": {
+    "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/PILOT_REVIEW_20261018.md": "4531f7883135dd24269918f915d816b4b4cc769676d52828ab21ccc1920e67c8",
+    "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/docs/v9/contracts/systemic_therapy_v1/PILOT_20261018.md": "beb33b1c614dc03ff85fd74556aa5833c150c1b4adeec816ca32d09db5c29544",
+    "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/docs/v9/contracts/systemic_therapy_v1/PILOT_VERSION_DIFF_20261018.md": "b5529cceea70616e4752920750724b53986ef6d013f4cc477d49f240bbc8c2c3",
+    "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/final_review/rc1_to_pilot.patch": "fdd81f081679980b7d511cc4adbb918fc5da19f6a1baa9b565f244157388938a",
+    "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/traces/systemic_contract_rc1/two_case_pilot_20261018/trace_label_provenance_check_final.json": "97f8472d40ae1500b04702dfee176aa246afa0953a36836d0a5545d2986d22e8"
+  }
+}

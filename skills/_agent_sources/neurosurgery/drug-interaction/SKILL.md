@@ -1,11 +1,8 @@
 ---
 name: drug-interaction
-description: Drug-drug interaction lookup. Use when evaluating combinations of systemic therapy, AEDs, steroids, anticoagulants, antiplatelets, or perioperative medications.
+description: "Deterministic NLM RxNav API lookup returning interaction_severity, mechanism, and recommendation for a drug pair. MUST be called when a patient is on two or more medications and a new drug or surgery is being considered — never infer interaction severity from training data."
 ---
 
-# Drug Interaction
+Query once per drug pair. Cover all new combinations being introduced. Do not infer CYP or DDI risk from memory.
 
-Use the RxNav interaction script for medication interaction checks. Do not infer
-high-risk interactions from memory alone.
-
-For command details, read `/skills/drug_interaction_skill/SKILL.md`.
+Full protocol: `/skills/drug_interaction_skill/SKILL.md`

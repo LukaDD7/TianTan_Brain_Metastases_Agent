@@ -1,0 +1,127 @@
+{
+  "contract_id": "TTBM-SYSTEMIC-THERAPY",
+  "contract_version": "1.0.0-rc.1",
+  "status": "ENGINEERING_RC_PENDING_CLINICAL",
+  "date": "2026-10-17",
+  "implementation_git_commit": null,
+  "git_state": "uncommitted_working_tree",
+  "baseline": {
+    "git_branch": "v9-langgraph-refactor",
+    "git_commit": "1f2edc572f272ecdd51826dc3b59577f08080b4b",
+    "declared_agents_version": "v9.0.0-beta.3",
+    "observed_contract_version": null,
+    "note": "现有实现未声明本contract版本；不是已经实现的v0合同，也未把应用版本升级为beta.4。"
+  },
+  "application_release_changed": false,
+  "systemic_contract_v2_default": false,
+  "components": {
+    "systemic_payload": "2.0.0",
+    "systemic_assessment": "1.0.0",
+    "provenance": "2.0.0",
+    "label_result": "2.0.0",
+    "manifest": "1.0.0"
+  },
+  "engineering_validation": {
+    "passed": 582,
+    "failed": [],
+    "skipped": [
+      {
+        "name": "test_live_oncokb_query_shapes_when_enabled",
+        "reason": "Set RUN_LIVE_ONCOKB=1 and ONCOKB_API_KEY to run live OncoKB query checks."
+      }
+    ],
+    "new_boundary_test_cases": 40,
+    "junit_xml": "workspace/traces/systemic_contract_rc1/engineering_tests.xml",
+    "git_diff_check": "passed",
+    "command": "PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q tests/unit nodes/*/tests/unit skills_orchestrator/triage_skill/tests/unit skills_sa/*/tests/unit skills/clinical_evidence_retrieval/tests/unit skills/universal_bm_mdt_skill/tests/test_format_report.py skills/prognostic_scoring_skill/tests/test_calculate_ds_gpa.py"
+  },
+  "resource": {
+    "manifest_id": "doctor_bm_20261007_audited_v1",
+    "manifest_context": {
+      "evidence_policy": "doctor_collection_only",
+      "manifest_paths": [
+        "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/references/doctor_brain_metastasis_20261007/runtime_manifest.effa0297e7d7.json"
+      ],
+      "manifest_hashes": {
+        "/Users/lucachangretta/Agent_Workspace/TiantanBM_Agent_V9_LangGraph/workspace/references/doctor_brain_metastasis_20261007/runtime_manifest.effa0297e7d7.json": "effa0297e7d719d615f7b8fcd117dee92a029f9ab97e32d329067c8a37a1f639"
+      },
+      "allowed_manifest_ids": [
+        "doctor_bm_20261007_audited_v1"
+      ]
+    },
+    "registered_documents": 10,
+    "registered_blocks": 26,
+    "archive_sha256": "532392fdaa42610604c161b57e759848aa58acf8642bdadad5d78b80b93184a2",
+    "full_collection_registered": false,
+    "snapshot_hash": "effa0297e7d719d615f7b8fcd117dee92a029f9ab97e32d329067c8a37a1f639"
+  },
+  "clinical_validation": {
+    "status": "not_completed",
+    "new_mdt_reports_completed": 0,
+    "actual_model_ids": null,
+    "cli_smoke_receipt": "workspace/traces/systemic_contract_rc1/cli_smoke/receipt.json",
+    "execution_receipt": "workspace/traces/systemic_contract_rc1/evaluation_attempt/receipt.json",
+    "blocker": "missing_model_api_credentials",
+    "physician_gold": "not_pre_registered",
+    "A_D_ablation": "not_executed",
+    "quality_improvement_claimed": false
+  },
+  "retrieval_probe": "workspace/traces/systemic_contract_rc1/retrieval_probe_final.json",
+  "evaluation_plan": "workspace/traces/systemic_contract_rc1/evaluation_release/experiment_plan.json",
+  "physician_review_template": "workspace/traces/systemic_contract_rc1/evaluation_release/physician_review_template.json",
+  "requirement_status": {
+    "CT-01": "engineering_implemented; actual_model_behavior_pending",
+    "CT-02": "engineering_implemented; actual_model_behavior_pending",
+    "CT-03": "engineering_implemented; actual_model_behavior_pending",
+    "CT-04": "selected_page_blocks_implemented; bbox_and_claim_specific_numeric_visual_review_not_automated",
+    "CT-05": "engineering_implemented; actual_model_behavior_pending",
+    "CT-06": "engineering_implemented; actual_model_behavior_pending",
+    "CT-07": "engineering_implemented; actual_model_behavior_pending",
+    "CT-08": "engineering_implemented; actual_model_behavior_pending",
+    "CT-09": "tool_worker_and_replay_guards_verified; real_model_run_not_completed",
+    "CT-10": "engineering_implemented; actual_model_behavior_pending",
+    "CT-11": "engineering_implemented; actual_model_behavior_pending",
+    "CT-12": "engineering_implemented; actual_model_behavior_pending",
+    "CT-13": "engineering_implemented; actual_model_behavior_pending",
+    "CT-14": "engineering_implemented; actual_model_behavior_pending",
+    "CT-15": "engineering_implemented; actual_model_behavior_pending",
+    "CT-16": "engineering_implemented; actual_model_behavior_pending",
+    "CT-17": "engineering_implemented; actual_model_behavior_pending",
+    "CT-18": "582_passed_1_skipped",
+    "CT-19": "not_completed; missing_model_credentials_and_physician_gold",
+    "CT-20": "source_input_manifest_fingerprints_saved; actual_model_ids_unavailable_without_run"
+  },
+  "source_file_sha256": {
+    ".gitignore": "e36240240e4790bdc3ead9e4c4a77d3bb0bcd8133bd5047e51ca8a68fd289442",
+    "core/evidence_policy.py": "b98757e145a197e7313e7e29d54ab4b2cb8888de0979aaeefcc26cb87926b39c",
+    "core/sa_configs.py": "965794fff0fc5f84e0ad49fe17430cd0e857ea68d672e39bc990c8882d739866",
+    "core/v9_orchestrator_graph.py": "dad0fe6a676916a6787d8056e20ee88666fe49b7b7c6c82a38a54a0146e78d57",
+    "core/v9_state.py": "a2b055102265faff7c002b30393c05677df2bef769cb7e761c7e9dae5211525c",
+    "nodes/node_citation_verify/scripts/verify_citations.py": "2c8c05a49e0d6f8573d1e9964a04e93b10e6ab1b45b1651e6a312380de926eb2",
+    "nodes/node_citation_verify/tests/unit/test_node_citation_verify.py": "7198c14dbb7f53cca06114ce6aff122d34c72aa0616291127a55089c04904381",
+    "schemas/systemic_therapy.py": "4505d0cc0833e73406a348e31243c2ec636d592e4d7f3694b43d642b292eafd2",
+    "schemas/v6_expert_schemas.py": "6e03ab14df5dae9d92d17222de17f10b00a9f8bc0df17f42561b13a677a2968f",
+    "scripts/build_doctor_evidence_manifest.py": "1f16973321a8e920a38cf0c780e9b59f9131bcb2e84d827deeac9b4ba92ed28a",
+    "scripts/run_systemic_contract_eval.py": "eb60dbfbcaae248127aabb566354a77fe8aa9bedee51e8d997bf2a2a0f64c6ca",
+    "skills/clinical_evidence_retrieval/contracts/output.py": "c59a0bcaaa4e3caa35257c56a245c887e920d64261347c88040aeb25f67272a7",
+    "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+    "skills/clinical_evidence_retrieval/scripts/search_evidence.py": "949622c621dd8a9f7a53575f3586e393f4763a48b44bb351a5a646710accec86",
+    "skills/molecular_evidence_tools/data/drug_name_aliases.json": "12f32b0e12aca9f1cb1d97383e5b7c36ff6aed16e8792f182f23f3f1b7d19e0f",
+    "skills/molecular_evidence_tools/reference/drug_label_v2.md": "e563bf32bacf5e688461bdc682c911cf8069da191960f98d0dddf04b50ea5716",
+    "skills/molecular_evidence_tools/scripts/api_tools.py": "c5722378cc5ba7eda33ee07adcb2bcc49ec85ae065009942164bf8935070a89a",
+    "skills/universal_bm_mdt_skill/SKILL.md": "5fcfa8e3e8566b7620ed54ebcb6c37ff540328994d32f42658eb3e1acf1938f8",
+    "skills/universal_bm_mdt_skill/scripts/format_report.py": "095004cd71293e81f6c40fbd1e4f9f8e6d8a4ec2df8b02bec1537eec21571e83",
+    "skills_sa/evidence_auditor_sa/SKILL.md": "4669b12392c36bca3a721c79308a9b899dae96cf5a61207efddc1960c6c298d3",
+    "skills_sa/primary_oncology_sa/SKILL.md": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+    "skills_sa/primary_oncology_sa/v2/SKILL.md": "ff7b349afbd7f2ff229fe77fd19793686166e8e75504ff658547c6055859ed62",
+    "tests/unit/test_molecular_evidence_tools.py": "756a3443b783b516a03147bd4bd02d70b65c1244748a1753c9c1db7aabe054f9",
+    "tests/unit/test_systemic_contract_v2.py": "0234581ff4b45bde90578f47db944f796a81eb267c61cd8595f17fe0f629e429"
+  },
+  "draft_document_hashes_preserved": true,
+  "rc_document_sha256": {
+    "README.md": "e34c595ff3b5453efe9daeac180e248561767ac3067e54adebd9bdf435b2404b",
+    "CONTRACT_RC1.md": "c48b69de9069f441aabce312e0c6151af590a84b541c04c6847b3bbe81ef50d5",
+    "IMPLEMENTATION_RC1.md": "dc02d0385b07de41845142f33942aecc34eba1e39d62b729d63a25130282f501",
+    "VERSION_DIFF_RC1.md": "8a98d0aa33426af27e768c2f3a9c0ec99e73a8db4c0a74c816c687bb6d9438dc"
+  }
+}

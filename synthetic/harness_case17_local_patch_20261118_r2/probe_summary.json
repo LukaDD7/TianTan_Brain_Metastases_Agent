@@ -1,0 +1,208 @@
+{
+  "probe": "case17_saved_pharmacy_local_patch_and_exact_review",
+  "source_thread_id": "harness-live-case17-20261118-r1",
+  "thread_id": "harness-case17-local-patch-20261118-r2",
+  "source_session_read_only": true,
+  "new_full_case": false,
+  "new_triage_or_other_sa": false,
+  "new_pharmacy_deepagent_or_evidence_retrieval": false,
+  "clinical_approval": false,
+  "started_at_utc": "2026-11-18T03:26:43.271274+00:00",
+  "source_fingerprint": "d2ea54efbd82334f57404f3e8734f2c2a1ad055a854f121cb2fbb5766220ae26",
+  "tracked_working_tree_clean": false,
+  "selected_tasks": [
+    {
+      "finding_id": "binding_ph_08",
+      "target_field": "ph_08",
+      "kind": "evidence_handle",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "target_field": "fact_checks.neutrophils",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "target_field": "fact_checks.prior_toxicity",
+      "kind": "source_quote",
+      "review_status": "unresolved"
+    }
+  ],
+  "attempts": [
+    {
+      "finding_id": "binding_ph_08",
+      "kind": "evidence_handle",
+      "prompt_chars": 14888,
+      "started_at_utc": "2026-11-18T03:26:43.276681+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "evidence_handle",
+        "evidence_handle": "E045c0b8098eaedfd",
+        "evidence_receipt_id": "er_2309344841d2fc283a0b14ab54723dbe20a156746bb947623d51de78e729b059",
+        "source_quote": null
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/2",
+      "ended_at_utc": "2026-11-18T03:26:56.361752+00:00"
+    },
+    {
+      "finding_id": "wv_ef72b8a406e4a101",
+      "kind": "source_quote",
+      "prompt_chars": 1028,
+      "started_at_utc": "2026-11-18T03:26:56.365548+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "第3周期化疗后IV度中性粒细胞、血小板减少"
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/3",
+      "ended_at_utc": "2026-11-18T03:27:00.065744+00:00"
+    },
+    {
+      "finding_id": "wv_bdb97c3c3863a40a",
+      "kind": "source_quote",
+      "prompt_chars": 1077,
+      "started_at_utc": "2026-11-18T03:27:00.068973+00:00",
+      "status": "patched",
+      "patch": {
+        "kind": "source_quote",
+        "evidence_handle": "",
+        "evidence_receipt_id": "",
+        "source_quote": "粒缺性发热"
+      },
+      "binding_findings": [
+        {
+          "claim_id": "ph_08",
+          "owner": "oncology-pharmacy-specialist",
+          "reason": "read_remaining_section_before_citing_label_section",
+          "source_handle": "E045c0b8098eaedfd",
+          "recovery": "Fix: the cited label section was only partially read. Re-read the SAME source handle with fetch_evidence_receipt(receipt_id=…, offset=continuation_offset, max_chars=6000) starting from offset 0 and continuing until continuation_offset is null, then cite the FIRST read receipt's evidence_handle (Python recomputes coverage across all reads of that section). Alternatively narrow the claim to only the actually read window."
+        }
+      ],
+      "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/4",
+      "ended_at_utc": "2026-11-18T03:27:03.725792+00:00"
+    }
+  ],
+  "workflow_validation": {
+    "validation_version": "1.0.0",
+    "status": "issues",
+    "scope": "structure_receipts_and_identified_fact_candidates",
+    "findings": [
+      {
+        "finding_id": "wv_01d89967725d6166",
+        "kind": "patient_fact",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "fact_checks.current_medications",
+        "description": "所引患者原句不是原始病历子串（来源：原始病历）",
+        "repair_instruction": "回读原始病历，不能引用其他SA的改写作为原始事实。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_88c71b698d22dddd",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-01",
+        "description": "自报取证完成但没有可验证回执",
+        "repair_instruction": "按真实记录区分未查、失败、部分正文或策略限制。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_3806ce35dd063b1b",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-02",
+        "description": "药品/途径身份不匹配或需要人工确认",
+        "repair_instruction": "使用规范成分、途径与逐组件来源对账；未知身份不能自动认可。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_131b2bb9e5983a2e",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-02",
+        "description": "所声明药物的必需标签章节未逐项回读：sacituzumab govitecan",
+        "repair_instruction": "按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_f2fbc245731d1bd7",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-04",
+        "description": "药品/途径身份不匹配或需要人工确认",
+        "repair_instruction": "使用规范成分、途径与逐组件来源对账；未知身份不能自动认可。",
+        "option_ids": [],
+        "evidence_ids": []
+      },
+      {
+        "finding_id": "wv_20277f88fea52563",
+        "kind": "missing_evidence",
+        "owner": "oncology-pharmacy-specialist",
+        "severity": "major",
+        "location": "evidence_obligations.OB-04",
+        "description": "所声明药物的必需标签章节未逐项回读：eribulin",
+        "repair_instruction": "按该组件和required_sections读取真实章节；部分正文可引用，但未满足的任务保持partial_content。",
+        "option_ids": [],
+        "evidence_ids": []
+      }
+    ],
+    "clinical_approval": false
+  },
+  "awaiting_review_count": 6,
+  "review_status": "incomplete",
+  "review_errors": [
+    "Submitted revision projection failed: ValueError: Submitted revision requires one exact, successful structured generation before clinical review: oncology-pharmacy-specialist:binding_ph_17"
+  ],
+  "resolutions": [],
+  "task_statuses": {
+    "oncology-pharmacy-specialist:binding_ph_08": "unresolved",
+    "oncology-pharmacy-specialist:binding_ph_11": "awaiting_clinical_review",
+    "oncology-pharmacy-specialist:binding_ph_17": "awaiting_clinical_review",
+    "oncology-pharmacy-specialist:wv_ef72b8a406e4a101": "awaiting_clinical_review",
+    "oncology-pharmacy-specialist:wv_bdb97c3c3863a40a": "awaiting_clinical_review",
+    "oncology-pharmacy-specialist:wv_90da7ebc7d2a6590": "resolved",
+    "oncology-pharmacy-specialist:wv_58e7bd0af48db770": "resolved",
+    "oncology-pharmacy-specialist:wv_3806ce35dd063b1b": "resolved",
+    "oncology-pharmacy-specialist:wv_131b2bb9e5983a2e": "resolved",
+    "oncology-pharmacy-specialist:wv_f2fbc245731d1bd7": "resolved",
+    "oncology-pharmacy-specialist:wv_20277f88fea52563": "resolved",
+    "oncology-pharmacy-specialist:wv_a2b0292f187fce67": "resolved",
+    "oncology-pharmacy-specialist:wv_6025a1027d2cdfc0": "resolved",
+    "oncology-pharmacy-specialist:wv_26915fc916f25081": "resolved",
+    "oncology-pharmacy-specialist:binding_ph_05b": "awaiting_clinical_review",
+    "oncology-pharmacy-specialist:binding_ph_11c": "awaiting_clinical_review"
+  },
+  "source_unchanged": "d2d566de186cd643b97fd9b2799db0fc6931805c1c525d483bf33393dd309dd8",
+  "completed_at_utc": "2026-11-18T03:27:03.880708+00:00",
+  "output_id": "harness-live-case17-20261118-r1/oncology-pharmacy-specialist/4"
+}

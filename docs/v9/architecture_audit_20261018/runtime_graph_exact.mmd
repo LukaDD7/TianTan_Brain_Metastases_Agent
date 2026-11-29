@@ -1,0 +1,82 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	node_triage(node_triage)
+	call_specialist_stage_1(call_specialist_stage_1)
+	aggregate_stage_1(aggregate_stage_1)
+	call_specialist_stage_2(call_specialist_stage_2)
+	aggregate_stage_2(aggregate_stage_2)
+	node_sa_completion_gate(node_sa_completion_gate)
+	node_orchestrator_sa_preflight_review(node_orchestrator_sa_preflight_review)
+	node_orchestrator_failure_arbitration(node_orchestrator_failure_arbitration)
+	node_prepare_sa_revisions(node_prepare_sa_revisions)
+	call_specialist_revision(call_specialist_revision)
+	aggregate_sa_revisions(aggregate_sa_revisions)
+	node_cross_validate(node_cross_validate)
+	node_conflict_calculate(node_conflict_calculate)
+	aggregate_phase_1_5(aggregate_phase_1_5)
+	node_debate(node_debate)
+	node_orchestrator_review(node_orchestrator_review)
+	node_citation_verify(node_citation_verify)
+	node_inline_citation_audit(node_inline_citation_audit)
+	node_inline_citation_patch(node_inline_citation_patch)
+	node_evidence_audit(node_evidence_audit)
+	node_gate_1(node_gate_1)
+	node_gate_2(node_gate_2)
+	node_gate_3(node_gate_3)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> node_triage;
+	aggregate_phase_1_5 -.-> node_debate;
+	aggregate_phase_1_5 -.-> node_orchestrator_review;
+	aggregate_sa_revisions --> node_sa_completion_gate;
+	aggregate_stage_1 -.-> aggregate_stage_2;
+	aggregate_stage_1 -.-> call_specialist_stage_2;
+	aggregate_stage_2 --> node_sa_completion_gate;
+	call_specialist_revision --> aggregate_sa_revisions;
+	call_specialist_stage_1 --> aggregate_stage_1;
+	call_specialist_stage_2 --> aggregate_stage_2;
+	node_citation_verify --> node_inline_citation_audit;
+	node_conflict_calculate --> aggregate_phase_1_5;
+	node_cross_validate --> aggregate_phase_1_5;
+	node_debate --> node_orchestrator_review;
+	node_evidence_audit --> node_gate_1;
+	node_gate_1 -.-> node_gate_2;
+	node_gate_1 -.-> node_orchestrator_failure_arbitration;
+	node_gate_1 -.-> node_orchestrator_review;
+	node_gate_2 -.-> node_gate_3;
+	node_gate_2 -.-> node_orchestrator_failure_arbitration;
+	node_gate_2 -.-> node_orchestrator_review;
+	node_gate_3 -.-> __end__;
+	node_gate_3 -.-> node_orchestrator_failure_arbitration;
+	node_gate_3 -.-> node_orchestrator_review;
+	node_inline_citation_audit -.-> node_evidence_audit;
+	node_inline_citation_audit -.-> node_inline_citation_patch;
+	node_inline_citation_audit -.-> node_orchestrator_failure_arbitration;
+	node_inline_citation_audit -.-> node_orchestrator_review;
+	node_inline_citation_patch --> node_inline_citation_audit;
+	node_orchestrator_failure_arbitration -.-> __end__;
+	node_orchestrator_failure_arbitration -.-> node_conflict_calculate;
+	node_orchestrator_failure_arbitration -.-> node_cross_validate;
+	node_orchestrator_failure_arbitration -.-> node_evidence_audit;
+	node_orchestrator_failure_arbitration -.-> node_gate_2;
+	node_orchestrator_failure_arbitration -.-> node_gate_3;
+	node_orchestrator_failure_arbitration -.-> node_orchestrator_review;
+	node_orchestrator_failure_arbitration -.-> node_prepare_sa_revisions;
+	node_orchestrator_review --> node_citation_verify;
+	node_orchestrator_sa_preflight_review -.-> __end__;
+	node_orchestrator_sa_preflight_review -.-> node_conflict_calculate;
+	node_orchestrator_sa_preflight_review -.-> node_cross_validate;
+	node_orchestrator_sa_preflight_review -.-> node_prepare_sa_revisions;
+	node_prepare_sa_revisions -.-> __end__;
+	node_prepare_sa_revisions -.-> call_specialist_revision;
+	node_sa_completion_gate -.-> node_orchestrator_failure_arbitration;
+	node_sa_completion_gate -.-> node_orchestrator_sa_preflight_review;
+	node_sa_completion_gate -.-> node_prepare_sa_revisions;
+	node_triage -.-> call_specialist_stage_1;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

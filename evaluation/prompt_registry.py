@@ -1,11 +1,11 @@
 """
 evaluation/prompt_registry.py
 ==============================
-WP-G: Prompt Registry — v8.5.0
+V9 Prompt Registry
 
 设计：
-- get_current_prompt_hashes(): 扫描 agents/*_prompt.py，计算每个 PROMPT 常量的 SHA-256
-  复用 utils.subagent_full_logging._hash_prompt_texts 的同一算法（SHA-256[:16] 指纹）
+- get_current_prompt_hashes(): 扫描 V9 skill prompt files，计算每个 SKILL.md
+  prompt body 的 SHA-256[:16] 指纹。
 - append_to_registry(): 把 {timestamp, git_commit, prompt_hashes} 追加到
   workspace/evolution/prompt_registry.jsonl（append-only，不删历史记录）
 - 每次 import / 启动时自动调用一次（lazy，但保证至少一行/启动）
@@ -16,7 +16,6 @@ Append-only 语义：prompt_registry.jsonl 只增不减，历史记录永不删�
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -29,19 +28,17 @@ from typing import Dict
 # ──────────────────────────────────────────────────────────────────────────────
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_AGENTS_DIR = _PROJECT_ROOT / "agents"
 _REGISTRY_PATH = _PROJECT_ROOT / "workspace" / "evolution" / "prompt_registry.jsonl"
 
-# 7 个 SA prompt 文件与其主常量的映射（不含 orchestrator/triage，与 WP-D D.4.5 对齐）
-# key = sa_name (used in prompt_hashes dict), value = (module_file, constant_name)
-_SA_PROMPT_MAP: Dict[str, tuple[str, str]] = {
-    "imaging":             ("imaging_prompt.py",            "IMAGING_SYSTEM_PROMPT"),
-    "medical_oncology":    ("medical_oncology_prompt.py",   "MEDICAL_ONCOLOGY_SYSTEM_PROMPT"),
-    "neurosurgery":        ("neurosurgery_prompt.py",       "NEUROSURGERY_SYSTEM_PROMPT"),
-    "radiation":           ("radiation_prompt.py",          "RADIATION_SYSTEM_PROMPT"),
-    "molecular_pathology": ("molecular_pathology_prompt.py","MOLECULAR_PATHOLOGY_SYSTEM_PROMPT"),
-    "auditor":             ("auditor_prompt.py",            "AUDITOR_SYSTEM_PROMPT"),
-    "primary_oncology":    ("primary_oncology_prompt.py",   "PRIMARY_ONCOLOGY_SYSTEM_PROMPT"),
+# V9 prompt files.  key = stable prompt id; value = path relative to project root.
+_PROMPT_FILE_MAP: Dict[str, str] = {
+    "triage": "skills_orchestrator/triage_skill/SKILL.md",
+    "imaging": "skills_sa/imaging_sa/SKILL.md",
+    "primary_oncology": "skills_sa/primary_oncology_sa/SKILL.md",
+    "neurosurgery": "skills_sa/neurosurgery_sa/SKILL.md",
+    "radiation": "skills_sa/radiation_sa/SKILL.md",
+    "molecular_pathology": "skills_sa/molecular_pathology_sa/SKILL.md",
+    "evidence_auditor": "skills_sa/evidence_auditor_sa/SKILL.md",
 }
 
 
@@ -49,30 +46,26 @@ _SA_PROMPT_MAP: Dict[str, tuple[str, str]] = {
 # 内部工具
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _load_prompt_text(module_file: str, constant_name: str) -> str:
-    """动态加载 agents/*_prompt.py 并读取指定常量的文本值。"""
-    path = _AGENTS_DIR / module_file
+def _strip_yaml_frontmatter(content: str) -> str:
+    """Return the prompt body after optional YAML frontmatter."""
+    if not content.startswith("---"):
+        return content
+    end = content.find("---", 3)
+    if end == -1:
+        return content
+    return content[end + 3:].lstrip("\n")
+
+
+def _load_prompt_text(relative_path: str) -> str:
+    """Read a V9 SKILL.md prompt body."""
+    path = _PROJECT_ROOT / relative_path
     if not path.exists():
         raise FileNotFoundError(f"Prompt file not found: {path}")
-
-    spec = importlib.util.spec_from_file_location(module_file.replace(".py", ""), path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load spec for {path}")
-
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore[attr-defined]
-
-    value = getattr(mod, constant_name, None)
-    if value is None:
-        raise AttributeError(
-            f"Constant '{constant_name}' not found in {module_file}"
-        )
-    return str(value)
+    return _strip_yaml_frontmatter(path.read_text(encoding="utf-8"))
 
 
 def _hash_prompt_text(text: str) -> str:
     """
-    与 utils.subagent_full_logging._hash_prompt_texts 相同的算法：
     SHA-256 hex digest 前 16 字符。
     """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -101,23 +94,22 @@ def _get_git_commit() -> str:
 
 def get_current_prompt_hashes() -> Dict[str, str]:
     """
-    扫描 agents/*_prompt.py，计算 7 个 SA prompt 常量的 SHA-256[:16] 指纹。
+    扫描 V9 skill prompts，计算 SHA-256[:16] 指纹。
 
     Returns:
         dict[sa_name, sha256_prefix_16]
-        e.g. {"imaging": "b8265313bf259e5e", "medical_oncology": "...", ...}
+        e.g. {"imaging": "b8265313bf259e5e", "triage": "...", ...}
 
     Notes:
-        - 使用与 utils.subagent_full_logging._hash_prompt_texts 相同的算法
         - 若某个 prompt 文件缺失，对应 key 的值为 "MISSING:<error>"
     """
     hashes: Dict[str, str] = {}
-    for sa_name, (module_file, constant_name) in _SA_PROMPT_MAP.items():
+    for prompt_id, relative_path in _PROMPT_FILE_MAP.items():
         try:
-            text = _load_prompt_text(module_file, constant_name)
-            hashes[sa_name] = _hash_prompt_text(text)
+            text = _load_prompt_text(relative_path)
+            hashes[prompt_id] = _hash_prompt_text(text)
         except Exception as exc:
-            hashes[sa_name] = f"MISSING:{type(exc).__name__}"
+            hashes[prompt_id] = f"MISSING:{type(exc).__name__}"
     return hashes
 
 

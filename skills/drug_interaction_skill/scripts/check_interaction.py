@@ -61,8 +61,8 @@ def check_drug_interaction(drug1: str, drug2: str) -> str:
         lines.append("[引用格式]: [NLM RxNav Interaction API: DrugBank/ONC High Priority List]")
         return "\n".join(lines)
         
-    except requests.exceptions.RequestException as e:
-        return f"❌ NLM API 请求失败 (网络或超时): {str(e)}。由于缺少直接的交互数据，请根据一般 CYP450 规律进行人工风险提示。"
+    except (requests.exceptions.RequestException, ValueError) as e:
+        return f"❌ NLM API 请求失败 (网络或超时): {str(e)}。本次相互作用状态未知；需核对适用说明书或其他经过验证的药学来源，不能推断没有相互作用。"
 
 def main():
     parser = argparse.ArgumentParser(description="Check drug interactions via NLM RxNav.")

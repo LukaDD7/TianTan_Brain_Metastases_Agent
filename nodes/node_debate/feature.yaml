@@ -1,0 +1,3 @@
+name: node_debate
+type: node
+involves_llm: true

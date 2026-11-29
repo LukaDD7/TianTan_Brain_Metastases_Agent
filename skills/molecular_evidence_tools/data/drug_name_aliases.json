@@ -1,0 +1,357 @@
+{
+  "version": "2026-11-28",
+  "entries": [
+    {
+      "canonical_name": "ivonescimab",
+      "display_name": "Ivonescimab (AK112/SMT112, 依沃西单抗)",
+      "aliases": [
+        "依沃西单抗",
+        "ivonescimab",
+        "AK112",
+        "SMT112"
+      ],
+      "must_not_confuse_with": [
+        "ivosidenib",
+        "TIBSOVO",
+        "艾伏尼布"
+      ],
+      "notes": "PD-1/VEGF-A bispecific antibody; not the IDH1 inhibitor ivosidenib."
+    },
+    {
+      "canonical_name": "ivosidenib",
+      "display_name": "Ivosidenib (TIBSOVO, 艾伏尼布)",
+      "aliases": [
+        "ivosidenib",
+        "TIBSOVO",
+        "艾伏尼布"
+      ],
+      "must_not_confuse_with": [
+        "ivonescimab",
+        "AK112",
+        "SMT112",
+        "依沃西单抗"
+      ],
+      "notes": "IDH1 inhibitor; not the PD-1/VEGF-A bispecific antibody ivonescimab."
+    },
+    {
+      "canonical_name": "levothyroxine",
+      "display_name": "Levothyroxine (左甲状腺素, 优甲乐)",
+      "aliases": [
+        "levothyroxine",
+        "levothyroxine sodium",
+        "左甲状腺素",
+        "左甲状腺素钠",
+        "优甲乐",
+        "Euthyrox"
+      ],
+      "must_not_confuse_with": [
+        "levetiracetam",
+        "左乙拉西坦"
+      ],
+      "notes": "Thyroid hormone replacement; Chinese, English, sodium salt and Euthyrox names denote the same levothyroxine identity."
+    },
+    {
+      "canonical_name": "nivolumab",
+      "display_name": "Nivolumab (纳武利尤单抗, Opdivo)",
+      "aliases": [
+        "nivolumab",
+        "纳武利尤单抗",
+        "Opdivo",
+        "欧狄沃"
+      ],
+      "must_not_confuse_with": [
+        "pembrolizumab",
+        "帕博利珠单抗"
+      ],
+      "notes": "PD-1 inhibitor; Chinese, English and Opdivo names denote the same nivolumab identity."
+    },
+    {
+      "canonical_name": "levetiracetam",
+      "display_name": "Levetiracetam (左乙拉西坦)",
+      "aliases": [
+        "levetiracetam",
+        "左乙拉西坦",
+        "Keppra"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "Antiseizure medication; reconcile patient-record Chinese and English names as one identity."
+    },
+    {
+      "canonical_name": "olaparib",
+      "display_name": "Olaparib (奥拉帕利)",
+      "aliases": [
+        "olaparib",
+        "奥拉帕利"
+      ],
+      "must_not_confuse_with": [
+        "talazoparib",
+        "他拉唑帕利"
+      ],
+      "notes": "PARP inhibitor; Chinese and English names are the same single-drug identity."
+    },
+    {
+      "canonical_name": "talazoparib",
+      "display_name": "Talazoparib (他拉唑帕利)",
+      "aliases": [
+        "talazoparib",
+        "他拉唑帕利"
+      ],
+      "must_not_confuse_with": [
+        "olaparib",
+        "奥拉帕利"
+      ],
+      "notes": "PARP inhibitor; distinct from olaparib despite the shared drug class."
+    },
+    {
+      "canonical_name": "temozolomide",
+      "display_name": "Temozolomide (替莫唑胺)",
+      "aliases": [
+        "替莫唑胺",
+        "temozolomide",
+        "TMZ"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "Alkylating chemotherapy."
+    },
+    {
+      "canonical_name": "capecitabine",
+      "display_name": "Capecitabine (卡培他滨)",
+      "aliases": [
+        "卡培他滨",
+        "capecitabine",
+        "Xeloda"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "Oral fluoropyrimidine prodrug."
+    },
+    {
+      "canonical_name": "pemetrexed",
+      "display_name": "pemetrexed",
+      "aliases": [
+        "pemetrexed",
+        "培美曲塞",
+        "Alimta",
+        "PEMFEXY",
+        "pemetrexed disodium",
+        "培美曲塞二钠"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "pembrolizumab",
+      "display_name": "Pembrolizumab (KEYTRUDA, 帕博利珠单抗)",
+      "aliases": [
+        "pembrolizumab",
+        "帕博利珠单抗",
+        "KEYTRUDA",
+        "可瑞达"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "osimertinib",
+      "display_name": "Osimertinib (TAGRISSO, 奥希替尼)",
+      "aliases": [
+        "osimertinib",
+        "奥希替尼",
+        "TAGRISSO",
+        "泰瑞沙"
+      ],
+      "must_not_confuse_with": [
+        "gefitinib",
+        "Iressa",
+        "吉非替尼"
+      ]
+    },
+    {
+      "canonical_name": "gefitinib",
+      "display_name": "Gefitinib (Iressa, 吉非替尼)",
+      "aliases": [
+        "gefitinib",
+        "吉非替尼",
+        "Iressa",
+        "易瑞沙"
+      ],
+      "must_not_confuse_with": [
+        "osimertinib",
+        "TAGRISSO",
+        "奥希替尼"
+      ]
+    },
+    {
+      "canonical_name": "carboplatin",
+      "display_name": "carboplatin",
+      "aliases": [
+        "carboplatin",
+        "卡铂"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "cisplatin",
+      "display_name": "cisplatin",
+      "aliases": [
+        "cisplatin",
+        "顺铂"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "apatinib",
+      "display_name": "Apatinib (阿帕替尼)",
+      "aliases": [
+        "apatinib",
+        "阿帕替尼"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "bevacizumab",
+      "display_name": "Bevacizumab (Avastin, 贝伐珠单抗)",
+      "aliases": [
+        "bevacizumab",
+        "贝伐珠单抗",
+        "Avastin",
+        "Vegzelma"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "utidelone",
+      "display_name": "Utidelone (优替德隆)",
+      "aliases": [
+        "utidelone",
+        "优替德隆",
+        "乌替德隆"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "camrelizumab",
+      "display_name": "Camrelizumab (卡瑞利珠单抗)",
+      "aliases": [
+        "camrelizumab",
+        "卡瑞利珠单抗",
+        "卡瑞丽珠单抗"
+      ],
+      "quote_safe_aliases": [
+        "camrelizumab",
+        "卡瑞利珠单抗",
+        "卡瑞丽珠单抗"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "卡瑞丽珠单抗 is a source-record spelling variant; preserve the original spelling in quotations."
+    },
+    {
+      "canonical_name": "sacituzumab govitecan",
+      "display_name": "Sacituzumab govitecan (Trodelvy, 戈沙妥珠单抗)",
+      "aliases": [
+        "sacituzumab govitecan",
+        "Trodelvy",
+        "戈沙妥珠单抗"
+      ],
+      "must_not_confuse_with": [
+        "trastuzumab deruxtecan",
+        "德曲妥珠单抗"
+      ]
+    },
+    {
+      "canonical_name": "eribulin",
+      "display_name": "Eribulin (Halaven, 艾立布林)",
+      "aliases": [
+        "eribulin",
+        "eribulin mesylate",
+        "Halaven",
+        "艾立布林"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "paclitaxel",
+      "display_name": "paclitaxel",
+      "aliases": [
+        "paclitaxel",
+        "紫杉醇"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "docetaxel",
+      "display_name": "docetaxel",
+      "aliases": [
+        "docetaxel",
+        "多西他赛"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "trastuzumab",
+      "display_name": "trastuzumab",
+      "aliases": [
+        "trastuzumab",
+        "曲妥珠单抗",
+        "Herceptin"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "trastuzumab deruxtecan",
+      "display_name": "trastuzumab deruxtecan",
+      "aliases": [
+        "trastuzumab deruxtecan",
+        "FAM-TRASTUZUMAB DERUXTECAN-NXKI",
+        "Enhertu",
+        "T-DXd",
+        "德曲妥珠单抗"
+      ],
+      "must_not_confuse_with": [
+        "trastuzumab",
+        "trastuzumab emtansine"
+      ]
+    },
+    {
+      "canonical_name": "tucatinib",
+      "display_name": "tucatinib",
+      "aliases": [
+        "tucatinib",
+        "图卡替尼",
+        "Tukysa"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "iparomlimab/tuvonralimab",
+      "display_name": "iparomlimab/tuvonralimab",
+      "aliases": [
+        "iparomlimab/tuvonralimab",
+        "艾帕洛利托沃瑞利",
+        "艾帕洛利托沃瑞利单抗",
+        "QL1706",
+        "iparomlimab tuv onralimab"
+      ],
+      "must_not_confuse_with": []
+    },
+    {
+      "canonical_name": "irinotecan",
+      "display_name": "Irinotecan (irinotecan hydrochloride, 伊立替康)",
+      "aliases": [
+        "irinotecan",
+        "irinotecan hydrochloride",
+        "伊立替康",
+        "盐酸伊立替康"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "The hydrochloride salt and Chinese names identify the same irinotecan active moiety."
+    },
+    {
+      "canonical_name": "daraxonrasib",
+      "display_name": "Daraxonrasib (RMC-6236)",
+      "aliases": [
+        "daraxonrasib",
+        "RMC-6236"
+      ],
+      "must_not_confuse_with": [],
+      "notes": "RMC-6236 is the development code for daraxonrasib; do not infer generic/code equivalence for other pairs from string shape."
+    }
+  ]
+}

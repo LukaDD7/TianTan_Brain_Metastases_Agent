@@ -1,0 +1,227 @@
+{
+  "baseline_note": "Preserves preexisting uncommitted changes. This patch is not git diff HEAD. One file has an explicitly reconstructed before state.",
+  "files": [
+    {
+      "path": ".gitignore",
+      "before_provenance": "exact dirty source frozen immediately before adding visibility exception for new tests; runtime unchanged",
+      "before_sha256": "effaea14a6b0d33e3225a65e22d8b4d179cca753be750d57036203b245dcc029",
+      "after_sha256": "ff14c25fac3f4a89a098984033dbcc0c7a625c0bbcbda8f4bfcac452600e6f7c"
+    },
+    {
+      "path": "core/v9_orchestrator_graph.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "c30c5e6a1f722f5c30d6b0b5ff60ab56bd403c110636c558143daacb933ec36e",
+      "after_sha256": "9e95ee7d9400259622ba015f87e8eaaff8092bf2f89afced058fd326340158a0"
+    },
+    {
+      "path": "core/sa_configs.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "90ceb54d50dfefe1adf88e5f8b7e64d700219a98df62bc8f8dbd89732f692523",
+      "after_sha256": "b8373df11f55b6d00270804579bc9d941c49ad2945afcf7d3566926eccc6ad5b"
+    },
+    {
+      "path": "core/evidence_policy.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "7b3e4d47792c54a3ba65e76212d8b2bef75d4085d5adcac786bc5229ae9f53a7",
+      "after_sha256": "20d9e5950dfba2d4eacdcff4691647fb0c5cfbb5d6ac4bd9b76cc16ad6b16e4a"
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/SKILL.md",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "6a44870db164cb16dc50453fcc5e1fd6f47e7bf6b995c5bb2295c8e6eeca09ed",
+      "after_sha256": "f54290bc4933d0ece0b0ad9ad7c166c977795b51db6da9096e6fdb9c960cc3a9"
+    },
+    {
+      "path": "skills_sa/primary_oncology_sa/v2/SKILL.md",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "12e56e3016576d9c917a27181db086b1f03cb1ed93e54fe73bcf7f432fa3c6b6",
+      "after_sha256": "82c99c98c1627728d554f602b05e692d86f675d6189e7e31868a24c31158c9da"
+    },
+    {
+      "path": "skills_sa/evidence_auditor_sa/SKILL.md",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "b484be128d1ff59983ff4a453c10cf9f1a8f6393b46d43665deee3addf7259d5",
+      "after_sha256": "708861647f10e4eb81f83473df5f6908252607851aaa342d7666bd35a7293641"
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/scripts/search_evidence.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "bc100e68fb18d3e358dee3e9ed01fabff01ee7d5510f16ef0fcd74546f85e98f",
+      "after_sha256": "825a3e73564223f2047f331577fe5ad3a832469fc78f2d8ac29012ee2a915ef8"
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/scripts/corpus_catalog.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "390fd00c71780c271460eb0cf78536ce4db2194ac6fc55bde940c671701d942f",
+      "after_sha256": "aa989a7d6bd8a81944fa4d005f5f78bb5027bbfe52bda546b6edae0cf225fdf1"
+    },
+    {
+      "path": "nodes/node_citation_verify/scripts/verify_citations.py",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "2b96abf34a78b515357560dffa634383c089c51bba7b6821d6fce549b8fffebc",
+      "after_sha256": "48af0eb52e5f0b49e7e19a50becceaa8cc619637998ba166fd056826ac39a2f1"
+    },
+    {
+      "path": "skills_sa/oncology_pharmacy_sa/SKILL.md",
+      "before_provenance": "frozen dirty source before this implementation",
+      "before_sha256": "45585e416a8177a807db616a7ebada2f520cd30e100a61397779acc014014c8a",
+      "after_sha256": "b95e4e3192f38d91e6364876e0b1b1776b11224e5d699cc59ac5d70ee2be3600"
+    },
+    {
+      "path": "skills_sa/imaging_sa/SKILL.md",
+      "before_provenance": "HEAD of file observed clean before implementation; not a repository-wide HEAD baseline",
+      "before_sha256": "7c939a78709d1ceda9f3d70b471eac3d97a770de255c4f6703ab0993064686ba",
+      "after_sha256": "c6157d3a8f71dfc524ed1f064dabb068ea039b1315b9c7895d9a771696355cce"
+    },
+    {
+      "path": "skills_sa/molecular_pathology_sa/SKILL.md",
+      "before_provenance": "HEAD of file observed clean before implementation; not a repository-wide HEAD baseline",
+      "before_sha256": "1f7025a93ad336f6b1aeeac509ed2f4e910dc29eca82a4a1236e456cb15024a0",
+      "after_sha256": "53985ab876445b8cb0486a811f4b1865e76865929204b087cfb0a5519974436f"
+    },
+    {
+      "path": "skills_sa/neurosurgery_sa/SKILL.md",
+      "before_provenance": "HEAD of file observed clean before implementation; not a repository-wide HEAD baseline",
+      "before_sha256": "874ea389109951f6306137d7647e7425b38f2ae7e937049edbcad341fdcda5de",
+      "after_sha256": "a3584a7db1d0b5f060aca5949908557d2d1f70eb7914754f17572334776c65cc"
+    },
+    {
+      "path": "skills_sa/radiation_sa/SKILL.md",
+      "before_provenance": "HEAD of file observed clean before implementation; not a repository-wide HEAD baseline",
+      "before_sha256": "54cae2b1c621ccd32c03ce0dccf67644adc54df47a34bc77bb69d2b63342b41b",
+      "after_sha256": "52e84bbe6846c8f3f2d3a2711b74ec517a8f39a5ced6bb0d49a118ea4f8e3075"
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/SKILL.md",
+      "before_provenance": "HEAD of file observed clean before implementation; not a repository-wide HEAD baseline",
+      "before_sha256": "bef2d478d6b1b347987750b6e643048efac7c690c13a186b40a5a67deb66efe7",
+      "after_sha256": "82f7419d1a896de6e588d77cfd133e3fb4dddf170cbd08f2e0580b9adc105e70"
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/contracts/output.py",
+      "before_provenance": "reconstructed observed pre-edit content by removing only seven documented additions; original file already dirty and not in frozen baseline",
+      "before_sha256": "c59a0bcaaa4e3caa35257c56a245c887e920d64261347c88040aeb25f67272a7",
+      "after_sha256": "fccbd4e9f2cfc84cf918a55c336a594b034ddd70a6f72e0fe0412a2509e7ec91"
+    },
+    {
+      "path": "skills/clinical_evidence_retrieval/scripts/full_pdf_tools.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "900fe2c754a9afb593453c265c71e9385d5daf4d01d1fa7b3a71c0f6094f9781"
+    },
+    {
+      "path": "skills/full_pdf_evidence/API.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "64fe6397a096e11580449bdca8f385a2e26e3b7120aba10eb6f6214fd8ac467d"
+    },
+    {
+      "path": "skills/full_pdf_evidence/__init__.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "0071360c90bbc648fe1cf67197f8ec82016e38a37a45c65aab8b98d224f58b24"
+    },
+    {
+      "path": "skills/full_pdf_evidence/boundary.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "ebd4a6c23b7a3331e558cd4e33d7470694b586418e28b5774c668f7262f6a22c"
+    },
+    {
+      "path": "skills/full_pdf_evidence/contracts/input.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "885c65c7969872c99472d0ab16bfa485da562044987b81f311419dcdd9fda8a4"
+    },
+    {
+      "path": "skills/full_pdf_evidence/contracts/output.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "81bfc18cbd0ff4e7689a7b71aeb7d47e5e4d81ffdbcccecb0f0ef6729d00d27d"
+    },
+    {
+      "path": "skills/full_pdf_evidence/contracts/state.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "37128b126b5b8583eb37344eae366c021008a5a876d9523c5d23068231f53467"
+    },
+    {
+      "path": "skills/full_pdf_evidence/docs/full_pdf_evidence.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "24e0f0e001c1df6bc58de0370d263dec06e4fb67ffd3ac802e4e6b0d27412a2a"
+    },
+    {
+      "path": "skills/full_pdf_evidence/encoder-requirements.txt",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "f054b79c13dd7dbdce22cc34b582a2c5460f3734945e4dfc8cd1956763665f39"
+    },
+    {
+      "path": "skills/full_pdf_evidence/feature.yaml",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "f97a02616d7737e7f6cb8dff7e27210f4b2879b8f25edf6f32b362f0ff1ef786"
+    },
+    {
+      "path": "skills/full_pdf_evidence/integration.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "08649a4fa5bc8f7176d8124dc51f2b89f51ded0849a38e8e49572beae7afa328"
+    },
+    {
+      "path": "skills/full_pdf_evidence/problem.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "3701ac0bc116770c4625da4233e607499767e10db22ffc90f38834928b7225d5"
+    },
+    {
+      "path": "skills/full_pdf_evidence/scripts/build.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "8228c809c7a80321365472058353a03ece8033f00cd45b1b86a181b5e4d2537b"
+    },
+    {
+      "path": "skills/full_pdf_evidence/scripts/common.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "9368b21600d69eceb40f1399d5cc3c7ab9bd168c71f241e01e168d6f43ad3abb"
+    },
+    {
+      "path": "skills/full_pdf_evidence/scripts/encoder_worker.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "a7463de65ec3a61f4456248b7dcd00e161ab0e8afcd5bc5833e6dbe17a4fa102"
+    },
+    {
+      "path": "skills/full_pdf_evidence/scripts/runtime.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "783482352fb527a71a2e862607f53b51b92a7b85bd85d3c8d9c987c1519785e6"
+    },
+    {
+      "path": "skills/full_pdf_evidence/tests/conftest.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "3bf6e18e12ee0e0db8beccbd3f42339f24e196716eb7718103a7de215a2979e9"
+    },
+    {
+      "path": "skills/full_pdf_evidence/tests/integration/test_installed_collection.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "960d7383d30a95ee10fb5484b045a352cb17413ae51d44dc8777b33eb53972e0"
+    },
+    {
+      "path": "skills/full_pdf_evidence/tests/unit/test_runtime.py",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "c8e9ae15d0175653076127662628c01e34269271d278000ef71cfc7c6e0ba398"
+    },
+    {
+      "path": "skills/full_pdf_evidence/tools.md",
+      "before_provenance": "new file in this implementation",
+      "before_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "after_sha256": "9b57df5c3c173dde7e29631e4e4e432cb46cc7787b62b6fd09c2021b898cedcd"
+    }
+  ]
+}

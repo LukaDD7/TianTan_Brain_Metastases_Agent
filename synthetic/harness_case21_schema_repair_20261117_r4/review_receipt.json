@@ -1,0 +1,11 @@
+{
+  "output_id": "harness-case21-worktree-20261116-r1/primary-oncology-specialist/2",
+  "source_revision": 2,
+  "output": {
+    "_error": "Resumed execution produced no newly validated structured output; cached checkpoint output is not a repair or a fresh admission."
+  },
+  "binding_findings": [],
+  "independent_review": {
+    "status": "not_executed_mechanical_or_binding_failure"
+  }
+}

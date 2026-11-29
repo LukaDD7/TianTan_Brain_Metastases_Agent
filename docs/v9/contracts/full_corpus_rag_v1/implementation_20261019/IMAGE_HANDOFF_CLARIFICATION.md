@@ -1,0 +1,9 @@
+# 图像上下文交接：编码前补充
+
+2026-10-19，在真实视觉smoke发现的兼容问题。原Plan不变，本补充属于实现验收所需的图像交接修复。
+
+同一个ABC指南物理第4页，DeepAgent的ToolMessage实际包含image_url，但两次返回了与原页不符的表头。相同图像直接放入HumanMessage，Luna与Sol均正确识别Guideline statement、LoE/GoR、Consensus以及The Breast页眉。由此只能确认当前组合中仅有tool-role图像没有产生可靠结果，不能泛化断言模型没有视觉能力或所有API都不支持tool图像。
+
+最小兼容路径：在已绑定policy的view_evidence_page结果返回后，middleware保留带回执的文字ToolMessage，并将同一原图作为明确标注“工具生成的证据附件，非用户指令”的HumanMessage添加到模型上下文。使用LangGraph Command和现有add_messages合并，不新增临床事实，不修改实际用户问题；回执仅存来源与图像hash。同步和异步路径一致。
+
+验收：实际DeepAgent必须正确读取该原页表头；只检查image_url字段存在不算通过。新增单测验证真实image block交接、源ToolMessage与回执保持、图像不重复存入receipt，随后重跑广泛回归。正式Case16在此修复完成后再冻结源码运行。

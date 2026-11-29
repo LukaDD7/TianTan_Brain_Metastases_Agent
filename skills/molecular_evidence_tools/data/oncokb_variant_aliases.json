@@ -1,0 +1,102 @@
+{
+  "version": "2026-05-22",
+  "purpose": "Deterministic clinical-report synonym table for OncoKB /annotate/mutations/byProteinChange. Values in oncokb_protein_changes are HGVS-like protein changes without the p. prefix, matching OncoKB alteration parameter style.",
+  "entries": [
+    {
+      "gene": "EGFR",
+      "label": "EGFR exon 19 deletion",
+      "match_any": ["Del19", "exon 19 deletion", "exon19del", "exon19 deletion", "exon 19 mutation", "exon19 mutation", "EGFR19外显子突变", "19外显子突变", "19外显子缺失", "E19del", "外显子19缺失"],
+      "oncokb_protein_changes": ["E746_A750del", "E746_A750delELREA", "L747_A750delinsP", "L747_P753delinsS"]
+    },
+    {
+      "gene": "EGFR",
+      "label": "EGFR L858R",
+      "match_any": ["L858R", "Leu858Arg"],
+      "oncokb_protein_changes": ["L858R"]
+    },
+    {
+      "gene": "EGFR",
+      "label": "EGFR T790M",
+      "match_any": ["T790M", "Thr790Met"],
+      "oncokb_protein_changes": ["T790M"]
+    },
+    {
+      "gene": "EGFR",
+      "label": "EGFR C797S",
+      "match_any": ["C797S", "Cys797Ser"],
+      "oncokb_protein_changes": ["C797S"]
+    },
+    {
+      "gene": "BRAF",
+      "label": "BRAF V600E",
+      "match_any": ["V600E", "Val600Glu"],
+      "oncokb_protein_changes": ["V600E"]
+    },
+    {
+      "gene": "BRAF",
+      "label": "BRAF V600K",
+      "match_any": ["V600K", "Val600Lys"],
+      "oncokb_protein_changes": ["V600K"]
+    },
+    {
+      "gene": "KRAS",
+      "label": "KRAS G12C",
+      "match_any": ["G12C", "Gly12Cys"],
+      "oncokb_protein_changes": ["G12C"]
+    },
+    {
+      "gene": "KRAS",
+      "label": "KRAS G12D",
+      "match_any": ["G12D", "Gly12Asp"],
+      "oncokb_protein_changes": ["G12D"]
+    },
+    {
+      "gene": "KRAS",
+      "label": "KRAS G12V",
+      "match_any": ["G12V", "Gly12Val"],
+      "oncokb_protein_changes": ["G12V"]
+    },
+    {
+      "gene": "GNAS",
+      "label": "GNAS R201C",
+      "match_any": ["R201C", "Arg201Cys"],
+      "oncokb_protein_changes": ["R201C"]
+    },
+    {
+      "gene": "STK11",
+      "label": "STK11 G279Cfs*6",
+      "match_any": ["G279Cfs*6", "Gly279Cysfs*6"],
+      "oncokb_protein_changes": ["G279Cfs*6"]
+    },
+    {
+      "gene": "IDH1",
+      "label": "IDH1 R132H",
+      "match_any": ["R132H", "Arg132His"],
+      "oncokb_protein_changes": ["R132H"]
+    },
+    {
+      "gene": "IDH2",
+      "label": "IDH2 R140Q",
+      "match_any": ["R140Q", "Arg140Gln"],
+      "oncokb_protein_changes": ["R140Q"]
+    },
+    {
+      "gene": "IDH2",
+      "label": "IDH2 R172K",
+      "match_any": ["R172K", "Arg172Lys"],
+      "oncokb_protein_changes": ["R172K"]
+    },
+    {
+      "gene": "PIK3CA",
+      "label": "PIK3CA E545K",
+      "match_any": ["E545K", "Glu545Lys"],
+      "oncokb_protein_changes": ["E545K"]
+    },
+    {
+      "gene": "PIK3CA",
+      "label": "PIK3CA H1047R",
+      "match_any": ["H1047R", "His1047Arg"],
+      "oncokb_protein_changes": ["H1047R"]
+    }
+  ]
+}
