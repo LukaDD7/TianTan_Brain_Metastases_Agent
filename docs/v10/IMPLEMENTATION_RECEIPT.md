@@ -46,7 +46,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
 - 首次实际联网运行：Boyue 确认两次 HTTP 200，实际返回模型均 `deepseek-v4.1-flash`；输入 6,603、输出 19,099 tokens，117.206s，0 次工具。Prepare 返回事实与检索计划为空；综合稿的 sections 引用了未返回的 actions，`unknown section action IDs`，`partial / not_generated`、退出码 2。没有以 HTTP 200 冒充完整报告。
 - 一次统一接口修正：发送给模型的 schema 对所有结构字段要求显式返回（Python 运行层默认值保持）；保留 nullable，不做病例规则。输出上限统一从 12k 改为 16k，超长截断 finish reason 不接受为有效结果。原始 provider 响应仅存本地内部 JSON，便于复核接口失配，不进入医生报告。修正后仅复验同一输入一次，结果见下。
 
-### 最终单例复验（真实自动审阅，未放行）
+### 首轮单例复验（真实自动审阅，未放行）
 
 - Run：`20261129T103004_a673a469f75c`，同一脱敏输入 SHA-256：`cbf26611836c4c19e82897e2d60e5390c6e75949790126e770ec0edad92757f4`。原始输入仅记录 hash 与私有映射，未提交。
 - 实际返回模型均 `deepseek-v4.1-flash`，temperature 0，输出上限 16,000。4 次实际请求：Prepare 1、Synthesize 2（首次达到输出上限，按固定机制只重试一次）、Review 1。输入合计 **40,571**、输出合计 **49,866** tokens；wall time **298.8545s**；未触发临床修订。
@@ -68,8 +68,70 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
 
 修复后仅用公开医学词条运行独立外部 smoke：PubMed search、abstract read、openFDA label read **3 操作全部成功**，读取 2 篇摘要与 1 份说明书选定段落，失败 0、模型调用 0；没有读取病例或重跑病例。最终运行源码 fingerprint：`f6b7f4207a9bed8399e1cc6665fa1a81e6e975e8d0dca0e5fbc9aa71b4db50cd`。该 smoke 仅证明这两个外部服务适配器的实际搜索/读取，不证明患者建议正确。
 
-**M1 接口已接入，但完整可用决策报告验收尚未通过。** 当前主要限制是指南检索可能命中题录/截断段落、原始提取文本质量、以及模型实际支持与适用性错误。保留该次失败供审查，不为使同一病例通过继续追加局部规则或扩大批量运行。
+**上述首轮运行未通过完整可用决策报告验收。** 当时主要限制是指南检索可能命中题录/截断段落、原始提取文本质量、以及模型实际支持与适用性错误。保留该次失败；用户随后明确授权继续改善指南读取和一次修订，再固定配置复验一例，结果另列如下。
+
+## M1 后续：指南读取与一次修订复验
+
+本轮基线为已推送提交 `435f1c3140db50eb79a4dbc57ee63651c3228e43`，仍为同一 M1 脱敏输入；不增加病例数、不开展 M2，不因病例结果反复调整重跑。
+
+- Prepare 接收实际本地指南目录（独立计一次工具操作），通过 `corpus_ids` 选择来源。Python 仅执行显式来源限制，不按癌种关键词自动路由。
+- 本地检索从固定行窗/前 6,000 字符截取改为原始 Markdown 段落、通用文本相关性排序和最多三段实际读取。跳过参考文献章节；标题/问句降权和推荐段落升权只影响检索排序，不判定临床支持或发布资格。
+- 长段落分窗保留前后相邻句及精确字符偏移，并披露完整原段落范围和 `paragraph_coverage=partial`。Synthesizer/Reviewer 明确不能用未读取的限制条件作反向推断。
+- 重大 reviewer finding 标记当前来源不足时，允许在原有唯一一次修订中撤回无依据主张，同时纠正有依据的错误；必须保留必要诊疗问题。确定性来源损坏、审核 ID/目标无效仍阻断自动修订。未解决重大问题仍输出受限版；修订和重审次数上限不变。
+- Prompts 同步强调来源人群、历史材料可及性、证据正文支持、actions 与正文一致及保留临床分析深度。没有病例 ID、专用阈值、额外模型或外部检索循环。
+
+工程验证：**63 项通过，1.44s，退出码 0**。独立上下文对抗式审计发现一项 P1：分窗可能遗漏紧邻的限制句；已核实并增加前后句上下文、覆盖标记与针对性回归。独立审计者复核原复现及跨行限定句复现，3 项针对性检查通过，限定复核无剩余 P0/P1。该代码审计不等于临床审阅。
+
+冻结运行源码 fingerprint：`9504bb03cd65c31deaa0af1fc03d9941b74b08318cd4a476395e62bb972666f1`。同版本本地指南 smoke 为一次搜索、三次读取，4 次工具、0 模型、0 失败；读取 ASCO-SNO-ASTRO 推荐/限制及 EANO-ESMO 放疗原段落，全部来源与 hash 可定位。
+
+### 原配置单例复跑：检索成功，结构生成截断
+
+Run `20261129T124915_e161a48a1224`，同一输入 hash，运行源码为上述冻结 fingerprint。实际模型均为 `deepseek-v4.1-flash`，未显式传 `reasoning_effort`，temperature 0、输出 16,000、请求 150s、wall 600s。
+
+- **3 次模型请求**：Prepare 成功；Synthesize 两次均 `finish_reason=length`。输入 **36,976**、输出 **38,213** tokens，wall **279.251s**。两次综合分别报告 16,000 推理/0 正文，以及 11,673 推理/4,326 正文 token；第二次工具参数仍未完整结束，未把截断 JSON 当有效稿。
+- **19 次真实工具操作、0 失败**：目录 1、指南搜索 4、原文读取 12、PubMed 搜索 1、摘要读取 1。来源去重后为 10 条指南段落与 2 条摘要，共 12 条 E。没有调用药品标签或 OncoKB，不能将启用选项称为本例服务验收。
+- `execution_status=partial`、`review_status=not_generated`、`decision_report_available=false`、退出码 **2**。正常落盘受限 `report.json/md/html`；没有有效 draft，未进入 Review/Revise。这次是模型输出额度导致的结构生成失败，不是临床审核否决。
+- 文件字节 SHA-256：report.json `0c27ba342c65672ecf014685fd1ab88a44b6d76eb7df75973f9b1f63fb96de5a`；report.md `4b1a389657e6f13ca3770061ff36e4609a4cf439d245c20f33fa25626258103b`；report.html `a67b8959bea950b82e6c43ede177d10ff18dd5ab234c80b1b0ecd5ad352dcd8a`。
+
+### 统一推理配置与可观测用量
+
+根据实际截断响应增加可选 `reasoning_effort=low|high|max`，未指定时仍不发送该字段。CLI 显式开关和 `run.json` 保存请求配置；真实 usage 中的 reasoning/text tokens 与 `finish_reason` 同时记录，缺失为 null。保留 temperature、输出上限、请求/工具/时间预算、一次结构重试和最多一次临床修订；不解析截断结果，不自动切换模型或推理配置。
+
+接口依据为 DeepSeek 官方 Create Chat Completion 的思考模式与 `reasoning_effort` 说明（2026-11-29 查阅）：`https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/`。实际网关能力另做无病例的真实合成探测：首次 ConnectError，usage 未取得，保留失败；第二次显式 low 成功返回 `synthetic-ok`，1 请求、344 输入、59 输出（17 reasoning、41 text）、2.346s。provider 各 token 子字段与总量的少量差异按原返回保留，不强行补算。探测只验证参数接受与结构接口，不证明临床质量或网关内部配置。
+
+新增配置/用量变更经独立审计，未发现可核实 P0/P1；截断值即使可解析也仍拒绝，单请求预算仍阻止重试。全套工程检查 **66 项通过，1.39s，退出码 0**；独立审计选跑 4 项通过。最终运行源码 fingerprint：`2de78afa5b4d09cef0539195598af2ddfd29f922dc00d5b347d21d3fbb85eea4`。
+
+### 显式 low：五阶段真实链路完成，重审仍有重大问题
+
+Run `20261129T131455_7c1750defa0e`，同一脱敏输入 SHA-256 `cbf26611836c4c19e82897e2d60e5390c6e75949790126e770ec0edad92757f4`；源码 fingerprint 为 `2de78afa5b4d09cef0539195598af2ddfd29f922dc00d5b347d21d3fbb85eea4`。除显式 `reasoning_effort=low` 外，模型、temperature、16k 输出、150s 请求、600s wall、8 请求/20 工具/250k 输入上限均相同，未在运行中调整。
+
+| 阶段 | 实际请求 | 输入 tokens | 输出 tokens | reasoning tokens | text tokens |
+|---|---:|---:|---:|---:|---:|
+| Prepare | 1 | 5,301 | 5,141 | 2,493 | 2,647 |
+| Synthesize | 1 | 17,322 | 15,303 | 9,576 | 5,726 |
+| Review | 1 | 19,296 | 7,148 | 6,123 | 1,024 |
+| Revise | 1 | 24,038 | 9,089 | 2,108 | 6,980 |
+| Re-review | 1 | 21,285 | 8,159 | 7,457 | 701 |
+| 合计 | **5** | **87,242** | **44,840** | **27,757** | **17,078** |
+
+- wall **303.427s**；五次模型名均为 `deepseek-v4.1-flash`，结束原因均为 `tool_calls`；无结构重试，无额外审核轮次。
+- **20 次实际工具操作**：目录 1、搜索 5、原文读取 14，实际执行失败 0，去重后 **13 条指南证据**。本地读取耗尽共享预算，另一次本地读取及计划中的 PubMed 搜索在执行前被阻止，分别记录 `budget_exhausted`；没有发生第 21 次操作。PubMed、label、OncoKB 均未在本次发出实际请求。不能把前次 PubMed 成功或独立 label smoke 合并成该次病例已取到这些来源。
+- 内部初稿为 **11 facts / 8 actions / 10 sections**，修订稿为 **12 facts / 8 actions / 10 sections**。事实可补充，原文与证据未改变。修订保留了局部、系统、支持和随访讨论，没有靠删除必要领域得到空稿。参数证据不足时未虚构具体剂量；这不代表可执行参数能力已经验收。
+- 初审为 0 确定性 findings、2 major/1 minor 模型 findings。修订补充了影像比较间隔的局限，并改写了放疗条款和系统治疗证据线次；重审仍有 **1 major/1 minor 模型 finding**，以及 **2 major 确定性引用绑定 finding**。后两项分别涉及限制说明正文与该节 E ID 列表未同步、顶层限制文本中的未绑定 E ID。模型的重大问题是放疗条款适用条件仍被简化；这是自动审核意见，尚无医生独立确认。
+- 本例初审 major 均标记当前来源可修复，因此真实链路证明了“一次修订+一次重审”，但 mixed true/false finding 下撤回主张的路径目前仅有 synthetic 回归，不冒称已由本例验证。
+- 终态 **`partial / unresolved_material_findings`**，`decision_report_available=false`、`clinical_approval=false`、CLI 退出码 **2**。默认 `report.json/md/html` 为原文与固定提示的受限版，**actions=0**。完整 `draft.initial.json`、`draft.revision.json`、`review.initial.json`、`review.revision.json` 及原始接口响应仅保留内部复核。
+
+| 本地文件 | 文件字节 SHA-256 |
+|---|---|
+| report.json | `bd1776489b08e5e9b1be0c2179bed18e09e349fbb7cf844e0d7225e853d5d79b` |
+| report.md | `82ea66a5513f954f70bdb6a6519be7a1dc21974a72ac21c54da8bfc8918232e4` |
+| report.html | `3ee19aaac9931ce65c1b9cba6f889694b457d72a0b564c98b5d24fac37f4f83c` |
+| 内部 draft.json | `a05686d7e78594e39d3b54674feea3895a51736194d3fcf74eb9909d96be5b4a` |
+| review.json | `eda42e1c93723dcfbf0122eeac4d96f009b9d881cf96425a3ef6ef395c31bf45` |
+| run.json | `f30080d0d6cddb86789f787c49f94bbee5e21cd5e5993adf61ff75ce914893c9` |
+
+本轮两个配置的病例运行及合成探测失败均保留。**M1 的真实接口和完整五阶段执行已验证，完整可用决策报告仍未验收通过。** 本轮到此冻结实现和运行记录，不连续为该病例追加补丁、加审核或扩大预算。下一步应在统一方案中解决检索计划的预算分配、证据适用条件和输出引用契约；先核对真实报告价值，再决定 M2。病例与报告继续只保存在本地授权环境。
 
 ## 未验收范围
 
-M2 代表病例/重复运行和 M3 医生独立盲审尚未开展。LLM reviewer 为自动筛查，永远不产生 clinical approval。PubMed 当前只读取摘要，不能替代关键剂量的适当原文；说明书只登记选定实际读取段落。受控外部词表、缺失发表日期及本地指南选择/文本质量会限制证据覆盖，须结合真实运行逐项汇报；不得用“适配器已存在”冒充服务 live 成功或医学正确。
+M2 代表病例/重复运行和 M3 医生独立盲审尚未开展。LLM reviewer 为自动筛查，永远不产生 clinical approval。PubMed 当前只读取摘要，不能替代关键剂量的适当原文；说明书只登记选定实际读取段落。受控外部词表、缺失发表日期、本地指南选择/文本质量及本地读取耗尽预算会限制证据覆盖。单一指南内部也可能命中其他分子背景段落，来源选择不等于患者适用性，须结合真实运行逐项汇报；不得用“适配器已存在”冒充服务 live 成功或医学正确。

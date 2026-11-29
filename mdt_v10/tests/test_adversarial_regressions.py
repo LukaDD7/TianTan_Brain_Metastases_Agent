@@ -324,7 +324,7 @@ def test_restricted_report_does_not_echo_reviewer_treatment_instruction(tmp_path
         ),
     )
 
-    result = run_case(tmp_path, llm=llm)
+    result = run_case(tmp_path, llm=llm, config=RunConfig(allow_revision=False))
 
     assert result.exit_code == 2
     assert "100 mg" not in (result.run_dir / "report.md").read_text()
@@ -414,7 +414,7 @@ def test_restricted_report_withholds_unaudited_directives_without_numeric_filter
         ),
     )
 
-    result = run_case(tmp_path, llm=llm)
+    result = run_case(tmp_path, llm=llm, config=RunConfig(allow_revision=False))
     public = (result.run_dir / "report.md").read_text()
 
     assert result.exit_code == 2

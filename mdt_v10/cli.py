@@ -18,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", required=True, type=Path, help="private new-run output root")
     parser.add_argument("--test-mode", action="store_true", help="explicit synthetic fake providers; engineering tests only")
     parser.add_argument("--model", default="deepseek-v4.1-flash")
+    parser.add_argument("--reasoning-effort", choices=["low", "high", "max"], help="explicit provider thinking effort; omitted preserves provider default")
     parser.add_argument("--api-base", default=os.environ.get("BOYU_API_BASE"))
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--request-timeout", type=float, default=150)
@@ -39,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         config = RunConfig(
             provider="fake" if args.test_mode else "boyue",
             model_name="m0-fake-model" if args.test_mode else args.model,
+            reasoning_effort=args.reasoning_effort,
             api_base=None if args.test_mode else args.api_base,
             temperature=args.temperature, request_timeout_seconds=args.request_timeout,
             wall_time_seconds=args.wall_time, max_output_tokens=args.max_output_tokens,

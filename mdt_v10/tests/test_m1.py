@@ -70,7 +70,7 @@ def test_every_model_stage_receives_dates_and_prior_findings_are_sent_to_reviewe
 
 def manifest(tmp_path):
     source = tmp_path / "guideline.md"
-    source.write_text("Brain metastases local therapy guidance.\n" * 48)
+    source.write_text("\n\n".join(f"# Section {i}\n\nBrain metastases local therapy guidance.\n" for i in range(4)))
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps({"corpora": [{
         "corpus_id": "synthetic", "text_path": "guideline.md", "title": "Synthetic source",
@@ -221,3 +221,34 @@ def test_http_returns_gzip_decoded_content_once(monkeypatch):
     response = http.request("GET", "https://synthetic.example", timeout_seconds=1)
     assert response.json() == {"results": ["synthetic"]}
     assert "content-encoding" not in response.headers
+
+
+@pytest.mark.parametrize("effort", [None, "low", "high"])
+def test_explicit_reasoning_effort_and_token_details_survive_length_retry(monkeypatch, effort):
+    bodies = []
+    def respond(method, url, **kwargs):
+        bodies.append(kwargs["json"])
+        return httpx.Response(200, json={
+            "model": "deepseek-v4.1-flash",
+            "usage": {"prompt_tokens": 99, "completion_tokens": 1024,
+                      "completion_tokens_details": {"reasoning_tokens": 1000, "text_tokens": 24}},
+            "choices": [{"finish_reason": "length", "message": {"tool_calls": [{"function": {
+                "name": "ReviewerOutput", "arguments": '{"findings":[]}',
+            }}]}}],
+        })
+    monkeypatch.setattr(http, "request", respond)
+    config = RunConfig(api_base="https://synthetic.example/v1", reasoning_effort=effort)
+    llm = StructuredLLM(BoyueProvider(config, api_key="synthetic-key"), config)
+    from mdt_v10.llm import LLMCallError
+    with pytest.raises(LLMCallError, match="invalid after one retry"):
+        llm.generate(stage="review", response_model=ReviewerOutput, prompt="Synthetic review")
+    assert len(bodies) == len(llm.budget.calls) == 2
+    for body, call in zip(bodies, llm.budget.calls):
+        assert ("reasoning_effort" in body) == (effort is not None)
+        if effort is not None:
+            assert body["reasoning_effort"] == effort
+        assert call.output_tokens == 1024
+        assert call.reasoning_tokens == 1000
+        assert call.text_tokens == 24
+        assert call.finish_reason == "length"
+        assert call.status == "failed"

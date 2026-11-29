@@ -95,6 +95,7 @@ class MolecularQuery(StrictModel):
 class RetrievalQuery(StrictModel):
     query: str = Field(min_length=1, max_length=500)
     intent: str = Field(min_length=1)
+    corpus_ids: list[str] = Field(default_factory=list, max_length=4)
     external_terms: list[PublicTerm] = Field(default_factory=list, max_length=10)
     label_drug: LabelDrug | None = None
     molecular: MolecularQuery | None = None
@@ -323,18 +324,17 @@ class ReviewAssessment(StrictModel):
         return any(item.severity in {"critical", "major"} for item in self.findings)
 
     @property
-    def repairable(self) -> bool:
-        material = [
-            item for item in self.findings if item.severity in {"critical", "major"}
-        ]
-        return bool(material) and all(
-            item.repairable_with_current_sources for item in material
+    def can_revise(self) -> bool:
+        return self.has_material_issue and not any(
+            item.severity in {"critical", "major"} and not item.repairable_with_current_sources
+            for item in self.deterministic_findings
         )
 
 
 class RunConfig(StrictModel):
     provider: Literal["boyue", "fake"] = "boyue"
     model_name: str = "deepseek-v4.1-flash"
+    reasoning_effort: Literal["low", "high", "max"] | None = None
     api_base: str | None = Field(default=None, exclude=True)
     max_output_tokens: int = Field(default=16_000, ge=256)
     context_window_tokens: int = Field(default=131_072, ge=1024)
@@ -356,6 +356,8 @@ class RunConfig(StrictModel):
 class TokenUsage(StrictModel):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int | None = Field(default=None, ge=0)
+    text_tokens: int | None = Field(default=None, ge=0)
 
 
 class ModelCallRecord(StrictModel):
@@ -364,6 +366,9 @@ class ModelCallRecord(StrictModel):
     estimated_input_tokens: int = Field(ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    reasoning_tokens: int | None = Field(default=None, ge=0)
+    text_tokens: int | None = Field(default=None, ge=0)
+    finish_reason: str | None = None
     elapsed_seconds: float = Field(ge=0)
     error: str | None = None
     model_name: str | None = None
@@ -409,5 +414,6 @@ class RunResult(StrictModel):
 
 class ProviderResponse(StrictModel):
     value: object
+    finish_reason: str | None = None
     usage: TokenUsage | None = None
     model_name: str | None = None

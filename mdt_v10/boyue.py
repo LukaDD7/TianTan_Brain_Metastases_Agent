@@ -46,7 +46,7 @@ class BoyueProvider:
                 for child in node:
                     require_explicit_fields(child)
         require_explicit_fields(schema)
-        return {
+        body = {
             "model": self.config.model_name,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_output_tokens,
@@ -59,6 +59,9 @@ class BoyueProvider:
             }}],
             "tool_choice": {"type": "function", "function": {"name": response_model.__name__}},
         }
+        if self.config.reasoning_effort is not None:
+            body["reasoning_effort"] = self.config.reasoning_effort
+        return body
 
     def estimate_input_tokens(self, *, response_model, prompt):
         # No verified tokenizer for the gateway's exact model is installed. UTF-8 bytes
@@ -77,7 +80,11 @@ class BoyueProvider:
         raw_usage = response.get("usage") or {}
         usage = None
         if isinstance(raw_usage.get("prompt_tokens"), int) and isinstance(raw_usage.get("completion_tokens"), int):
-            usage = TokenUsage(input_tokens=raw_usage["prompt_tokens"], output_tokens=raw_usage["completion_tokens"])
+            details = raw_usage.get("completion_tokens_details") or {}
+            usage = TokenUsage(
+                input_tokens=raw_usage["prompt_tokens"], output_tokens=raw_usage["completion_tokens"],
+                reasoning_tokens=details.get("reasoning_tokens"), text_tokens=details.get("text_tokens"),
+            )
         # Returning malformed values to the common validator preserves actual usage
         # and permits exactly one observable structure retry, never a model fallback.
         choices = response.get("choices") or []
@@ -87,4 +94,5 @@ class BoyueProvider:
             tools = message.get("tool_calls") or []
             if choices[0].get("finish_reason") != "length" and len(tools) == 1 and tools[0].get("function", {}).get("name") == response_model.__name__:
                 value = tools[0]["function"].get("arguments")
-        return ProviderResponse(value=value, usage=usage, model_name=response.get("model"))
+        return ProviderResponse(value=value, usage=usage, model_name=response.get("model"),
+                                finish_reason=choices[0].get("finish_reason") if choices else None)

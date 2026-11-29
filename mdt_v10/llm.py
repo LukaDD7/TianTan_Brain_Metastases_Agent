@@ -112,6 +112,7 @@ class RequestBudget:
         usage=None,
         error: str | None = None,
         model_name: str | None = None,
+        finish_reason: str | None = None,
     ):
         self.calls.append(
             ModelCallRecord(
@@ -120,6 +121,9 @@ class RequestBudget:
                 estimated_input_tokens=estimated,
                 input_tokens=usage.input_tokens if usage else None,
                 output_tokens=usage.output_tokens if usage else None,
+                reasoning_tokens=usage.reasoning_tokens if usage else None,
+                text_tokens=usage.text_tokens if usage else None,
+                finish_reason=finish_reason,
                 elapsed_seconds=max(0.0, time.monotonic() - started),
                 error=error,
                 model_name=model_name,
@@ -178,6 +182,7 @@ class StructuredLLM(Generic[T]):
                     started=started,
                     usage=response.usage,
                     model_name=response.model_name,
+                    finish_reason=response.finish_reason,
                 )
                 if self.budget.input_tokens > self.config.max_input_tokens:
                     raise BudgetExhausted("provider usage exceeded the input token budget")
@@ -192,6 +197,7 @@ class StructuredLLM(Generic[T]):
                     usage=response.usage if response is not None else None,
                     error=f"invalid structured output: {exc}",
                     model_name=response.model_name if response else None,
+                    finish_reason=response.finish_reason if response else None,
                 )
                 if attempt == 1:
                     raise LLMCallError("structured output invalid after one retry") from exc
@@ -204,6 +210,7 @@ class StructuredLLM(Generic[T]):
                     error=f"{type(exc).__name__}: {exc}",
                     usage=response.usage if response else None,
                     model_name=response.model_name if response else None,
+                    finish_reason=response.finish_reason if response else None,
                 )
                 if isinstance(exc, LLMCallError):
                     raise

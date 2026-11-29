@@ -10,6 +10,12 @@
 4. 只要真实患者输入有效，即使某来源失败或审核不完整，也应尽力生成事实摘要/受限报告；重大错误或审核缺失不能被包装成合格决策报告。无可用输入、程序/磁盘等不可恢复故障诚实标记 `failed`，不能伪造产物。
 5. 不继续修改 SYS-032，不新增 EGR/SCR/ECR gate，不为 Case8 特化 prompt、阈值或规则。任何新增模块需要说明它解决的真实临床问题及为什么现有短链路不能解决。
 
+### 2026-11-29 M1 继续实施澄清
+
+依用户本轮继续实施指令，临床重大 finding 的 `repairable_with_current_sources=false` 仅表示不能用当前来源补出正向结论，不再阻止一次整体修订。允许在同一次修订中纠正有来源支持的错误，并撤回缺证据的主张及其依赖内容，保留重要未解决问题；若必要临床讨论仍缺失或重大问题仍未闭合，重审后继续受限。引用完整性损坏或审核引用/目标无效等确定性不可修复问题仍不触发修订。调用、预算、原始 P/E 不可变及一次重审上限不变，不新增 retrieval loop。
+
+本地检索按原始 Markdown 章节和段落定位，题录排除、问句/图表标题降权及推荐段落升权均仅用于文档检索排序；不得当作主张获得医学支持的判定或发布分数。长段落拆成带精确 offset 的读取窗口，不再统一从长窗口开头截取。真实 reviewer 继续检查语义支持与适用性。
+
 ## 1. 已验证的 V9 病因与对应处置
 
 | 证据 | 根因 | V10 处置 |
@@ -121,7 +127,7 @@ def run_mdt(case_input, config):
     if draft is None:
         return finalize_facts_only(run, prep, reason='generation_failed')
     audit = assess(draft, run.spans, evidence)   # deterministic + 1 independent LLM review
-    if audit.has_material_issue and audit.repairable and budget.allows_revision():
+    if audit.has_material_issue and audit.can_revise and budget.allows_revision():
         candidate = revise_once(draft, audit.findings, run.spans, evidence) # 1 call
         if candidate is not None:
             candidate_audit = assess(candidate, run.spans, evidence)      # 1 call
@@ -187,7 +193,7 @@ Python 按 query plan：本地权威指南检索+读取，随后对具体未覆�
 
 独立 reviewer 一次读取最终草稿、原病例重要上下文、对应 evidence 原文；输出结构化 findings，每条 `severity`（critical/major/minor）、`category`（patient_fact/evidence/applicability/clinical_safety/omission/contradiction）、`target`（action id 或 section）、`description`、`supporting_ids`、`repairable_with_current_sources`、`required_change`。审阅重点是实际诊疗问题、局部紧急性、给药/放疗/操作风险、患者事实与临床适用性；不能靠汇总分代替逐问题判断。无需枚举每个低风险句子，无自由仲裁权限。
 
-只有实质性问题且当前证据允许修正时触发一次修订；不增加 retrieval loop，不返源、不使用旧审核缓存。所有修订稿必须重新确定性检查与独立审核一次。未解决 critical/major 或 reviewer 不可用时，原稿保存在受限内部目录，医生可见的默认报告应采用确定性 facts-only/受限版：原病例事实、已经确认的关键危险提示、待核查问题、需要临床人员决策的条件；移除未获安全核查或被否决的治疗指令及其依赖内容，不能把建议悄悄降级成 conditional 继续展示。没有可验证的急症信息时不要伪造；对已识别高风险情况不隐去紧急专科人工评估提示。若无法安全分离受影响内容，则显示整个决策部分不可用。
+有实质性问题且不存在确定性不可修复错误时，允许一次修订：用已有来源纠错，或撤回缺证据主张并保留必要未解决问题；不增加 retrieval loop，不返源、不使用旧审核缓存。所有修订稿必须重新确定性检查与独立审核一次。未解决 critical/major 或 reviewer 不可用时，原稿保存在受限内部目录，医生可见的默认报告应采用确定性 facts-only/受限版：原病例事实、已经确认的关键危险提示、待核查问题、需要临床人员决策的条件；移除未获安全核查或被否决的治疗指令及其依赖内容，不能把建议悄悄降级成 conditional 继续展示。没有可验证的急症信息时不要伪造；对已识别高风险情况不隐去紧急专科人工评估提示。若无法安全分离受影响内容，则显示整个决策部分不可用。
 
 ## 8. 运行和发布状态
 

@@ -171,7 +171,7 @@ def test_model_budget_exhaustion_forces_review_unavailable(tmp_path):
     assert "budget exhausted" in " ".join(result.metadata.errors)
 
 
-def test_unresolved_major_finding_does_not_trigger_revision_when_not_repairable(tmp_path):
+def test_unsupported_claim_can_be_withdrawn_in_single_reviewed_revision(tmp_path):
     llm = FakeLLMProvider()
     llm.queue(
         "review",
@@ -192,13 +192,14 @@ def test_unresolved_major_finding_does_not_trigger_revision_when_not_repairable(
 
     result = run_case(tmp_path, llm=llm)
 
-    assert result.exit_code == 2
-    assert result.metadata.review_status == "unresolved_material_findings"
-    assert result.metadata.revision_attempted is False
+    assert result.exit_code == 0
+    assert result.metadata.review_status == "reviewed_no_material_findings"
+    assert result.metadata.revision_attempted is True
+    assert len(result.metadata.model_calls) == 5
+    assert result.metadata.tool_calls == 1
     assert result.report is not None
     assert result.report.actions == []
-    assert "major/clinical_safety" in (result.run_dir / "report.md").read_text()
-    assert "synthetic material safety finding" in (result.run_dir / "review.json").read_text()
+    assert "synthetic material safety finding" in (result.run_dir / "review.initial.json").read_text()
 
 
 def test_single_revision_is_re_reviewed_and_hashes_match(tmp_path):

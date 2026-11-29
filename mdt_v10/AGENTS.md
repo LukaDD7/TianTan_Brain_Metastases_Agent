@@ -9,3 +9,5 @@
 - `render.py` 只渲染最终 `Report`，不得新增临床内容。
 - M0 的 `fakes.py` 是工程测试替身，不是临床模型。CLI 只有 --test-mode 才使用 fake；实际接口失败不能回退到 fake。
 - 修改后运行 `PYTHONPATH=. python -m pytest -q mdt_v10/tests`，并按根协议完成独立对抗式审计。
+
+- M1 修订澄清：真实 reviewer 的缺证据 finding 不阻止一次撤回/纠错修订；确定性来源损坏或审核结构无效仍阻断。只重审一次，仍有重大问题就受限。

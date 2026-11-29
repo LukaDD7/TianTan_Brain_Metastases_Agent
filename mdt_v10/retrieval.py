@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import math
+from collections import Counter
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -13,10 +16,58 @@ from .llm import BudgetExhausted, RequestBudget
 from .models import EvidenceCandidate, RetrievalBatch, RetrievalFailure, RetrievalQuery
 
 
+@dataclass(frozen=True)
+class LocalPassage:
+    corpus_id: str
+    start: int
+    end: int
+    heading: str
+    paragraph_start: int
+    paragraph_end: int
+    source_paragraph_start: int
+    source_paragraph_end: int
+
+
+def _terms(text: str) -> list[str]:
+    words = re.findall(r"[a-z][a-z0-9]*|[\u4e00-\u9fff]{2,}", text.casefold())
+    stop = {"a", "an", "the", "and", "or", "for", "with", "of", "in", "on", "to",
+            "is", "are", "be", "by", "as", "from", "after", "versus", "guideline", "guidelines"}
+    return [word for word in words if word not in stop]
+
+
+def _paragraphs(text: str):
+    """Parse physical Markdown blocks without rewriting source text."""
+    paragraphs = []
+    heading = ""
+    bibliography = False
+    start = None
+    offset = 0
+    for line in [*text.splitlines(keepends=True), ""]:
+        header = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line.strip())
+        if not line.strip() or header:
+            if start is not None:
+                end = offset
+                while end > start and text[end - 1].isspace():
+                    end -= 1
+                if not bibliography:
+                    paragraphs.append((start, end, heading))
+                start = None
+            if header:
+                heading = header.group(1)
+                bibliography = heading.casefold().strip(" .:：") in {
+                    "references", "bibliography", "参考文献", "参考资料",
+                }
+        elif start is None:
+            start = offset
+        offset += len(line)
+    return paragraphs
+
+
 class LocalGuidelines:
     def __init__(self, manifest: Path):
         self.manifest = manifest
-        self._documents: dict[str, tuple[dict, list[str]]] | None = None
+        self._documents = None
+        self._passages: list[LocalPassage] = []
 
     def _load(self):
         documents = {}
@@ -34,49 +85,104 @@ class LocalGuidelines:
                 if entry.get("text_sha256") and entry["text_sha256"] != digest:
                     raise ValueError("local guideline text hash mismatch: " + entry["corpus_id"])
                 metadata = {**entry, "path": str(path), "text_sha256": digest}
-                documents[entry["corpus_id"]] = (metadata, raw.decode("utf-8").splitlines())
-        self._documents = documents
+                documents[entry["corpus_id"]] = (metadata, raw.decode("utf-8"))
+        passages = []
+        for corpus_id, (_, text) in documents.items():
+            paragraphs = _paragraphs(text)
+            for index, (start, end, heading) in enumerate(paragraphs):
+                # Large physical paragraphs are split at textual boundaries. Every
+                # selected window retains exact offsets and is disclosed as partial.
+                cursor = start
+                while cursor < end:
+                    right = min(end, cursor + 4500)
+                    if right < end:
+                        boundaries = list(re.finditer(r"[.!?。！？;；](?:\s+|$)|\n", text[cursor:right]))
+                        right = cursor + boundaries[-1].end() if boundaries else right
+                    left_context, right_context = cursor, right
+                    # Retain the adjacent sentences across a split so a qualifier
+                    # is not lost just because it lacks the query terms.
+                    if cursor > start:
+                        lower = max(start, cursor - 1000)
+                        preceding = list(re.finditer(r"[.!?。！？;；](?:\s+|$)", text[lower:cursor]))
+                        left_context = lower + preceding[-2].end() if len(preceding) >= 2 else lower
+                    if right < end:
+                        upper = min(end, right + 1000)
+                        following_sentence = re.search(r"[.!?。！？;；](?:\s+|$)", text[right:upper])
+                        right_context = right + following_sentence.end() if following_sentence else upper
+                    if cursor == start and index > 0:
+                        previous = paragraphs[index - 1]
+                        if previous[2] == heading and right_context - previous[0] <= 6500:
+                            left_context = previous[0]
+                    if right == end and index + 1 < len(paragraphs):
+                        following = paragraphs[index + 1]
+                        if following[2] == heading and following[1] - left_context <= 6500:
+                            right_context = following[1]
+                    passages.append(LocalPassage(corpus_id, left_context, right_context, heading, cursor, right, start, end))
+                    cursor = right
+        self._documents, self._passages = documents, passages
 
-    def search(self, query: str, *, timeout_seconds: float):
+    def catalog(self, *, timeout_seconds: float):
         if self._documents is None:
             self._load()
-        tokens = set(re.findall(r"[a-z][a-z0-9-]+|[\u4e00-\u9fff]{2,}", query.casefold()))
-        tokens -= {"the", "and", "for", "with", "of", "in", "or", "guideline", "guidelines"}
-        if not tokens:
+        return [{
+            "corpus_id": corpus_id, "title": metadata.get("title") or corpus_id,
+            "tumor_scope": metadata.get("tumor_scope", []),
+            "publication_date": metadata.get("published_at"),
+        } for corpus_id, (metadata, _) in self._documents.items()]
+
+    def search(self, query: str, *, timeout_seconds: float, corpus_ids=None):
+        if self._documents is None:
+            self._load()
+        if corpus_ids and set(corpus_ids) - self._documents.keys():
+            raise ValueError("unknown requested local corpus IDs")
+        passages = [p for p in self._passages if not corpus_ids or p.corpus_id in corpus_ids]
+        query_terms = set(_terms(query))
+        if not query_terms:
             return []
-        hits = []
-        for corpus_id, (_, lines) in self._documents.items():
-            for start in range(0, len(lines), 12):
-                end = min(len(lines), start + 36)
-                text = "\n".join(lines[start:end]).casefold()
-                score = sum(term in text for term in tokens)
-                if score >= max(1, (len(tokens) + 1) // 2):
-                    hits.append((score, corpus_id, start + 1, end))
-        hits.sort(key=lambda hit: (-hit[0], hit[1], hit[2]))
-        selected = []
-        for _, corpus_id, start, end in hits:
-            if any(cid == corpus_id and max(start, a) <= min(end, b) for cid, a, b in selected):
+        counts = [Counter(_terms(self._documents[p.corpus_id][1][p.paragraph_start:p.paragraph_end])) for p in passages]
+        document_frequency = Counter(term for count in counts for term in count)
+        average_length = sum(sum(count.values()) for count in counts) / max(1, len(counts))
+        ranked = []
+        for passage, count in zip(passages, counts):
+            matched = query_terms & count.keys()
+            if not matched:
                 continue
-            selected.append((corpus_id, start, end))
-            if len(selected) == 2:
+            length = sum(count.values())
+            score = sum(
+                math.log(1 + (len(counts) - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
+                * count[term] * 2.2 / (count[term] + 1.2 * (0.25 + 0.75 * length / max(1, average_length)))
+                for term in matched
+            )
+            body = self._documents[passage.corpus_id][1][passage.paragraph_start:passage.paragraph_end].strip()
+            # These are document-layout hints only, never clinical validation.
+            if body.endswith("?") or re.match(r"(?i)^(?:figure|table|abbreviations)\s*[\d.:]", body):
+                score *= 0.25
+            if re.match(r"(?i)^recommendations?\b", body):
+                score *= 1.5
+            ranked.append((score, passage))
+        ranked.sort(key=lambda row: (-row[0], row[1].corpus_id, row[1].start))
+        selected = []
+        for _, passage in ranked:
+            if any(p.corpus_id == passage.corpus_id and max(p.start, passage.start) < min(p.end, passage.end) for p in selected):
+                continue
+            selected.append(passage)
+            if len(selected) == 3:
                 break
         return selected
 
-    def read(self, hit, *, timeout_seconds: float):
-        corpus_id, start, end = hit
-        metadata, _ = self._documents[corpus_id]
+    def read(self, hit: LocalPassage, *, timeout_seconds: float):
+        metadata, _ = self._documents[hit.corpus_id]
         raw = Path(metadata["path"]).read_bytes()
         if hashlib.sha256(raw).hexdigest() != metadata["text_sha256"]:
             raise ValueError("guideline changed between search and read")
-        text = "\n".join(raw.decode("utf-8").splitlines()[start-1:end])
-        excerpt = text[:6000]
-        locator = f'{metadata["path"]}#L{start}-L{end}'
-        if len(text) > len(excerpt):
-            locator += f";excerpt_chars=0:{len(excerpt)} (window truncated)"
+        text = raw.decode("utf-8")
+        start_line = text.count("\n", 0, hit.start) + 1
+        end_line = text.count("\n", 0, max(hit.start, hit.end - 1)) + 1
+        coverage = "complete" if hit.start <= hit.source_paragraph_start and hit.end >= hit.source_paragraph_end else "partial"
         return EvidenceCandidate(
-            source_type="guideline", title=metadata.get("title") or corpus_id,
-            locator=locator, excerpt=excerpt,
-            publication_date=metadata.get("published_at"),
+            source_type="guideline", title=(metadata.get("title") or hit.corpus_id) + " — " + hit.heading,
+            locator=f'{metadata["path"]}#L{start_line}-L{end_line};chars={hit.start}:{hit.end};matched_chars={hit.paragraph_start}:{hit.paragraph_end};paragraph_chars={hit.source_paragraph_start}:{hit.source_paragraph_end};paragraph_coverage={coverage}',
+            excerpt=text[hit.start:hit.end], publication_date=metadata.get("published_at"),
         )
 
 
@@ -85,6 +191,9 @@ class LiveEvidenceProvider:
         self.local = LocalGuidelines(manifest)
         self.external_tools = set(external_tools)
         self.seen_public_requests: set[str] = set()
+
+    def catalog(self, *, timeout_seconds: float):
+        return self.local.catalog(timeout_seconds=timeout_seconds)
 
     def retrieve(self, query: RetrievalQuery, *, budget: RequestBudget,
                  clinical_as_of=None, knowledge_cutoff=None) -> RetrievalBatch:
@@ -116,7 +225,7 @@ class LiveEvidenceProvider:
         return result
 
     def _local(self, query, budget, cutoff):
-        hits = budget.run_tool("local_guideline_search", lambda timeout: self.local.search(query.query, timeout_seconds=timeout))
+        hits = budget.run_tool("local_guideline_search", lambda timeout: self.local.search(query.query, timeout_seconds=timeout, corpus_ids=query.corpus_ids))
         for hit in hits:
             yield budget.run_tool("local_guideline_read", lambda timeout, hit=hit: self.local.read(hit, timeout_seconds=timeout))
 

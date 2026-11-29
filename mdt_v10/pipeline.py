@@ -123,13 +123,14 @@ def source_mirror_preparation(
 
 
 def _prepare(
-    spans: list[SourceSpan], llm: StructuredLLM, *, clinical_as_of=None, knowledge_cutoff=None
+    spans: list[SourceSpan], llm: StructuredLLM, *, clinical_as_of=None, knowledge_cutoff=None, available_guidelines=None
 ) -> tuple[PreparedCase, StageRecord]:
     try:
         instruction = (Path(__file__).parent / "prompts" / "prepare.md").read_text(
             encoding="utf-8"
         )
         payload = {
+            "available_guidelines": available_guidelines or [],
             "patient_spans": [item.model_dump(mode="json") for item in spans],
             "clinical_as_of": clinical_as_of,
             "knowledge_cutoff": knowledge_cutoff,
@@ -565,7 +566,14 @@ def run_mdt(
         _write_json(run_dir / "run.json", metadata)
         return RunResult(run_dir=run_dir, metadata=metadata, report=None, exit_code=1)
 
-    prepared, stage = _prepare(spans, llm, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
+    catalog = []
+    catalog_reader = getattr(evidence_provider, "catalog", None)
+    if catalog_reader:
+        try:
+            catalog = llm.budget.run_tool("local_guideline_catalog", lambda timeout: catalog_reader(timeout_seconds=timeout))
+        except Exception as exc:
+            errors.append(f"guideline_catalog: {type(exc).__name__}: {exc}")
+    prepared, stage = _prepare(spans, llm, clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff, available_guidelines=catalog)
     stages.append(stage)
     retrieval = retrieve_once(
         prepared.queries, evidence_provider, config, request_budget=llm.budget,
@@ -598,7 +606,7 @@ def run_mdt(
         )
         if (
             assessment.has_material_issue
-            and assessment.repairable
+            and assessment.can_revise
             and assessment.reviewer_available
             and config.allow_revision
             and llm.budget.can_afford_calls(2)
