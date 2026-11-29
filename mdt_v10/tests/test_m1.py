@@ -27,7 +27,7 @@ def test_preparation_fact_error_and_omission_can_be_corrected_from_all_original_
         value["facts"][0]["statement"] = "2026-01-01: Synthetic MRI report describes one brain lesion."
         value["facts"][0]["source_ids"] = ["P0002"]
         value["facts"].append({
-            "id": "F0002", "statement": "No real patient or clinical recommendation is present.",
+            "statement": "No real patient or clinical recommendation is present.",
             "source_ids": ["P0003"], "status": "observed",
         })
     provider = MutatingProvider(stage, correct)

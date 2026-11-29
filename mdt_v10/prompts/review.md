@@ -2,7 +2,7 @@
 
 重点检查：
 - 重要患者事实是否忠于 P 原文，是否遗漏关键危险信号或已有比较影像。
-- action 的 F/E 引用是否在语义上支持该主张，证据是否适用于该患者的癌种、分子、线次和临床背景。
+- action 的 P/E 引用是否在语义上支持该主张，证据是否适用于该患者的癌种、分子、线次和临床背景。
 - 局部与系统治疗时序、急症处理、手术/放疗/给药风险、围操作期和药学前提。
 - 是否把研究中位获益时长误作患者个人换药期限，或把不确定内容写成确定结论。
 - clinical_as_of 之后发表的证据是否已明确历史可用性与时间适用范围，未被伪装成当时已可用证据。
@@ -18,4 +18,6 @@ repairable_with_current_sources 仅判断当前材料是否足以支持正向纠
 
 检查部分读取窗口（paragraph_coverage=partial）是否包含足够的上下文；不能因已读窗口未出现限制，就推断整份来源没有限制。
 
-结构化 evidence_ids、fact_ids、patient_fact_ids、action_ids 是引用的唯一权威；Renderer 据此展示引用，正文不要求重复 ID。单纯正文与结构字段的重复表示不同步属于 representation/minor，不应当作重大临床错误；不要因此重复要求正文补写 ID。不存在的 ID 必须指出；有效证据不支持主张或不适用于患者仍按 evidence/applicability/clinical_safety 判断实质问题。
+结构化 evidence_ids、patient_source_ids 是来源关联的唯一权威；Renderer 据此展示引用，正文不要求重复 ID。单纯正文与结构字段的重复表示不同步属于 representation/minor，不应当作重大临床错误；不要因此重复要求正文补写 ID。不存在的 ID 必须指出；有效证据不支持主张或不适用于患者仍按 evidence/applicability/clinical_safety 判断实质问题。
+
+F/A ID 只标识当前已生成草稿，用于 findings 定位，不要求下一版保留身份；actions/sections 直接引用 P 来源，章节按 action.domain 展示行动。不要因章节没有行动 ID 或没有 F 交叉引用判错。

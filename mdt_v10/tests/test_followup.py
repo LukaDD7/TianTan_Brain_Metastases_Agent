@@ -78,10 +78,11 @@ def test_invalid_reviewer_ids_do_not_enable_revision_or_publication(tmp_path):
     provider = FakeLLMProvider()
     review = material_review().model_dump()
     review["findings"][0]["supporting_ids"] = ["P9999"]
-    provider.queue("review", ReviewerOutput.model_validate(review))
+    provider.queue("review", ReviewerOutput.model_validate(review), ReviewerOutput.model_validate(review))
     result = run_case(tmp_path, llm=provider)
     assert not result.metadata.revision_attempted
-    assert len(result.metadata.model_calls) == 3
+    assert len(result.metadata.model_calls) == 4
+    assert result.metadata.review_status == "review_unavailable"
     assert not result.report.decision_report_available
 
 

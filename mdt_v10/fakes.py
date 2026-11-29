@@ -19,14 +19,14 @@ from .llm import BudgetExhausted
 
 
 def _payload(prompt: str):
-    return json.loads(prompt.rsplit("\n\n输入：\n", 1)[1])
+    return json.JSONDecoder().raw_decode(prompt.rsplit("\n\n输入：\n", 1)[1])[0]
 
 
-def _strip_action_ids(value):
+def _generation_fields(value):
     result = deepcopy(value)
     result.pop("warning_signals", None)
-    for action in result.get("actions", []):
-        action.pop("id", None)
+    for item in [*result.get("actions", []), *result.get("facts", [])]:
+        item.pop("id", None)
     return result
 
 
@@ -75,10 +75,10 @@ class FakeLLMProvider:
         elif stage == "synthesize":
             prepared = payload["prepared"]
             evidence = payload["evidence"]
-            fact_ids = [item["id"] for item in prepared["facts"][:1]]
+            source_ids = [item["id"] for item in payload["patient_spans"][:1]]
             evidence_ids = [item["id"] for item in evidence[:1]]
             actions = []
-            if fact_ids:
+            if source_ids:
                 actions.append(
                     {
                         "domain": "testing",
@@ -86,7 +86,7 @@ class FakeLLMProvider:
                         "intervention": "由临床团队核对合成资料并决定后续评估",
                         "rationale": "该合成行动仅验证结构链路，不构成临床建议",
                         "urgency": "undetermined",
-                        "patient_fact_ids": fact_ids,
+                        "patient_source_ids": source_ids,
                         "evidence_ids": evidence_ids,
                         "prerequisites": ["真实医生审阅"],
                         "parameters": [],
@@ -100,20 +100,19 @@ class FakeLLMProvider:
                         "key": key,
                         "status": "assessed" if key == "patient_course" else "not_assessed",
                         "content": "合成病例工程占位内容，不代表临床评估或真实医生共识。",
-                        "fact_ids": fact_ids if key == "patient_course" else [],
-                        "action_ids": ["A0001"] if key == "mdt_decision" and actions else [],
+                        "patient_source_ids": source_ids if key == "patient_course" else [],
                         "evidence_ids": evidence_ids if key == "evidence_limitations" else [],
                     }
                 )
             value = ReportDraft(
-                facts=prepared["facts"][:1],
+                facts=[{"statement": payload["patient_spans"][0]["text"], "source_ids": source_ids, "status": "observed"}],
                 actions=actions,
                 gaps=[],
                 sections=sections,
                 limitations=["仅用于 M0 合成链路测试"],
             )
         elif stage == "revise":
-            revised = _strip_action_ids(payload["draft_to_revise"])
+            revised = _generation_fields(payload["draft_to_revise"])
             targets = {
                 finding["target"]
                 for finding in payload["findings"]
@@ -125,13 +124,9 @@ class FakeLLMProvider:
                 if f"A{index:04d}" not in targets
             ]
             for section in revised["sections"]:
-                section["action_ids"] = [
-                    action_id for action_id in section["action_ids"] if action_id not in targets
-                ]
                 if section["key"] in targets:
                     section["content"] = "合成目标章节已修订，原内容撤回。"
-                    section["fact_ids"] = []
-                    section["action_ids"] = []
+                    section["patient_source_ids"] = []
                     section["evidence_ids"] = []
             if "decision_gap" in targets:
                 revised["gaps"] = []

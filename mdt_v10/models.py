@@ -213,7 +213,7 @@ class ActionDraft(StrictModel):
     intervention: str = Field(min_length=1)
     rationale: str = Field(min_length=1)
     urgency: Literal["urgent", "routine", "undetermined"]
-    patient_fact_ids: list[str] = Field(default_factory=list)
+    patient_source_ids: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     prerequisites: list[str] = Field(default_factory=list)
     parameters: list[ParameterDraft] = Field(default_factory=list)
@@ -245,13 +245,12 @@ class ReportSection(StrictModel):
     status: Literal["assessed", "unknown", "not_applicable", "not_assessed"]
     content: str = Field(min_length=1)
     evidence_time_context: str | None = None
-    fact_ids: list[str] = Field(default_factory=list)
-    action_ids: list[str] = Field(default_factory=list)
+    patient_source_ids: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
 
 
 class ReportDraft(StrictModel):
-    facts: list[PatientFact] = Field(default_factory=list)
+    facts: list[PatientFactDraft] = Field(default_factory=list)
     actions: list[ActionDraft] = Field(default_factory=list)
     gaps: list[DecisionGap] = Field(default_factory=list)
     sections: list[ReportSection]

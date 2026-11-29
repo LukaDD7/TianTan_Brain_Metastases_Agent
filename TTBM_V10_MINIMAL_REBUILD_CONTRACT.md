@@ -24,6 +24,14 @@
 
 结构有效的选定完整草稿额外生成本地 `draft_review.html`，使用该草稿 hash 与同次 P/E 原文，明确 AI 科研草稿、自动审核状态、未获临床批准与不可直接执行。它供授权科研评价，findings 独立保存；默认受限报告、发布条件、退出码和最多一次修订/重审不变。A–C 仅作针对性回归及一次有限独立复核，之后固定相同输入、deepseek-v4.1-flash/low 与现有预算真实复验一次，保留结果，不追求单病例 reviewer 零 findings，不开展 M2。
 
+### 2026-11-30 连续实施授权（基准 4cb1c5c）
+
+本节覆盖此前“单病例、不开展 M2”的阶段限制。依用户授权，本轮完成 Schema 收敛后连续推进 M1 复验、固定证据模型诊断、M2 初步验证和 M3 科研审阅准备，不等待逐步确认。真实病例实验最多 11 次：M1 完整运行 1、固定证据 Synthesize/Review 2、M2 六例和 Case8 共三次独立运行合计 8；全部失败计入分母，不连续调参重跑。M3 真实医生盲评不由工程或模型评价替代。
+
+生成仅依赖预先存在的 P/E 来源：facts 不生成 F ID，actions 用 patient_source_ids 直引 P，sections 同样直引 P/E，不维护 fact_ids/action_ids；F/A 在每次 hydration 后由 Python 分配，仅用于当前稿展示和审核定位，不跨版本映射。章节行动按 domain 确定性组织。事实可依据全部原始 P 修正；P/E 原文不可变。Schema、截断与来源校验共享每阶段既有一次结构重试，不能叠加第三次请求，失败候选内部留存。
+
+Phase1 独立提交后固定代码、prompt、模型、预算和检索策略。模型对照使用同一真实输入/Prepare/E Registry/时点，只综合和审核，不检索不修订；仅使用既有授权 provider 实际列出的模型。病例先锁定 Set/Case/hash，普通失败继续，持续 provider/额度、隐私或串案问题停止受影响阶段。仅重复跨病例工程根因允许一次全局最小修正，优先离线验证。报告和 trace 只保存在本地授权目录，GitHub 仅提交去除病例内容的实验汇总。不得恢复 V9 复杂架构或自动医学总分。
+
 ## 1. 已验证的 V9 病因与对应处置
 
 | 证据 | 根因 | V10 处置 |
@@ -107,7 +115,7 @@ class Action(BaseModel):
     intervention: str
     rationale: str
     urgency: Literal['urgent','routine','undetermined']
-    patient_fact_ids: list[str]
+    patient_source_ids: list[str] # pre-existing P IDs; no generated F dependency
     evidence_ids: list[str]
     prerequisites: list[str]
     parameters: list[Parameter]   # dose/route/frequency/fractions etc; each item has source E IDs, unit, applicability limits
@@ -122,7 +130,7 @@ class DecisionGap(BaseModel):
 
 上面 `Parameter` 必须在实现中定义，包含 name/value/unit、evidence_ids、conditions；不是完整可运行代码。参数未证实直接为空列表/不展示具体数值。`PatientFact` 的未提供信息归入 gaps 而非伪造一个 observed fact。Python 只校验 ID/位置存在，不能断言医学语义正确；独立 reviewer 检查重要事实是否与原文一致。区分患者事实、临床推断、外部知识和建议，外部证据不能代替患者病史。两个来源相同句子可以对应不同日期/位置；不要求文本全局唯一。
 
-最终 `Report` 是唯一权威 JSON：固定章节、facts、actions、gaps、limitations、evidence refs、重要临床解释；section 采用 `assessed / unknown / not_applicable / not_assessed` + 内容。建议/剂量只来自 `actions`，正文对 action 引用而不再复制另一套独立的治疗建议。不得从 reviewer 输出直接生成新治疗。
+最终 `Report` 是唯一权威 JSON：固定章节、facts、actions、gaps、limitations、evidence refs、重要临床解释；section 采用 `assessed / unknown / not_applicable / not_assessed` + 内容。建议/参数在 `actions` 中结构化表达；正文提供综合解释和时序，Renderer 按 domain 展示相关行动，不要求章节维护 action ID，也不复制另一套执行指令。不得从 reviewer 输出直接生成新治疗。
 
 ## 4. 主链路与调用边界
 

@@ -28,6 +28,10 @@ class LLMCallError(RuntimeError):
     pass
 
 
+class OutputValidationError(ValueError):
+    """Reference/shape failure eligible for the one shared structure retry."""
+
+
 class BudgetExhausted(LLMCallError):
     pass
 
@@ -136,13 +140,14 @@ class StructuredLLM(Generic[T]):
         self.provider = provider
         self.budget = RequestBudget(config)
         self.config = config
+        self.candidates = []
 
-    def generate(self, *, stage: str, response_model: type[T], prompt: str) -> T:
+    def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None):
         validator = getattr(self.provider, "validate_configuration", None)
         if validator:
             validator()
         retry_prompt = prompt
-        validation_error: ValidationError | None = None
+        validation_error = None
         for attempt in range(2):
             current_prompt = retry_prompt
             if validation_error is not None:
@@ -158,6 +163,7 @@ class StructuredLLM(Generic[T]):
             estimated, timeout = self.budget.before_request(current_prompt, estimated)
             started = time.monotonic()
             response: ProviderResponse | None = None
+            candidate_record = None
             try:
                 logging.getLogger(__name__).info("model request %s: %s", len(self.budget.calls) + 1, stage)
                 response = self.provider.complete(
@@ -166,6 +172,10 @@ class StructuredLLM(Generic[T]):
                     prompt=current_prompt,
                     timeout_seconds=timeout,
                 )
+                candidate_record = {"stage": stage, "attempt": attempt + 1,
+                                    "value": response.value.model_dump(mode="json") if isinstance(response.value, BaseModel) else response.value,
+                                    "status": "rejected", "error": None}
+                self.candidates.append(candidate_record)
                 elapsed = time.monotonic() - started
                 if elapsed > timeout:
                     raise TimeoutError(
@@ -176,6 +186,8 @@ class StructuredLLM(Generic[T]):
                     if isinstance(response.value, str)
                     else response_model.model_validate(response.value)
                 )
+                if validate_output is not None:
+                    validated = validate_output(validated)
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,
@@ -186,10 +198,13 @@ class StructuredLLM(Generic[T]):
                 )
                 if self.budget.input_tokens > self.config.max_input_tokens:
                     raise BudgetExhausted("provider usage exceeded the input token budget")
+                candidate_record["status"] = "accepted"
                 return validated
             except BudgetExhausted:
                 raise
-            except ValidationError as exc:
+            except (ValidationError, OutputValidationError) as exc:
+                if candidate_record is not None:
+                    candidate_record["error"] = str(exc)
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,
@@ -200,9 +215,11 @@ class StructuredLLM(Generic[T]):
                     finish_reason=response.finish_reason if response else None,
                 )
                 if attempt == 1:
-                    raise LLMCallError("structured output invalid after one retry") from exc
+                    raise LLMCallError(f"structured output invalid after one retry: {exc}") from exc
                 validation_error = exc
             except Exception as exc:
+                if candidate_record is not None:
+                    candidate_record["error"] = f"{type(exc).__name__}: {exc}"
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mdt_v10.fakes import FakeEvidenceProvider, FakeLLMProvider
+from mdt_v10.fakes import FakeEvidenceProvider, FakeLLMProvider, _generation_fields, _payload
 from mdt_v10.llm import BudgetExhausted, RequestBudget, StructuredLLM
 from mdt_v10.evidence import retrieve_once
 from mdt_v10.models import (
@@ -44,11 +44,8 @@ class MutatingProvider(FakeLLMProvider):
 class UnchangedRevisionProvider(FakeLLMProvider):
     def complete(self, *, stage, response_model, prompt, timeout_seconds):
         if stage == "revise":
-            payload = json.loads(prompt.rsplit("\n\n输入：\n", 1)[1])
-            value = payload["draft_to_revise"]
-            value.pop("warning_signals", None)
-            for action in value["actions"]:
-                action.pop("id", None)
+            payload = _payload(prompt)
+            value = _generation_fields(payload["draft_to_revise"])
             return ProviderResponse(
                 value=ReportDraft.model_validate(value),
                 usage=TokenUsage(input_tokens=100, output_tokens=20),
@@ -431,10 +428,10 @@ def test_restricted_report_withholds_unaudited_directives_without_numeric_filter
 def test_all_action_fields_render_validated_ids_as_labels(tmp_path):
     def add_valid_references(value):
         action = value["actions"][0]
-        action["intervention"] = "依据 F0001 进行合成评估"
+        action["intervention"] = "依据 P0001 进行合成评估"
         action["rationale"] = "合成证据 E0001"
         action["prerequisites"] = ["核对 E0001"]
-        action["limitations"] = ["受 F0001 限制"]
+        action["limitations"] = ["受 P0001 限制"]
         action["evidence_time_context"] = "E0001 仅作合成时间语境"
 
     result = run_case(tmp_path, llm=MutatingProvider("synthesize", add_valid_references))
@@ -445,7 +442,7 @@ def test_all_action_fields_render_validated_ids_as_labels(tmp_path):
     assert "F0001" not in public
     assert "A0001" not in public
     assert "[1]" in public
-    assert "[F1]" in public
+    assert "[P1]" in public
 
 
 @pytest.mark.parametrize("reorder_only", [False, True])
@@ -468,21 +465,12 @@ def test_target_action_cannot_survive_by_renumbering_or_reordering(tmp_path, reo
                     prompt=prompt,
                     timeout_seconds=timeout_seconds,
                 )
-            payload = json.loads(prompt.rsplit("\n\n输入：\n", 1)[1])
-            value = payload["draft_to_revise"]
-            value.pop("warning_signals", None)
+            payload = _payload(prompt)
+            value = _generation_fields(payload["draft_to_revise"])
             if reorder_only:
                 value["actions"].reverse()
             else:
                 value["actions"].pop(0)
-            for action in value["actions"]:
-                action.pop("id", None)
-            for section in value["sections"]:
-                if section["key"] == "mdt_decision":
-                    section["action_ids"] = [
-                        f"A{index:04d}"
-                        for index in range(1, len(value["actions"]) + 1)
-                    ]
             return ProviderResponse(
                 value=ReportDraft.model_validate(value),
                 usage=TokenUsage(input_tokens=100, output_tokens=20),

@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from .llm import LLMCallError, StructuredLLM
+from .llm import LLMCallError, OutputValidationError, StructuredLLM
 from .dates import latest_date
 from .models import (
     Action,
@@ -37,7 +37,7 @@ SECTION_KEYS = (
 INLINE_ID = re.compile(r"(?<![A-Z0-9])([PEFA]\d{4})(?![A-Z0-9])")
 
 
-class DraftValidationError(ValueError):
+class DraftValidationError(OutputValidationError):
     pass
 
 
@@ -61,36 +61,32 @@ def hydrate_draft(
     warnings = warning_signals or []
     for warning in warnings:
         _require_ids(warning.source_ids, valid_patient_sources, "warning source IDs")
-    seen_facts: set[str] = set()
+    facts = []
     for fact in draft.facts:
-        if fact.id in seen_facts:
-            raise DraftValidationError(f"duplicate fact ID: {fact.id}")
-        seen_facts.add(fact.id)
         unknown_sources = set(fact.source_ids) - valid_patient_sources
         if unknown_sources:
             raise DraftValidationError(
                 f"unknown source IDs: {', '.join(sorted(unknown_sources))}"
             )
+        facts.append(PatientFact(id=f"F{len(facts)+1:04d}", **fact.model_dump()))
 
     actions: list[Action] = []
     for index, action in enumerate(draft.actions, start=1):
-        _require_ids(action.patient_fact_ids, seen_facts, "patient fact IDs")
+        _require_ids(action.patient_source_ids, valid_patient_sources, "patient source IDs")
         _require_ids(action.evidence_ids, evidence_ids, "evidence IDs")
         for parameter in action.parameters:
             _require_ids(parameter.evidence_ids, evidence_ids, "parameter evidence IDs")
         actions.append(Action(id=f"A{index:04d}", **action.model_dump()))
 
-    action_ids = {item.id for item in actions}
     keys = [section.key for section in draft.sections]
     if len(keys) != len(set(keys)) or set(keys) != set(SECTION_KEYS):
         raise DraftValidationError("report must contain each of the ten fixed sections once")
     for section in draft.sections:
-        _require_ids(section.fact_ids, seen_facts, "section fact IDs")
-        _require_ids(section.action_ids, action_ids, "section action IDs")
+        _require_ids(section.patient_source_ids, valid_patient_sources, "section patient source IDs")
         _require_ids(section.evidence_ids, evidence_ids, "section evidence IDs")
 
     return ClinicalDraft(
-        facts=draft.facts,
+        facts=facts,
         warning_signals=warnings,
         actions=actions,
         gaps=draft.gaps,
@@ -129,19 +125,17 @@ def _finding(
 
 def _text_scopes(draft: ClinicalDraft):
     """Text fields and their explicit structural references; never infer links."""
-    facts = {fact.id: fact for fact in draft.facts}
     for fact in draft.facts:
         yield fact.id, fact, "statement", set(fact.source_ids) | {fact.id}
     for warning in draft.warning_signals:
         yield "executive_summary", warning, "statement", set(warning.source_ids)
     for section in draft.sections:
-        sources = {sid for fid in section.fact_ids for sid in facts[fid].source_ids}
-        allowed = set(section.fact_ids + section.action_ids + section.evidence_ids) | sources
+        allowed = set(section.patient_source_ids + section.evidence_ids)
         for field in ("content", "evidence_time_context"):
             yield section.key, section, field, allowed
     for action in draft.actions:
-        sources = {sid for fid in action.patient_fact_ids for sid in facts[fid].source_ids}
-        allowed = set(action.patient_fact_ids + action.evidence_ids) | sources | {action.id}
+        sources = set(action.patient_source_ids)
+        allowed = sources | set(action.evidence_ids) | {action.id}
         allowed.update(eid for parameter in action.parameters for eid in parameter.evidence_ids)
         for field in ("intervention", "rationale", "prerequisites", "limitations", "evidence_time_context"):
             yield action.id, action, field, allowed
@@ -226,15 +220,15 @@ def deterministic_findings(
             )
 
     for action in draft.actions:
-        if action.intent != "defer" and not action.patient_fact_ids:
+        if action.intent != "defer" and not action.patient_source_ids:
             findings.append(
                 _finding(
                     severity="major",
                     category="applicability",
                     target=action.id,
-                    description="患者相关行动没有绑定任何当前病例事实",
-                    required_change="绑定现有病例事实，或删除该行动",
-                    repairable=bool(fact_ids),
+                    description="患者相关行动没有绑定原始患者来源",
+                    required_change="绑定现有患者 P 来源，或删除该行动",
+                    repairable=bool(patient_ids),
                 )
             )
         action_evidence = {
@@ -382,7 +376,16 @@ def assess(
             ],
         }
         prompt = f"{instruction}\n\n输入：\n{json.dumps(payload, ensure_ascii=False)}"
-        output = llm.generate(stage=stage, response_model=ReviewerOutput, prompt=prompt)
+        valid_ids = {item.id for item in [*spans, *evidence, *draft.facts, *draft.actions, *draft.warning_signals]}
+        valid_targets = {item.id for item in draft.actions} | set(SECTION_KEYS)
+        def validate_review(output):
+            for finding in output.findings:
+                _require_ids(finding.supporting_ids, valid_ids, "review supporting IDs")
+                if finding.target not in valid_targets:
+                    raise DraftValidationError(f"unknown review target: {finding.target}; use a current action ID or section key")
+            return output
+        output = llm.generate(stage=stage, response_model=ReviewerOutput, prompt=prompt,
+                              validate_output=validate_review)
     except (LLMCallError, OSError) as exc:
         return ReviewAssessment(
             draft_sha256=digest,
@@ -391,47 +394,6 @@ def assess(
             error=str(exc),
         )
 
-    valid_ids = {item.id for item in spans} | {item.id for item in evidence}
-    valid_ids |= {item.id for item in draft.facts} | {item.id for item in draft.actions}
-    valid_ids |= {item.id for item in draft.warning_signals}
-    invalid_reviewer_ids = sorted(
-        {
-            supporting_id
-            for finding in output.findings
-            for supporting_id in finding.supporting_ids
-            if supporting_id not in valid_ids
-        }
-    )
-    invalid_targets = sorted(
-        {
-            finding.target
-            for finding in output.findings
-            if finding.target not in {item.id for item in draft.actions}
-            and finding.target not in SECTION_KEYS
-        }
-    )
-    if invalid_targets:
-        deterministic.append(
-            _finding(
-                severity="major",
-                category="evidence",
-                target="review",
-                description=f"审核 finding 的 target 不是当前行动或固定章节：{', '.join(invalid_targets)}",
-                required_change="该审核结果不能触发自动修订或支持发布，需人工复核",
-                repairable=False,
-            )
-        )
-    if invalid_reviewer_ids:
-        deterministic.append(
-            _finding(
-                severity="major",
-                category="evidence",
-                target="review",
-                description=f"审核 finding 引用了不存在的 ID：{', '.join(invalid_reviewer_ids)}",
-                required_change="该审核结果不能支持发布完整报告，需人工复核",
-                repairable=False,
-            )
-        )
     return ReviewAssessment(
         draft_sha256=digest,
         deterministic_findings=deterministic,

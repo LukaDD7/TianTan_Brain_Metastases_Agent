@@ -137,25 +137,21 @@ def _prepare(
             "knowledge_cutoff": knowledge_cutoff,
         }
         prompt = f"{instruction}\n\n输入：\n{json.dumps(payload, ensure_ascii=False)}"
-        output = llm.generate(
-            stage="prepare", response_model=PreparationDraft, prompt=prompt
-        )
         valid_sources = {item.id for item in spans}
+        def validate_sources(output):
+            for item in [*output.facts, *output.warning_signals]:
+                unknown = set(item.source_ids) - valid_sources
+                if unknown:
+                    raise DraftValidationError(f"prepare returned unknown source IDs: {sorted(unknown)}")
+            return output
+        output = llm.generate(
+            stage="prepare", response_model=PreparationDraft, prompt=prompt, validate_output=validate_sources
+        )
         facts: list[PatientFact] = []
         warnings: list[WarningSignal] = []
         for index, fact in enumerate(output.facts, start=1):
-            unknown = set(fact.source_ids) - valid_sources
-            if unknown:
-                raise DraftValidationError(
-                    f"prepare returned unknown source IDs: {sorted(unknown)}"
-                )
             facts.append(PatientFact(id=f"F{index:04d}", **fact.model_dump()))
         for index, warning in enumerate(output.warning_signals, start=1):
-            unknown = set(warning.source_ids) - valid_sources
-            if unknown:
-                raise DraftValidationError(
-                    f"prepare warning returned unknown source IDs: {sorted(unknown)}"
-                )
             warnings.append(WarningSignal(id=f"W{index:04d}", **warning.model_dump()))
         prepared = PreparedCase(
             **output.model_dump(exclude={"facts", "warning_signals"}),
@@ -187,10 +183,9 @@ def _synthesis_prompt(
         "clinical_as_of": clinical_as_of,
         "knowledge_cutoff": knowledge_cutoff,
         "patient_spans": [item.model_dump(mode="json") for item in spans],
-        "prepared": prepared.model_dump(mode="json"),
+        "prepared": prepared.model_dump(mode="json", exclude={"facts", "disease_course", "warning_signals", "queries"}),
         "evidence": [item.model_dump(mode="json") for item in retrieval.evidence],
         "retrieval_gaps": [item.model_dump(mode="json") for item in retrieval.gaps],
-        "action_id_rule": "行动按输出顺序由 Python 分配为 A0001、A0002……；section 按此引用。",
     }
     if revision is not None:
         payload["draft_to_revise"] = revision.model_dump(mode="json")
@@ -212,8 +207,8 @@ def _synthesize(
             spans, prepared, retrieval, "synthesize.md",
             clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
         )
-        output = llm.generate(stage="synthesize", response_model=ReportDraft, prompt=prompt)
-        draft = hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals)
+        draft = llm.generate(stage="synthesize", response_model=ReportDraft, prompt=prompt,
+                             validate_output=lambda output: hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals))
         return draft, StageRecord(name="synthesize", status="completed")
     except (LLMCallError, DraftValidationError, ValueError, OSError) as exc:
         return None, StageRecord(name="synthesize", status="failed", detail=str(exc))
@@ -240,8 +235,8 @@ def _revise(
             findings=assessment.findings,
             clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
         )
-        output = llm.generate(stage="revise", response_model=ReportDraft, prompt=prompt)
-        candidate = hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals)
+        candidate = llm.generate(stage="revise", response_model=ReportDraft, prompt=prompt,
+                                 validate_output=lambda output: hydrate_draft(output, spans, retrieval.evidence, warning_signals=prepared.warning_signals))
         return candidate, StageRecord(name="revise", status="completed")
     except (LLMCallError, DraftValidationError, ValueError, OSError) as exc:
         return None, StageRecord(name="revise", status="failed", detail=str(exc))
@@ -342,6 +337,8 @@ def _full_report(
         for item in [*draft.facts, *draft.warning_signals]
         for source in item.source_ids
     }
+    source_ids.update(sid for action in draft.actions for sid in action.patient_source_ids)
+    source_ids.update(sid for section in draft.sections for sid in section.patient_source_ids)
     return Report(
         run_id=run_id,
         title="天坛脑转移 MDT AI 辅助研究报告",
@@ -757,6 +754,7 @@ def run_mdt(
     try:
         if hasattr(llm_provider, "responses"):
             atomic_write_text(run_dir / "provider_responses.internal.json", json.dumps(llm_provider.responses, ensure_ascii=False, indent=2))
+        atomic_write_text(run_dir / "generation_candidates.internal.json", json.dumps(llm.candidates, ensure_ascii=False, indent=2))
         _write_json(run_dir / "preparation.json", prepared)
         _write_json(run_dir / "retrieval.json", retrieval)
         _write_json(run_dir / "facts.json", report.facts)
