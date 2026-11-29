@@ -1,4 +1,21 @@
-# TianTan Brain Metastases MDT Agent — V9 LangGraph 协作协议
+# TianTan Brain Metastases MDT Agent — V10 Minimal MDT 协作协议
+
+> **当前分支**: `v10-minimal-mdt`
+> **最高实施契约**: `TTBM_V10_MINIMAL_REBUILD_CONTRACT.md`
+
+当前主线是独立 `mdt_v10/` 最小顺序链路。M0 只提供 synthetic case、fake LLM/tool 和工程可靠性验证；不得把 fake 结果描述为真实临床验证。V10 不导入 V9 graph/state、Gate、仲裁、返源修订、claim identity 或 checkpoint recovery，也不以证据评分控制发布。
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
+  -f mdt_v10/tests/fixtures/synthetic_case.txt --out /tmp/mdt-v10-runs
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q mdt_v10/tests
+```
+
+真实 provider、真实检索、代表病例与医生验收分别属于 M1–M3；在完成对应里程碑前不得宣称其已通过。以下 V9 协议仅适用于保留作历史基线的 V9 代码，不再是当前运行架构要求；若与 V10 契约冲突，以 V10 契约为准。
+
+---
+
+# V9 LangGraph 历史协作协议
 
 > **版本**: v9.0.0-beta.3
 > **更新**: 2026-06-03

@@ -218,3 +218,5 @@ cache/
 *.csv
 
 !skills/evidence_reliability/tests/**/test_*.py
+!mdt_v10/tests/
+!mdt_v10/tests/**/test_*.py

@@ -1,0 +1,3 @@
+SYNTHETIC CASE — engineering fixture only
+2026-01-01: Synthetic MRI report describes one brain lesion.
+No real patient, identifier, evidence, or clinical recommendation is present.

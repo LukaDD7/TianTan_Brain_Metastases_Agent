@@ -1,5 +1,18 @@
 # TianTan Brain Metastases MDT Agent
 
+> **V10 minimal rebuild (M0):** the current branch provides `mdt_v10/`, an
+> independent sequential reference pipeline. It is tested only with synthetic
+> inputs and fake providers; no live model, real retrieval, or clinical validation
+> is claimed. The V9 material below is retained as a historical baseline, not as
+> a V10 runtime dependency. See `TTBM_V10_MINIMAL_REBUILD_CONTRACT.md` and
+> `docs/v10/IMPLEMENTATION_RECEIPT.md`.
+
+```bash
+PYTHONPATH=. python -m mdt_v10.cli \
+  -f mdt_v10/tests/fixtures/synthetic_case.txt --out /tmp/mdt-v10-runs
+PYTHONPATH=. python -m pytest -q mdt_v10/tests
+```
+
 Open-source clinical multi-agent framework for evidence-traceable brain
 metastases MDT decision support.
 
