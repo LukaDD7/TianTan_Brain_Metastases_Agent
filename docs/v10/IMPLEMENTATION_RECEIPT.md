@@ -241,3 +241,15 @@ M1 run `20261129T170045_df3f0e8ac432`：实际6请求、18工具、430.756s；Pr
 
 
 Phase 2 两次固定证据实验已执行并停止：Flash以2请求、0工具、132.035s生成8facts/7actions/10sections，输入30,403/输出18,158 tokens，审核2major/1minor，默认受限且科研稿可读；Pro-0813只有1次Synthesize请求，150.050s总期限超时，无响应usage/有效草稿/Review，不把未知tokens写0，不再探测重跑。同一旧Prepare/14E/输入/时点已在实验前冻结；M2继续固定Flash，没有模型路由或临床强弱结论。此阶段共3次实验（1完整+2固定证据），计9次实际模型请求；其中文本/语义评价只可针对实际取得的两份完整稿。
+
+## 连续实施 Phase 3：M2冻结代表病例（全部8次完成）
+
+冻结执行提交 `06b6509968fbc09f3554edd857ae380a8f23a510`（与Phase 1生产源码完全相同），fingerprint仍为`c807998a0c9dc3374723ac21602e86de2c1a2436241bde72e7cf81dfeb0b31f8`。锁定Set-1/Case8三次与Set-2/Case19、20、21、38、37各一次，所有原始/去标识输入hash逐一验证，六例临床字段未被去标识处理改写。每例独立provider/Registry/预算，不复用模型生成结果；冻结期间无代码/prompt/配置变更。全部8次结束后执行冻结校验成功，未停止或退款任何失败槽。
+
+8次中7次取得有效完整草稿及`draft_review.html`；4次默认完整（Case8前两次、Case20、Case37），其余默认事实/受限版。Case37外部失败使execution=partial、exit2，不能因decision_report_available=true计为完整工程成功；其余三个默认完整run exit0。6独立病例首次运行5/6有完整稿，3/6默认完整。M1、模型诊断及Case8重复不额外算独立病例。
+
+M2实际32模型请求、119工具、已知输入503,480/输出353,772 tokens，Case19失败请求usage未知。Case19本地两个query使用不存在的目录ID，已读7条E后综合出现RemoteProtocolError，无有效稿；Case21三个目录ID错误，仍取得1条真实说明书，生成并修订完整稿后留一项重大遗漏；Case38/37部分外部连接失败，保留有用本地证据。Case8第三次修订被请求前UTF-8保守上界阻止，无第4次实际请求。没有连续修补或重跑这些病例。
+
+所有11实验的逐运行表、来源类型、失败类别、分母和使用量在`PILOT_EVALUATION.md`及本地`evaluation/final_metrics.private.json`。全11实际41请求、137工具，已知输入632,585/输出434,986，2请求usage未知。未返回usage不是0token或0费用。两次length分别在M1 Review和Case21 Synthesize，共享既有结构重试恢复，没有第三次结构请求。
+
+计时如实保留：Case19日历起止1003.544s，进程monotonic仅78.875s，差924.669s，根因未核实，不声称日历满足600s。其他运行两种时间近乎一致；具体表列明该异常。未因计时或单例失败追加任何真实实验。

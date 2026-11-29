@@ -1,6 +1,6 @@
 # V10 初步验证与科研评价准备
 
-状态：本轮运行进行中，最终统计将在全部已授权尝试结束后冻结。本文件不构成临床验收。
+日期：2026-11-30（Asia/Shanghai；run ID与保存时戳使用UTC）。本轮11次授权实验均已结束，未再增加运行。本文件是工程试验和 preliminary 研发评价，不构成临床验收。
 
 ## 方案与分母
 
@@ -20,13 +20,21 @@ Boyue 已有授权接口，Flash 为 `deepseek-v4.1-flash`，`reasoning_effort=l
 
 ## 逐运行结果
 
-Phase 2 实际结果如下。input/output 是 provider 真实 usage；未返回 usage 的请求标为未知，不能记0。所有报告 clinical_approval=false。
+所有11次实际尝试如下。input/output 是 provider 真实 usage；未返回 usage 的请求标为未知，不能记0。所有报告 clinical_approval=false。
 
-| Case / 实验 | Model | Draft valid | Research report | Review status | Default report | Major findings | Requests | Tools | Tokens input/output | Wall time | Failure type |
+| Case / 实验 | Model | Draft valid | Research report | Review status | Default report | Major findings | Requests | Tools | Tokens input/output | Wall time* | Failure type / 限制 |
 |---|---|---|---|---|---|---:|---:|---:|---:|---:|---|
-| M1 Set-1/Case2 | Flash | 是 | 是 | unresolved_material_findings | 受限 | 1 | 6 | 18 | 98,702 / 63,056 | 430.756s | 审核截断1次后重试成功；适用性重大意见未闭合 |
-| 固定证据 Flash | Flash | 是 | 是 | unresolved_material_findings | 受限 | 2 | 2 | 0 | 30,403 / 18,158 | 132.035s | 适用性、遗漏 |
-| 固定证据 Pro | Pro-0813 | 否 | 否 | not_generated | 事实版 | 未审核 | 1 | 0 | 未知 / 未知 | 150.050s | Provider总请求timeout |
+| M1 Set-1/Case2 | Flash | 是 | 是 | unresolved | 受限事实 | 1 | 6 | 18 | 98,702 / 63,056 | 430.756s | 审核length→一次重试成功；适用性未闭合 |
+| 固定证据 Flash | Flash | 是 | 是 | unresolved | 受限事实 | 2 | 2 | 0 | 30,403 / 18,158 | 132.035s | 适用性、遗漏 |
+| 固定证据 Pro | Pro-0813 | 否 | 否 | not_generated | 受限事实 | 未审核 | 1 | 0 | 未知 / 未知 | 150.050s | Provider总期限timeout，未审核 |
+| Set-1/Case8 #1 | Flash | 是 | 是 | minor | 完整 | 0 | 5 | 13 | 83,395 / 59,646 | 407.909s | 初审问题修订后仅minor |
+| Set-1/Case8 #2 | Flash | 是 | 是 | minor | 完整 | 0 | 3 | 18 | 40,011 / 30,519 | 209.304s | 仅minor，无临床修订 |
+| Set-1/Case8 #3 | Flash | 是 | 是 | unresolved | 受限事实 | 4 | 3 | 20 | 57,906 / 34,669 | 240.258s | 4项major；输入上界阻止修订发送 |
+| Set-2/Case19 | Flash | 否 | 否 | not_generated | 受限事实 | 未审核 | 2 | 12 | 9,075 / 9,146 +1次未知 | 1003.544s（进程78.875s） | 协议连接错误；2个无效corpus计划 |
+| Set-2/Case20 | Flash | 是 | 是 | minor | 完整 | 0 | 3 | 19 | 52,874 / 33,848 | 234.659s | 仅minor；内容仍需医生复核 |
+| Set-2/Case21 | Flash | 是 | 是 | unresolved | 受限事实 | 1 | 6 | 5 | 79,536 / 78,734 | 514.337s | 3个无效corpus；仅标签；遗漏major |
+| Set-2/Case38 | Flash | 是 | 是 | unresolved | 受限事实 | 1 | 5 | 15 | 96,424 / 53,404 | 338.342s | 2项外部连接失败；适用性major |
+| Set-2/Case37 | Flash | 是 | 是 | minor | 完整 | 0 | 5 | 17 | 84,259 / 53,806 | 348.007s | 2项外部连接失败；仅minor，execution partial |
 
 Flash 对照生成8facts/7actions/10sections；Pro合成阶段无有效响应，既有150s期限用尽，不重复运行、不增预算，未进入Review。没有同证据可读Pro稿，因此**无法作临床深度或内容优劣对照**，也无法以超时断言Pro能力不足。M2保留Flash固定配置，依据是其本轮已两次生成来源有效完整稿，尚无更优模型的实际工程证据；不是按findings数量选择模型。两次诊断均不检索、不修订，旧retrieval快照的历史调用不计作本轮新工具操作。
 
@@ -38,4 +46,59 @@ M1新稿与两次诊断均来自Phase 1同一代码/prompt。Phase 2完成后以
 
 ## 本地材料
 
-`workspace/traces/v10_pilot/` 为授权私有目录，病例、完整报告、来源原文、findings、provider响应、实验账本和医生包均不提交 GitHub。最终索引、失败分布、V9关联强度与限制将在本轮结束后补齐。
+`workspace/traces/v10_pilot/` 为授权私有目录，病例、完整报告、来源原文、findings、provider响应、实验账本和医生包均不提交 GitHub。完整技术索引与医生科研包见下文，真实产物仅本地。
+
+## Phase 2 preliminary 独立观察
+
+独立研发评价在本地核对 M1 选定稿9条事实和8行动对应 P/E；两份可读稿均有实际局部/系统分支及执行前提。仍发现随访行动绑定的证据只讲放疗、支持治疗子主张缺适当来源、历史影像当前性和未提供资料边界等问题。固定证据Flash还出现把研究“相似影像反应”和“临床反应有差异”概括为两者均相近的表述错误。这些是保存来源可核查的 preliminary 观察，不直接等同已确认重大医学错误率。
+
+reviewer 自身也存在边界问题：把尚无颅外分期证据的患者视作已证明 brain-only 进展，把持续用药视作已证实长期影像获益，以及修复建议引用的已读段落并没有相应条款。原始 findings 不改写、默认发布状态不因研发评价被升格；临床严重性与分支优先级交真实医生判断。Pro无内容，不能补出横向模型优劣结论。
+
+
+## 分母、成功比例与真实用量
+
+- M2 全部8次：有效完整草稿 **7/8（87.5%）**，科研评价稿 **7/8（87.5%）**，默认完整决策报告 **4/8（50%）**。其中Case37因外部失败execution=partial，虽默认完整、exit仍为2；仅3/8是completed且exit0，不能混同。
+- 六个独立M2病例按首次运行：5/6有完整科研稿，3/6默认完整。Case8额外两次不增加临床病例数。Case19没有有效稿，保留事实版，不从分母剔除。
+- 全11实验（M1+诊断+M2）：9/11完整稿和科研稿，4/11默认完整。不是临床成功率；无真实医生审批，clinical_approval全部false。
+- M2实际32模型请求、119工具；已知输入503,480/输出353,772 tokens，1个失败请求usage未知。全11实验41请求、137工具；已知输入632,585/输出434,986，2个失败请求usage未知，不推算费用或把未知计0。
+- 每run最多6个实际模型请求、20工具，保留原一次结构重试/一次临床修订/一次重审边界。*表中wall常规使用进程monotonic；Case19日历1003.544s与monotonic78.875s差924.669s，原因未独立核实（可能挂起/时钟或调度差异）。不能声称其真实日历运行小于600s，也不能将本机计时约束视为跨挂起的日历保证。其余差异小于毫秒。
+
+## Case8稳定性
+
+相同去标识输入hash、commit、生产源码、prompt、Flash/low配置和预算，3次独立运行，无生成结果复用。完整稿3/3，默认完整2/3，实际请求5/3/3、工具13/18/20、wall407.909/209.304/240.258s；事实15/14/12、行动10/9/11。来源分别6指南+4摘要、8指南+4摘要、10指南+4摘要+1标签；相同locator的两两交集为2/3/6，说明固定策略并未消除Prepare计划与检索输出变化。
+
+关键患者事实、影像解释与局部治疗紧迫性、系统分支和药学讨论仍有变化；不能仅凭三份可解析稿宣称临床稳定。第三次初审4major（事实、证据、适用性、安全各1），修订前被输入保守上界阻止，无额外实际请求。独立七维内容/稳定性观察在本地保留，临床优先级和严重性需医生裁决。
+
+## 失败分类（允许重叠）
+
+| 类型 | 实际观察 | 处理与边界 |
+|---|---|---|
+| 数据/映射 | 六例Set/原始hash/执行副本临床字段已核实；Case37历史V9输入hash缺失 | 未猜映射，V9 Case37标非配对 |
+| Provider/网络/timeout | Pro 1总期限timeout；Case19 1 RemoteProtocolError；Case38/37共4个外部ConnectError操作 | 保留失败，普通病例继续；不自动fallback或重跑 |
+| 输出截断 | M1 Review与Case21 Synthesize共2个length响应 | 各用既有一次结构重试恢复，全部计真实请求 |
+| Schema/来源关联 | 最终取得的稿无未知P/E或F跨对象关联拒绝；无效corpus计划在Case19/21共5个query | 稳定P/E生成有效；目录ID是重复工程根因，后续仅一次全局最小修正 |
+| 预算/上下文 | Case8 #3修订被UTF-8保守输入上界阻止 | 无真实第4请求；实际token未知，不能推断确已超模型上下文。未加预算或截断病例 |
+| 检索不足 | Case21仅1标签；Case38/37外部失败；1个PubMed无结果 | 不把无结果当负证据，限制完整性；本地来源数量不等于语义支持 |
+| 事实/证据/适用性/安全 | M2选定审核有3/8运行未解决major，共6条：事实1、证据1、适用性2、安全1、遗漏1 | 只是自动筛查分类，非6个医生确认错误；初稿/修订findings全部独立保存 |
+| Reviewer自身错误/待核实 | 独立研发发现未证实的状态被当已知、引用修复建议源不匹配及严重性需裁决 | 不自动重写原findings或升格发布，单列医生评价 |
+| 临床价值不足 | 有完整稿但证据窄、参数/药学和时序讨论不足；未来分支挤占当前问题 | 七维preliminary观察，不把十章存在、引用有效或零major当临床通过 |
+
+M2后未针对单例改prompt再跑。唯一允许的全局修正只针对两个病例重复的catalog ID错误，见实施回执；上述全部试验数值对应修正前冻结代码，不能冒称补丁已live验证。
+
+## V9/V10现存报告对照
+
+仅整理现存V9，不新跑。Case8、19、20、21、38有原始来源hash绑定；Case37仅路径/病例身份匹配，缺历史输入hash，明确非配对。V10执行输入移除身份/元数据但临床字段hash保持；即使原始来源可配对，也不是执行字节完全相同的控制实验。不同模型、时间、检索和审核定义不支持因果优劣结论。
+
+Case8现存SYS-031记录127请求、3500.331s、已记录输入5,571,915/输出462,041 tokens，6请求usage缺失。V10三次5/3/3请求、407.909/209.304/240.258s，工程负担明显更小；仅作描述比较，不把V9 Gate或V10自动状态当医学金标准。临床内容仍需按患者事实、时序、适用性和药学前提逐项比对，不能由效率推断更好。
+
+## 最重要的三个后续方向
+
+1. **来源与时点的任务一致性**：目录ID在同一生成边界校验；继续观察知识/临床时点null处理、原文质量及有限预算下关键问题的来源覆盖。基于实际证据缺口设计对照，不加新检索Agent。
+2. **临床条件与证据适用性**：由医生核实影像当前性、分子/线次/人群范围、局部与系统时序、必要药学与执行前提；将模型和reviewer的错误分开，不不断增加硬规则。
+3. **可比较模型与医生评价**：在授权预算和可用接口下预先设计一次成功的固定证据强模型对照，解释推理/输出上限和延迟；目前Pro无稿不能下结论。使用本轮实际科研稿开展医生独立评价，不能把研发preliminary冒充盲评。
+
+## 本地报告与M3准备
+
+入口：`workspace/traces/v10_pilot/evaluation/physician_review_package_final/index.private.html`。共有9份已保存科研HTML（7份M2+M1+Flash诊断），逐字节匹配对应稿件，配套同次P/E原文附录、单独findings、实际初稿/修订、默认报告、七维空白医生表；11次尝试均在索引，2个无稿失败不生成替代科研稿。主文不加入API日志或技术hash；技术文件另列。包生成0新模型/检索。
+
+技术/失败索引：`workspace/traces/v10_pilot/evaluation/final_metrics.private.json`、`pilot_summary.private.json`、`experiment_ledger.private.json`、`discovery/v9_saved_report_index.private.json`。七维研发观察在`evaluation/preliminary_*`；M3仅准备完毕，**未实施真实医生盲评**。原科研稿仍显示自动状态，后续正式盲评需预先定义遮蔽与随机化，不能声称本包已执行盲法。
