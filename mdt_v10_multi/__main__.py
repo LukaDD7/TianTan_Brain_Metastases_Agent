@@ -1,0 +1,39 @@
+from __future__ import annotations
+
+import argparse
+import logging
+from pathlib import Path
+
+from .budget import MultiConfig
+from .pipeline import run_mdt
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='TianTan V10.1 多专科 MDT 研究运行')
+    parser.add_argument('-f', '--file', required=True, type=Path)
+    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--model', default='deepseek-v4.1-flash')
+    parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
+    parser.add_argument('--clinical-as-of')
+    parser.add_argument('--knowledge-cutoff')
+    parser.add_argument('--guideline-manifest', type=Path, default=ROOT / 'mdt_v10/guidelines.json')
+    parser.add_argument('--external-tools', nargs='*', choices=('pubmed', 'label', 'oncokb'), default=[])
+    parser.add_argument('--no-revision', action='store_true')
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    try:
+        result = run_mdt(args.file.read_bytes(), MultiConfig(
+            model_name=args.model, reasoning_effort=args.reasoning_effort, guideline_manifest=str(args.guideline_manifest),
+            external_tools=args.external_tools, allow_revision=not args.no_revision,
+        ), output_root=args.out, clinical_as_of=args.clinical_as_of, knowledge_cutoff=args.knowledge_cutoff)
+    except (OSError, UnicodeError, ValueError) as exc:
+        parser.exit(1, f'无法完成运行 ({type(exc).__name__})\n')
+    print(f'{result.report.status}  model_requests={result.model_requests}  tool_calls={result.tool_calls}')
+    print(result.run_dir)
+    return result.exit_code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

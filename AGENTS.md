@@ -1,9 +1,16 @@
-# TianTan Brain Metastases MDT Agent — V10 Minimal MDT 协作协议
+# TianTan Brain Metastases MDT Agent · V10.1 协作协议
 
-> **当前分支**: `v10-minimal-mdt`
-> **最高实施契约**: `TTBM_V10_MINIMAL_REBUILD_CONTRACT.md`
+> **当前分支** `v10-multi-specialist-mdt`
+> **实施契约** [`TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md`](TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md)
 
-当前主线是独立 `mdt_v10/` 最小顺序链路。M0 的 synthetic case/fake LLM/tool 仅用于工程验证（CLI 显式 `--test-mode`）。M1 已接入 Boyue 和真实检索，实际运行状态见 `docs/v10/IMPLEMENTATION_RECEIPT.md`；不得把 fake 结果描述为真实临床验证。V10 不导入 V9 graph/state、Gate、仲裁、返源修订、claim identity 或 checkpoint recovery，也不以证据评分控制发布。
+医院交付需要独立运行 Imaging、Primary Oncology、Molecular Pathology、Neurosurgery、Radiation、Oncology Pharmacy、Evidence Auditor 和 MDT Orchestrator。V10.1 简化各角色的工程执行、专科交接和审核。先按 [迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) 做设计和合成验证。实施改动后做一次独立对抗式复核，核对角色隔离、来源、失败路径、预算与最终报告所对应的审阅。真实病例及运行材料留在授权本地环境。
+
+## V10.0 单智能体参考基线
+
+> **基线分支** `v10-minimal-mdt`
+> **基线契约** `TTBM_V10_MINIMAL_REBUILD_CONTRACT.md`
+
+独立 `mdt_v10/` 保留单智能体参考入口，临床研究基准为 `cf0c5bee6d5fe31cee78a4aac6656c82018a6d05`。M0 的 synthetic case/fake LLM/tool 仅用于工程验证（CLI 显式 `--test-mode`）。M1 已接入 Boyue 和真实检索，实际运行状态见 `docs/v10/IMPLEMENTATION_RECEIPT.md`。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
@@ -11,7 +18,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10.cli \
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q mdt_v10/tests
 ```
 
-真实 provider、真实检索、代表病例与医生验收分别属于 M1–M3；在完成对应里程碑前不得宣称其已通过。以下 V9 协议仅适用于保留作历史基线的 V9 代码，不再是当前运行架构要求；若与 V10 契约冲突，以 V10 契约为准。
+真实 provider、真实检索、代表病例与医生验收分别属于历史 M1–M3。以下协议适用于保留作历史基线的 V9 代码。
 
 ---
 
