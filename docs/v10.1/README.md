@@ -11,7 +11,7 @@
 
 ## V10.1 独立入口
 
-M1 接线使用 Boyue 和八个独立角色。正式输入及原始产物保存在授权环境。此里程碑以合成响应和模拟 HTTP 验证调度、结构重试及角色记录。阶段取证、正式 Markdown 和一次修订分别由后续里程碑接入。
+运行使用 Boyue 和八个独立角色。共享证据注册表分阶段取证，主席发出请求前冻结 P/E。临床原文、角色产物和本地 Markdown 保存在授权目录。M2 已以合成用例验证角色证据视图、标签身份、候选交接和报告落盘。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi --help

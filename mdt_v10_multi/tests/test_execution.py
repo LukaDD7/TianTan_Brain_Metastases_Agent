@@ -50,6 +50,7 @@ class ScriptedProvider:
 
 
 def config(**kwargs):
+    kwargs.setdefault('guideline_manifest', '/nonexistent/synthetic-test-manifest.json')
     return MultiConfig(provider='fake', model_name='synthetic', request_timeout_seconds=0.5, **kwargs)
 
 

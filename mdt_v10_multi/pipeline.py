@@ -17,6 +17,9 @@ from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
 from .budget import INITIAL_STAGES, GlobalBudget, MultiConfig, StageBoyue, _token
+from .evidence import RunEvidence
+from .pharmacy import action_statuses, collect_targets, complete_checks
+from .render import render_markdown
 from .models import (
     AuditorOutput, ClinicalRoles, Foundation, Local, MDTDraft, MDTReport, Preparation,
     ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
@@ -125,6 +128,9 @@ class Run:
         self.run_dir.mkdir(parents=True, mode=0o700)
         self.checkpoint()
         self.write('sources/patient.json', self.spans)
+        self.retrieval = RunEvidence(config, self.budget, knowledge_cutoff=self.knowledge_cutoff,
+                                     clinical_as_of=self.clinical_as_of, spans=self.spans, save=self.write)
+        self.pharmacy_targets = []
 
     @staticmethod
     def checked_boundary(value):
@@ -256,23 +262,47 @@ class Run:
         return output, record
 
     def prepare(self):
-        output, _ = self.generate('prepare', 'prepare', Preparation, 'prepare.md', self.context())
+        self.budget.reserve = self.reserve_after('prepare')
+        catalog = self.retrieval.load_catalog()
+        payload = {**self.context(), 'available_guidelines': catalog}
+        output, _ = self.generate('prepare', 'prepare', Preparation, 'prepare.md', payload,
+                                  check=self.retrieval.validate_preparation)
         return output or Preparation(limitations=['自动准备不可用，后续角色以原始病历为依据。'])
 
     def specialist(self, role, prepared, upstream):
-        payload = {**self.context(), 'role': role, 'prepared': compact(prepared.model_copy(update={'evidence_tasks': []})), 'upstream_opinions': upstream_view(upstream)}
-        output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload)
+        evidence = self.retrieval.view(role, upstream)
+        payload = {**self.context(evidence=evidence), 'role': role,
+                   'prepared': compact(prepared.model_copy(update={'evidence_tasks': []})),
+                   'upstream_opinions': upstream_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
+
+        def check(output):
+            output.proposed_actions = action_statuses(output.proposed_actions, (), ())
+            if role == 'oncology_pharmacy' and self.pharmacy_targets and output.execution_status == 'not_applicable':
+                raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
+            if role == 'oncology_pharmacy' and output.execution_status == 'completed':
+                details = output.specialty_details
+                details.checks = complete_checks(details.checks, self.pharmacy_targets, {item.id: item for item in evidence})
+            return output
+
+        if role == 'oncology_pharmacy':
+            payload['pharmacy_targets'] = [compact(target) for target in self.pharmacy_targets]
+        output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload, check=check)
         self.specialists.append(SpecialistRun(record=record, opinion=output))
 
+    def pharmacy_checks(self):
+        opinion = self.specialists[-1].opinion
+        return opinion.specialty_details.checks if opinion is not None and opinion.execution_status == 'completed' else []
+
     def chair(self, prepared):
-        payload = {**self.context(), 'prepared': compact(prepared), 'upstream_opinions': upstream_view(self.specialists)}
+        payload = {**self.context(), 'prepare_limitations': prepared.limitations,
+                   'upstream_opinions': upstream_view(self.specialists),
+                   'pharmacy_targets': [compact(target) for target in self.pharmacy_targets]}
+
         def check(draft):
             active = {run.record.role for run in self.specialists if run.record.execution_status == 'completed'}
             if any(set(item.roles) - active for item in draft.specialist_differences):
                 raise OutputValidationError('a difference must refer to completed specialists')
-            for action in draft.actions:
-                requires_review = bool(action.components or action.procedure or action.kind in {'systemic', 'surgery', 'perioperative'})
-                action.pharmacy_review_status = 'unreviewed' if requires_review else 'not_applicable'
+            draft.actions = action_statuses(draft.actions, self.pharmacy_targets, self.pharmacy_checks())
             return draft
 
         draft, _ = self.generate('orchestrator', 'orchestrator', MDTDraft, 'orchestrator.md', payload, check=check)
@@ -297,17 +327,25 @@ class Run:
 
     def execute(self):
         prepared = self.prepare()
+        tasks = prepared.evidence_tasks
+        self.retrieval.retrieve('prepare', ('shared',), tasks)
+        self.retrieval.retrieve('imaging', Foundation, tasks)
         for role in Foundation:
             self.specialist(role, prepared, ())
         foundation = tuple(self.specialists)
+        self.retrieval.retrieve('neurosurgery', Local, tasks)
         for role in Local:
             self.specialist(role, prepared, foundation)
+        self.pharmacy_targets = collect_targets(prepared, self.specialists)
+        self.retrieval.labels(self.pharmacy_targets)
+        self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), tasks)
         self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
+        self.evidence = self.retrieval.freeze()
+        self.write('sources/evidence.json', self.evidence)
         draft = self.chair(prepared)
         if draft:
             self.write('drafts/initial.json', draft)
         review = self.audit(draft)
-        self.write('sources/evidence.json', self.evidence)
         if review:
             self.write('drafts/initial_review.json', review)
         absent = [run.record.role for run in self.specialists
@@ -316,11 +354,13 @@ class Run:
         if absent:
             limitations.append('缺少以下专科评估，相关决策需临床团队补充核查。' + '、'.join(absent))
         status = 'incomplete' if absent or draft is None else 'restricted'
+        dates = [item.observation_date for item in prepared.patient_findings if item.date_precision == 'day']
         report = MDTReport(status=status, input_sha256=self.input_sha256, clinical_as_of=self.clinical_as_of,
-                           knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans,
-                           evidence=self.evidence, specialists=self.specialists, limitations=limitations,
+                           knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans, timeline=prepared.patient_findings,
+                           last_observation_date=max(dates, default=None), evidence=self.evidence, specialists=self.specialists, limitations=limitations,
                            selected_draft_sha256=review.draft_sha256 if review else None)
         self.write('report.json', report)
+        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report))
         return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=len(self.budget.calls),
                          tool_calls=len(self.budget.tool_operations))

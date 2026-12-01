@@ -1,0 +1,457 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Literal, get_args
+
+from pydantic import Field
+
+from mdt_v10 import http
+from mdt_v10.dates import latest_date
+from mdt_v10.evidence import EvidenceRegistry as BaselineRegistry
+from mdt_v10.llm import BudgetExhausted, OutputValidationError
+from mdt_v10.models import EvidenceCandidate, LabelDrug, RetrievalQuery, StrictModel
+from mdt_v10.retrieval import LiveEvidenceProvider
+
+from .models import ClinicalRole, ERef, EvidenceTask, PRef
+
+
+DEFAULT_QUERIES = {
+    'shared': 'brain metastases treatment multidisciplinary recommendations',
+    'imaging': 'brain metastases MRI imaging comparison leptomeningeal',
+    'primary_oncology': 'brain metastases systemic therapy intracranial response disease progression',
+    'molecular_pathology': 'brain metastases molecular testing actionable biomarkers',
+    'neurosurgery': 'brain metastases surgery mass effect tissue diagnosis symptomatic',
+    'radiation': 'brain metastases stereotactic radiotherapy fractionation prior irradiation',
+    'oncology_pharmacy': 'brain metastases supportive care drug interaction perioperative bleeding',
+}
+LABEL_DRUGS = frozenset(get_args(LabelDrug)) | {
+    'paclitaxel', 'docetaxel', 'pemetrexed', 'carboplatin', 'cisplatin', 'gemcitabine',
+    'methotrexate', 'cytarabine', 'topotecan', 'irinotecan', 'entrectinib', 'repotrectinib',
+    'tarlatamab', 'brigatinib', 'ceritinib', 'durvalumab', 'atezolizumab', 'temozolomide',
+    'apatinib', 'anlotinib', 'furmonertinib', 'aumolertinib', 'enoxaparin', 'heparin',
+    'apixaban', 'rivaroxaban', 'warfarin', 'aspirin', 'clopidogrel', 'valproic acid',
+    'mannitol', 'etoposide', 'prednisone', 'pantoprazole', 'folic acid',
+}
+ROUTES = {
+    'oral': 'ORAL', 'po': 'ORAL', '口服': 'ORAL', 'intravenous': 'INTRAVENOUS', 'iv': 'INTRAVENOUS',
+    '静脉': 'INTRAVENOUS', '静滴': 'INTRAVENOUS', '静脉输注': 'INTRAVENOUS', '静脉注射': 'INTRAVENOUS',
+    'subcutaneous': 'SUBCUTANEOUS', 'sc': 'SUBCUTANEOUS', '皮下': 'SUBCUTANEOUS',
+    'intrathecal': 'INTRATHECAL', '鞘内': 'INTRATHECAL', '鞘注': 'INTRATHECAL',
+}
+TUMOR_IDENTITIES = {
+    'Non-Small Cell Lung Cancer': ('non-small cell lung cancer', 'nsclc', 'luad', 'lusc', 'lung adenocarcinoma', '非小细胞肺癌', '肺腺癌', '肺鳞癌'),
+    'Breast Cancer': ('breast cancer', 'breast carcinoma', 'brca', '乳腺癌'),
+    'Melanoma': ('melanoma', 'mel', '黑色素瘤'),
+    'Colorectal Cancer': ('colorectal cancer', 'colorectal adenocarcinoma', 'colon cancer', 'coad', 'read', 'coadread', '结直肠癌', '结肠癌', '直肠癌'),
+}
+VARIANT_NEGATION = re.compile(r'阴性|未(?:检出|见|检测)|无(?:明确)?(?:变异|突变|融合|扩增)|待检|negative|not detected|not tested|wild.type|pending', re.I)
+LABEL_SECTIONS = ('contraindications', 'drug_interactions', 'warnings_and_cautions',
+                  'dosage_and_administration', 'use_in_specific_populations', 'indications_and_usage')
+
+
+class EvidenceAccess(StrictModel):
+    role: ClinicalRole | Literal['shared']
+    provider: str
+    query: str
+    outcome: Literal['read', 'reused', 'search_hit_only', 'empty', 'not_applicable', 'read_failed', 'missing', 'not_attempted']
+    detail: str | None = None
+    e_refs: list[ERef] = Field(default_factory=list)
+    tool_indices: list[int] = Field(default_factory=list)
+    p_refs: list[PRef] = Field(default_factory=list)
+
+
+class EvidenceRegistry(BaselineRegistry):
+    def __init__(self):
+        super().__init__()
+        self.frozen = False
+
+    @property
+    def items(self):
+        return [item.model_copy(deep=True) for item in super().items]
+
+    def register(self, candidate):
+        if self.frozen:
+            raise RuntimeError('evidence registry is frozen')
+        return super().register(candidate).model_copy(deep=True)
+
+    def freeze(self):
+        self.frozen = True
+        return self.items
+
+
+class PublicSource(LiveEvidenceProvider):
+    """Read the baseline PubMed abstracts with the current run's counted HTTP adapter."""
+
+    pubmed_ids: frozenset[str] = frozenset()
+
+    def __init__(self, manifest, *, external_tools):
+        super().__init__(manifest, external_tools=external_tools)
+        self.failed_requests = {}
+
+    def _public_get(self, operation, url, params, budget, headers=None):
+        key = (url, json.dumps(params, sort_keys=True))
+        if key in self.failed_requests:
+            raise self.failed_requests[key]
+        try:
+            response = super()._public_get(operation, url, params, budget, headers)
+        except BudgetExhausted:
+            # The HTTP action has not been issued when this stage exhausts its allowance.
+            self.seen_public_requests.discard(json.dumps([url, params], sort_keys=True))
+            raise
+        except (http.HTTPRequestError, TimeoutError) as exc:
+            self.failed_requests[key] = exc
+            raise
+        if operation == 'pubmed_search' and response is not None:
+            self.pubmed_ids = frozenset(map(str, response.json().get('esearchresult', {}).get('idlist', [])))
+        return response
+
+
+class HTTPBudget:
+    def __init__(self, ledger, phase):
+        self.ledger = ledger
+        self.phase = phase
+
+    def run_tool(self, operation, function):
+        return self.ledger.tool(self.phase, operation, function, network=True)
+
+
+def normalized(text):
+    return ' '.join((text or '').casefold().split())
+
+
+def label_identity(component):
+    return normalized(component.name), ROUTES.get(normalized(component.route)), normalized(component.formulation)
+
+
+def _compact_excerpt(excerpt, limit):
+    if len(excerpt) <= limit:
+        return excerpt
+    prefix = excerpt[:limit]
+    # Retain exact bytes and stop at a paragraph, sentence or line boundary where possible.
+    stops = list(re.finditer(r'[。！？]|[.!?](?=\s)|\n', prefix))
+    return prefix[:stops[-1].end()] if stops and stops[-1].end() > limit // 2 else prefix
+
+
+def _as_window(candidate, limit):
+    excerpt = _compact_excerpt(candidate.excerpt, limit)
+    if excerpt == candidate.excerpt:
+        return candidate
+    return candidate.model_copy(update={
+        'excerpt': excerpt, 'locator': f'{candidate.locator};excerpt_chars=0:{len(excerpt)}/{len(candidate.excerpt)}',
+    })
+
+
+class RunEvidence:
+    def __init__(self, config, budget, *, knowledge_cutoff, clinical_as_of, spans, save):
+        self.config, self.budget = config, budget
+        self.source = PublicSource(Path(config.guideline_manifest), external_tools=config.external_tools)
+        self.knowledge_cutoff = latest_date(knowledge_cutoff)
+        self.clinical_as_of = latest_date(clinical_as_of)
+        self.patient_sources = {span.id: span.text for span in spans}
+        self.save = save
+        self.registry = EvidenceRegistry()
+        self.records: list[EvidenceAccess] = []
+        self.query_cache = {}
+        self.passage_cache = {}
+        self.catalog = []
+        self.frozen = False
+
+    def load_catalog(self):
+        try:
+            self.catalog = self.budget.tool('prepare', 'local_guideline_catalog',
+                                            lambda timeout: self.source.catalog(timeout_seconds=timeout))
+        except (OSError, ValueError, KeyError, TypeError, BudgetExhausted, TimeoutError) as exc:
+            self._append(EvidenceAccess(role='shared', provider='guideline', query='本地指南目录',
+                                        outcome='not_attempted' if isinstance(exc, BudgetExhausted) else 'read_failed',
+                                        detail=type(exc).__name__))
+        return self.catalog
+
+    def validate_preparation(self, preparation):
+        known_ids = {item['corpus_id'] for item in self.catalog}
+        for task in preparation.evidence_tasks:
+            if set(task.corpus_ids) - known_ids:
+                raise OutputValidationError('use an exact ID from available_guidelines or leave corpus_ids empty')
+            if task.provider == 'pubmed' and not task.external_terms:
+                raise OutputValidationError('PubMed requires controlled external_terms')
+            if task.provider == 'oncokb' and (not task.molecular or not task.p_refs):
+                raise OutputValidationError('OncoKB requires an explicit sourced molecular result')
+        return preparation
+
+    def _append(self, record):
+        self.records.append(record)
+        self.save('sources/retrieval.json', self.records)
+
+    def _record(self, role, provider, query, phase, operation, *, params, p_refs=()):
+        if self.frozen:
+            raise RuntimeError('retrieval after the evidence snapshot was frozen')
+        key = (provider, json.dumps(params, sort_keys=True), self.clinical_as_of, self.knowledge_cutoff)
+        start = len(self.budget.tool_operations)
+        detail = None
+        ids = []
+        cacheable = True
+        if key in self.query_cache:
+            prior = self.query_cache[key]
+            ids, detail = prior.e_refs, prior.detail
+            outcome = 'reused' if ids else prior.outcome
+        else:
+            try:
+                candidates, outcome, detail = operation()
+                for candidate in candidates:
+                    published = latest_date(candidate.publication_date)
+                    if self.knowledge_cutoff and (published is None or published > self.knowledge_cutoff):
+                        detail = '来源日期未知或晚于本次知识截止。'
+                        continue
+                    identifier = self.registry.register(candidate).id
+                    if identifier not in ids:
+                        ids.append(identifier)
+                if ids:
+                    outcome = 'read' if len(self.budget.tool_operations) > start else 'reused'
+                elif candidates:
+                    outcome = 'not_applicable'
+            except BudgetExhausted:
+                cacheable = False
+                outcome = 'search_hit_only' if len(self.budget.tool_operations) > start else 'not_attempted'
+                detail = '本阶段证据配额已用尽。'
+            except http.HTTPRequestError as exc:
+                outcome, detail = 'read_failed', str(exc)
+            except (OSError, ValueError, LookupError, TypeError, AttributeError, TimeoutError, ET.ParseError) as exc:
+                outcome, detail = 'read_failed', type(exc).__name__
+        row = EvidenceAccess(role=role, provider=provider, query=query, outcome=outcome, detail=detail, e_refs=ids,
+                             tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs))
+        if ids and len(self.budget.tool_operations) > start:
+            self.save('sources/evidence.json', self.registry.items)
+        if cacheable and key not in self.query_cache and outcome != 'not_attempted':
+            self.query_cache[key] = row
+        self._append(row)
+        return row
+
+    def _local(self, task, phase):
+        if not self.catalog:
+            return [], 'missing', '本地目录没有可用原文。'
+        hits = self.budget.tool(phase, 'local_guideline_search', lambda timeout: self.source.local.search(
+            task.query, timeout_seconds=timeout, corpus_ids=task.corpus_ids))
+        if not hits:
+            return [], 'empty', None
+        for hit in hits:
+            key = (hit.corpus_id, *self.source.local.passage_key(hit), hit.paragraph_start, hit.paragraph_end, 1800)
+            if key not in self.passage_cache:
+                candidate = self.budget.tool(phase, 'local_guideline_read',
+                                             lambda timeout: self.source.local.read(hit, timeout_seconds=timeout))
+                # The match can lie near the end of a long context window. Keep its
+                # beginning in the excerpt and record the exact range read for E.
+                matched = hit.paragraph_start - hit.start
+                left = max(0, matched - 350)
+                if left:
+                    excerpt = _compact_excerpt(candidate.excerpt[left:], 1800)
+                    candidate = candidate.model_copy(update={
+                        'excerpt': excerpt, 'locator': f'{candidate.locator};excerpt_chars={left}:{left + len(excerpt)}/{len(candidate.excerpt)}',
+                    })
+                else:
+                    candidate = _as_window(candidate, 1800)
+                self.passage_cache[key] = candidate
+            candidate = self.passage_cache[key]
+            published = latest_date(candidate.publication_date)
+            if self.knowledge_cutoff and (published is None or published > self.knowledge_cutoff):
+                continue
+            return [candidate], 'read', None
+        return [], 'not_applicable', '命中文献日期未知或晚于本次知识截止。'
+
+    def _pubmed(self, task, phase):
+        if 'pubmed' not in self.source.external_tools:
+            return [], 'not_attempted', 'PubMed 未在本次运行配置启用。'
+        query = RetrievalQuery(query=task.query, intent='role evidence', external_terms=task.external_terms, source_types=['paper'])
+        self.source.pubmed_ids = frozenset()
+        candidates = []
+        excluded = False
+        for row in self.source._pubmed(query, HTTPBudget(self.budget, phase), None):
+            if row.locator.removeprefix('PMID:').split('#', 1)[0] not in self.source.pubmed_ids:
+                continue
+            content = re.sub(r'(?m)^\s*[^:\n]{1,60}:\s*$', '', row.excerpt).strip()
+            if not re.search(r'\w', content):
+                continue
+            published = latest_date(row.publication_date)
+            if self.knowledge_cutoff and (published is None or published > self.knowledge_cutoff):
+                excluded = True
+                continue
+            candidates.append(_as_window(row, 2400))
+            break
+        if excluded and not candidates:
+            return [], 'not_applicable', '摘要日期未知或晚于本次知识截止。'
+        outcome = 'search_hit_only' if self.source.pubmed_ids else 'empty'
+        return candidates, outcome, None
+
+    def _oncokb(self, task, phase):
+        if 'oncokb' not in self.source.external_tools or not os.environ.get('ONCOKB_API_KEY'):
+            return [], 'not_attempted', 'OncoKB 未启用或授权凭据不可用。'
+        if self.knowledge_cutoff:
+            return [], 'not_applicable', '在线介面未提供可锁定到知识截止的快照。'
+        fields = task.molecular
+        if fields is None or not task.p_refs:
+            return [], 'missing', '缺少有患者来源的明确变异。'
+        source_text = normalized(' '.join(self.patient_sources[ref] for ref in task.p_refs))
+        gene_pattern = r'(?<![a-z0-9])' + re.escape(fields.gene.casefold()) + r'(?![a-z0-9])'
+        alteration_tokens = {
+            'exon 19 deletion': ('exon 19 deletion', '19del', '19外显子缺失', '19号外显子缺失'),
+            'exon 14 skipping': ('exon 14 skipping', '14跳跃', '14外显子跳跃'),
+            'fusion': ('fusion', '融合'), 'amplification': ('amplification', '扩增'),
+        }
+        if not any(re.search(r'(?<![a-z0-9])' + re.escape(alias) + r'(?![a-z0-9])', source_text)
+                   for alias in TUMOR_IDENTITIES[fields.tumor_type] if alias not in {'read', 'mel'}):
+            return [], 'not_applicable', '指定 P 中未核对到匹配的癌种。'
+        tokens = alteration_tokens.get(fields.alteration, (fields.alteration.casefold(),))
+        segments = [segment for ref in task.p_refs for segment in re.split(r'[，。；;]', normalized(self.patient_sources[ref]))]
+        valid_segments = [segment for segment in segments if re.search(gene_pattern, segment)
+                          and any(token in segment for token in tokens) and not VARIANT_NEGATION.search(segment)]
+        if not valid_segments:
+            return [], 'missing', '指定 P 中没有可核对的明确阳性变异。'
+        base = 'https://www.oncokb.org/api/v1/annotate/'
+        params = {'hugoSymbol': fields.gene, 'tumorType': fields.tumor_type}
+        if fields.alteration == 'amplification':
+            path = 'copyNumberAlterations'
+            params['copyNameAlterationType'] = 'AMPLIFICATION'
+        elif fields.alteration == 'fusion':
+            if not fields.partner or not any(re.search(r'(?<![a-z0-9])' + re.escape(fields.partner.casefold()) + r'(?![a-z0-9])', segment) for segment in valid_segments):
+                return [], 'missing', '融合注解需要明确的融合伴侣及已确认的来源。'
+            path = 'structuralVariants'
+            params = {'hugoSymbolA': fields.partner, 'hugoSymbolB': fields.gene,
+                      'structuralVariantType': 'FUSION', 'isFunctionalFusion': 'true', 'tumorType': fields.tumor_type}
+        else:
+            path = 'mutations/byProteinChange'
+            params['alteration'] = fields.alteration
+        response = self.source._public_get('oncokb_annotate', base + path, params, HTTPBudget(self.budget, phase),
+                                          headers={'Authorization': 'Bearer ' + os.environ['ONCOKB_API_KEY']})
+        if response is None:
+            return [], 'empty', None
+        record = response.json()
+        if not record.get('geneExist') or not record.get('variantExist'):
+            return [], 'empty', '未取得该基因与变异的肯定注解。'
+        echo = record.get('query') or {}
+        genelike = [('hugoSymbolA', 'geneA', fields.partner), ('hugoSymbolB', 'geneB', fields.gene)] if fields.alteration == 'fusion' else [('hugoSymbol', 'gene', fields.gene)]
+        for key, nested, expected in genelike:
+            value = echo.get(key) or (echo.get(nested) or {}).get('hugoSymbol')
+            if normalized(value) != normalized(expected):
+                return [], 'not_applicable', '返回注解未核对到请求的基因身份。'
+        tumor = normalized(echo.get('tumorType'))
+        alteration = normalized(echo.get('alteration') or echo.get('copyNameAlterationType') or echo.get('structuralVariantType'))
+        if tumor not in TUMOR_IDENTITIES[fields.tumor_type] or not any(token in alteration for token in tokens):
+            return [], 'not_applicable', '返回注解未核对到请求的变异或肿瘤范围。'
+        details = {key: record[key] for key in ('query', 'dataVersion', 'lastUpdate', 'oncogenic', 'mutationEffect',
+                   'highestSensitiveLevel', 'treatments', 'geneSummary', 'variantSummary') if record.get(key)}
+        locator = ':'.join(('OncoKB', fields.gene, fields.partner or '', fields.alteration, fields.tumor_type,
+                            str(record.get('dataVersion') or 'version-unreported')))
+        if not (details.keys() - {'query', 'dataVersion', 'lastUpdate'}):
+            return [], 'empty', '注解记录缺少可引用内容。'
+        return [EvidenceCandidate(source_type='database', title='OncoKB variant annotation', locator=locator,
+                                  excerpt=json.dumps(details, ensure_ascii=False, separators=(',', ':')))], 'read', None
+
+    def _task(self, task, phase):
+        if task.provider == 'guideline':
+            params = [normalized(task.query), sorted(task.corpus_ids), 1800]
+            operation = self._local
+        elif task.provider == 'pubmed':
+            params = [sorted(set(task.external_terms)), 'abstract', 2400]
+            operation = self._pubmed
+        else:
+            params = [task.molecular.model_dump(mode='json') if task.molecular else None, sorted(task.p_refs)]
+            operation = self._oncokb
+        return self._record(task.role, task.provider, task.query, phase, lambda: operation(task, phase),
+                            params=params, p_refs=task.p_refs)
+
+    def retrieve(self, phase, roles, tasks):
+        # Give each role one first read before supplementary tasks use phase capacity.
+        by_role = {role: [task for task in tasks if task.role == role] for role in roles}
+        for role, queue in by_role.items():
+            local = next((task for task in queue if task.provider == 'guideline'), None)
+            if local is None:
+                local = EvidenceTask(role=role, query=DEFAULT_QUERIES[role], provider='guideline')
+            else:
+                queue.remove(local)
+            self._task(local, phase)
+        while any(by_role.values()):
+            for queue in by_role.values():
+                if queue:
+                    self._task(queue.pop(0), phase)
+
+    def _label(self, component, phase):
+        drug, route, formulation = label_identity(component)
+        if drug not in LABEL_DRUGS:
+            return [], 'missing', '缺少受控通用名或本地适用说明书。'
+        if route is None:
+            return [], 'missing', '给药途径未确认或未匹配受控词表。'
+        if 'label' not in self.source.external_tools:
+            return [], 'not_attempted', 'openFDA 未在本次运行配置启用。'
+        params = {'search': f'openfda.generic_name:"{drug}"', 'limit': 12, 'sort': 'effective_time:desc'}
+        try:
+            response = self.source._public_get('openfda_label_read', 'https://api.fda.gov/drug/label.json', params,
+                                              HTTPBudget(self.budget, phase))
+        except http.HTTPRequestError as exc:
+            if exc.status_code == 404:
+                return [], 'empty', 'openFDA 没有匹配命中。'
+            raise
+        if response is None:
+            return [], 'empty', None
+        labels = response.json().get('results', [])
+        for label in labels:
+            identity = label.get('openfda') or {}
+            names = {normalized(name) for name in identity.get('generic_name', [])}
+            routes = {name.upper() for name in identity.get('route', [])}
+            products = identity.get('brand_name', [])
+            effective = str(label.get('effective_time', ''))
+            published = f'{effective[:4]}-{effective[4:6]}-{effective[6:]}' if re.fullmatch(r'\d{8}', effective) else None
+            version = latest_date(published)
+            if (names != {drug} or routes != {route} or not label.get('set_id') or version is None
+                    or self.knowledge_cutoff and (version is None or version > self.knowledge_cutoff)):
+                continue
+            label_form = label.get('dosage_forms_and_strengths', [])
+            form_text = ' '.join(label_form)
+            if formulation and formulation not in normalized(form_text):
+                continue
+            sections = []
+            windows = []
+            for section in LABEL_SECTIONS:
+                original = '\n'.join(label.get(section, []))
+                if original.strip():
+                    excerpt = _compact_excerpt(original, 450)
+                    sections.append(f'{section}\n{excerpt}')
+                    windows.append(f'{section}:0:{len(excerpt)}/{len(original)}')
+            if not sections:
+                continue
+            identity_line = f'generic_name={drug}; brand_name={", ".join(products)}; route={", ".join(sorted(routes))}'
+            if form_text:
+                sections.insert(0, f'dosage_forms_and_strengths\n{_compact_excerpt(form_text, 280)}')
+                windows.insert(0, f'dosage_forms_and_strengths:0:{len(_compact_excerpt(form_text, 280))}/{len(form_text)}')
+            return [EvidenceCandidate(source_type='label', title=f'{drug} FDA label (US, selected windows)',
+                                      locator=f'openFDA:set_id={label["set_id"]};version={effective}#' + ';'.join(windows),
+                                      excerpt=identity_line + '\n\n' + '\n\n'.join(sections), publication_date=published)], 'read', None
+        return [], 'not_applicable' if labels else 'empty', '未读到匹配成分、途径、制剂和时间范围的适用版本。'
+
+    def labels(self, targets):
+        seen = set()
+        for target in targets:
+            for component in target.components:
+                key = label_identity(component)
+                if key in seen:
+                    continue
+                seen.add(key)
+                self._record('oncology_pharmacy', 'openfda', component.name, 'oncology_pharmacy',
+                             lambda: self._label(component, 'oncology_pharmacy'),
+                             params=[*key, normalized(component.route), 'US label', LABEL_SECTIONS, 450], p_refs=target.p_refs)
+
+    def view(self, role, upstream=()):
+        identifiers = {ref for row in self.records if row.role in {'shared', role} for ref in row.e_refs}
+        for item in upstream:
+            if item.opinion is not None:
+                identifiers.update(re.findall(r'(?<![A-Za-z0-9])E\d{4}(?![A-Za-z0-9])', item.opinion.model_dump_json()))
+        return [item for item in self.registry.items if item.id in identifiers]
+
+    def coverage(self, role=None):
+        return [row.model_dump(mode='json', exclude={'tool_indices', 'p_refs'}, exclude_none=True) for row in self.records
+                if role is None or row.role in {'shared', role}]
+
+    def freeze(self):
+        self.frozen = True
+        return self.registry.freeze()

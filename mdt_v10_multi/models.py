@@ -211,7 +211,8 @@ class SpecialistAssessment(StrictModel):
     @model_validator(mode='after')
     def check_applicability(self):
         if self.execution_status == 'not_applicable':
-            if not self.limitations or self.proposed_actions or getattr(self.specialty_details, 'plans', []):
+            if (not self.limitations or self.proposed_actions or getattr(self.specialty_details, 'plans', [])
+                    or getattr(self.specialty_details, 'checks', [])):
                 raise ValueError('not_applicable requires a reason and no proposed plans or actions')
         elif not (self.assessment or self.patient_findings or self.evidence_uses
                   or self.proposed_actions or self.decision_gaps or self.limitations):
@@ -260,13 +261,18 @@ SPECIALTY_MODELS = {
 }
 
 
+class MolecularEvidenceQuery(MolecularQuery):
+    partner: Literal['EML4', 'KIF5B', 'STRN', 'CD74', 'EZR', 'SDC4', 'SLC34A2',
+                     'CCDC6', 'TPM3', 'ETV6', 'GOPC'] | None = None
+
+
 class EvidenceTask(StrictModel):
     role: ClinicalRole | Literal['shared']
     query: str = Field(min_length=1, max_length=350)
     provider: Literal['guideline', 'pubmed', 'oncokb']
     corpus_ids: list[str] = Field(default_factory=list, max_length=3)
     external_terms: list[PublicTerm] = Field(default_factory=list, max_length=6)
-    molecular: MolecularQuery | None = None
+    molecular: MolecularEvidenceQuery | None = None
     p_refs: list[PRef] = Field(default_factory=list)
 
 
@@ -359,6 +365,7 @@ class MDTReport(StrictModel):
     knowledge_cutoff: str | None
     last_observation_date: str | None = None
     patient_sources: list[SourceSpan]
+    timeline: list[PatientFinding] = Field(default_factory=list)
     evidence: list[EvidenceItem]
     specialists: list[SpecialistRun]
     selected_draft_sha256: str | None = None

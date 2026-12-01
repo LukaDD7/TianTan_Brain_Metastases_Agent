@@ -1,0 +1,217 @@
+import json
+
+import httpx
+import pytest
+
+from mdt_v10 import http
+from mdt_v10.models import EvidenceCandidate
+from mdt_v10_multi.evidence import EvidenceRegistry
+from mdt_v10_multi.models import ClinicalRoles
+from mdt_v10_multi.pipeline import run_mdt
+
+from test_execution import PATIENT, ScriptedProvider, config, read
+
+
+def manifest(root, marker):
+    root.mkdir()
+    chapters = ['shared', *ClinicalRoles]
+    entries = []
+    for role in chapters:
+        path = root / f'{role}.md'
+        path.write_text(f'# {role}\n\n{role} SOURCE {marker} with a synthetic 6 Gy text.\n')
+        entries.append({'corpus_id': role, 'tier': 'practice', 'title': role,
+                        'published_at': '2025-01-01', 'text_path': path.name})
+    path = root / 'manifest.json'
+    path.write_text(json.dumps({'corpora': entries}))
+    return path
+
+
+class PlannedProvider(ScriptedProvider):
+    def reply(self, stage, context):
+        result = super().reply(stage, context)
+        if stage == 'prepare':
+            result['evidence_tasks'] = [{'role': role, 'query': role, 'corpus_ids': [role], 'provider': 'guideline'}
+                                        for role in ['shared', *ClinicalRoles]]
+        elif stage in ClinicalRoles:
+            visible = [row for row in context['evidence'] if row['title'].startswith(stage)]
+            if visible:
+                result['assessment'][0]['e_refs'] = [visible[0]['id']]
+        return result
+
+
+def test_stage_views_freeze_and_no_cross_case_reuse(tmp_path):
+    view_sizes = {}
+    for marker in ('Alpha', 'Beta'):
+        provider = PlannedProvider()
+        settings = config(guideline_manifest=str(manifest(tmp_path / marker, marker)))
+        result = run_mdt(PATIENT + marker.encode(), settings, output_root=tmp_path / 'results', provider=provider)
+        evidence = read(result, 'sources/evidence.json')
+        assert len(evidence) == 7 and all('SOURCE ' + marker in row['excerpt'] for row in evidence)
+        contexts = {stage: context for stage, _, context, _ in provider.requests}
+        assert result.tool_calls <= 40
+        for role in ClinicalRoles[:3]:
+            assert {row['title'].split(' — ')[0] for row in contexts[role]['evidence']} == {'shared', role}
+        for role in ('neurosurgery', 'radiation'):
+            assert {row['title'].split(' — ')[0] for row in contexts[role]['evidence']} == {'shared', role, *ClinicalRoles[:3]}
+        assert contexts['orchestrator']['evidence'] == contexts['evidence_auditor']['evidence']
+        assert {row['id'] for row in contexts['orchestrator']['evidence']} == {row['id'] for row in evidence}
+        view_sizes[marker] = len(contexts['orchestrator']['evidence'])
+    assert view_sizes == {'Alpha': 7, 'Beta': 7}
+
+
+def test_registry_append_only_identity_and_snapshot():
+    registry = EvidenceRegistry()
+    candidate = EvidenceCandidate(source_type='guideline', title='synthetic', locator='guide#window', excerpt='fixture text')
+    first = registry.register(candidate)
+    first.excerpt = 'mutated by consumer'
+    assert registry.register(candidate).id == 'E0001'
+    other = candidate.model_copy(update={'locator': 'guide-v2#window'})
+    assert registry.register(other).id == 'E0002'
+    snapshot = registry.freeze()
+    assert registry.duplicated_sources == 1 and snapshot[0].excerpt == 'fixture text'
+    snapshot[0].excerpt = 'mutated snapshot'
+    assert registry.items[0].excerpt == 'fixture text'
+    with pytest.raises(RuntimeError, match='frozen'):
+        registry.register(candidate)
+
+
+def candidate(name='pemetrexed', route='intravenous'):
+    return {'name': name, 'route': route, 'formulation': None}
+
+
+def action(*components, procedure=None):
+    return {'action': 'Synthetic fixture option', 'rationale': 'Fixture only', 'kind': 'surgery' if procedure else 'systemic',
+            'intent': 'conditional', 'p_refs': ['P0001'], 'components': list(components), 'procedure': procedure}
+
+
+class MedicationProvider(PlannedProvider):
+    def reply(self, stage, context):
+        result = super().reply(stage, context)
+        if stage == 'prepare':
+            result['actual_medications'] = [{'component': candidate('levetiracetam', 'oral'), 'status': 'current',
+                                              'actual_use': 'Fixture current medication', 'p_refs': ['P0002']}]
+        if stage == 'primary_oncology':
+            result['proposed_actions'] = [action(candidate(), candidate('carboplatin'))]
+        if stage == 'molecular_pathology':
+            result['proposed_actions'] = [action(candidate('osimertinib', 'oral'))]
+        if stage == 'neurosurgery':
+            result['proposed_actions'] = [action(procedure='synthetic biopsy')]
+        if stage == 'orchestrator':
+            result['actions'] = [action(candidate(), candidate('carboplatin'))]
+        return result
+
+
+def test_pharmacy_sees_complete_components_and_only_matching_source_versions(tmp_path, monkeypatch):
+    sent = []
+
+    def request(method, url, **kwargs):
+        assert url == 'https://api.fda.gov/drug/label.json' and method == 'GET'
+        search = kwargs['params']['search']
+        drug = search.split('"')[1]
+        sent.append(drug)
+        route = 'ORAL' if drug in {'osimertinib', 'levetiracetam'} else 'INTRAVENOUS'
+        labels = [
+            {'set_id': 'wrong-route', 'openfda': {'route': ['TOPICAL'], 'generic_name': [drug]},
+             'effective_time': '20240101', 'drug_interactions': ['Invalid example.']},
+            {'set_id': 'future', 'openfda': {'route': [route], 'generic_name': [drug]},
+             'effective_time': '20280101', 'drug_interactions': ['Future example.']},
+            {'set_id': drug, 'openfda': {'route': [route], 'generic_name': [drug]}, 'effective_time': '20250101',
+             'drug_interactions': ['Synthetic exact interaction source.']},
+        ]
+        return httpx.Response(200, json={'results': labels})
+
+    monkeypatch.setattr(http, 'request', request)
+    provider = MedicationProvider()
+    settings = config(guideline_manifest=str(manifest(tmp_path / 'guides', 'meds')), external_tools=['label'])
+    result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=provider, knowledge_cutoff='2025-12-31')
+    assert set(sent) == {'levetiracetam', 'pemetrexed', 'carboplatin', 'osimertinib'}
+    pharmacy = next(context for stage, _, context, _ in provider.requests if stage == 'oncology_pharmacy')
+    assert [target['kind'] for target in pharmacy['pharmacy_targets']] == [
+        'actual_medication', 'component', 'component', 'combination', 'component', 'procedure']
+    labels = [row for row in pharmacy['evidence'] if row['source_type'] == 'label']
+    assert len(labels) == 4 and all('version=20250101' in row['locator'] for row in labels)
+    assert read(result, 'drafts/initial.json')['actions'][0]['pharmacy_review_status'] == 'unreviewed'
+    assert len(result.report.specialists[-1].opinion.specialty_details.checks) == 6
+    assert sum(row['http'] for row in read(result, 'execution.json')['tool_operations']) == 4
+    assert '影像科独立评估' in (result.run_dir / 'report.md').read_text()
+
+
+def test_pubmed_hit_without_original_abstract_is_not_evidence(tmp_path, monkeypatch):
+    def request(method, url, **kwargs):
+        if 'esearch' in url:
+            assert 'patient-only-name' not in str(kwargs)
+            return httpx.Response(200, json={'esearchresult': {'idlist': ['123']}})
+        return httpx.Response(200, content=b'<PubmedArticleSet/>')
+
+    monkeypatch.setattr(http, 'request', request)
+    options = {'prepare': [{'evidence_tasks': [{'role': 'primary_oncology', 'query': 'patient-only-name',
+                                               'provider': 'pubmed', 'external_terms': ['brain metastases']}]}]}
+    result = run_mdt(PATIENT, config(external_tools=['pubmed']), output_root=tmp_path, provider=ScriptedProvider(options))
+    rows = read(result, 'sources/retrieval.json')
+    hit = next(row for row in rows if row['provider'] == 'pubmed')
+    assert hit['outcome'] == 'search_hit_only' and not hit['e_refs']
+    assert len(hit['tool_indices']) == 2
+    assert not result.report.evidence
+
+
+def test_unrelated_shared_paper_does_not_clear_pharmacy_targets(tmp_path):
+    class UnsupportedCheck(MedicationProvider):
+        def reply(self, stage, context):
+            result = super().reply(stage, context)
+            if stage == 'oncology_pharmacy':
+                result['specialty_details']['checks'] = [
+                    {'target': target['id'], 'status': 'reviewed', 'assessment': 'Unsourced fixture clearance.',
+                     'p_refs': target['p_refs'], 'e_refs': [context['evidence'][0]['id']]}
+                    for target in context['pharmacy_targets']]
+            return result
+
+    settings = config(guideline_manifest=str(manifest(tmp_path / 'guides', 'unrelated')))
+    result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=UnsupportedCheck())
+    checks = read(result, 'roles/oncology_pharmacy/output.json')['specialty_details']['checks']
+    assert checks and all(item['status'] == 'unreviewed' and not item['e_refs'] for item in checks)
+
+
+def test_pubmed_filters_date_before_selecting_and_requires_substantive_abstract(tmp_path, monkeypatch):
+    def article(pmid, year, abstract):
+        return (f'<PubmedArticle><MedlineCitation><PMID>{pmid}</PMID><Article>'
+                f'<ArticleTitle>Fixture title</ArticleTitle><ArticleDate><Year>{year}</Year><Month>01</Month><Day>01</Day>'
+                f'</ArticleDate><Abstract><AbstractText Label="RESULTS">{abstract}</AbstractText></Abstract></Article>'
+                '</MedlineCitation></PubmedArticle>')
+
+    def request(method, url, **kwargs):
+        if 'esearch' in url:
+            return httpx.Response(200, json={'esearchresult': {'idlist': ['123', '234', '345']}})
+        data = ('<PubmedArticleSet>' + article(123, 2025, '') + article(234, 2029, 'Future text.')
+                + article(345, 2025, 'In-scope result text.') + '</PubmedArticleSet>')
+        return httpx.Response(200, content=data.encode())
+
+    monkeypatch.setattr(http, 'request', request)
+    options = {'prepare': [{'evidence_tasks': [{'role': 'primary_oncology', 'query': 'fixture',
+                                               'provider': 'pubmed', 'external_terms': ['brain metastases']}]}]}
+    result = run_mdt(PATIENT, config(external_tools=['pubmed']), output_root=tmp_path, provider=ScriptedProvider(options),
+                     knowledge_cutoff='2026-12-31')
+    assert [row.locator for row in result.report.evidence] == ['PMID:345#abstract']
+
+
+@pytest.mark.parametrize(('variant', 'echo', 'expect_requests', 'has_source'), [
+    ('NSCLC EGFR L858R 未检出', 'EGFR', 0, False),
+    ('乳腺癌 EGFR L858R 阳性', 'EGFR', 0, False),
+    ('NSCLC EGFR L858R 阳性', 'ROS1', 1, False),
+    ('NSCLC EGFR L858R 阳性', 'EGFR', 1, True),
+])
+def test_oncokb_requires_sourced_variant_and_matching_response(tmp_path, monkeypatch, variant, echo, expect_requests, has_source):
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append(kwargs['params'])
+        return httpx.Response(200, json={'geneExist': True, 'variantExist': True, 'dataVersion': 'fixture',
+            'query': {'hugoSymbol': echo, 'alteration': 'L858R', 'tumorType': 'NSCLC'}, 'oncogenic': 'Fixture'})
+
+    monkeypatch.setenv('ONCOKB_API_KEY', 'fixture')
+    monkeypatch.setattr(http, 'request', request)
+    task = {'role': 'molecular_pathology', 'provider': 'oncokb', 'query': 'variant fixture', 'p_refs': ['P0001'],
+            'molecular': {'gene': 'EGFR', 'alteration': 'L858R', 'tumor_type': 'Non-Small Cell Lung Cancer'}}
+    provider = ScriptedProvider({'prepare': [{'evidence_tasks': [task]}]})
+    result = run_mdt(variant.encode(), config(external_tools=['oncokb']), output_root=tmp_path, provider=provider)
+    assert len(sent) == expect_requests
+    assert bool(result.report.evidence) == has_source
