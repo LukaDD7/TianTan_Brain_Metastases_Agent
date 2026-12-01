@@ -16,22 +16,22 @@ from mdt_v10.llm import BudgetExhausted, LLMCallError, OutputValidationError, St
 from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
-from .budget import INITIAL_STAGES, GlobalBudget, MultiConfig, StageBoyue, _token
+from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
 from .evidence import RunEvidence
 from .pharmacy import action_statuses, collect_targets, complete_checks, delta_targets
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
-    publish_specialist, restrict_actions, source_observations,
-    validate_draft_parameters, validate_specialty_parameters,
+    draft_has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
+    validate_action_structure, validate_draft_structure,
 )
 from .models import (
     AssessmentItem, AuditorOutput, Foundation, Local, MDTDraft, MDTReport, PharmacyDeltaOutput, Preparation,
     SpecialistSection, SpecialistStatus,
-    ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
+    ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
 )
 
 PROMPTS = Path(__file__).with_name('prompts')
-INPUT_SEPARATOR = '\n\n输入：\n'
+LOGGER = logging.getLogger(__name__)
 INLINE_REF = re.compile(r'(?<![A-Za-z0-9])([PE]\d{4})(?![A-Za-z0-9])')
 
 
@@ -119,6 +119,7 @@ class Run:
         self.knowledge_cutoff = self.checked_boundary(knowledge_cutoff)
         self.spans = parse_source_spans(input_bytes.decode('utf-8'))
         self.stages = []
+        self.active_stage = 'prepare'
         self.specialists = []
         self.provider = provider
         self.llm = StructuredLLM(provider, config)
@@ -133,8 +134,6 @@ class Run:
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
         self.run_dir = output_root.resolve() / f'{stamp}_{uuid4().hex[:12]}'
         self.run_dir.mkdir(parents=True, mode=0o700)
-        self.checkpoint()
-        self.write('sources/patient.json', self.spans)
         self.retrieval = RunEvidence(config, self.budget, knowledge_cutoff=self.knowledge_cutoff,
                                      clinical_as_of=self.clinical_as_of, spans=self.spans, save=self.write)
         self.pharmacy_targets = []
@@ -157,6 +156,11 @@ class Run:
             return
         self._response_start = len(raw)
         response = raw[-1].get('response') or {}
+        arguments = raw[-1].get('wire_arguments')
+        if arguments is None:
+            arguments = raw[-1].get('assistant_text')
+        if arguments is not None:
+            call.wire_output_chars = len(arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False))
         if isinstance(response.get('id'), str):
             call.provider_request_id = response['id']
         usage = response.get('usage')
@@ -165,6 +169,11 @@ class Run:
             call.input_tokens = _token(usage, 'prompt_tokens')
         if call.output_tokens is None:
             call.output_tokens = _token(usage, 'completion_tokens')
+        details = usage.get('completion_tokens_details')
+        if isinstance(details, dict):
+            for field in ('reasoning_tokens', 'text_tokens'):
+                if getattr(call, field) is None:
+                    setattr(call, field, _token(details, field))
         cost = usage.get('cost')
         if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < float('inf'):
             call.provider_cost = cost
@@ -179,7 +188,11 @@ class Run:
             'configuration': self.config, 'status': status, 'started_at': self.started_at,
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'elapsed_seconds': time.monotonic() - self.budget.started,
+            'active_stage': self.active_stage if status == 'running' else None,
+            'remaining_initial_stages': [stage for stage in INITIAL_STAGES
+                                         if stage != self.active_stage and stage not in {row.stage for row in self.stages}],
             'stages': self.stages, 'model_calls': self.budget.calls, 'tool_operations': self.budget.tool_details,
+            'observed_usage': self.budget.observed_usage(), 'resource_warnings': self.budget.warnings,
             'global_budget_used': self.budget.totals(),
             'regular_budget_used': self.budget.counts(), 'delta_budget_used': self.budget.counts(delta=True),
             'stop_reason': self.budget.tripped, **final,
@@ -195,6 +208,8 @@ class Run:
         }
 
     def reserve_after(self, stage):
+        if not self.config.bounded:
+            return ()
         if stage == 'revise':
             return ('re_review', 're_review')
         if stage == 'pharmacy_delta':
@@ -212,6 +227,7 @@ class Run:
         record = RoleExecutionRecord(role=role, stage=stage, execution_status='not_attempted', detail=reason, elapsed_seconds=0)
         self.write(f'roles/{stage}/record.json', record)
         self.stages.append(record)
+        LOGGER.info('stage %s skipped: %s', stage, reason)
         self.checkpoint()
         return record
 
@@ -228,7 +244,10 @@ class Run:
         detail = None
         error_detail = None
         status = 'failed'
-        logging.getLogger(__name__).info('stage %s', stage)
+        interrupted = False
+        self.active_stage = stage
+        later = [name for name in INITIAL_STAGES if name != stage and name not in {row.stage for row in self.stages}]
+        LOGGER.info('stage %s starting, upcoming=%s', stage, ','.join(later) or 'finalize or review if needed')
 
         def validate(value):
             validate_refs(value, patient_ids, evidence_ids)
@@ -238,15 +257,13 @@ class Run:
             instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
             if isinstance(self.provider, StageBoyue):
                 self.provider.stage = stage
-                self.provider.execution_id = uuid4().hex
-                payload = {**payload, 'execution_id': self.provider.execution_id}
                 instruction += '\n在工具输出中逐字复制输入的 execution_id。\n'
 
             def make_prompt():
                 return instruction + INPUT_SEPARATOR + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
 
             prompt = make_prompt()
-            if stage == 'prepare' and isinstance(self.provider, StageBoyue):
+            if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
                 # The logical retry reuses the patient record and can add validation feedback.
@@ -264,32 +281,48 @@ class Run:
             status = 'not_attempted' if first_call == len(self.budget.calls) else 'failed'
             detail = str(exc) if self.budget.pending is None else 'provider dispatch did not return a usable result'
             error_detail = str(exc)
-        except (LLMCallError, OSError, UnicodeError) as exc:
+        except (LLMCallError, UnicodeError) as exc:
             detail = ('模型输出或请求失败，参见本地执行记录。' if len(self.budget.calls) > first_call
                       else '请求配置或角色提示不可用。')
             error_detail = f'{type(exc).__name__}: {exc}'
+        except KeyboardInterrupt:
+            interrupted = True
+            detail = error_detail = '运行由操作者取消。'
         finally:
             if self.budget.pending is not None:
                 self.budget.record(stage=stage, estimated=self.budget.pending.estimated_input_tokens,
-                                   started=start, error='dispatch did not return a usable result')
+                                   started=start, error='operator cancelled' if interrupted else
+                                   'dispatch did not return a usable result')
         record = RoleExecutionRecord(
             role=role, stage=stage, execution_status=status, detail=detail,
-            elapsed_seconds=time.monotonic() - start, input_sha256=prompt_hash,
+            elapsed_seconds=time.monotonic() - start,
+            input_sha256=self.budget.calls[first_call].prompt_sha256 if len(self.budget.calls) > first_call else prompt_hash,
             output_sha256=digest(output) if output is not None else None, draft_sha256=payload.get('draft_sha256'),
+            output_chars=len(output.model_dump_json()) if output is not None else None,
             call_indices=list(range(first_call + 1, len(self.budget.calls) + 1)), p_refs=p_refs, e_refs=e_refs,
         )
-        role_dir = f'roles/{stage}'
-        self.write(f'{role_dir}/record.json', record)
-        if error_detail:
-            self.write(f'{role_dir}/error.json', {'error': error_detail})
-        if output is not None:
-            self.write(f'{role_dir}/output.json', output)
-        self.write(f'{role_dir}/candidates.json', self.llm.candidates[first_candidate:])
-        if isinstance(self.provider, StageBoyue):
-            replies = self.provider.responses[wire_start:]
-            self.write(f'{role_dir}/provider_outputs.json', replies)
         self.stages.append(record)
+        role_dir = f'roles/{stage}'
+        try:
+            if error_detail:
+                self.write(f'{role_dir}/error.json', {'error': error_detail})
+            self.write(f'{role_dir}/candidates.json', self.llm.candidates[first_candidate:])
+            if isinstance(self.provider, StageBoyue):
+                replies = self.provider.responses[wire_start:]
+                self.write(f'{role_dir}/provider_outputs.json', replies)
+            if output is not None:
+                self.write(f'{role_dir}/output.json', output)
+            self.write(f'{role_dir}/record.json', record)
+        except KeyboardInterrupt:
+            record.execution_status = 'failed'
+            record.detail = '操作者取消，角色产物可能未写完。'
+            self.write(f'{role_dir}/record.json', record)
+            raise
         self.checkpoint()
+        LOGGER.info('stage %s %s requests=%s output_chars=%s seconds=%.1f', stage, status,
+                    len(record.call_indices), record.output_chars, record.elapsed_seconds)
+        if interrupted:
+            raise KeyboardInterrupt
         return output, record
 
     def prepare(self):
@@ -311,7 +344,7 @@ class Run:
                    'upstream_opinions': upstream_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
 
         def check(output):
-            validate_specialty_parameters(output, {item.id: item for item in evidence})
+            validate_action_structure(output.proposed_actions)
             output.proposed_actions = action_statuses(output.proposed_actions, (), ())
             if role == 'oncology_pharmacy' and self.pharmacy_targets and output.execution_status == 'not_applicable':
                 raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
@@ -345,7 +378,7 @@ class Run:
             active = {run.record.role for run in self.specialists if run.record.execution_status == 'completed'}
             if any(set(item.roles) - active for item in draft.specialist_differences):
                 raise OutputValidationError('a difference must refer to completed specialists')
-            validate_draft_parameters(draft, {item.id: item for item in self.evidence})
+            validate_draft_structure(draft)
             draft.actions = action_statuses(draft.actions, targets, checks)
             return draft
 
@@ -391,21 +424,27 @@ class Run:
         payload = {**self.context(), 'draft': draft.model_dump(mode='json'), 'draft_sha256': identifier,
                    'upstream_opinions': upstream_view(self.specialists), 'audit_targets': targets,
                    'pharmacy_delta_checks': [compact(check) for check in self.delta_checks]}
-        if prior:
-            payload['prior_findings'] = [compact(finding) for finding in prior.material_findings]
+        prior_findings = prior.material_findings if prior else []
+        if prior is not None:
+            payload['prior_findings'] = [compact(finding) for finding in prior_findings]
             payload['prior_draft_sha256'] = prior.draft_sha256
 
         def check(output):
             if any(finding.target not in targets for finding in output.findings):
                 raise OutputValidationError('audit finding must reference a supplied target')
+            if isinstance(output, ReReviewOutput):
+                resolved = output.resolved_prior_findings
+                if len(set(resolved)) != len(resolved) or not set(resolved) <= set(range(len(prior_findings))):
+                    raise OutputValidationError('resolved_prior_findings must use unique indices from prior_findings')
             return output
 
-        result, record = self.generate(stage, 'evidence_auditor', AuditorOutput, 'evidence_auditor.md', payload, check=check)
+        schema = AuditorOutput if initial is None else ReReviewOutput
+        result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check)
         findings = list(result.findings) if result else []
         unresolved = []
         if result and prior and initial:
             new_targets = {finding.target for finding in findings if finding.severity in {'major', 'critical'}}
-            for former in prior.material_findings:
+            for finding_index, former in enumerate(prior_findings):
                 name, _, index = former.target.partition('/')
                 if name in {'report', 'specialists'}:
                     if former.target not in new_targets:
@@ -417,8 +456,14 @@ class Run:
                 if not index:
                     targets_with_same_content = [name] if before == after else []
                 else:
+                    def clinical_value(item):
+                        return item.model_dump(exclude={'priority', 'pharmacy_review_status'}) if name == 'actions' else item
+
+                    previous_value = clinical_value(before[int(index)])
                     targets_with_same_content = [f'{name}/{position}' for position, item in enumerate(after)
-                                                 if item == before[int(index)]]
+                                                 if clinical_value(item) == previous_value]
+                if not targets_with_same_content and finding_index not in result.resolved_prior_findings:
+                    targets_with_same_content = [name]
                 for target in targets_with_same_content:
                     if target not in new_targets:
                         unresolved.append(former.model_copy(update={'target': target}))
@@ -492,7 +537,7 @@ class Run:
         decision = None
         if safe:
             actions = restrict_actions(draft.actions, evidence_by_id, self.clinical_as_of)
-            withheld = len(actions) != len(draft.actions)
+            withheld = len(actions) != len(draft.actions) or draft_has_unstructured_instruction(draft)
             if withheld:
                 limitations.append('部分行动的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动和综合时序。')
             if withheld:
@@ -526,30 +571,35 @@ class Run:
             limitations=limitations, review_status=review_status, decision=decision,
             selected_draft_sha256=digest(draft) if draft else None,
         )
-        self.write('report.json', report)
-        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         if draft:
             full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
                                 execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
             research = report.model_copy(update={'decision': draft, 'specialists': full_specialists})
             atomic_write_text(self.run_dir / 'drafts/research_review.md', render_markdown(research, research=True))
+        self.write('report.json', report)
+        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report),
                         selected_draft_sha256=report.selected_draft_sha256, review_status=review_status)
         return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=len(self.budget.calls),
                          tool_calls=len(self.budget.tool_operations))
 
     def execute(self):
+        self.checkpoint()
+        self.write('sources/patient.json', self.spans)
         prepared = self.prepare()
         tasks = prepared.evidence_tasks
         self.retrieval.retrieve('prepare', ('shared',), tasks)
+        self.active_stage = 'imaging'
         self.retrieval.retrieve('imaging', Foundation, tasks)
         for role in Foundation:
             self.specialist(role, prepared, ())
         foundation = tuple(self.specialists)
+        self.active_stage = 'neurosurgery'
         self.retrieval.retrieve('neurosurgery', Local, tasks)
         for role in Local:
             self.specialist(role, prepared, foundation)
         self.pharmacy_targets = collect_targets(prepared, self.specialists)
+        self.active_stage = 'oncology_pharmacy'
         self.retrieval.labels(self.pharmacy_targets)
         self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), tasks)
         self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
@@ -563,6 +613,15 @@ class Run:
             self.write('drafts/initial_review.json', initial_review)
         draft, review = self.revise_once(prepared, initial, initial_review)
         return self.finalize(prepared, draft, review)
+
+    def abort(self, status, error):
+        # Preserve partial publication locally and leave the default filenames
+        # available only for a run with a final execution receipt.
+        for name in ('report.json', 'report.md'):
+            path = self.run_dir / name
+            if path.exists():
+                path.replace(self.run_dir / f'unfinalized_{name}')
+        self.checkpoint(status, finished_at=_utc_now(), error=error)
 
 
 def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provider=None,
@@ -581,6 +640,12 @@ def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provi
               knowledge_cutoff=knowledge_cutoff)
     try:
         return run.execute()
+    except KeyboardInterrupt:
+        run.abort('cancelled', 'operator cancelled')
+        raise
     except Exception as exc:
-        run.checkpoint('failed', finished_at=_utc_now(), error=f'{type(exc).__name__}: {exc}')
+        try:
+            run.abort('failed', f'{type(exc).__name__}: {exc}')
+        except OSError:
+            LOGGER.error('could not save the final failure receipt')
         raise

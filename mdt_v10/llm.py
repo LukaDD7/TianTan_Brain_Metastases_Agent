@@ -66,6 +66,10 @@ class RequestBudget:
             and self.input_tokens < self.config.max_input_tokens
         )
 
+    def check_input_usage(self):
+        if self.input_tokens > self.config.max_input_tokens:
+            raise BudgetExhausted("provider usage exceeded the input token budget")
+
     def run_tool(self, operation: str, function):
         if len(self.tool_operations) >= self.config.max_tool_calls:
             raise BudgetExhausted("tool call budget exhausted")
@@ -146,26 +150,29 @@ class StructuredLLM(Generic[T]):
         validator = getattr(self.provider, "validate_configuration", None)
         if validator:
             validator()
-        retry_prompt = prompt
+        prepare_request_prompt = getattr(self.provider, "prepare_request_prompt", None)
         validation_error = None
         for attempt in range(2):
-            current_prompt = retry_prompt
+            current_prompt = prompt
             if validation_error is not None:
                 current_prompt = (
                     f"{prompt}\n\n上一次输出未通过结构校验：{validation_error}。"
                     "只返回符合指定 schema 的完整结果，不要解释错误。"
                 )
+            if prepare_request_prompt is not None:
+                current_prompt = prepare_request_prompt(current_prompt)
             estimator = getattr(self.provider, "estimate_input_tokens", None)
             estimated = (
                 estimator(response_model=response_model, prompt=current_prompt)
                 if estimator else len(current_prompt.encode("utf-8")) + len(json.dumps(response_model.model_json_schema(), ensure_ascii=False).encode("utf-8")) + 512
             )
+            request_number = len(self.budget.calls) + 1
             estimated, timeout = self.budget.before_request(current_prompt, estimated)
             started = time.monotonic()
             response: ProviderResponse | None = None
             candidate_record = None
             try:
-                logging.getLogger(__name__).info("model request %s: %s", len(self.budget.calls) + 1, stage)
+                logging.getLogger(__name__).info("model request %s %s attempt=%s", request_number, stage, attempt + 1)
                 response = self.provider.complete(
                     stage=stage,
                     response_model=response_model,
@@ -181,6 +188,8 @@ class StructuredLLM(Generic[T]):
                     raise TimeoutError(
                         f"provider returned after {timeout:.3f}s request deadline"
                     )
+                if response.invalid_reason:
+                    raise OutputValidationError(response.invalid_reason)
                 validated = (
                     response_model.model_validate_json(response.value)
                     if isinstance(response.value, str)
@@ -188,18 +197,6 @@ class StructuredLLM(Generic[T]):
                 )
                 if validate_output is not None:
                     validated = validate_output(validated)
-                self.budget.record(
-                    stage=stage,
-                    estimated=estimated,
-                    started=started,
-                    usage=response.usage,
-                    model_name=response.model_name,
-                    finish_reason=response.finish_reason,
-                )
-                if self.budget.input_tokens > self.config.max_input_tokens:
-                    raise BudgetExhausted("provider usage exceeded the input token budget")
-                candidate_record["status"] = "accepted"
-                return validated
             except BudgetExhausted:
                 raise
             except (ValidationError, OutputValidationError) as exc:
@@ -216,7 +213,13 @@ class StructuredLLM(Generic[T]):
                 )
                 if attempt == 1:
                     raise LLMCallError(f"structured output invalid after one retry: {exc}") from exc
-                validation_error = exc
+                if isinstance(exc, ValidationError):
+                    validation_error = "; ".join(
+                        f"{'.'.join(map(str, issue['loc'])) or 'output'}: {issue['msg']}"
+                        for issue in exc.errors(include_input=False, include_url=False, include_context=False)[:8]
+                    )
+                else:
+                    validation_error = str(exc)
             except Exception as exc:
                 if candidate_record is not None:
                     candidate_record["error"] = f"{type(exc).__name__}: {exc}"
@@ -232,4 +235,16 @@ class StructuredLLM(Generic[T]):
                 if isinstance(exc, LLMCallError):
                     raise
                 raise LLMCallError(f"{type(exc).__name__}: {exc}") from exc
+            else:
+                self.budget.record(
+                    stage=stage,
+                    estimated=estimated,
+                    started=started,
+                    usage=response.usage,
+                    model_name=response.model_name,
+                    finish_reason=response.finish_reason,
+                )
+                self.budget.check_input_usage()
+                candidate_record["status"] = "accepted"
+                return validated
         raise AssertionError("unreachable")

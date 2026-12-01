@@ -20,6 +20,8 @@ class RevisingProvider(ScriptedProvider):
             response['findings'] = [MAJOR]
         if stage == 'revise':
             response['current_status'][0]['statement'] = 'Corrected as described in the fixture.'
+        if stage == 're_review':
+            response['resolved_prior_findings'] = [0]
         return response
 
 
@@ -118,10 +120,34 @@ def test_unsupported_specific_radiation_parameter_does_not_render(tmp_path):
     settings = config(guideline_manifest=str(manifest(tmp_path / 'guides', 'radiation')))
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=provider)
     requests = [row for row in read(result, 'execution.json')['model_calls'] if row['stage'] == 'radiation']
-    assert [row['status'] for row in requests] == ['failed', 'failed']
-    assert all('numeric parameter' in row['error'] for row in requests)
-    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert [row['status'] for row in requests] == ['completed']
+    assert read(result, 'roles/radiation/output.json')['specialty_details']['plans'][0]['total_dose']['value'] == '8'
+    assert read(result, 'report.json')['specialists'][4]['opinion']['specialty_details']['plans'][0]['total_dose'] is None
     assert '8 Gy' not in (result.run_dir / 'report.md').read_text()
+
+
+def test_default_actions_require_the_correct_number_and_complete_unit():
+    from mdt_v10_multi.models import ActionProposal
+    from mdt_v10_multi.safety import action_needs_limitation
+    from types import SimpleNamespace
+
+    evidence = {'E0001': SimpleNamespace(excerpt=('Synthetic 7 Gy, 8 mg/kg, 9 毫克每千克 and 137 subjects. Trial window 2-3 MONTHS.'),
+                                         publication_date=None)}
+    parameter = {'name': 'fixture', 'value': '7', 'unit': 'mg', 'e_refs': ['E0001'], 'conditions': ['fixture condition']}
+    proposal = ActionProposal.model_validate({**action(candidate()), 'kind': 'supportive', 'e_refs': ['E0001'],
+                                              'parameters': [parameter], 'pharmacy_review_status': 'reviewed'})
+    assert action_needs_limitation(proposal, evidence, None)
+    for value, unit in (('137 Gy', None), ('137', 'fractions'), ('8', 'mg'), ('9', 'mg')):
+        unsupported = proposal.parameters[0].model_copy(update={'value': value, 'unit': unit})
+        assert action_needs_limitation(proposal.model_copy(update={'parameters': [unsupported]}), evidence, None)
+    translated = proposal.parameters[0].model_copy(update={'unit': '戈瑞'})
+    assert not action_needs_limitation(proposal.model_copy(update={'parameters': [translated]}), evidence, None)
+    assert action_needs_limitation(proposal.model_copy(update={'parameters': [], 'rationale': 'Apply 8 Gy.'}), evidence, None)
+    assert action_needs_limitation(proposal.model_copy(update={'parameters': [], 'rationale': 'Apply 8 Gy/fraction.'}), evidence, None)
+    assert not action_needs_limitation(proposal.model_copy(update={'parameters': [], 'rationale': 'Historical Hb 75 g/L.'}), evidence, None)
+    followup = proposal.model_copy(update={'kind': 'followup', 'parameters': [proposal.parameters[0].model_copy(
+        update={'value': '2-3', 'unit': '个月'})]})
+    assert not action_needs_limitation(followup, evidence, None)
 
 
 @pytest.mark.parametrize('target', ['specialists/primary_oncology', 'report'])
@@ -139,10 +165,47 @@ def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default
     imaging = {'role': 'imaging', 'execution_status': 'completed', 'specialty_details': {}, 'patient_findings': [fact]}
     overrides = {'prepare': [{'patient_findings': [fact]}], 'imaging': [imaging],
                  'evidence_auditor': [LLMCallError('fixture review unavailable')]}
-    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider(overrides))
+    patient = b'Do not ' + instruction.encode()
+    result = run_mdt(patient, config(), output_root=tmp_path, provider=ScriptedProvider(overrides))
     assert result.report.status == 'restricted'
+    assert not result.report.timeline and not result.report.specialists[0].opinion.patient_findings
+    assert all(line.startswith('- <a') and f'Do not {instruction}' in line
+               for line in (result.run_dir / 'report.md').read_text().splitlines() if instruction in line)
+    assert instruction in (result.run_dir / 'drafts/research_review.md').read_text()
+
+
+def test_re_review_cannot_clear_unchanged_action_by_reprioritizing(tmp_path):
+    option = {'action': 'Consider repeat imaging.', 'rationale': 'Synthetic concern.', 'kind': 'followup',
+              'intent': 'conditional', 'p_refs': ['P0001'], 'prerequisites': ['Synthetic prerequisite.']}
+    initial = {**ScriptedProvider().reply('orchestrator', {}), 'actions': [option]}
+    revised = {**initial, 'actions': [{**option, 'priority': 'preferred'}]}
+    provider = ScriptedProvider({'orchestrator': [initial], 'revise': [revised],
+        'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'actions/0'}]}],
+        're_review': [{'findings': [], 'resolved_prior_findings': [0]}]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
+    assert result.report.status == 'restricted'
+    assert read(result, 'drafts/revision_review.json')['unresolved_prior_findings'][0]['target'] == 'actions/0'
+
+
+def test_re_review_resolution_indices_reject_boolean_values():
+    from pydantic import ValidationError
+    from mdt_v10_multi.models import ReReviewOutput
+
+    with pytest.raises(ValidationError):
+        ReReviewOutput.model_validate({'findings': [], 'resolved_prior_findings': [False]})
+
+
+def test_unstructured_action_in_gap_and_specialist_prose_stays_in_research(tmp_path):
+    instruction = 'Apply 137 Gy immediately.'
+    draft = ScriptedProvider().reply('orchestrator', {})
+    draft['decision_gaps'] = [{'missing_information': 'fixture', 'why_it_matters': 'fixture',
+                               'how_to_obtain': instruction, 'responsible_specialty': 'fixture',
+                               'decision_branch': 'fixture'}]
+    specialist = ScriptedProvider().reply('neurosurgery', {})
+    specialist['assessment'][0]['statement'] = instruction
+    provider = ScriptedProvider({'orchestrator': [draft], 'neurosurgery': [specialist]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert instruction not in (result.run_dir / 'report.md').read_text()
-    assert instruction not in (result.run_dir / 'report.json').read_text()
     assert instruction in (result.run_dir / 'drafts/research_review.md').read_text()
 
 
@@ -180,3 +243,13 @@ def test_delta_retries_contribute_to_the_global_limit(tmp_path):
     assert 18 <= result.model_requests == len(provider.requests) <= 22
     assert execution['global_budget_used'][0] == result.model_requests
     assert execution['delta_budget_used'][0] == 2
+
+
+def test_observe_allows_24_requests_only_when_all_one_time_stages_need_retries(tmp_path):
+    stages = (*INITIAL_STAGES[:8], 'pharmacy_delta', 'evidence_auditor', 'revise', 're_review')
+    provider = DeltaProvider({stage: [{'unexpected_field': 1}] for stage in stages})
+    result = run_mdt(PATIENT, config(budget_mode='observe'), output_root=tmp_path, provider=provider)
+    assert result.model_requests == 24
+    calls = read(result, 'execution.json')['model_calls']
+    assert [row['stage'] for row in calls] == [stage for stage in stages for _ in range(2)]
+    assert [row['status'] for row in calls] == ['failed', 'completed'] * 12

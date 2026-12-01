@@ -13,12 +13,21 @@ from .pharmacy import action_statuses
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
-NUMERIC = re.compile(r'(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?![0-9.])')
+NUMBER = r'[0-9]+(?:\.[0-9]+)?'
+RANGE_SEPARATOR = r'\s*[-–—~～至]\s*'
+QUANTITY = re.compile(rf'(?:[<>≤≥≈]=?\s*)?({NUMBER})(?:{RANGE_SEPARATOR}({NUMBER}))?')
+UNIT_ALIASES = (
+    ('month', 'months', '月', '个月'), ('week', 'weeks', '周'), ('day', 'days', '天', '日'),
+    ('hour', 'hours', '小时'), ('gy', '戈瑞'), ('cgy', '厘戈瑞'), ('fraction', 'fractions', '次', '分次'),
+    ('mg', '毫克'), ('mcg', 'μg', 'ug', '微克'), ('g', '克'), ('ml', '毫升'),
+)
 EXEC_PARAMETER = re.compile(
-    r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g|mL|Gy|cGy|IU|U|fractions?|毫克|微克|克|毫升|戈瑞|次/日|次/天|分次)'
+    r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g(?!\s*/\s*l(?![a-z]))|mL|Gy|cGy|IU|U|fractions?|毫克|微克|克|毫升|戈瑞|次/日|次/天|分次)'
     r'(?![A-Za-z])|(?:停药|暂停|恢复|hold)\s*(?:前|后|for\s*)?\s*\d+\s*(?:天|小时|周|hours?|days?|weeks?)'
     r'|\d+\s*(?:天|小时|周)\s*(?:前|后)\s*(?:暂停|停药|恢复)', re.IGNORECASE,
 )
+DIRECTIVE = re.compile(r'\b(?:administer|apply|prescribe|give|start|hold|resume|take|deliver|execute)\b|'
+                       r'应予|建议|给予|予以|口服|静滴|注射|开立|开始|维持|暂停|恢复|实施|安排|照射|给药')
 
 
 def normalized_text(value):
@@ -29,57 +38,63 @@ def contains_exec_parameter(value):
     return bool(EXEC_PARAMETER.search(normalized_text(value)))
 
 
-def _validate_parameter(parameter, evidence):
-    values = set(NUMERIC.findall(normalized_text(parameter.value)))
-    sources = [normalized_text(evidence[ref].excerpt) for ref in parameter.e_refs]
-    supported = any(values and values <= set(NUMERIC.findall(source)) for source in sources)
-    if not supported:
-        raise OutputValidationError('prospective numeric parameter must occur in its cited E window')
+def has_unstructured_instruction(value):
+    if isinstance(value, str):
+        return any(DIRECTIVE.search(part) and contains_exec_parameter(part)
+                   for part in re.split(r'[。；;\n]', normalized_text(value)))
+    if isinstance(value, dict):
+        return any(map(has_unstructured_instruction, value.values()))
+    if isinstance(value, list):
+        return any(map(has_unstructured_instruction, value))
+    return False
+
+
+def draft_has_unstructured_instruction(draft):
+    prose = draft.model_dump(exclude={'timeline', 'actions', 'sequence'})
+    return has_unstructured_instruction(prose) or any(contains_exec_parameter(step.statement) for step in draft.sequence)
+
+
+def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
+    match = QUANTITY.fullmatch(normalized_text(parameter.value).strip())
+    if not match:
+        return False
     unit = normalized_text(parameter.unit).strip()
-    if unit and unit not in {normalized_text('次'), 'fractions', 'fraction'}:
-        marker = re.escape(unit).replace(r'\ ', r'\s*')
-        if not any(all(re.search(r'(?<![\d.])' + re.escape(value) + r'\s*' + marker + r'(?![a-z])', source)
-                       for value in values) for source in sources):
-            raise OutputValidationError('prospective numeric parameter and unit must occur together in E')
+    if not unit and require_unit:
+        return False
+    aliases = next((aliases for aliases in UNIT_ALIASES if unit in aliases), (unit,))
+    marker = '|'.join(re.escape(alias).replace(r'\ ', r'\s*') for alias in aliases)
+    low, high = match.groups()
+    quantity = re.escape(low) + (RANGE_SEPARATOR + re.escape(high) if high else '')
+    unit_pattern = rf'\s*(?:{marker})(?![A-Za-z0-9/%]|\s*[/每])' if unit else ''
+    pair = re.compile(rf'(?<![\d.]){quantity}(?![\d.]){unit_pattern}')
+    return any(pair.search(normalized_text(evidence[ref].excerpt)) for ref in parameter.e_refs)
 
 
-def validate_specialty_parameters(output, evidence):
-    validate_actions(output.proposed_actions, evidence)
-    if isinstance(output.specialty_details, RadiationDetails):
-        for plan in output.specialty_details.plans:
-            if contains_exec_parameter(plan.technique) or contains_exec_parameter(plan.target):
-                raise OutputValidationError('radiation technique and target must separate numeric parameters')
-            for parameter in (plan.total_dose, plan.dose_per_fraction, plan.fractions):
-                if parameter:
-                    _validate_parameter(parameter, evidence)
-    return output
-
-
-def validate_actions(actions, evidence):
+def validate_action_structure(actions):
     for action in actions:
-        prose = [action.action, action.rationale, action.procedure, *action.prerequisites, *action.alternatives, *action.risks]
-        if any(contains_exec_parameter(value) for value in prose):
-            raise OutputValidationError('place prospective dose, fraction and hold parameters only in structured parameters')
         if action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components:
             raise OutputValidationError('systemic proposals require structured components')
-        for parameter in action.parameters:
-            _validate_parameter(parameter, evidence)
 
 
-def validate_draft_parameters(draft, evidence):
-    validate_actions(draft.actions, evidence)
+def validate_draft_structure(draft):
+    validate_action_structure(draft.actions)
     if any(not item.p_refs for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
-    rows = [item.statement for item in draft.sequence]
-    if any(contains_exec_parameter(value) for value in rows):
-        raise OutputValidationError('sequence must refer to conditional actions without prescribing numeric parameters')
-    return draft
 
 
 def action_needs_limitation(action, evidence, clinical_as_of):
     if action.pharmacy_review_status in {'unreviewed', 'conditional'}:
         return True
     if action.kind in TREATMENT and (not action.e_refs or not action.prerequisites):
+        return True
+    high_risk = action.kind in TREATMENT | {'supportive', 'urgent'}
+    if any(not _parameter_has_numeric_support(parameter, evidence, require_unit=high_risk)
+           for parameter in action.parameters):
+        return True
+    operational_text = [action.action, action.procedure, action.rationale, *action.prerequisites, *action.alternatives,
+                        *action.risks,
+                        *(condition for param in action.parameters for condition in param.conditions)]
+    if any(contains_exec_parameter(text) for text in operational_text):
         return True
     cutoff = latest_date(clinical_as_of)
     if cutoff:
@@ -97,7 +112,7 @@ def source_observations(findings, patient):
     observations = []
     for item in findings:
         statement = normalized_text(item.statement).strip()
-        if statement and any(statement in normalized_text(patient[ref]) for ref in item.p_refs):
+        if statement and any(statement == normalized_text(patient[ref]).strip() for ref in item.p_refs):
             observations.append(item.model_copy(update={'observation_date': None, 'date_precision': 'unknown',
                                       'comparison_target': None, 'anatomical_compartment': None, 'certainty': 'reported'}))
     return observations
@@ -106,6 +121,11 @@ def source_observations(findings, patient):
 def publish_specialist(run, *, withheld, patient, evidence, clinical_as_of, pharmacy_coverage):
     opinion = run.opinion
     if opinion is not None:
+        prose = opinion.model_dump(exclude={'proposed_actions', 'patient_findings', 'specialty_details'})
+        specialty_prose = opinion.specialty_details.model_dump(exclude={
+            'plans', 'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results',
+        })
+        withheld = withheld or has_unstructured_instruction(prose) or has_unstructured_instruction(specialty_prose)
         if withheld:
             opinion = opinion.model_copy(update={
                 'assessment': [], 'evidence_uses': [], 'proposed_actions': [],
@@ -125,7 +145,8 @@ def publish_specialist(run, *, withheld, patient, evidence, clinical_as_of, phar
             specialty = opinion.specialty_details
             if isinstance(specialty, RadiationDetails):
                 plans = [plan.model_copy(update={'total_dose': None, 'dose_per_fraction': None, 'fractions': None})
-                         for plan in specialty.plans]
+                         for plan in specialty.plans
+                         if not any(contains_exec_parameter(text) for text in (plan.technique, plan.target))]
                 specialty = specialty.model_copy(update={'plans': plans})
             opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': accepted, 'limitations': limitations})
     return SpecialistSection(record=SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status), opinion=opinion)

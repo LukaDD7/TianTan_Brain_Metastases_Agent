@@ -215,3 +215,26 @@ def test_oncokb_requires_sourced_variant_and_matching_response(tmp_path, monkeyp
     result = run_mdt(variant.encode(), config(external_tools=['oncokb']), output_root=tmp_path, provider=provider)
     assert len(sent) == expect_requests
     assert bool(result.report.evidence) == has_source
+
+
+@pytest.mark.parametrize(('source', 'echo', 'expected_calls', 'has_evidence'), [
+    ('G12Vfs', 'G12V', 0, False), ('G12V', 'G12Vfs', 1, False), ('G12V', 'p.G12V', 1, True),
+])
+def test_oncokb_g12v_distinguishes_substitution_from_frameshift(tmp_path, monkeypatch, source, echo,
+                                                             expected_calls, has_evidence):
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append(kwargs['params'])
+        return httpx.Response(200, json={'geneExist': True, 'variantExist': True, 'oncogenic': 'Fixture',
+            'query': {'hugoSymbol': 'KRAS', 'alteration': echo, 'tumorType': 'NSCLC'}})
+
+    monkeypatch.setenv('ONCOKB_API_KEY', 'fixture')
+    monkeypatch.setattr(http, 'request', request)
+    prepare = {'evidence_tasks': [{'role': 'molecular_pathology', 'provider': 'oncokb', 'query': 'variant fixture',
+                                   'p_refs': ['P0001'], 'molecular': {'gene': 'KRAS', 'alteration': 'G12V',
+                                   'tumor_type': 'Non-Small Cell Lung Cancer'}}]}
+    result = run_mdt(f'Synthetic NSCLC KRAS {source}'.encode(), config(budget_mode='observe', external_tools=['oncokb']),
+                     output_root=tmp_path, provider=ScriptedProvider({'prepare': [prepare]}))
+    assert len(sent) == expected_calls
+    assert any(row.source_type == 'database' for row in result.report.evidence) == has_evidence

@@ -51,6 +51,7 @@ class ScriptedProvider:
 
 def config(**kwargs):
     kwargs.setdefault('guideline_manifest', '/nonexistent/synthetic-test-manifest.json')
+    kwargs.setdefault('budget_mode', 'bounded')
     return MultiConfig(provider='fake', model_name='synthetic', request_timeout_seconds=0.5, **kwargs)
 
 
@@ -128,7 +129,7 @@ def test_provider_overrun_is_charged_and_stops_dispatch(tmp_path):
 
 
 def test_boyue_adapter_separates_role_instruction_and_stage_limits():
-    provider = StageBoyue(MultiConfig(api_base='https://example.invalid/v1'), api_key='fixture')
+    provider = StageBoyue(MultiConfig(api_base='https://example.invalid/v1', budget_mode='bounded'), api_key='fixture')
     provider.stage = 'radiation'
     from mdt_v10_multi.models import RadiationAssessment
     body = provider._body(RadiationAssessment, 'role rules' + INPUT_SEPARATOR + '{"fixture":true}')
@@ -138,12 +139,50 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
     assert body['tool_choice']['function']['name'] == 'RadiationAssessment'
 
 
+def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):
+    provider = ScriptedProvider({'prepare': [ProviderResponse(
+        value={'patient_findings': [ScriptedProvider.fact()]},
+        usage=TokenUsage(input_tokens=100_000, output_tokens=25_000, reasoning_tokens=12_000, text_tokens=13_000),
+    )]})
+    settings = config(budget_mode='observe', max_model_requests=1, max_request_input_tokens=1,
+                      max_input_tokens=1, max_total_output_tokens=1, max_tool_calls=0, max_http_calls=0,
+                      wall_time_seconds=0.001)
+    result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=provider)
+    ledger = read(result, 'execution.json')
+    assert settings.output_limit('prepare') == settings.output_limit('orchestrator') == 32_768
+    assert tuple(row[0] for row in provider.requests) == INITIAL_STAGES
+    assert ledger['stop_reason'] is None
+    assert ledger['observed_usage']['reasoning_tokens'] == 12_000
+    assert ledger['observed_usage']['text_tokens'] == 13_000
+    assert ledger['observed_usage']['reasoning_tokens_reported_requests'] == 1
+    assert {'model_requests', 'input_tokens', 'output_tokens', 'tool_calls'} <= {
+        row['metric'] for row in ledger['resource_warnings']
+    }
+
+
+def test_cancelled_request_has_stage_and_usage_receipts(tmp_path):
+    class InterruptedProvider(ScriptedProvider):
+        def complete(self, **kwargs):
+            if kwargs['stage'] == 'imaging':
+                raise KeyboardInterrupt
+            return super().complete(**kwargs)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_mdt(PATIENT, config(budget_mode='observe'), output_root=tmp_path, provider=InterruptedProvider())
+    run_dir, = tmp_path.iterdir()
+    ledger = json.loads((run_dir / 'execution.json').read_text())
+    assert ledger['status'] == 'cancelled'
+    assert ledger['model_calls'][-1]['error'] == 'operator cancelled'
+    assert ledger['stages'][-1]['stage'] == 'imaging'
+    assert (run_dir / 'roles/prepare/output.json').is_file()
+
+
 def test_requires_explicit_fixture_mode(tmp_path):
     with pytest.raises(ValueError, match='test provider'):
         run_mdt(PATIENT, MultiConfig(), output_root=tmp_path, provider=ScriptedProvider())
 
 
-@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated', 'wrong_execution', 'nonce_only'])
+@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated', 'wrong_execution', 'nonce_only', 'blocked'])
 def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, monkeypatch, invalid):
     import httpx
     from mdt_v10 import http
@@ -177,6 +216,8 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
             elif invalid == 'truncated':
                 reply['choices'][0]['finish_reason'] = 'length'
                 reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = '{"partial":'
+            elif invalid == 'blocked':
+                reply['choices'][0]['finish_reason'] = 'content_filter'
         return httpx.Response(200, json=reply)
 
     settings = config(api_base='https://example.invalid/v1')
@@ -193,6 +234,9 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
     assert 'title' not in wire_schema
     assert first['schema_sha256'] == sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
     assert calls[-1]['draft_sha256'] == read(result, 'drafts/initial_review.json')['draft_sha256']
+    sent_ids = [decode_context(request['messages'][1]['content'])[0]['execution_id'] for request in sent]
+    assert len(set(sent_ids)) == len(sent_ids)
+    assert calls[1]['retry_reason'] == calls[0]['error']
     if invalid == 'truncated':
         assert read(result, 'roles/prepare/provider_outputs.json')[0]['wire_arguments'] == '{"partial":'
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -13,11 +14,12 @@ from mdt_v10 import http
 from mdt_v10.dates import latest_date
 from mdt_v10.evidence import EvidenceRegistry as BaselineRegistry
 from mdt_v10.llm import BudgetExhausted, OutputValidationError
-from mdt_v10.models import EvidenceCandidate, LabelDrug, RetrievalQuery, StrictModel
+from mdt_v10.models import EvidenceCandidate, LabelDrug, StrictModel
 from mdt_v10.retrieval import LiveEvidenceProvider
 
 from .models import ClinicalRole, ERef, EvidenceTask, PRef
 
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_QUERIES = {
     'shared': 'brain metastases treatment multidisciplinary recommendations',
@@ -123,6 +125,10 @@ def normalized(text):
     return ' '.join((text or '').casefold().split())
 
 
+def contains_exact_term(text, term):
+    return re.search(r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])', text) is not None
+
+
 def label_identity(component):
     return normalized(component.name), ROUTES.get(normalized(component.route)), normalized(component.formulation)
 
@@ -187,6 +193,8 @@ class RunEvidence:
     def _append(self, record):
         self.records.append(record)
         self.save('sources/retrieval.json', self.records)
+        LOGGER.info('evidence %s %s %s sources=%s operations=%s', record.role, record.provider,
+                    record.outcome, len(record.e_refs), len(record.tool_indices))
 
     def _record(self, role, provider, query, phase, operation, *, params, p_refs=()):
         if self.frozen:
@@ -266,7 +274,7 @@ class RunEvidence:
     def _pubmed(self, task, phase):
         if 'pubmed' not in self.source.external_tools:
             return [], 'not_attempted', 'PubMed 未在本次运行配置启用。'
-        query = RetrievalQuery(query=task.query, intent='role evidence', external_terms=task.external_terms, source_types=['paper'])
+        query = task.model_copy(update={'external_terms': sorted(set(task.external_terms))})
         self.source.pubmed_ids = frozenset()
         candidates = []
         excluded = False
@@ -308,7 +316,8 @@ class RunEvidence:
         tokens = alteration_tokens.get(fields.alteration, (fields.alteration.casefold(),))
         segments = [segment for ref in task.p_refs for segment in re.split(r'[，。；;]', normalized(self.patient_sources[ref]))]
         valid_segments = [segment for segment in segments if re.search(gene_pattern, segment)
-                          and any(token in segment for token in tokens) and not VARIANT_NEGATION.search(segment)]
+                          and any(contains_exact_term(segment, token) for token in tokens)
+                          and not VARIANT_NEGATION.search(segment)]
         if not valid_segments:
             return [], 'missing', '指定 P 中没有可核对的明确阳性变异。'
         base = 'https://www.oncokb.org/api/v1/annotate/'
@@ -339,8 +348,9 @@ class RunEvidence:
             if normalized(value) != normalized(expected):
                 return [], 'not_applicable', '返回注解未核对到请求的基因身份。'
         tumor = normalized(echo.get('tumorType'))
-        alteration = normalized(echo.get('alteration') or echo.get('copyNameAlterationType') or echo.get('structuralVariantType'))
-        if tumor not in TUMOR_IDENTITIES[fields.tumor_type] or not any(token in alteration for token in tokens):
+        alteration = normalized(echo.get('alteration') or echo.get('copyNameAlterationType') or
+                                echo.get('structuralVariantType')).removeprefix('p.')
+        if tumor not in TUMOR_IDENTITIES[fields.tumor_type] or alteration not in tokens:
             return [], 'not_applicable', '返回注解未核对到请求的变异或肿瘤范围。'
         details = {key: record[key] for key in ('query', 'dataVersion', 'lastUpdate', 'oncogenic', 'mutationEffect',
                    'highestSensitiveLevel', 'treatments', 'geneSummary', 'variantSummary') if record.get(key)}

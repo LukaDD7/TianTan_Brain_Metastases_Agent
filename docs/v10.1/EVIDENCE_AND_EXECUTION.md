@@ -25,7 +25,9 @@
 
 旧依赖参见 [V9 工具注册](../../core/sa_configs.py)、[分子与药物工具](../../skills/molecular_evidence_tools/scripts/api_tools.py)、[围操作期实现](../../skills/perioperative_safety_skill/scripts/query_periop_db.py) 和 [V10.0 取证实现](../../mdt_v10/retrieval.py)。外部接口依据 [NLM RxNav FAQ](https://lhncbc.nlm.nih.gov/RxNav/information/FAQs.html)、[NLM DailyMed Web Services](https://dailymed.nlm.nih.gov/dailymed/app-support-web-services.cfm) 和 [ClinicalTrials.gov Study Data Structure](https://clinicaltrials.gov/data-api/about-api/study-data-structure)。
 
-## 单病例候选预算
+## 历史 bounded 模式候选预算
+
+以下表格保存早期预算设计。当前研发默认观察累计资源，继续使用有限的阶段、取证计划和诊断性重试。启用 `--budget-mode bounded` 时才应用累计与阶段配额。[当前入口和模式](README.md)
 
 首轮采用串行，模型并发 1，工具并发 1。全流程每个角色执行一次，正常完整路径为 1 次 Prepare + 6 次临床专科 + 1 次主席 + 1 次审核，共 **9 次逻辑调用**。进入一次整体修订及重审后为 **11 次**。每个逻辑调用共用一次结构重试，最多 **22 次实际请求**。停顿、拒绝、解析失败和 retry 各自计入已发送请求。Provider 隐式 retries 关闭。硬截止前预留最终写盘。
 

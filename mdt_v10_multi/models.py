@@ -4,7 +4,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, StrictInt, model_validator
 
 from mdt_v10.models import (
     EvidenceItem, ModelCallRecord, MolecularQuery, PublicTerm, SourceSpan, StrictModel,
@@ -262,6 +262,8 @@ SPECIALTY_MODELS = {
 
 
 class MolecularEvidenceQuery(MolecularQuery):
+    alteration: Literal['L858R', 'T790M', 'exon 19 deletion', 'V600E', 'G12C', 'G12V',
+                        'amplification', 'fusion', 'exon 14 skipping']
     partner: Literal['EML4', 'KIF5B', 'STRN', 'CD74', 'EZR', 'SDC4', 'SLC34A2',
                      'CCDC6', 'TPM3', 'ETV6', 'GOPC'] | None = None
 
@@ -271,7 +273,7 @@ class EvidenceTask(StrictModel):
     query: str = Field(min_length=1, max_length=350)
     provider: Literal['guideline', 'pubmed', 'oncokb']
     corpus_ids: list[str] = Field(default_factory=list, max_length=3)
-    external_terms: list[PublicTerm] = Field(default_factory=list, max_length=6)
+    external_terms: list[PublicTerm | Literal['G12V']] = Field(default_factory=list, max_length=6)
     molecular: MolecularEvidenceQuery | None = None
     p_refs: list[PRef] = Field(default_factory=list)
 
@@ -313,6 +315,10 @@ class AuditorOutput(StrictModel):
     findings: list[AuditFinding]
 
 
+class ReReviewOutput(AuditorOutput):
+    resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
+
+
 class RoleExecutionRecord(StrictModel):
     role: Role
     stage: NonEmpty
@@ -322,6 +328,7 @@ class RoleExecutionRecord(StrictModel):
     elapsed_seconds: float = Field(ge=0)
     input_sha256: str | None = None
     output_sha256: str | None = None
+    output_chars: int | None = None
     draft_sha256: str | None = None
     p_refs: list[PRef] = Field(default_factory=list)
     e_refs: list[ERef] = Field(default_factory=list)
@@ -367,6 +374,9 @@ class ModelRequest(ModelCallRecord):
     schema_sha256: str
     draft_sha256: str | None = None
     max_output_tokens: int
+    started_at: str | None = None
+    retry_reason: str | None = None
+    wire_output_chars: int | None = None
     provider_request_id: str | None = None
     provider_cost: float | None = None
     provider_cost_currency: str | None = None

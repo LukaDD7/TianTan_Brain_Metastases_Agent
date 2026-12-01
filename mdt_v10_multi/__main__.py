@@ -16,6 +16,10 @@ def main(argv=None):
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--model', default='deepseek-v4.1-flash')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
+    parser.add_argument('--budget-mode', choices=('observe', 'bounded'), default='observe')
+    parser.add_argument('--max-output-tokens', type=int)
+    parser.add_argument('--context-window-tokens', type=int)
+    parser.add_argument('--request-timeout-seconds', type=float)
     parser.add_argument('--clinical-as-of')
     parser.add_argument('--knowledge-cutoff')
     parser.add_argument('--guideline-manifest', type=Path, default=ROOT / 'mdt_v10/guidelines.json')
@@ -23,11 +27,16 @@ def main(argv=None):
     parser.add_argument('--no-revision', action='store_true')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    limits = {key: getattr(args, key) for key in ('max_output_tokens', 'context_window_tokens', 'request_timeout_seconds')
+              if getattr(args, key) is not None}
     try:
         result = run_mdt(args.file.read_bytes(), MultiConfig(
             model_name=args.model, reasoning_effort=args.reasoning_effort, guideline_manifest=str(args.guideline_manifest),
-            external_tools=args.external_tools, allow_revision=not args.no_revision,
+            external_tools=args.external_tools, allow_revision=not args.no_revision, budget_mode=args.budget_mode, **limits,
         ), output_root=args.out, clinical_as_of=args.clinical_as_of, knowledge_cutoff=args.knowledge_cutoff)
+    except KeyboardInterrupt:
+        parser.exit(130, '运行由操作者取消，执行台账已保存到输出目录。\n')
     except (OSError, UnicodeError, ValueError) as exc:
         parser.exit(1, f'无法完成运行 ({type(exc).__name__})\n')
     print(f'{result.report.status}  model_requests={result.model_requests}  tool_calls={result.tool_calls}')

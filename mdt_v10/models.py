@@ -445,3 +445,4 @@ class ProviderResponse(StrictModel):
     finish_reason: str | None = None
     usage: TokenUsage | None = None
     model_name: str | None = None
+    invalid_reason: str | None = None
