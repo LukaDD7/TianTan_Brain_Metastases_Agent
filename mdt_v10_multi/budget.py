@@ -46,7 +46,7 @@ class MultiConfig(RunConfig):
     max_http_calls: int = Field(default=16, ge=0, le=16)
     max_input_tokens: int = Field(default=760_000, ge=1, le=760_000)
     max_total_output_tokens: int = Field(default=128_000, ge=1, le=128_000)
-    max_output_tokens: int = Field(default=9_000, ge=256, le=9_000)
+    max_output_tokens: int = Field(default=12_000, ge=256, le=16_000)
     max_request_input_tokens: int = Field(default=48_000, ge=1, le=48_000)
     tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
     wall_time_seconds: float = Field(default=3840, gt=0)
@@ -59,32 +59,37 @@ class MultiConfig(RunConfig):
             raise ValueError('wall time must leave time before the finalization reserve')
         return self
 
-    def input_limit(self, stage):
-        return min(LIMITS[stage].input, self.max_request_input_tokens,
-                   self.context_window_tokens - self.output_limit(stage))
+    def input_limit(self, stage, output_tokens=None):
+        output_tokens = self.output_limit(stage) if output_tokens is None else output_tokens
+        return min(LIMITS[stage].input, self.max_request_input_tokens, self.context_window_tokens - output_tokens)
 
     def output_limit(self, stage):
         return min(LIMITS[stage].output, self.max_output_tokens)
 
 
 class StageBoyue(BoyueProvider):
-    """Reuse the baseline transport and response decoder with stage-specific limits."""
+    """Use Boyue function calling with stage-specific limits and run-bound replies."""
 
     stage = 'prepare'
     execution_id = None
+    ledger = None
 
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
-        body['max_tokens'] = self.config.output_limit(self.stage)
+        body['max_tokens'] = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
+        schema = body['tools'][0]['function']['parameters']
+        _compact_schema(schema)
         if self.execution_id:
-            schema = body['tools'][0]['function']['parameters']
             schema['properties']['execution_id'] = {'type': 'string', 'description': 'Copy execution_id exactly from the request.'}
-            schema['required'].append('execution_id')
+            schema.setdefault('required', []).append('execution_id')
         instruction, separator, context = prompt.partition('\n\n输入：\n')
         if separator:
             body['messages'] = [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
         return body
 
+    def estimate_input_tokens(self, *, response_model, prompt):
+        body = self._body(response_model, prompt)
+        return len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 512
 
     def complete(self, *, stage, response_model, prompt, timeout_seconds):
         self.validate_configuration()
@@ -132,6 +137,15 @@ class StageBoyue(BoyueProvider):
                                 model_name=model if isinstance(model, str) else None, finish_reason=finish_reason)
 
 
+def _compact_schema(schema):
+    for key in ('title', 'default'):
+        schema.pop(key, None)
+    for item in [*schema.get('properties', {}).values(), *schema.get('$defs', {}).values(), *schema.get('anyOf', [])]:
+        _compact_schema(item)
+    if isinstance(schema.get('items'), dict):
+        _compact_schema(schema['items'])
+
+
 def _token(mapping, key):
     value = mapping.get(key)
     return value if type(value) is int and value >= 0 else None
@@ -177,18 +191,35 @@ class GlobalBudget(RequestBudget):
             self.remaining_seconds() >= len(stages) * self.config.request_timeout_seconds
         )
 
+    def length_retry_output_limit(self, stage):
+        return min(self.config.output_limit(stage) * 2, self.config.max_output_tokens)
+
+    def output_for_request(self, stage, estimated_input=None):
+        if self.pending is not None and self.pending.stage == stage:
+            return self.pending.max_output_tokens
+        base = self.config.output_limit(stage)
+        attempts = [call for call in self.calls if call.stage == stage]
+        if len(attempts) == 1 and attempts[0].finish_reason == 'length':
+            limit = self.length_retry_output_limit(stage)
+            if estimated_input is not None:
+                limit = min(limit, self.config.context_window_tokens - estimated_input)
+            return max(base, limit)
+        return base
+
     def before_request(self, prompt, estimated):
         stage = self.stage
         delta = stage == 'pharmacy_delta'
         if self.tripped:
             raise BudgetExhausted(self.tripped)
-        if not isinstance(estimated, int) or not 0 < estimated <= self.config.input_limit(stage):
+        if type(estimated) is not int or estimated <= 0:
+            raise BudgetExhausted('invalid input token estimate')
+        output_limit = self.output_for_request(stage, estimated)
+        if estimated > self.config.input_limit(stage, output_limit):
             raise BudgetExhausted('stage input exceeds its configured context budget')
         if len(prompt) > self.config.max_prompt_chars:
             raise BudgetExhausted('prompt character limit exceeded')
         count, inputs, outputs = self.totals()
         cap, input_cap, output_cap = self._caps()
-        output_limit = self.config.output_limit(stage)
         if delta and not self.config.allow_pharmacy_delta:
             raise BudgetExhausted('delta review disabled')
         reserves = self.reserve

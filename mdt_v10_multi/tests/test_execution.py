@@ -143,7 +143,7 @@ def test_requires_explicit_fixture_mode(tmp_path):
         run_mdt(PATIENT, MultiConfig(), output_root=tmp_path, provider=ScriptedProvider())
 
 
-@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated', 'wrong_execution'])
+@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated', 'wrong_execution', 'nonce_only'])
 def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, monkeypatch, invalid):
     import httpx
     from mdt_v10 import http
@@ -172,7 +172,9 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
                 reply['choices'] = []
             elif invalid == 'tool_shape':
                 reply['choices'][0]['message']['tool_calls'][0]['function'] = None
-            else:
+            elif invalid == 'nonce_only':
+                reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = encode_reply({'execution_id': body['execution_id']})
+            elif invalid == 'truncated':
                 reply['choices'][0]['finish_reason'] = 'length'
                 reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = '{"partial":'
         return httpx.Response(200, json=reply)
@@ -186,7 +188,10 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
     first = calls[0]
     assert first['status'] == 'failed'
     assert first['input_tokens'] == (None if invalid == 'usage_shape' else 80)
-    assert first['schema_sha256'] == sha256(json.dumps(sent[0]['tools'][0]['function']['parameters'], sort_keys=True).encode()).hexdigest()
+    wire_schema = sent[0]['tools'][0]['function']['parameters']
+    assert set(wire_schema['required']) == set(wire_schema['properties'])
+    assert 'title' not in wire_schema
+    assert first['schema_sha256'] == sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
     assert calls[-1]['draft_sha256'] == read(result, 'drafts/initial_review.json')['draft_sha256']
     if invalid == 'truncated':
         assert read(result, 'roles/prepare/provider_outputs.json')[0]['wire_arguments'] == '{"partial":'
@@ -219,3 +224,80 @@ def test_unsent_reservation_is_removed(monkeypatch, failure):
     with pytest.raises(OSError if failure == 'io' else BudgetExhausted):
         ledger.before_request('fixture', 100)
     assert not ledger.calls and ledger.pending is None
+
+
+def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monkeypatch):
+    import httpx
+    from mdt_v10 import http
+    from mdt_v10_multi.evidence import PublicSource
+
+    text = ''.join(f'{index:03d} 合成病历段落，明确记录既往处置、比较信息及未知项。\n' for index in range(54)).encode()
+    catalog = [{'corpus_id': f'fixture-{index}-' + 'x' * 50, 'title': '合成指南名称' * 14} for index in range(30)]
+    monkeypatch.setattr(PublicSource, 'catalog', lambda self, timeout_seconds: catalog)
+    monkeypatch.setattr(PublicSource, '_public_get', lambda *args, **kwargs: None)
+    seen = {}
+    prepare_attempts = []
+    provider = ScriptedProvider()
+    decoder = json.JSONDecoder()
+
+    def request(method, url, *, timeout_seconds, headers, json):
+        body = decoder.raw_decode(json['messages'][1]['content'])[0]
+        stage = adapter.stage
+        seen[stage] = body
+        if stage == 'prepare':
+            prepare_attempts.append(body)
+            if len(prepare_attempts) == 1:
+                return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 3000},
+                                                 'choices': [{'finish_reason': 'length'}]})
+        reply = provider.reply(stage, body)
+        tool_name = json['tool_choice']['function']['name']
+        return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 250},
+            'choices': [{'finish_reason': 'tool_calls', 'message': {'tool_calls': [{'function': {
+                'name': tool_name, 'arguments': {**reply, 'execution_id': body['execution_id']},
+            }}]}}]})
+
+    monkeypatch.setattr(http, 'request', request)
+    settings = config(api_base='https://example.invalid/v1', context_window_tokens=19_000)
+    adapter = StageBoyue(settings, api_key='fixture')
+    result = run_mdt(text, settings, output_root=tmp_path, provider=adapter)
+    prep = seen['prepare']
+    assert len(prepare_attempts) == 2
+    assert all([row['text'] for row in attempt['patient_spans']] == text.decode().splitlines()
+               for attempt in prepare_attempts)
+    assert len(prep['available_guidelines']) < len(catalog)
+    prepare_calls = [row for row in read(result, 'execution.json')['model_calls'] if row['stage'] == 'prepare']
+    initial, retry = prepare_calls
+    assert initial['max_output_tokens'] == 3000
+    assert 3000 < retry['max_output_tokens'] <= 6000
+    assert retry['estimated_input_tokens'] <= settings.input_limit('prepare', output_tokens=retry['max_output_tokens'])
+
+
+def test_actual_wire_retry_after_truncation_spends_larger_reserved_cap(tmp_path, monkeypatch):
+    import httpx
+    from mdt_v10 import http
+
+    seen = []
+    decoder = json.JSONDecoder()
+    provider = ScriptedProvider()
+
+    def request(method, url, *, timeout_seconds, headers, json):
+        body = decoder.raw_decode(json['messages'][1]['content'])[0]
+        stage = adapter.stage
+        seen.append((stage, json['max_tokens']))
+        truncated = stage == 'imaging' and sum(row[0] == 'imaging' for row in seen) == 1
+        value = '{"truncated":' if truncated else {**provider.reply(stage, body), 'execution_id': body['execution_id']}
+        return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 5000 if truncated else 250},
+            'choices': [{'finish_reason': 'length' if truncated else 'tool_calls', 'message': {'tool_calls': [{'function': {
+                'name': json['tool_choice']['function']['name'], 'arguments': value,
+            }}]}}]})
+
+    settings = config(api_base='https://example.invalid/v1')
+    adapter = StageBoyue(settings, api_key='fixture')
+    monkeypatch.setattr(http, 'request', request)
+    result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=adapter)
+    execution = read(result, 'execution.json')
+    imaging = [row for row in execution['model_calls'] if row['stage'] == 'imaging']
+    assert [row['max_output_tokens'] for row in imaging] == [5000, 10000]
+    assert [cap for role, cap in seen if role == 'imaging'] == [5000, 10000]
+    assert [row['status'] for row in imaging] == ['failed', 'completed']
+    assert execution['global_budget_used'] == [10, 9000, 7250]

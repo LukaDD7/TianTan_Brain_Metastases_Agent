@@ -170,8 +170,11 @@ class RunEvidence:
                                         detail=type(exc).__name__))
         return self.catalog
 
-    def validate_preparation(self, preparation):
-        known_ids = {item['corpus_id'] for item in self.catalog}
+    def validate_preparation(self, preparation, *, visible_catalog):
+        if not (preparation.patient_findings or preparation.actual_medications or preparation.evidence_tasks
+                or preparation.decision_gaps or preparation.limitations):
+            raise OutputValidationError('preparation requires a sourced finding, evidence plan, or explicit limitation')
+        known_ids = {item['corpus_id'] for item in visible_catalog}
         for task in preparation.evidence_tasks:
             if set(task.corpus_ids) - known_ids:
                 raise OutputValidationError('use an exact ID from available_guidelines or leave corpus_ids empty')

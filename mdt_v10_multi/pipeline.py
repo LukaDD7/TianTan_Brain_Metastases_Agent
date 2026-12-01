@@ -125,6 +125,8 @@ class Run:
         self.budget = GlobalBudget(config, self.checkpoint)
         self.llm.budget = self.budget
         self.budget.receipt = self.record_provider_receipt
+        if isinstance(self.provider, StageBoyue):
+            self.provider.ledger = self.budget
         self.evidence = []
         self.source_hash = _source_hash()
         self.git_commit = _current_commit()
@@ -239,7 +241,18 @@ class Run:
                 self.provider.execution_id = uuid4().hex
                 payload = {**payload, 'execution_id': self.provider.execution_id}
                 instruction += '\n在工具输出中逐字复制输入的 execution_id。\n'
-            prompt = instruction + INPUT_SEPARATOR + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+
+            def make_prompt():
+                return instruction + INPUT_SEPARATOR + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+
+            prompt = make_prompt()
+            if stage == 'prepare' and isinstance(self.provider, StageBoyue):
+                catalog = payload['available_guidelines']
+                retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
+                # The logical retry reuses the patient record and can add validation feedback.
+                while catalog and self.provider.estimate_input_tokens(response_model=schema, prompt=prompt) > retry_input_limit - 512:
+                    catalog.pop()
+                    prompt = make_prompt()
             prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
             wire_schema = schema.model_json_schema()
             if isinstance(self.provider, StageBoyue):
@@ -282,9 +295,13 @@ class Run:
     def prepare(self):
         self.budget.reserve = self.reserve_after('prepare')
         catalog = self.retrieval.load_catalog()
-        payload = {**self.context(), 'available_guidelines': catalog}
-        output, _ = self.generate('prepare', 'prepare', Preparation, 'prepare.md', payload,
-                                  check=self.retrieval.validate_preparation)
+        payload = {**self.context(), 'available_guidelines': [
+            {'corpus_id': row['corpus_id'], 'title': row['title']} for row in catalog
+        ]}
+        def check(preparation):
+            return self.retrieval.validate_preparation(preparation, visible_catalog=payload['available_guidelines'])
+
+        output, _ = self.generate('prepare', 'prepare', Preparation, 'prepare.md', payload, check=check)
         return output or Preparation(limitations=['自动准备不可用，后续角色以原始病历为依据。'])
 
     def specialist(self, role, prepared, upstream):
