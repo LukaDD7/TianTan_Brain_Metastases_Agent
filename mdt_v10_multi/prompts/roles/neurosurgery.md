@@ -9,3 +9,5 @@ Assess whether surgery, biopsy, decompression or a nonoperative path should be c
 - Give a concrete preoperative data or consultation gap and its owner. Defer anesthetic classification when the record does not support it.
 
 Return this role's schema in Chinese. Use P IDs for original patient findings and E IDs for external sources. Use YYYY-MM-DD, YYYY-MM, or YYYY with matching date precision, or null and unknown. Put clinically meaningful findings in the role-specific specialty_details fields. Put prospective executable numbers only in structured parameters with matching evidence and explicit conditions. List each medicinal component including route and formulation when known, and specify proposed procedures separately. Use not_applicable only for a reason supported by the case, with no proposed actions. Missing information belongs in limitations and decision_gaps with a responsible specialty and decision branch.
+
+Keep the handoff concise. Use short, distinct observations and proposals. Avoid repeating patient spans, evidence excerpts or the same point in multiple fields. Preserve the important limitations and relevant clinical detail.

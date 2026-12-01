@@ -11,9 +11,14 @@
 
 ## V10.1 独立入口
 
-运行使用 Boyue 和八个独立角色。共享证据注册表分阶段取证，主席发出请求前冻结 P/E。临床原文、角色产物和本地 Markdown 保存在授权目录。M2 已以合成用例验证角色证据视图、标签身份、候选交接和报告落盘。
+V10.1 通过 Boyue 分别执行六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，主席请求前冻结 P/E。常规完整执行为九次逻辑调用。一次整体修订与重审最多增加两次逻辑调用。阶段结构重试和可选药学变更核对都占用同一全局配额，单病例最多 22 次模型请求、40 次工具操作，其中 HTTP 最多 16 次。
 
 ```bash
-PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi --help
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
+  --file <授权病例文本> --out <授权本地目录> --external-tools pubmed label oncokb
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q mdt_v10_multi/tests mdt_v10/tests
 ```
+
+Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。外部取证按上行显式启用，OncoKB 读取 `ONCOKB_API_KEY`。本地可使用 `--guideline-manifest` 指定授权指南目录。已知历史决策时点和证据截止可分别提供 `--clinical-as-of` 与 `--knowledge-cutoff`。默认使用仓库 V10.0 指南 manifest、Flash 与 low 推理配置。这里的测试使用合成病例和受控 HTTP 替身。
+
+`report.md` 与 `report.json` 是默认报告。退出码 `0` 对应 `complete`，`2` 对应 `restricted` 或 `incomplete`，`1` 对应输入、写盘或其他工程失败。`drafts/` 保留主席稿、各自独立审核及授权研究稿。`execution.json`、`roles/` 和 `sources/` 保存请求、角色和来源记录。真实病例、报告与调用原文只保存在授权目录。

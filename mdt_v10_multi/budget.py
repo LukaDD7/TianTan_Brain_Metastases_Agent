@@ -71,10 +71,15 @@ class StageBoyue(BoyueProvider):
     """Reuse the baseline transport and response decoder with stage-specific limits."""
 
     stage = 'prepare'
+    execution_id = None
 
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
         body['max_tokens'] = self.config.output_limit(self.stage)
+        if self.execution_id:
+            schema = body['tools'][0]['function']['parameters']
+            schema['properties']['execution_id'] = {'type': 'string', 'description': 'Copy execution_id exactly from the request.'}
+            schema['required'].append('execution_id')
         instruction, separator, context = prompt.partition('\n\n输入：\n')
         if separator:
             body['messages'] = [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
@@ -109,12 +114,21 @@ class StageBoyue(BoyueProvider):
         function = tool.get('function')
         arguments = function.get('arguments') if isinstance(function, dict) else None
         usable = isinstance(function, dict) and function.get('name') == response_model.__name__
+        value = arguments
+        if usable and self.execution_id:
+            try:
+                output = json.loads(arguments) if isinstance(arguments, str) else arguments
+            except ValueError:
+                output = None
+            usable = isinstance(output, dict) and output.get('execution_id') == self.execution_id
+            if usable:
+                value = {key: item for key, item in output.items() if key != 'execution_id'}
         finish_reason = first.get('finish_reason')
         finish_reason = finish_reason if isinstance(finish_reason, str) else None
         self.responses.append({'stage': stage, 'response': {'id': envelope.get('id'), 'usage': usage_data},
                                'wire_arguments': arguments, 'finish_reason': finish_reason})
         model = envelope.get('model')
-        return ProviderResponse(value=arguments if usable and finish_reason != 'length' else None, usage=usage,
+        return ProviderResponse(value=value if usable and finish_reason != 'length' else None, usage=usage,
                                 model_name=model if isinstance(model, str) else None, finish_reason=finish_reason)
 
 

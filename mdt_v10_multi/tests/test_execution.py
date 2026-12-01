@@ -143,7 +143,7 @@ def test_requires_explicit_fixture_mode(tmp_path):
         run_mdt(PATIENT, MultiConfig(), output_root=tmp_path, provider=ScriptedProvider())
 
 
-@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated'])
+@pytest.mark.parametrize('invalid', ['usage_shape', 'tool_shape', 'truncated', 'wrong_execution'])
 def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, monkeypatch, invalid):
     import httpx
     from mdt_v10 import http
@@ -159,7 +159,9 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
         stage = adapter.stage
         context = json['messages'][1]['content']
         body = decode_context(context)[0]
-        arguments = encode_reply(replies.reply(stage, body))
+        arguments = encode_reply({**replies.reply(stage, body),
+                                  'execution_id': 'different-run' if invalid == 'wrong_execution' and len(sent) == 1
+                                  else body['execution_id']})
         reply = {'id': f'fixture-{len(sent)}', 'model': 'synthetic',
                  'usage': {'prompt_tokens': 80, 'completion_tokens': 6},
                  'choices': [{'finish_reason': 'tool_calls',

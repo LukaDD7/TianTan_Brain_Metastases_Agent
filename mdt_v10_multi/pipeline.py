@@ -234,11 +234,15 @@ class Run:
 
         try:
             instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
+            if isinstance(self.provider, StageBoyue):
+                self.provider.stage = stage
+                self.provider.execution_id = uuid4().hex
+                payload = {**payload, 'execution_id': self.provider.execution_id}
+                instruction += '\n在工具输出中逐字复制输入的 execution_id。\n'
             prompt = instruction + INPUT_SEPARATOR + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
             prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
             wire_schema = schema.model_json_schema()
             if isinstance(self.provider, StageBoyue):
-                self.provider.stage = stage
                 wire_schema = self.provider._body(schema, prompt)['tools'][0]['function']['parameters']
             self.budget.start_stage(stage, wire_schema, self.reserve_after(stage), draft_sha256=payload.get('draft_sha256'))
             output = self.llm.generate(stage=stage, response_model=schema, prompt=prompt, validate_output=validate)
@@ -552,6 +556,8 @@ def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provi
         provider = StageBoyue(config)
     if isinstance(provider, BoyueProvider) and not isinstance(provider, StageBoyue):
         raise ValueError('V10.1 requires its stage-limited Boyue adapter')
+    if isinstance(provider, StageBoyue) and provider.config != config:
+        raise ValueError('provider configuration must match the run budget configuration')
     if getattr(provider, 'test_only', False) and config.provider != 'fake':
         raise ValueError('a test provider requires explicit fake configuration')
     run = Run(config, output_root, provider, input_bytes=input_bytes, clinical_as_of=clinical_as_of,
