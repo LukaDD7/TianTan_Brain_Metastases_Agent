@@ -73,9 +73,9 @@ class AssessmentItem(StrictModel):
 
 
 class DrugComponent(StrictModel):
-    name: NonEmpty
-    route: str | None = None
-    formulation: str | None = None
+    name: NonEmpty = Field(description='Use one confirmed English generic ingredient and retain any exact product suffix. Preserve the documented wording in the patient observation; keep an uncertain name verbatim.')
+    route: str | None = Field(default=None, description='Known administration route, such as oral or intravenous; otherwise null.')
+    formulation: str | None = Field(default=None, description='Known dosage form, such as tablet, capsule or solution for injection; otherwise null.')
 
 
 class MedicationUse(StrictModel):

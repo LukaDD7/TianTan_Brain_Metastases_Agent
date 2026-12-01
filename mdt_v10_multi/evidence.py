@@ -37,12 +37,30 @@ LABEL_DRUGS = frozenset(get_args(LabelDrug)) | {
     'apatinib', 'anlotinib', 'furmonertinib', 'aumolertinib', 'enoxaparin', 'heparin',
     'apixaban', 'rivaroxaban', 'warfarin', 'aspirin', 'clopidogrel', 'valproic acid',
     'mannitol', 'etoposide', 'prednisone', 'pantoprazole', 'folic acid',
+    'fluorouracil', 'oxaliplatin', 'leucovorin calcium', 'cetuximab', 'panitumumab', 'regorafenib', 'fruquintinib',
 }
+# Match verified generic names. Product brands and biosimilar suffixes keep
+# their own identities and do not fall back to a reference-product label.
+LABEL_ALIASES = {
+    '卡培他滨': 'capecitabine', '贝伐珠单抗': 'bevacizumab', '伊立替康': 'irinotecan',
+    '盐酸伊立替康': 'irinotecan', 'irinotecan hydrochloride': 'irinotecan',
+    '奥沙利铂': 'oxaliplatin', '氟尿嘧啶': 'fluorouracil', '5-fluorouracil': 'fluorouracil',
+    '5-fu': 'fluorouracil', '亚叶酸钙': 'leucovorin calcium', 'calcium folinate': 'leucovorin calcium',
+    '西妥昔单抗': 'cetuximab', '帕尼单抗': 'panitumumab', '瑞戈非尼': 'regorafenib',
+    '呋喹替尼': 'fruquintinib', '左乙拉西坦': 'levetiracetam', '地塞米松': 'dexamethasone',
+    '甘露醇': 'mannitol', '叶酸': 'folic acid',
+}
+LABEL_GENERIC_NAMES = {'irinotecan': ('irinotecan', 'irinotecan hydrochloride')}
 ROUTES = {
     'oral': 'ORAL', 'po': 'ORAL', '口服': 'ORAL', 'intravenous': 'INTRAVENOUS', 'iv': 'INTRAVENOUS',
     '静脉': 'INTRAVENOUS', '静滴': 'INTRAVENOUS', '静脉输注': 'INTRAVENOUS', '静脉注射': 'INTRAVENOUS',
     'subcutaneous': 'SUBCUTANEOUS', 'sc': 'SUBCUTANEOUS', '皮下': 'SUBCUTANEOUS',
     'intrathecal': 'INTRATHECAL', '鞘内': 'INTRATHECAL', '鞘注': 'INTRATHECAL',
+}
+FORMULATION_ALIASES = {
+    '片剂': 'tablet', '片': 'tablet', '口服片剂': 'tablet', 'tablets': 'tablet',
+    '胶囊': 'capsule', '胶囊剂': 'capsule', '口服胶囊': 'capsule', 'capsules': 'capsule',
+    '注射液': 'solution for injection', '注射剂': 'injection',
 }
 TUMOR_IDENTITIES = {
     'Non-Small Cell Lung Cancer': ('non-small cell lung cancer', 'nsclc', 'luad', 'lusc', 'lung adenocarcinoma', '非小细胞肺癌', '肺腺癌', '肺鳞癌'),
@@ -130,7 +148,26 @@ def contains_exact_term(text, term):
 
 
 def label_identity(component):
-    return normalized(component.name), ROUTES.get(normalized(component.route)), normalized(component.formulation)
+    raw_name = normalized(component.name)
+    route = ROUTES.get(normalized(component.route))
+    form = normalized(component.formulation)
+    if route is not None and ROUTES.get(form) == route:
+        form = ''
+    return LABEL_ALIASES.get(raw_name, raw_name), route, FORMULATION_ALIASES.get(form, form)
+
+
+def matches_label_form(form, text):
+    if not form:
+        return True
+    text = normalized(text)
+    if form == 'solution for injection':
+        return contains_exact_term(text, 'solution') and not re.search(
+            r'\b(?:powder|lyophiliz\w*|suspension|emulsion|liposom\w*)\b', text,
+        )
+    if form in {'tablet', 'capsule'}:
+        text = re.sub(r'\b(?:tablet|capsule)[ -]shaped\b', '', text)
+    variants = (form, form + 's') if form in {'tablet', 'capsule'} else (form,)
+    return any(contains_exact_term(text, term) for term in variants)
 
 
 def _compact_excerpt(excerpt, limit):
@@ -203,6 +240,7 @@ class RunEvidence:
         start = len(self.budget.tool_operations)
         detail = None
         ids = []
+        new_source = False
         cacheable = True
         if key in self.query_cache:
             prior = self.query_cache[key]
@@ -216,11 +254,13 @@ class RunEvidence:
                     if self.knowledge_cutoff and (published is None or published > self.knowledge_cutoff):
                         detail = '来源日期未知或晚于本次知识截止。'
                         continue
+                    previous_duplicates = self.registry.duplicated_sources
                     identifier = self.registry.register(candidate).id
+                    new_source = new_source or previous_duplicates == self.registry.duplicated_sources
                     if identifier not in ids:
                         ids.append(identifier)
                 if ids:
-                    outcome = 'read' if len(self.budget.tool_operations) > start else 'reused'
+                    outcome = 'read' if new_source else 'reused'
                 elif candidates:
                     outcome = 'not_applicable'
             except BudgetExhausted:
@@ -233,7 +273,7 @@ class RunEvidence:
                 outcome, detail = 'read_failed', type(exc).__name__
         row = EvidenceAccess(role=role, provider=provider, query=query, outcome=outcome, detail=detail, e_refs=ids,
                              tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs))
-        if ids and len(self.budget.tool_operations) > start:
+        if new_source:
             self.save('sources/evidence.json', self.registry.items)
         if cacheable and key not in self.query_cache and outcome != 'not_attempted':
             self.query_cache[key] = row
@@ -397,7 +437,10 @@ class RunEvidence:
             return [], 'missing', '给药途径未确认或未匹配受控词表。'
         if 'label' not in self.source.external_tools:
             return [], 'not_attempted', 'openFDA 未在本次运行配置启用。'
-        params = {'search': f'openfda.generic_name:"{drug}"', 'limit': 12, 'sort': 'effective_time:desc'}
+        names_allowed = LABEL_GENERIC_NAMES.get(drug, (drug,))
+        names_query = ' OR '.join(f'openfda.generic_name.exact:"{name.upper()}"' for name in names_allowed)
+        params = {'search': f'({names_query}) AND openfda.route.exact:"{route}"',
+                  'limit': 12, 'sort': 'effective_time:desc'}
         try:
             response = self.source._public_get('openfda_label_read', 'https://api.fda.gov/drug/label.json', params,
                                               HTTPBudget(self.budget, phase))
@@ -416,12 +459,12 @@ class RunEvidence:
             effective = str(label.get('effective_time', ''))
             published = f'{effective[:4]}-{effective[4:6]}-{effective[6:]}' if re.fullmatch(r'\d{8}', effective) else None
             version = latest_date(published)
-            if (names != {drug} or routes != {route} or not label.get('set_id') or version is None
+            if (not names or not names <= set(names_allowed) or routes != {route} or not label.get('set_id') or version is None
                     or self.knowledge_cutoff and (version is None or version > self.knowledge_cutoff)):
                 continue
             label_form = label.get('dosage_forms_and_strengths', [])
             form_text = ' '.join(label_form)
-            if formulation and formulation not in normalized(form_text):
+            if not matches_label_form(formulation, form_text):
                 continue
             sections = []
             windows = []
@@ -435,8 +478,8 @@ class RunEvidence:
                 continue
             identity_line = f'generic_name={drug}; brand_name={", ".join(products)}; route={", ".join(sorted(routes))}'
             if form_text:
-                sections.insert(0, f'dosage_forms_and_strengths\n{_compact_excerpt(form_text, 280)}')
-                windows.insert(0, f'dosage_forms_and_strengths:0:{len(_compact_excerpt(form_text, 280))}/{len(form_text)}')
+                sections.insert(0, f'dosage_forms_and_strengths\n{form_text}')
+                windows.insert(0, f'dosage_forms_and_strengths:0:{len(form_text)}/{len(form_text)}')
             return [EvidenceCandidate(source_type='label', title=f'{drug} FDA label (US, selected windows)',
                                       locator=f'openFDA:set_id={label["set_id"]};version={effective}#' + ';'.join(windows),
                                       excerpt=identity_line + '\n\n' + '\n\n'.join(sections), publication_date=published)], 'read', None
@@ -447,12 +490,13 @@ class RunEvidence:
         for target in targets:
             for component in target.components:
                 key = label_identity(component)
-                if key in seen:
+                scope = (*key, normalized(component.route) if not key[1] else '', tuple(sorted(target.p_refs)))
+                if scope in seen:
                     continue
-                seen.add(key)
+                seen.add(scope)
                 self._record('oncology_pharmacy', 'openfda', component.name, 'oncology_pharmacy',
                              lambda: self._label(component, 'oncology_pharmacy'),
-                             params=[*key, normalized(component.route), 'US label', LABEL_SECTIONS, 450], p_refs=target.p_refs)
+                             params=[*scope[:-1], 'US label', LABEL_SECTIONS, 450], p_refs=target.p_refs)
 
     def view(self, role, upstream=()):
         identifiers = {ref for row in self.records if row.role in {'shared', role} for ref in row.e_refs}

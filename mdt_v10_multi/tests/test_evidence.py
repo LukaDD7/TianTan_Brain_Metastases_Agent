@@ -107,7 +107,7 @@ def test_pharmacy_sees_complete_components_and_only_matching_source_versions(tmp
     def request(method, url, **kwargs):
         assert url == 'https://api.fda.gov/drug/label.json' and method == 'GET'
         search = kwargs['params']['search']
-        drug = search.split('"')[1]
+        drug = search.split('"')[1].casefold()
         sent.append(drug)
         route = 'ORAL' if drug in {'osimertinib', 'levetiracetam'} else 'INTRAVENOUS'
         labels = [
@@ -134,6 +134,51 @@ def test_pharmacy_sees_complete_components_and_only_matching_source_versions(tmp
     assert len(read(result, 'roles/oncology_pharmacy/output.json')['specialty_details']['checks']) == 6
     assert sum(row['http'] for row in read(result, 'execution.json')['tool_operations']) == 4
     assert '影像科独立评估' in (result.run_dir / 'report.md').read_text()
+
+
+def test_chinese_drug_and_form_reuse_the_exact_public_label_identity(tmp_path, monkeypatch):
+    from mdt_v10_multi.evidence import label_identity, matches_label_form
+    from mdt_v10_multi.models import DrugComponent
+
+    assert label_identity(DrugComponent(name='Vegzelma', route='IV'))[0] != 'bevacizumab'
+    assert not matches_label_form('capsule', 'Capsule-shaped film-coated tablets.')
+    assert not matches_label_form('solution for injection', 'Suspension for injection. Use saline solution to flush.')
+
+    class ChineseMedicationProvider(ScriptedProvider):
+        def reply(self, stage, context):
+            result = super().reply(stage, context)
+            if stage == 'prepare':
+                result['actual_medications'] = [
+                    {'component': {'name': name, 'route': route, 'formulation': form}, 'status': 'historical',
+                     'actual_use': 'Synthetic fixture.', 'p_refs': [ref]}
+                    for name, route, form, ref in [('卡培他滨', '口服', '片剂', 'P0001'),
+                                                  ('capecitabine', 'oral', 'tablet', 'P0002')]
+                ]
+            return result
+
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append(kwargs['params']['search'])
+        assert sent[-1] == '(openfda.generic_name.exact:"CAPECITABINE") AND openfda.route.exact:"ORAL"'
+        base = {'openfda': {'route': ['ORAL'], 'generic_name': ['CAPECITABINE']}, 'effective_time': '20250101',
+                'drug_interactions': ['Synthetic fixture.']}
+        return httpx.Response(200, json={'results': [
+            {**base, 'set_id': 'wrong-form', 'dosage_forms_and_strengths': ['Capsules.']},
+            {**base, 'set_id': 'correct-form', 'dosage_forms_and_strengths': ['x' * 300 + ' Tablets, film-coated.']},
+        ]})
+
+    monkeypatch.setattr(http, 'request', request)
+    result = run_mdt(PATIENT, config(budget_mode='observe', external_tools=['label']), output_root=tmp_path,
+                     provider=ChineseMedicationProvider())
+    assert len(sent) == 1
+    assert [item.locator.split(';', 1)[0] for item in result.report.evidence] == ['openFDA:set_id=correct-form']
+    assert 'Tablets, film-coated.' in result.report.evidence[0].excerpt
+    coverage = [row for row in read(result, 'sources/retrieval.json') if row['provider'] == 'openfda']
+    assert [(row['outcome'], row['p_refs'], row['e_refs']) for row in coverage] == [
+        ('read', ['P0001'], ['E0001']), ('reused', ['P0002'], ['E0001']),
+    ]
+    assert read(result, 'roles/prepare/output.json')['actual_medications'][0]['component']['name'] == '卡培他滨'
 
 
 def test_pubmed_hit_without_original_abstract_is_not_evidence(tmp_path, monkeypatch):

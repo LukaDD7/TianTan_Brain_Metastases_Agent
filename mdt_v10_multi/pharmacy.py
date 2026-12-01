@@ -8,7 +8,7 @@ from pydantic import Field
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
-from .evidence import label_identity, normalized
+from .evidence import LABEL_ALIASES, label_identity, matches_label_form, normalized
 from .models import DrugComponent, EvidenceParameter, PRef, PharmacyCheck
 
 
@@ -92,7 +92,10 @@ def _sourced_check(target, evidence):
             or bool(terms) and _names_in(item.excerpt + ' ' + item.title, terms)
         ) for item in evidence)
     components = target.components
-    names = [component_key(component)[0] for component in components]
+    names = []
+    for component in components:
+        canonical = label_identity(component)[0]
+        names.append((canonical, *(alias for alias, name in LABEL_ALIASES.items() if name == canonical)))
     for item in evidence:
         if item.source_type not in {'label', 'guideline', 'paper'}:
             continue
@@ -102,9 +105,10 @@ def _sourced_check(target, evidence):
             drug, route, form = label_identity(components[0])
             identity = item.excerpt.split('\n', 1)[0]
             if route and identity.startswith(f'generic_name={drug};') and identity.endswith(f'route={route}'):
-                if not form or form in normalized(item.excerpt):
+                section = item.excerpt.partition('\n\ndosage_forms_and_strengths\n')[2].split('\n\n', 1)[0]
+                if matches_label_form(form, section):
                     return True
-        elif names and _names_in(item.excerpt, names):
+        elif names and all(any(_names_in(item.excerpt, [alias]) for alias in aliases) for aliases in names):
             return True
     return False
 
