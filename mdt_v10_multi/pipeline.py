@@ -18,10 +18,15 @@ from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_sp
 
 from .budget import INITIAL_STAGES, GlobalBudget, MultiConfig, StageBoyue, _token
 from .evidence import RunEvidence
-from .pharmacy import action_statuses, collect_targets, complete_checks
-from .render import render_markdown
+from .pharmacy import action_statuses, collect_targets, complete_checks, delta_targets
+from .render import ROLE_NAMES, render_markdown
+from .safety import (
+    publish_specialist, restrict_actions, source_observations,
+    validate_draft_parameters, validate_specialty_parameters,
+)
 from .models import (
-    AuditorOutput, ClinicalRoles, Foundation, Local, MDTDraft, MDTReport, Preparation,
+    AssessmentItem, AuditorOutput, Foundation, Local, MDTDraft, MDTReport, PharmacyDeltaOutput, Preparation,
+    SpecialistSection, SpecialistStatus,
     ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
 )
 
@@ -131,6 +136,9 @@ class Run:
         self.retrieval = RunEvidence(config, self.budget, knowledge_cutoff=self.knowledge_cutoff,
                                      clinical_as_of=self.clinical_as_of, spans=self.spans, save=self.write)
         self.pharmacy_targets = []
+        self.delta_targets = []
+        self.delta_checks = []
+        self.delta_attempted = False
 
     @staticmethod
     def checked_boundary(value):
@@ -170,6 +178,7 @@ class Run:
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'elapsed_seconds': time.monotonic() - self.budget.started,
             'stages': self.stages, 'model_calls': self.budget.calls, 'tool_operations': self.budget.tool_details,
+            'global_budget_used': self.budget.totals(),
             'regular_budget_used': self.budget.counts(), 'delta_budget_used': self.budget.counts(delta=True),
             'stop_reason': self.budget.tripped, **final,
         })
@@ -184,8 +193,13 @@ class Run:
         }
 
     def reserve_after(self, stage):
+        if stage == 'revise':
+            return ('re_review', 're_review')
+        if stage == 'pharmacy_delta':
+            reviewer = 're_review' if any(record.stage == 'revise' for record in self.stages) else 'evidence_auditor'
+            return (reviewer, reviewer)
         if stage not in INITIAL_STAGES:
-            return ('re_review', 're_review') if stage == 'revise' else ()
+            return ()
         remaining = INITIAL_STAGES[INITIAL_STAGES.index(stage) + 1:]
         extra = tuple(task for task in ('orchestrator', 'evidence_auditor') if task in remaining)
         if extra and self.budget.can_reserve((stage, *remaining, *extra)):
@@ -276,6 +290,7 @@ class Run:
                    'upstream_opinions': upstream_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
 
         def check(output):
+            validate_specialty_parameters(output, {item.id: item for item in evidence})
             output.proposed_actions = action_statuses(output.proposed_actions, (), ())
             if role == 'oncology_pharmacy' and self.pharmacy_targets and output.execution_status == 'not_applicable':
                 raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
@@ -289,41 +304,218 @@ class Run:
         output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload, check=check)
         self.specialists.append(SpecialistRun(record=record, opinion=output))
 
-    def pharmacy_checks(self):
+    def pharmacy_coverage(self):
         opinion = self.specialists[-1].opinion
-        return opinion.specialty_details.checks if opinion is not None and opinion.execution_status == 'completed' else []
+        checks = opinion.specialty_details.checks if opinion and opinion.execution_status == 'completed' else []
+        return [*self.pharmacy_targets, *self.delta_targets], [*checks, *self.delta_checks]
 
-    def chair(self, prepared):
+    def chair(self, prepared, *, previous=None, findings=()):
+        stage = 'orchestrator' if previous is None else 'revise'
+        targets, checks = self.pharmacy_coverage()
         payload = {**self.context(), 'prepare_limitations': prepared.limitations,
                    'upstream_opinions': upstream_view(self.specialists),
-                   'pharmacy_targets': [compact(target) for target in self.pharmacy_targets]}
+                   'pharmacy_delta_checks': [compact(check) for check in self.delta_checks],
+                   'pharmacy_targets': [compact(target) for target in targets]}
+        if previous is not None:
+            payload.update(draft_to_revise=previous.model_dump(mode='json'), draft_sha256=digest(previous),
+                           findings=[compact(finding) for finding in findings])
 
         def check(draft):
             active = {run.record.role for run in self.specialists if run.record.execution_status == 'completed'}
             if any(set(item.roles) - active for item in draft.specialist_differences):
                 raise OutputValidationError('a difference must refer to completed specialists')
-            draft.actions = action_statuses(draft.actions, self.pharmacy_targets, self.pharmacy_checks())
+            validate_draft_parameters(draft, {item.id: item for item in self.evidence})
+            draft.actions = action_statuses(draft.actions, targets, checks)
             return draft
 
-        draft, _ = self.generate('orchestrator', 'orchestrator', MDTDraft, 'orchestrator.md', payload, check=check)
+        draft, _ = self.generate(stage, 'orchestrator', MDTDraft, 'orchestrator.md', payload, check=check)
         return draft
 
-    def audit(self, draft):
+    def review_changes(self, draft):
+        if draft is None or self.delta_attempted:
+            return draft
+        targets = delta_targets(draft.actions, self.pharmacy_targets)
+        if not targets:
+            return draft
+        if not self.config.allow_pharmacy_delta:
+            self.skip('pharmacy_delta', 'oncology_pharmacy', '已关闭单次变更组件复核。')
+            self.delta_attempted = True
+            return draft
+        self.delta_attempted = True
+        self.delta_targets = targets
+        payload = {**self.context(), 'draft_sha256': digest(draft),
+                   'pharmacy_targets': [compact(target) for target in targets],
+                   'draft_actions': [compact(action) for action in draft.actions],
+                   'upstream_opinions': upstream_view(self.specialists)}
+
+        def check(output):
+            output.checks = complete_checks(output.checks, targets, {item.id: item for item in self.evidence})
+            return output
+
+        output, _ = self.generate('pharmacy_delta', 'oncology_pharmacy', PharmacyDeltaOutput,
+                                  'pharmacy_delta.md', payload, check=check)
+        if not output:
+            return draft
+        self.delta_checks = output.checks
+        coverage, checks = self.pharmacy_coverage()
+        return draft.model_copy(update={'actions': action_statuses(list(draft.actions), coverage, checks)})
+
+    def audit(self, draft, *, initial=None, prior=None):
+        stage = 'evidence_auditor' if initial is None else 're_review'
         if draft is None:
-            self.skip('evidence_auditor', 'evidence_auditor', '没有生成可审核的主席稿。')
+            self.skip(stage, 'evidence_auditor', '没有生成可审核的主席稿。')
             return None
         targets = audit_targets(draft, self.specialists)
         identifier = digest(draft)
         payload = {**self.context(), 'draft': draft.model_dump(mode='json'), 'draft_sha256': identifier,
-                   'upstream_opinions': upstream_view(self.specialists), 'audit_targets': targets}
+                   'upstream_opinions': upstream_view(self.specialists), 'audit_targets': targets,
+                   'pharmacy_delta_checks': [compact(check) for check in self.delta_checks]}
+        if prior:
+            payload['prior_findings'] = [compact(finding) for finding in prior.material_findings]
+            payload['prior_draft_sha256'] = prior.draft_sha256
 
         def check(output):
             if any(finding.target not in targets for finding in output.findings):
                 raise OutputValidationError('audit finding must reference a supplied target')
             return output
 
-        result, record = self.generate('evidence_auditor', 'evidence_auditor', AuditorOutput, 'evidence_auditor.md', payload, check=check)
-        return ReviewRecord(draft_sha256=identifier, execution=record, findings=result.findings if result else [])
+        result, record = self.generate(stage, 'evidence_auditor', AuditorOutput, 'evidence_auditor.md', payload, check=check)
+        findings = list(result.findings) if result else []
+        unresolved = []
+        if result and prior and initial:
+            new_targets = {finding.target for finding in findings if finding.severity in {'major', 'critical'}}
+            for former in prior.material_findings:
+                name, _, index = former.target.partition('/')
+                if name in {'report', 'specialists'}:
+                    if former.target not in new_targets:
+                        unresolved.append(former)
+                    continue
+                if name not in {'current_status', 'timeline', 'actions', 'sequence', 'specialist_differences', 'decision_gaps', 'uncertainties'}:
+                    continue
+                before, after = getattr(initial, name), getattr(draft, name)
+                if not index:
+                    targets_with_same_content = [name] if before == after else []
+                else:
+                    targets_with_same_content = [f'{name}/{position}' for position, item in enumerate(after)
+                                                 if item == before[int(index)]]
+                for target in targets_with_same_content:
+                    if target not in new_targets:
+                        unresolved.append(former.model_copy(update={'target': target}))
+        return ReviewRecord(draft_sha256=identifier, execution=record, findings=findings,
+                            unresolved_prior_findings=unresolved)
+
+    def revise_once(self, prepared, initial, review):
+        if not (initial and review and review.execution.execution_status == 'completed' and review.material_findings):
+            return initial, review
+        can_revise = self.config.allow_revision and any(item.repairable_with_current_sources for item in review.material_findings)
+        if not can_revise or not self.budget.can_reserve(('revise', 'revise', 're_review', 're_review')):
+            self.skip('revise', 'orchestrator', '本轮修订条件或修订与重审的预留预算不足。')
+            return initial, review
+        revision = self.chair(prepared, previous=initial, findings=review.findings)
+        if revision is None:
+            self.skip('re_review', 'evidence_auditor', '修订未产生有效稿件。')
+            return initial, review
+        if revision == initial:
+            self.write('drafts/revision.json', revision)
+            self.skip('re_review', 'evidence_auditor', '修订稿与已审核稿相同。')
+            return initial, review
+        initial_delta = self.delta_targets, self.delta_checks
+        revision = self.review_changes(revision)
+        self.write('drafts/revision.json', revision)
+        reassessment = self.audit(revision, initial=initial, prior=review)
+        self.write('drafts/revision_review.json', reassessment)
+        if reassessment.execution.execution_status == 'completed':
+            return revision, reassessment
+        self.delta_targets, self.delta_checks = initial_delta
+        return initial, review
+
+    def audit_matches(self, draft, review):
+        if draft is None or review is None:
+            return False
+        identifier = digest(draft)
+        record = review.execution
+        if (record.role != 'evidence_auditor' or record.stage not in {'evidence_auditor', 're_review'}
+                or record.execution_status != 'completed' or record.draft_sha256 != identifier
+                or review.draft_sha256 != identifier):
+            return False
+        return any(1 <= index <= len(self.budget.calls)
+                   and self.budget.calls[index - 1].stage == record.stage
+                   and self.budget.calls[index - 1].draft_sha256 == identifier
+                   and self.budget.calls[index - 1].status == 'completed' for index in record.call_indices)
+
+    def finalize(self, prepared, draft, review):
+        affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
+        preparation_failed = self.stages[0].execution_status != 'completed'
+        incomplete = bool(affected or preparation_failed or draft is None)
+        limitations = []
+        if affected:
+            names = '、'.join(ROLE_NAMES[role] for role in sorted(affected))
+            limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
+        if preparation_failed:
+            limitations.append('自动准备失败。患者资料由原始病历和各科观察核对。')
+        if draft is None:
+            limitations.append('主席稿未生成。综合优先级与治疗时序由 MDT 团队核查。')
+        reviewed = self.audit_matches(draft, review)
+        material = review.material_findings if reviewed else []
+        if draft and not reviewed:
+            limitations.append('独立证据审阅不可用。综合行动需要临床团队另行核查。')
+        if material:
+            for finding in material:
+                limitations.append(f'独立审核保留重要问题（{finding.target}，{finding.category}）。相关临床解释和行动待对应专科核查。')
+        if not self.evidence:
+            limitations.append('本次取证未登记可用外部原文。相关疗效、安全及参数需要补证。')
+        evidence_by_id = {item.id: item for item in self.evidence}
+        safe = reviewed and not material and not incomplete
+        patient = {span.id: span.text for span in self.spans}
+        timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
+        decision = None
+        if safe:
+            actions = restrict_actions(draft.actions, evidence_by_id, self.clinical_as_of)
+            withheld = len(actions) != len(draft.actions)
+            if withheld:
+                limitations.append('部分行动的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动和综合时序。')
+            if withheld:
+                timeline = source_observations(draft.timeline, patient)
+                if actions:
+                    summary = AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])
+                    decision = MDTDraft(current_status=[summary], timeline=timeline, actions=actions)
+            else:
+                decision = draft
+                limitations.extend(prepared.limitations)
+        else:
+            withheld = bool(draft and draft.actions)
+        evidence_limited = not self.evidence and bool(draft and draft.actions)
+        status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited else 'complete'
+        if draft is None:
+            review_status = 'not_generated'
+        elif not reviewed:
+            review_status = 'unavailable'
+        elif material:
+            review_status = 'major_findings'
+        else:
+            review_status = 'reviewed'
+        dates = [item.observation_date for item in timeline if item.date_precision == 'day']
+        specialists = [publish_specialist(run, withheld=not safe or withheld, patient=patient, evidence=evidence_by_id,
+                                         clinical_as_of=self.clinical_as_of, pharmacy_coverage=self.pharmacy_coverage())
+                       for run in self.specialists]
+        report = MDTReport(
+            status=status, input_sha256=self.input_sha256, clinical_as_of=self.clinical_as_of,
+            knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans, timeline=timeline,
+            last_observation_date=max(dates, default=None), evidence=self.evidence, specialists=specialists,
+            limitations=limitations, review_status=review_status, decision=decision,
+            selected_draft_sha256=digest(draft) if draft else None,
+        )
+        self.write('report.json', report)
+        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
+        if draft:
+            full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
+                                execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
+            research = report.model_copy(update={'decision': draft, 'specialists': full_specialists})
+            atomic_write_text(self.run_dir / 'drafts/research_review.md', render_markdown(research, research=True))
+        self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report),
+                        selected_draft_sha256=report.selected_draft_sha256, review_status=review_status)
+        return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=len(self.budget.calls),
+                         tool_calls=len(self.budget.tool_operations))
 
     def execute(self):
         prepared = self.prepare()
@@ -342,28 +534,14 @@ class Run:
         self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
         self.evidence = self.retrieval.freeze()
         self.write('sources/evidence.json', self.evidence)
-        draft = self.chair(prepared)
-        if draft:
-            self.write('drafts/initial.json', draft)
-        review = self.audit(draft)
-        if review:
-            self.write('drafts/initial_review.json', review)
-        absent = [run.record.role for run in self.specialists
-                  if run.record.execution_status in {'failed', 'not_attempted'}]
-        limitations = list(prepared.limitations)
-        if absent:
-            limitations.append('缺少以下专科评估，相关决策需临床团队补充核查。' + '、'.join(absent))
-        status = 'incomplete' if absent or draft is None else 'restricted'
-        dates = [item.observation_date for item in prepared.patient_findings if item.date_precision == 'day']
-        report = MDTReport(status=status, input_sha256=self.input_sha256, clinical_as_of=self.clinical_as_of,
-                           knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans, timeline=prepared.patient_findings,
-                           last_observation_date=max(dates, default=None), evidence=self.evidence, specialists=self.specialists, limitations=limitations,
-                           selected_draft_sha256=review.draft_sha256 if review else None)
-        self.write('report.json', report)
-        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
-        self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report))
-        return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=len(self.budget.calls),
-                         tool_calls=len(self.budget.tool_operations))
+        initial = self.review_changes(self.chair(prepared))
+        if initial:
+            self.write('drafts/initial.json', initial)
+        initial_review = self.audit(initial)
+        if initial_review:
+            self.write('drafts/initial_review.json', initial_review)
+        draft, review = self.revise_once(prepared, initial, initial_review)
+        return self.finalize(prepared, draft, review)
 
 
 def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provider=None,

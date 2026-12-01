@@ -129,9 +129,12 @@ def _evidence_line(use):
     return _entry(' · '.join(part for part in parts if part), e_refs=use.e_refs)
 
 
-def render_markdown(report):
-    lines = ['# 脑转移多专科 MDT 报告', '', report.research_notice, '',
+def render_markdown(report, *, research=False):
+    title = '# 脑转移多专科 MDT 授权研究稿' if research else '# 脑转移多专科 MDT 报告'
+    lines = [title, '', report.research_notice, '',
              f'报告完整性 **{REPORT_STATES[report.status]}**']
+    if research:
+        lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
     if report.clinical_as_of:
         lines.append(f'临床时点 {text(report.clinical_as_of)}')
     if report.last_observation_date:

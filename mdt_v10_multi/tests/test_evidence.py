@@ -131,7 +131,7 @@ def test_pharmacy_sees_complete_components_and_only_matching_source_versions(tmp
     labels = [row for row in pharmacy['evidence'] if row['source_type'] == 'label']
     assert len(labels) == 4 and all('version=20250101' in row['locator'] for row in labels)
     assert read(result, 'drafts/initial.json')['actions'][0]['pharmacy_review_status'] == 'unreviewed'
-    assert len(result.report.specialists[-1].opinion.specialty_details.checks) == 6
+    assert len(read(result, 'roles/oncology_pharmacy/output.json')['specialty_details']['checks']) == 6
     assert sum(row['http'] for row in read(result, 'execution.json')['tool_operations']) == 4
     assert '影像科独立评估' in (result.run_dir / 'report.md').read_text()
 

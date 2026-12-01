@@ -335,14 +335,30 @@ class SpecialistRun(StrictModel):
     opinion: SpecialtyOpinion | None
 
 
+class SpecialistStatus(StrictModel):
+    role: ClinicalRole
+    execution_status: ExecutionStatus
+
+
+class SpecialistSection(StrictModel):
+    record: SpecialistStatus
+    opinion: SpecialtyOpinion | None
+
+
+class PharmacyDeltaOutput(StrictModel):
+    checks: list[PharmacyCheck]
+
+
 class ReviewRecord(StrictModel):
     draft_sha256: str
     execution: RoleExecutionRecord
     findings: list[AuditFinding] = Field(default_factory=list)
+    unresolved_prior_findings: list[AuditFinding] = Field(default_factory=list)
 
     @property
     def material_findings(self):
-        return [finding for finding in self.findings if finding.severity in {'critical', 'major'}]
+        return [finding for finding in [*self.findings, *self.unresolved_prior_findings]
+                if finding.severity in {'critical', 'major'}]
 
 
 class ModelRequest(ModelCallRecord):
@@ -367,7 +383,8 @@ class MDTReport(StrictModel):
     patient_sources: list[SourceSpan]
     timeline: list[PatientFinding] = Field(default_factory=list)
     evidence: list[EvidenceItem]
-    specialists: list[SpecialistRun]
+    specialists: list[SpecialistSection]
+    review_status: Literal['reviewed', 'major_findings', 'unavailable', 'not_generated']
     selected_draft_sha256: str | None = None
     decision: MDTDraft | None = None
     limitations: list[str] = Field(default_factory=list)

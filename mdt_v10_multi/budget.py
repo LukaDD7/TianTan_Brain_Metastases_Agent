@@ -49,7 +49,7 @@ class MultiConfig(RunConfig):
     max_output_tokens: int = Field(default=9_000, ge=256, le=9_000)
     max_request_input_tokens: int = Field(default=48_000, ge=1, le=48_000)
     tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
-    wall_time_seconds: float = Field(default=4140, gt=0)
+    wall_time_seconds: float = Field(default=3840, gt=0)
     finalize_reserve_seconds: float = Field(default=60, ge=0)
     allow_pharmacy_delta: bool = True
 
@@ -148,16 +148,15 @@ class GlobalBudget(RequestBudget):
                 sum(call.input_tokens if call.input_tokens is not None else call.estimated_input_tokens for call in calls),
                 sum(call.output_tokens if call.output_tokens is not None else call.max_output_tokens for call in calls))
 
-    def _caps(self, delta):
-        if delta:
-            return (2 if self.config.allow_pharmacy_delta else 0,
-                    2 * max(0, self.config.input_limit('pharmacy_delta')),
-                    2 * self.config.output_limit('pharmacy_delta'))
+    def totals(self):
+        return tuple(regular + delta for regular, delta in zip(self.counts(), self.counts(delta=True)))
+
+    def _caps(self):
         return self.config.max_model_requests, self.config.max_input_tokens, self.config.max_total_output_tokens
 
     def can_reserve(self, stages):
-        used = self.counts()
-        caps = self._caps(False)
+        used = self.totals()
+        caps = self._caps()
         need = (len(stages), sum(max(0, self.config.input_limit(stage)) for stage in stages),
                 sum(self.config.output_limit(stage) for stage in stages))
         return not self.tripped and all(a + b <= limit for a, b, limit in zip(used, need, caps)) and (
@@ -173,10 +172,12 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('stage input exceeds its configured context budget')
         if len(prompt) > self.config.max_prompt_chars:
             raise BudgetExhausted('prompt character limit exceeded')
-        count, inputs, outputs = self.counts(delta=delta)
-        cap, input_cap, output_cap = self._caps(delta)
+        count, inputs, outputs = self.totals()
+        cap, input_cap, output_cap = self._caps()
         output_limit = self.config.output_limit(stage)
-        reserves = () if delta else self.reserve
+        if delta and not self.config.allow_pharmacy_delta:
+            raise BudgetExhausted('delta review disabled')
+        reserves = self.reserve
         if (count + 1 + len(reserves) > cap
                 or inputs + estimated + sum(max(0, self.config.input_limit(s)) for s in reserves) > input_cap
                 or outputs + output_limit + sum(self.config.output_limit(s) for s in reserves) > output_cap):
