@@ -111,18 +111,57 @@ def _disposition_line(item):
     return _entry(f'{role} · {DISPOSITION_NAMES[item.disposition]} · {item.statement}（{item.target}）', item.p_refs, item.e_refs)
 
 
+def _item_lines(field, value):
+    if field == 'actions':
+        return _action_lines(value, research=True)
+    if field == 'timeline':
+        return [_patient_line(value)]
+    if field == 'decision_gaps':
+        return [_gap_line(value)]
+    if field == 'specialist_dispositions':
+        return [_disposition_line(value)]
+    if field == 'uncertainties':
+        return [_entry(value)]
+    return [_entry(value.statement + _action_refs(value), value.p_refs, value.e_refs)]
+
+
 def _revision_lines(edits, initial):
     for field in DRAFT_SECTIONS:
         for edit in getattr(edits, field):
             name = DRAFT_SECTION_NAMES[field]
-            if edit.index is None:
-                yield _entry(f'补充{name}。{edit.reason}')
-                continue
-            item = getattr(initial, field)[edit.index]
-            location = (f'{item.action_id or f"A{edit.index + 1}"} {item.action}' if field == 'actions'
-                        else f'原稿第 {edit.index + 1} 项')
-            operation = '撤回' if edit.replacement is None else '修订'
-            yield _entry(f'{operation}{name}（{location}）。{edit.reason}')
+            prior = getattr(initial, field)[edit.index] if edit.index is not None else None
+            operation = '补充' if prior is None else '撤回' if edit.replacement is None else '修订'
+            location = f'（原稿第 {edit.index + 1} 项）' if prior is not None else ''
+            addressed = ' · 初审 ' + '、'.join(str(i + 1) for i in edit.finding_indices) if edit.finding_indices else ''
+            yield _entry(f'{operation}{name}{location}。{edit.reason}{addressed}')
+            for label, value in [('原文', prior), ('改为', edit.replacement)]:
+                if value is not None:
+                    yield f'  - {label}'
+                    yield from ('    ' + line for line in _item_lines(field, value))
+    if edits.no_action_reason:
+        yield _entry('无法形成行动的临床理由 · ' + edits.no_action_reason)
+
+
+def _source_disposition(item, opinion):
+    yield _disposition_line(item)
+    value = opinion.model_dump()
+    for part in item.target.split('/')[2:]:
+        value = value[int(part)] if isinstance(value, list) else value[part]
+    if isinstance(value, dict):
+        for key in ('statement', 'action', 'claim', 'assessment', 'actual_use', 'technique', 'missing_information'):
+            if isinstance(value.get(key), str):
+                yield '  ' + _entry('所指原始条目 · ' + value[key], value.get('p_refs', []), value.get('e_refs', []))
+                break
+    elif isinstance(value, str):
+        yield '  ' + _entry('所指原始条目 · ' + value)
+
+
+def _findings(findings):
+    severity = {'critical': '危急', 'major': '重大', 'minor': '轻微'}
+    for i, finding in enumerate(findings, 1):
+        scope = '原始专科意见' if finding.scope == 'source_opinion' else '有效决策'
+        yield _entry(f'{i} · {severity[finding.severity]} · {scope} · {finding.target} · '
+                     f'{finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
 
 
 def _specialty_lines(details):
@@ -174,6 +213,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
              f'报告完整性 **{REPORT_STATES[report.status]}**']
     if research:
         lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
+        selected = {'evidence_auditor': '初稿', 're_review': '修订稿'}.get(report.selected_review_stage, '待核验稿件')
+        lines.append(f'本报告采用 **{selected}**。稿件 SHA-256 `{report.selected_draft_sha256}`。')
     if report.clinical_as_of:
         lines.append(f'临床时点 {text(report.clinical_as_of)}')
     if report.last_observation_date:
@@ -196,7 +237,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             continue
         if research:
             dispositions = [item for item in report.specialist_dispositions if item.target.split('/')[1] == record.role]
-            _section(lines, '### 主席对原始意见的处置', map(_disposition_line, dispositions))
+            _section(lines, '### 主席对原始意见的处置',
+                     (line for item in dispositions for line in _source_disposition(item, opinion)))
         _section(lines, '### 病历观察', map(_patient_line, opinion.patient_findings))
         details = _specialty_lines(opinion.specialty_details)
         _section(lines, '### 专科结果', [*map(_assessment_line, opinion.assessment), *details])
@@ -225,10 +267,19 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         _section(lines, '### 药学变更复核', map(_check_line, report.pharmacy_delta_checks))
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
-        _section(lines, '## 独立审核意见', (
-            _entry(f'{"原始专科意见" if finding.scope == "source_opinion" else "有效决策"} · '
-                   f'{finding.target} · {finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
-            for finding in report.audit_findings))
+        for review in report.review_history:
+            label = '初审' if review.execution.stage == 'evidence_auditor' else '重审'
+            lines.extend(['', f'## 独立{label}', '', f'{STATUS_NAMES[review.execution.execution_status]} · 稿名指纹 `{review.draft_sha256}`'])
+            _section(lines, '### 本轮发现', _findings(review.findings))
+            _section(lines, '### 稿件与核对记录的对应情况', (_entry(note) for note in review.verification_notes))
+            if review.execution.execution_status == 'completed' and not review.findings:
+                lines.extend(['', '本轮未报告新增问题。'])
+            if review.resolved_prior_findings:
+                indices = '、'.join(str(index + 1) for index in review.resolved_prior_findings)
+                lines.extend(['', f'审阅者申报已修复的初审问题编号 {indices}。'])
+            _section(lines, '### 仍待解决的初审问题', _findings(review.unresolved_prior_findings))
+        if not report.review_history:
+            _section(lines, '## 独立审核意见', _findings(report.audit_findings))
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:
         lines.append(f'- <a id="{item.id.lower()}"></a> **{item.id}** · {text(item.title)} · {text(item.locator)}')

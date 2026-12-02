@@ -38,6 +38,12 @@ def component_key(component):
     return name, route or normalized(component.route), formulation
 
 
+def medication_episode_key(medication):
+    # An undated past course and current use can both be true for the same drug.
+    past_only = medication.event_date is None and medication.status == 'historical'
+    return (*component_key(medication.component), medication.event_date, past_only)
+
+
 def collect_targets(prepared, upstream, *, chair_actions=()):
     medications = [('prepare', prepared.actual_medications)]
     for run in upstream:
@@ -46,16 +52,17 @@ def collect_targets(prepared, upstream, *, chair_actions=()):
     episodes = {}
     for role, rows in medications:
         for row in rows:
-            if row.status in {'historical', 'stopped'} and not row.historical_relevance:
-                continue
-            name, route, form = component_key(row.component)
-            key = name, route, form, row.event_date
+            key = medication_episode_key(row)
             report = MedicationReport(role=role, medication=row)
             group = episodes.setdefault(key, [])
             if report not in group:
                 group.append(report)
     targets = []
     for reports in episodes.values():
+        # Keep counterevidence about a current episode, even when one source calls it stopped.
+        if all(r.medication.status in {'historical', 'stopped'} and not r.medication.historical_relevance
+               for r in reports):
+            continue
         first = reports[0].medication
         refs = list(dict.fromkeys(ref for report in reports for ref in report.medication.p_refs))
         targets.append(PharmacyTarget(id=f'actual_medications/{len(targets)}', kind='actual_medication',
@@ -73,8 +80,6 @@ def action_targets(actions, owner):
         local_id = getattr(action, 'action_id', None)
         prefix = f'{owner}/actions/{local_id or index}'
         procedure_safety = action.pharmacy_procedure
-        if not procedure_safety and action.kind == 'surgery' and action.procedure:
-            procedure_safety = 'invasive'
         scope = dict(action_path=prefix, context=action.action, regimen=action.components, parameters=action.parameters,
                      procedure=action.procedure if procedure_safety else None, procedure_safety=procedure_safety,
                      pharmacy_conditions=action.pharmacy_conditions, prerequisites=action.prerequisites, p_refs=action.p_refs)
@@ -96,18 +101,39 @@ def target_key(target):
     return target.kind, components, regimen, parameters, target.procedure_safety, normalized(target.procedure)
 
 
+def identified_ingredient(name):
+    # Explicit missing values from reconciliation can remain in the record.
+    return any(c.isalnum() for c in name) and normalized(name) not in {
+        'unknown', 'unspecified', 'unidentified', 'not known', 'not reported', 'not specified',
+        'unknown medication', 'unknown drug', 'n/a', 'na', 'none', 'null',
+        '未知', '不详', '不明确', '未明确', '未注明', '未提供', '药名不详', '药物不详',
+    }
+
+
 def _names_in(excerpt, names):
     normalized_excerpt = normalized(excerpt)
-    return all(re.search(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])', normalized_excerpt) for name in names)
+    return bool(names) and all(identified_ingredient(name) and
+                               re.search(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])', normalized_excerpt)
+                               for name in names)
 
 
 def _sourced_check(target, check, evidence):
+    if any(not identified_ingredient(c.name) for c in [*target.components, *target.regimen]):
+        return False
     if target.kind == 'actual_medication':
-        # P can establish reconciliation status. Keep and cite discrepant reports.
         return all(set(row.medication.p_refs) & set(check.p_refs) for row in target.medication_reports)
     if target.kind == 'procedure':
-        # A procedural condition can be supported by a drug label or perioperative evidence.
-        return any(item.source_type in {'guideline', 'paper', 'label'} for item in evidence)
+        procedure = normalized(target.procedure or '')
+        for item in evidence:
+            if item.source_type not in {'guideline', 'paper', 'label'}:
+                continue
+            # The pharmacist can identify the relevant passage across languages.
+            # The auditor checks its meaning in the patient and procedure context.
+            quote = (check.support_excerpt or '').strip()
+            if ((quote and quote in item.excerpt)
+                    or procedure and procedure in normalized(item.excerpt)):
+                return True
+        return False
     components = target.components
     names = []
     for component in components:
@@ -139,9 +165,19 @@ def complete_checks(checks, targets, evidence):
         target = allowed[check.target]
         if not (set(check.p_refs) & set(target.p_refs)):
             raise OutputValidationError('pharmacy check must cite a patient source from the target')
+        if target.kind == 'actual_medication' and check.status in {'reviewed', 'conditional'}:
+            # Keep any external rule separate from the patient evidence of actual use.
+            quote = (check.support_excerpt or '').strip()
+            refs = [ref for ref in check.e_refs if quote and quote in evidence[ref].excerpt]
+            check = check.model_copy(update={'e_refs': refs, 'support_excerpt': quote if refs else None})
         if check.status in {'conditional', 'reviewed'} and not _sourced_check(target, check, [evidence[ref] for ref in check.e_refs]):
-            check = check.model_copy(update={'status': 'unreviewed',
-                                            'assessment': '来源或病历记录不足以核对该项。' + check.assessment})
+            check = check.model_copy(update={'status': 'unreviewed', 'e_refs': [], 'support_excerpt': None,
+                                            'assessment': '来源或病历记录不足以核对该项。'})
+        if target.kind == 'actual_medication' and check.status == 'reviewed':
+            states = {r.medication.status for r in target.medication_reports}
+            if len(states) > 1:
+                check = check.model_copy(update={'status': 'conditional',
+                    'assessment': '同一用药的来源状态有分歧，需对账。' + check.assessment})
         # A negative safety assessment is retained for independent verification even if it relies on P alone.
         assigned[check.target] = check
     return [assigned.get(target.id) or PharmacyCheck(target=target.id, status='unreviewed',
@@ -149,6 +185,8 @@ def complete_checks(checks, targets, evidence):
 
 
 def _matching_groups(required, targets):
+    if any(not identified_ingredient(c.name) for target in required for c in target.regimen):
+        return []
     by_path = {}
     for target in targets:
         if target.action_path:
@@ -158,31 +196,52 @@ def _matching_groups(required, targets):
             for available in by_path.values() if keys <= available.keys()]
 
 
-def action_statuses(actions, targets, checks, *, owner='chair'):
+def missing_surgical_target(action):
+    return (action.kind == 'surgery' and action.intent in {'consider', 'conditional'}
+            and not (action.procedure and action.pharmacy_procedure))
+
+
+def needs_pharmacy_review(action):
+    return bool(action.components or action.pharmacy_procedure or action.pharmacy_conditions
+                or getattr(action, 'pharmacy_change', None) or missing_surgical_target(action))
+
+
+def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
     by_id = {check.target: check for check in checks}
     statuses = []
     for required_action in actions:
         required = action_targets([required_action], owner)
-        # An active surgery proposal without an identified procedure cannot be cleared.
-        missing_procedure = (required_action.kind == 'surgery' and required_action.intent in {'consider', 'conditional'}
-                             and not required_action.procedure)
-        status = 'unreviewed' if required or missing_procedure else 'not_applicable'
+        status = 'unreviewed' if needs_pharmacy_review(required_action) else 'not_applicable'
         updates = {'pharmacy_review_status': status}
-        if isinstance(required_action, MDTAction):
-            matches = []
-            compatible = targets
-            if required_action.pharmacy_change and required:
+
+        matches = []
+        compatible = targets
+        is_chair = isinstance(required_action, MDTAction)
+        if is_chair:
+            # The provider and previous draft are never authoritative for these fields.
+            updates['pharmacy_match'] = None
+            if required_action.action_id in fresh_ids:
+                compatible = ()
+            elif required_action.pharmacy_change:
                 reviewed_path = f'chair_delta/actions/{required_action.action_id}'
                 compatible = [target for target in targets if target.action_path == reviewed_path]
-            for group in _matching_groups(required, compatible) if required and not missing_procedure else ():
-                if not all(target.id in by_id for target in group):
-                    continue
-                states = {by_id[target.id].status for target in group}
-                status_for_group = next(state for state in ('unsafe', 'unreviewed', 'conditional', 'reviewed') if state in states)
-                matches.append(PharmacyMatch(check_targets=[target.id for target in group], status=status_for_group))
+
+        for group in _matching_groups(required, compatible) if required and not missing_surgical_target(required_action) else ():
+            if not all(target.id in by_id for target in group):
+                continue
+            states = {by_id[target.id].status for target in group}
+            status_for_group = next(state for state in ('unsafe', 'unreviewed', 'conditional', 'reviewed') if state in states)
+            matches.append(PharmacyMatch(check_targets=[target.id for target in group], status=status_for_group))
+
+        if matches:
             # Surface a documented safety concern before an otherwise usable match.
             preference = ('unsafe', 'reviewed', 'conditional', 'unreviewed')
-            updates['pharmacy_match'] = min(matches, key=lambda match: preference.index(match.status), default=None)
+            best_match = min(matches, key=lambda match: preference.index(match.status))
+            if not is_chair or best_match.status == 'unsafe':
+                updates['pharmacy_review_status'] = best_match.status
+            if is_chair:
+                updates['pharmacy_match'] = best_match
+
         statuses.append(required_action.model_copy(update=updates))
     return statuses
 

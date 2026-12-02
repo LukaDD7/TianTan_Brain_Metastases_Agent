@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import xml.etree.ElementTree as ET
+from calendar import month_abbr
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -17,7 +18,7 @@ from mdt_v10.llm import BudgetExhausted, OutputValidationError
 from mdt_v10.models import EvidenceCandidate, LabelDrug, StrictModel
 from mdt_v10.retrieval import LiveEvidenceProvider
 
-from .models import ClinicalRole, ERef, EvidenceTask, PRef
+from .models import ClinicalRole, ERef, EvidenceTask, PRef, PublicPaper
 
 LOGGER = logging.getLogger(__name__)
 
@@ -77,7 +78,8 @@ class EvidenceAccess(StrictModel):
     role: ClinicalRole | Literal['shared']
     provider: str
     query: str
-    outcome: Literal['read', 'reused', 'search_hit_only', 'empty', 'not_applicable', 'read_failed', 'missing', 'not_attempted']
+    outcome: Literal['read', 'reused', 'search_hit_only', 'empty', 'not_applicable', 'read_failed', 'auth_failed', 'missing', 'not_attempted']
+    search_terms: list[str] = Field(default_factory=list)
     detail: str | None = None
     e_refs: list[ERef] = Field(default_factory=list)
     tool_indices: list[int] = Field(default_factory=list)
@@ -103,10 +105,37 @@ class EvidenceRegistry(BaselineRegistry):
         return self.items
 
 
-class PublicSource(LiveEvidenceProvider):
-    """Read the baseline PubMed abstracts with the current run's counted HTTP adapter."""
+def _publication_date(article):
+    dates = []
+    for node in [*article.findall('ArticleDate'), *article.findall('Journal/JournalIssue/PubDate')]:
+        year = node.findtext('Year', '').strip()
+        if not re.fullmatch(r'[0-9]{4}', year):
+            continue
+        parts = [year]
+        month = node.findtext('Month', '').strip()
+        if month:
+            if not month.isdecimal():
+                names = {name.lower(): i for i, name in enumerate(month_abbr) if name}
+                if month[:3].lower() not in names:
+                    continue
+                month = str(names[month[:3].lower()])
+            if not re.fullmatch(r'[0-9]{1,2}', month):
+                continue
+            parts.append(month.zfill(2))
+            day = node.findtext('Day', '').strip()
+            if day:
+                if not re.fullmatch(r'[0-9]{1,2}', day):
+                    continue
+                parts.append(day.zfill(2))
+        value = '-'.join(parts)
+        bound = latest_date(value)
+        if bound:
+            dates.append((bound, value))
+    return min(dates)[1] if dates else None
 
-    pubmed_ids: frozenset[str] = frozenset()
+
+class PublicSource(LiveEvidenceProvider):
+    """Use the run's counted HTTP adapter and preserve the identity of the indexed article."""
 
     def __init__(self, manifest, *, external_tools):
         super().__init__(manifest, external_tools=external_tools)
@@ -125,9 +154,57 @@ class PublicSource(LiveEvidenceProvider):
         except (http.HTTPRequestError, TimeoutError) as exc:
             self.failed_requests[key] = exc
             raise
-        if operation == 'pubmed_search' and response is not None:
-            self.pubmed_ids = frozenset(map(str, response.json().get('esearchresult', {}).get('idlist', [])))
         return response
+
+    def read_pubmed(self, terms, budget, cutoff):
+        base = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/'
+        controlled = sorted(set(terms))
+        exact = [term.removeprefix('PMID:') for term in controlled if term in get_args(PublicPaper)]
+        phrases = [f'"{term}"' for term in controlled if term not in get_args(PublicPaper)]
+        if exact:
+            uid = ' OR '.join(f'{pmid}[uid]' for pmid in exact)
+            phrases.insert(0, f'({uid})' if len(exact) > 1 else uid)
+        if cutoff:
+            phrases.append(f'("1800/01/01"[Date - Publication] : "{cutoff:%Y/%m/%d}"[Date - Publication])')
+        common = {'db': 'pubmed'}
+        if key := os.environ.get('NCBI_API_KEY'):
+            common['api_key'] = key
+        response = self._public_get('pubmed_search', base + 'esearch.fcgi',
+            {**common, 'term': ' AND '.join(phrases), 'retmode': 'json', 'retmax': max(2, len(exact))}, budget)
+        if response is None:
+            raise ValueError('PubMed search response unavailable')
+        search = response.json()
+        result = search['esearchresult']
+        if search.get('error') or result.get('ERROR'):
+            raise ValueError('PubMed search returned an API error')
+        ids = result['idlist']
+        if not isinstance(ids, list) or any(not isinstance(i, str) or not re.fullmatch(r'[0-9]+', i) for i in ids):
+            raise ValueError('PubMed search returned an invalid identifier list')
+        if exact and not set(ids) <= set(exact):
+            raise ValueError('PubMed exact lookup returned an unexpected identifier')
+        if not ids:
+            return [], []
+        response = self._public_get('pubmed_abstract_read', base + 'efetch.fcgi',
+                                    {**common, 'id': ','.join(ids), 'retmode': 'xml'}, budget)
+        if response is None:
+            return ids, []
+        items = []
+        for citation in ET.fromstring(response.content).findall('./PubmedArticle/MedlineCitation'):
+            pmid = citation.findtext('PMID')
+            article = citation.find('Article')
+            if pmid not in ids or article is None:
+                continue
+            title_node = article.find('ArticleTitle')
+            title = ''.join(title_node.itertext()).strip() if title_node is not None else ''
+            sections = []
+            for node in article.findall('Abstract/AbstractText'):
+                body = ''.join(node.itertext()).strip()
+                if body:
+                    sections.append(f"{node.get('Label')}: {body}" if node.get('Label') else body)
+            if title and sections:
+                items.append(EvidenceCandidate(source_type='paper', title=title, locator=f'PMID:{pmid}#abstract',
+                    excerpt='\n'.join(sections), publication_date=_publication_date(article)))
+        return ids, items
 
 
 class HTTPBudget:
@@ -223,6 +300,9 @@ class RunEvidence:
                 raise OutputValidationError('use an exact ID from available_guidelines or leave corpus_ids empty')
             if task.provider == 'pubmed' and not task.external_terms:
                 raise OutputValidationError('PubMed requires controlled external_terms')
+            if task.fallback_terms and (task.provider != 'pubmed' or not (task.fallback_purpose or '').strip()
+                                        or set(task.fallback_terms) >= set(task.external_terms)):
+                raise OutputValidationError('PubMed fallback requires a medical purpose and a reformulation beyond adding terms')
             if task.provider == 'oncokb' and (not task.molecular or not task.p_refs):
                 raise OutputValidationError('OncoKB requires an explicit sourced molecular result')
         return preparation
@@ -233,7 +313,7 @@ class RunEvidence:
         LOGGER.info('evidence %s %s %s sources=%s operations=%s', record.role, record.provider,
                     record.outcome, len(record.e_refs), len(record.tool_indices))
 
-    def _record(self, role, provider, query, phase, operation, *, params, p_refs=()):
+    def _record(self, role, provider, query, phase, operation, *, params, p_refs=(), search_terms=()):
         if self.frozen:
             raise RuntimeError('retrieval after the evidence snapshot was frozen')
         key = (provider, json.dumps(params, sort_keys=True), self.clinical_as_of, self.knowledge_cutoff)
@@ -246,6 +326,8 @@ class RunEvidence:
             prior = self.query_cache[key]
             ids, detail = prior.e_refs, prior.detail
             outcome = 'reused' if ids else prior.outcome
+            if prior.outcome == 'auth_failed':
+                outcome, detail = 'not_attempted', '本次运行已有 OncoKB 鉴权失败记录。'
         else:
             try:
                 candidates, outcome, detail = operation()
@@ -268,11 +350,15 @@ class RunEvidence:
                 outcome = 'search_hit_only' if len(self.budget.tool_operations) > start else 'not_attempted'
                 detail = '本阶段证据配额已用尽。'
             except http.HTTPRequestError as exc:
-                outcome, detail = 'read_failed', str(exc)
+                if provider == 'oncokb' and exc.status_code in {401, 403}:
+                    outcome, detail = 'auth_failed', f'OncoKB HTTP {exc.status_code}，本次鉴权未通过。'
+                else:
+                    outcome, detail = 'read_failed', str(exc)
             except (OSError, ValueError, LookupError, TypeError, AttributeError, TimeoutError, ET.ParseError) as exc:
                 outcome, detail = 'read_failed', type(exc).__name__
         row = EvidenceAccess(role=role, provider=provider, query=query, outcome=outcome, detail=detail, e_refs=ids,
-                             tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs))
+                             tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs),
+                             search_terms=list(search_terms))
         if new_source:
             self.save('sources/evidence.json', self.registry.items)
         if cacheable and key not in self.query_cache and outcome != 'not_attempted':
@@ -314,13 +400,10 @@ class RunEvidence:
     def _pubmed(self, task, phase):
         if 'pubmed' not in self.source.external_tools:
             return [], 'not_attempted', 'PubMed 未在本次运行配置启用。'
-        query = task.model_copy(update={'external_terms': sorted(set(task.external_terms))})
-        self.source.pubmed_ids = frozenset()
         candidates = []
         excluded = False
-        for row in self.source._pubmed(query, HTTPBudget(self.budget, phase), None):
-            if row.locator.removeprefix('PMID:').split('#', 1)[0] not in self.source.pubmed_ids:
-                continue
+        ids, rows = self.source.read_pubmed(task.external_terms, HTTPBudget(self.budget, phase), self.knowledge_cutoff)
+        for row in rows:
             content = re.sub(r'(?m)^\s*[^:\n]{1,60}:\s*$', '', row.excerpt).strip()
             if not re.search(r'\w', content):
                 continue
@@ -328,14 +411,15 @@ class RunEvidence:
             if self.knowledge_cutoff and (published is None or published > self.knowledge_cutoff):
                 excluded = True
                 continue
-            candidates.append(_as_window(row, 2400))
-            break
+            candidates.append(row)
         if excluded and not candidates:
             return [], 'not_applicable', '摘要日期未知或晚于本次知识截止。'
-        outcome = 'search_hit_only' if self.source.pubmed_ids else 'empty'
+        outcome = 'search_hit_only' if ids else 'empty'
         return candidates, outcome, None
 
     def _oncokb(self, task, phase):
+        if any(row.provider == 'oncokb' and row.outcome == 'auth_failed' for row in self.records):
+            return [], 'not_attempted', '本次运行已有 OncoKB 鉴权失败记录。'
         if 'oncokb' not in self.source.external_tools or not os.environ.get('ONCOKB_API_KEY'):
             return [], 'not_attempted', 'OncoKB 未启用或授权凭据不可用。'
         if self.knowledge_cutoff:
@@ -406,13 +490,18 @@ class RunEvidence:
             params = [normalized(task.query), sorted(task.corpus_ids), 1800]
             operation = self._local
         elif task.provider == 'pubmed':
-            params = [sorted(set(task.external_terms)), 'abstract', 2400]
+            params = [sorted(set(task.external_terms)), 'abstract']
             operation = self._pubmed
         else:
             params = [task.molecular.model_dump(mode='json') if task.molecular else None, sorted(task.p_refs)]
             operation = self._oncokb
-        return self._record(task.role, task.provider, task.query, phase, lambda: operation(task, phase),
-                            params=params, p_refs=task.p_refs)
+        row = self._record(task.role, task.provider, task.query, phase, lambda: operation(task, phase),
+                           params=params, p_refs=task.p_refs, search_terms=task.external_terms if task.provider == 'pubmed' else ())
+        if task.provider == 'pubmed' and row.outcome == 'empty' and task.fallback_terms:
+            alternate = task.model_copy(update={'external_terms': task.fallback_terms, 'fallback_terms': [],
+                                                'query': task.fallback_purpose, 'fallback_purpose': None})
+            return self._task(alternate, phase)
+        return row
 
     def retrieve(self, phase, roles, tasks):
         # Give each role one first read before supplementary tasks use phase capacity.

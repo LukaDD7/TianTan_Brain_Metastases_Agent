@@ -4,7 +4,8 @@ import re
 from datetime import date
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import Field, StrictInt, model_validator
+from pydantic import Field, StrictInt, field_validator, model_validator
+from typing_extensions import TypeAliasType
 
 from mdt_v10.models import (
     EvidenceItem, ModelCallRecord, MolecularQuery, PublicTerm, SourceSpan, StrictModel,
@@ -80,6 +81,13 @@ class DrugComponent(StrictModel):
     route: str | None = Field(default=None, description='Known administration route, such as oral or intravenous; otherwise null.')
     formulation: str | None = Field(default=None, description='Known dosage form, such as tablet, capsule or solution for injection; otherwise null.')
 
+    @field_validator('name')
+    @classmethod
+    def require_ingredient_name(cls, name):
+        if not any(character.isalnum() for character in name):
+            raise ValueError('drug component name must contain an identifying letter or number')
+        return name
+
 
 class MedicationUse(StrictModel):
     component: DrugComponent
@@ -124,6 +132,14 @@ class ActionProposal(StrictModel):
     pharmacy_conditions: list[NonEmpty] = Field(default_factory=list, description='Material drug and procedural safety conditions, including concurrent medicines, monitoring and administration timing.')
     parameters: list[EvidenceParameter] = Field(default_factory=list)
     pharmacy_review_status: PharmacyStatus = 'unreviewed'
+
+    @model_validator(mode='before')
+    @classmethod
+    def legacy_surgical_scope(cls, data):
+        if (isinstance(data, dict) and 'pharmacy_procedure' not in data
+                and data.get('kind') == 'surgery' and data.get('procedure')):
+            return {**data, 'pharmacy_procedure': 'invasive'}
+        return data
 
 
 class DecisionGap(StrictModel):
@@ -197,6 +213,7 @@ class PharmacyCheck(StrictModel):
     assessment: NonEmpty
     p_refs: list[PRef] = Field(min_length=1)
     e_refs: list[ERef] = Field(default_factory=list)
+    support_excerpt: NonEmpty | None = Field(default=None, description='Verbatim passage from a cited E supporting a procedural safety rule, or an external rule used during reconciliation.')
 
 class PharmacyDetails(StrictModel):
     reconciled_medications: list[MedicationUse] = Field(default_factory=list)
@@ -277,12 +294,25 @@ class MolecularEvidenceQuery(MolecularQuery):
                      'CCDC6', 'TPM3', 'ETV6', 'GOPC'] | None = None
 
 
+PublicPaper = Literal[
+    'PMID:37331369', 'PMID:37133585', 'PMID:37720667', 'PMID:38197815',
+    'PMID:37973688', 'PMID:38377785', 'PMID:27959700', 'PMID:30059262',
+]
+SearchTerm = TypeAliasType('SearchTerm', PublicTerm | PublicPaper | Literal[
+    'G12V', 'regorafenib', 'fruquintinib', 'trifluridine tipiracil', 'irinotecan', 'refractory',
+    'repotrectinib', 'entrectinib', 'intracranial response', 'intrathecal', 'pemetrexed',
+    'AURA3', 'TRIDENT-1', 'FRESCO-2', 'SUNLIGHT', 'temozolomide', 'ivonescimab',
+])
+
+
 class EvidenceTask(StrictModel):
     role: ClinicalRole | Literal['shared']
     query: str = Field(min_length=1, max_length=350)
     provider: Literal['guideline', 'pubmed', 'oncokb']
     corpus_ids: list[str] = Field(default_factory=list, max_length=3)
-    external_terms: list[PublicTerm | Literal['G12V']] = Field(default_factory=list, max_length=6)
+    external_terms: list[SearchTerm] = Field(default_factory=list, max_length=6)
+    fallback_terms: list[SearchTerm] = Field(default_factory=list, max_length=6)
+    fallback_purpose: NonEmpty | None = None
     molecular: MolecularEvidenceQuery | None = None
     p_refs: list[PRef] = Field(default_factory=list)
 
@@ -339,9 +369,10 @@ EditValue = TypeVar('EditValue')
 
 
 class DraftEdit(StrictModel, Generic[EditValue]):
-    index: Annotated[StrictInt, Field(ge=0)] | None = Field(default=None, description='Original section index, null to append.')
-    replacement: EditValue | None = Field(default=None, description='Complete replacement or appended item, null to withdraw the original item.')
+    index: Annotated[StrictInt, Field(ge=0)] | None = Field(description='Original section index, null to append.')
+    replacement: EditValue | None = Field(description='Complete replacement or appended item, explicit null to withdraw.')
     reason: NonEmpty
+    finding_indices: list[Annotated[StrictInt, Field(ge=0)]] = Field(default_factory=list, description='Zero-based initial findings addressed by this edit.')
 
 
 class DraftRevision(StrictModel):
@@ -354,6 +385,7 @@ class DraftRevision(StrictModel):
     decision_gaps: list[DraftEdit[MDTDecisionGap]] = Field(default_factory=list)
     uncertainties: list[DraftEdit[NonEmpty]] = Field(default_factory=list)
     no_action_reason: NonEmpty | None = None
+    no_action_reason_finding_indices: list[Annotated[StrictInt, Field(ge=0)]] = Field(default_factory=list)
 
 
 class AuditFinding(StrictModel):
@@ -419,6 +451,7 @@ class ReviewRecord(StrictModel):
     execution: RoleExecutionRecord
     findings: list[AuditFinding] = Field(default_factory=list)
     unresolved_prior_findings: list[AuditFinding] = Field(default_factory=list)
+    verification_notes: list[str] = Field(default_factory=list)
     resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
     confirmed_pharmacy_actions: list[ActionID] = Field(default_factory=list)
 
@@ -460,4 +493,7 @@ class MDTReport(StrictModel):
     specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
     pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
     audit_findings: list[AuditFinding] = Field(default_factory=list)
+    review_history: list[ReviewRecord] = Field(default_factory=list)
+    selected_review_stage: Literal['evidence_auditor', 're_review'] | None = None
+    revision_edits: DraftRevision | None = None
     limitations: list[str] = Field(default_factory=list)

@@ -47,8 +47,8 @@ def test_failed_or_unresolved_review_keeps_safe_report(tmp_path, attempts):
     if attempts == 'transport':
         overrides['re_review'] = [LLMCallError('fixture failure')]
     elif attempts == 'unrelated_revision':
-        draft = ScriptedProvider().reply('orchestrator', {})
-        overrides['revise'] = [{**draft, 'uncertainties': ['Changed only a different field.']}]
+        # Revise stage expects DraftRevision edits, not full drafts
+        overrides['revise'] = [{'uncertainties': [{'index': None, 'replacement': 'Changed only a different field.', 'reason': 'Fixture modification'}]}]
     else:
         overrides['evidence_auditor'] = [{'findings': [{**MAJOR, 'target': 'actions/999'}]}] * 2
     provider = RevisingProvider(overrides)
@@ -180,10 +180,13 @@ def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default
 
 def test_re_review_cannot_clear_unchanged_action_by_reprioritizing(tmp_path):
     option = {'action': 'Consider repeat imaging.', 'rationale': 'Synthetic concern.', 'kind': 'followup',
-              'intent': 'conditional', 'p_refs': ['P0001'], 'prerequisites': ['Synthetic prerequisite.']}
-    initial = {**ScriptedProvider().reply('orchestrator', {}), 'actions': [option]}
-    revised = {**initial, 'actions': [{**option, 'priority': 'preferred'}]}
-    provider = ScriptedProvider({'orchestrator': [initial], 'revise': [revised],
+              'intent': 'conditional', 'p_refs': ['P0001'], 'prerequisites': ['Synthetic prerequisite.'],
+              'action_id': 'A1'}
+    initial = {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
+               'timeline': [ScriptedProvider.fact()], 'actions': [option], 'no_action_reason': None}
+    # DraftRevision: only change priority of action A1, keeping clinical content identical
+    revision_edits = {'actions': [{'index': 0, 'replacement': {**option, 'priority': 'preferred'}, 'reason': 'Reprioritized only'}]}
+    provider = ScriptedProvider({'orchestrator': [initial], 'revise': [revision_edits],
         'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'actions/0'}]}],
         're_review': [{'findings': [], 'resolved_prior_findings': [0]}]})
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)

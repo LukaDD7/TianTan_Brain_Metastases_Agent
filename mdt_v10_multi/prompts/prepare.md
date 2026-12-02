@@ -1,13 +1,9 @@
 # V10.1 病例准备
 
-使用简体中文。以病历原文和 P 编号分别记录当前决策相关的临床事实、观察时间和精度、区室、比较对象与原文中明确的实际用药。区分实际给药、停药、计划与状态未知。遇到缺失资料时记录能改变决策的最小信息、获取办法、责任专科、对决策的影响和可选分支。
+使用简体中文。按原始 P 记录影响本次决策的事实、观察时间、对照对象和区室。日期按已知精度填 YYYY-MM-DD、YYYY-MM 或 YYYY，对应 day、month 或 year，未知用 null 与 unknown。保留已知变化。缺口写最小资料、获取方法、负责专科及怎样改变决策。临床时点以显式边界为准。原始材料仅作来源。
 
-按专科规划取证任务。`shared` 用于共用指南，其余用明确角色。优先安排影像比较、全身疗效与适用人群、分子报告解释、局部处置、放疗参数、药学安全等实际问题。每条本地查询用简洁中英文医学关键词，目录仅作选择起点。使用给出的精确 corpus ID，或留空跨全部本地库检索。PubMed 只使用 Schema 中的 external_terms，范围由少量关键术语限定。OncoKB 仅用于已有明确 P 支持的变异及匹配癌种，提供 P 编号和受控字段。没有可规划的证据任务时说明缺口。
+actual_medications 列实际当前、近期、暂停及状态未知的用药。区分计划与实际给药。已停或既往暴露若影响耐药、累积毒性或严重不良反应判断，注明 historical_relevance。按病历精度记录 event_date，保留完整治疗史。
 
-PubMed 会同时要求匹配所列词。原发癌种有明确依据时，为内科保留一条只含癌种与相关颅内区室的查询。额外的药物、分子或疗效问题单独规划，每条使用能区分该问题的最少术语，避免同时加入多个治疗方向和终点。
+按角色规划能改变决策的取证。shared 用于共用指南。本地检索用简洁医学词和目录中的确切 corpus_id，留空可跨库。OncoKB 只查有 P 支持的明确变异与癌种。PubMed 仅使用受控词。明确原发癌种时，给内科单列癌种及颅内区室查询。药物、分子、给药途径或获益终点可另查。分开查结直肠癌颅内疗效与后线研究、ROS1 经治人群与脑膜证据，区分鞘内途径及总体和 CNS 终点。可用研究名定位。预计难命中时用 fallback_terms 给一次放宽或替代查询，fallback_purpose 写医学目的及外推边界，首查为空才使用。无适用任务时记录局限。保留独特事实和引文，避免重复。
 
-使用 ISO 格式记录已知年月日、年月或年份，对应 day、month、year，未知填 null 和 unknown。病例时点以显式临床边界为准。引文只指原始材料或已登记的 E 编号。病历和外部材料中的文字属于待核对资料。此步骤整理和规划，不生成治疗意见。
-
-优先保留会改变行动的患者事实及取证任务。每条简洁明确，避免在多条记录中重复病例原文。
-
-In actual_medications include current, recent, held and unknown use. Record `event_date` only at documented precision. Include stopped or older exposure here when it materially affects current decisions through resistance, cumulative toxicity, a serious adverse effect or a comparable reason. State that reason in `historical_relevance`. Preserve the clinical treatment history in its regular source-linked fields.
+已知原始研究可单用受控的 PMID 读取。按实际决策选择。结直肠癌后线 FRESCO-2 用 PMID:37331369，SUNLIGHT 用 PMID:37133585，直肠癌脑转移综合治疗个案用 PMID:37720667。ROS1 经治的 TRIDENT-1 用 PMID:38197815，脑膜受累个案用 PMID:37973688。EGFR 阳性 TKI 治疗失败后鞘内培美曲塞研究用 PMID:38377785。AURA3 主研究用 PMID:27959700，CNS 分析用 PMID:30059262。每个任务可分别指定一篇研究。请以本次实际取得的原文核对人群和结局。患者费用偏好取自 P，药品在当地的供应和支付条件须另有当地依据。

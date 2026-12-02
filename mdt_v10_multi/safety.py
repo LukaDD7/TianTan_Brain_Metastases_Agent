@@ -70,11 +70,12 @@ def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
 
 
 def validate_action_structure(actions):
-    for action in actions:
+    for index, action in enumerate(actions):
+        label = getattr(action, 'action_id', None) or f'actions/{index}'
         if action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components:
-            raise OutputValidationError('systemic proposals require structured components')
+            raise OutputValidationError(f'{label}: systemic proposals require structured components')
         if action.pharmacy_procedure and not (action.procedure or '').strip():
-            raise OutputValidationError('pharmacy_procedure requires an identified procedure')
+            raise OutputValidationError(f'{label}: pharmacy_procedure requires an identified procedure')
 
 
 def validate_draft_structure(draft):
@@ -90,9 +91,11 @@ def validate_draft_structure(draft):
         raise OutputValidationError('no_action_reason is only allowed when there are no actions')
     if any(not step.action_ids for step in draft.sequence):
         raise OutputValidationError('each sequence step must organize at least one structured action')
-    for item in [*draft.sequence, *draft.decision_gaps]:
-        if set(item.action_ids) - ids or len(set(item.action_ids)) != len(item.action_ids):
-            raise OutputValidationError('sequence and decision_gaps must use distinct existing action IDs')
+    for field in ('sequence', 'decision_gaps'):
+        for index, item in enumerate(getattr(draft, field)):
+            if set(item.action_ids) - ids or len(set(item.action_ids)) != len(item.action_ids):
+                raise OutputValidationError(f'{field}/{index} links {item.action_ids}; use distinct existing action IDs '
+                                            f'from {sorted(ids)}. Include actual action append edits for new decisions.')
 
 
 def action_needs_limitation(action, evidence, clinical_as_of):
@@ -158,5 +161,9 @@ def publish_specialist(run, *, withheld, patient, corrected):
                          for plan in specialty.plans
                          if not any(contains_exec_parameter(text) for text in (plan.technique, plan.target))]
                 specialty = specialty.model_copy(update={'plans': plans})
-            opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': []})
+            limits = list(opinion.limitations)
+            if opinion.proposed_actions and not (opinion.assessment or opinion.patient_findings or opinion.evidence_uses
+                                                 or opinion.decision_gaps or limits):
+                limits.append('本科候选行动见授权研究稿，主席采纳的行动见 MDT 综合决策。')
+            opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': [], 'limitations': limits})
     return SpecialistSection(record=SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status), opinion=opinion)

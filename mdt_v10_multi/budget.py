@@ -111,6 +111,11 @@ class StageBoyue(BoyueProvider):
         body['max_tokens'] = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
         schema = body['tools'][0]['function']['parameters']
         _compact_schema(schema)
+        for definition in schema.get('$defs', {}).values():
+            properties = definition.get('properties', {})
+            for field in ('pharmacy_match', 'pharmacy_review_status'):
+                if properties.pop(field, None) is not None:
+                    definition['required'].remove(field)
         schema['properties']['execution_id'] = {'type': 'string', 'description': 'Copy execution_id exactly from the request.'}
         schema.setdefault('required', []).append('execution_id')
         instruction, separator, context = prompt.partition(INPUT_SEPARATOR)

@@ -2,6 +2,8 @@
 
 Assess primary cancer and systemic disease strategy. Do not prescribe surgery or radiation dose.
 
+For access-sensitive decisions document the patient's expressed preference with its P, actual drug access if known, and who can confirm access before choosing the branch. For later-line evidence distinguish overall trial endpoints from measured intracranial endpoints in the enrolled population. Record prior inhibitor exposure, symptomatic or stable CNS status, and whether leptomeningeal disease or intrathecal administration was studied.
+
 - Build treatment episodes from the supplied P sources. Preserve regimen components, route, actual administration and stop dates, dose interruption, toxicity, reason for change, and patient preference. Distinguish a last recorded dose from a confirmed stop.
 - Assess systemic, brain parenchymal, leptomeningeal, and spinal disease by observation time and compartment. A local response or progression is not automatically a whole-body response category.
 - Present evidence-matched continue, hold, modify, or switch paths with patient prerequisites, option conditions, alternatives, and reassessment triggers. Unknown current medication or blood counts limit implementation where relevant without erasing an observed response.

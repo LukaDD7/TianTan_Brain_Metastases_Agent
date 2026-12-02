@@ -101,6 +101,7 @@ class MedicationProvider(PlannedProvider):
             result['proposed_actions'] = [action(procedure='synthetic biopsy')]
         if stage == 'orchestrator':
             result['actions'] = [action(candidate(), candidate('carboplatin'), action_id='A1')]
+            result.pop('no_action_reason', None)
         return result
 
 
@@ -153,7 +154,8 @@ def test_chinese_drug_and_form_reuse_the_exact_public_label_identity(tmp_path, m
             if stage == 'prepare':
                 result['actual_medications'] = [
                     {'component': {'name': name, 'route': route, 'formulation': form}, 'status': 'historical',
-                     'actual_use': 'Synthetic fixture.', 'p_refs': [ref]}
+                     'actual_use': 'Synthetic fixture.', 'p_refs': [ref],
+                     'historical_relevance': 'Prior capecitabine exposure limits current fluoropyrimidine reuse.'}
                     for name, route, form, ref in [('卡培他滨', '口服', '片剂', 'P0001'),
                                                   ('capecitabine', 'oral', 'tablet', 'P0002')]
                 ]
@@ -178,8 +180,9 @@ def test_chinese_drug_and_form_reuse_the_exact_public_label_identity(tmp_path, m
     assert [item.locator.split(';', 1)[0] for item in result.report.evidence] == ['openFDA:set_id=correct-form']
     assert 'Tablets, film-coated.' in result.report.evidence[0].excerpt
     coverage = [row for row in read(result, 'sources/retrieval.json') if row['provider'] == 'openfda']
-    assert [(row['outcome'], row['p_refs'], row['e_refs']) for row in coverage] == [
-        ('read', ['P0001'], ['E0001']), ('reused', ['P0002'], ['E0001']),
+    # Both P0001 (Chinese name) and P0002 (English name) are deduped into one medication target.
+    assert [(row['outcome'], sorted(row['p_refs']), row['e_refs']) for row in coverage] == [
+        ('read', ['P0001', 'P0002'], ['E0001']),
     ]
     assert read(result, 'roles/prepare/output.json')['actual_medications'][0]['component']['name'] == '卡培他滨'
 
@@ -202,6 +205,49 @@ def test_pubmed_hit_without_original_abstract_is_not_evidence(tmp_path, monkeypa
     assert not result.report.evidence
 
 
+@pytest.mark.parametrize('search_id,article_id,expected', [
+    ('30059262', '30059262', 'read'), ('30059262', '123', 'search_hit_only'), ('123', '123', 'read_failed'),
+    ('30059262', None, 'search_hit_only'),
+])
+def test_exact_pubmed_source_checks_search_and_article_identity(tmp_path, monkeypatch, search_id, article_id, expected):
+    sent = []
+    def request(method, url, **kwargs):
+        sent.append(kwargs['data'])
+        if 'esearch' in url:
+            assert kwargs['data']['term'] == '30059262[uid] AND ("1800/01/01"[Date - Publication] : "2025/12/31"[Date - Publication])'
+            return httpx.Response(200, json={'esearchresult': {'idlist': [search_id]}})
+        assert kwargs['data']['id'] == '30059262'
+        primary_id = f'<PMID>{article_id}</PMID>' if article_id else ''
+        article = (f'<PubmedArticleSet><PubmedArticle><MedlineCitation>{primary_id}<Article><ArticleTitle>Fixture</ArticleTitle>'
+                   '<Abstract><AbstractText>Original abstract.</AbstractText></Abstract>'
+                   '<Journal><JournalIssue><PubDate><Year>2018</Year><Month>Jul</Month></PubDate></JournalIssue></Journal></Article>'
+                   '<CommentsCorrectionsList><CommentsCorrections><PMID>30059262</PMID></CommentsCorrections></CommentsCorrectionsList>'
+                   '</MedlineCitation></PubmedArticle></PubmedArticleSet>')
+        return httpx.Response(200, text=article)
+
+    monkeypatch.setattr(http, 'request', request)
+    plan = {'evidence_tasks': [{'role': 'primary_oncology', 'query': 'private fixture', 'provider': 'pubmed',
+                                'external_terms': ['PMID:30059262']}]}
+    result = run_mdt(PATIENT, config(external_tools=['pubmed']), output_root=tmp_path, knowledge_cutoff='2025-12-31',
+                     provider=ScriptedProvider({'prepare': [plan]}))
+    row, = [r for r in read(result, 'sources/retrieval.json') if r['provider'] == 'pubmed']
+    assert row['outcome'] == expected and len(sent) == (1 if search_id == '123' else 2)
+    assert bool(row['e_refs']) == (expected == 'read')
+    if row['e_refs']:
+        assert result.report.evidence[0].publication_date == '2018-07'
+
+
+def test_multiple_catalogued_papers_use_union_and_keep_query_private(tmp_path, monkeypatch):
+    def request(method, url, **kwargs):
+        assert kwargs['data']['term'] == '(27959700[uid] OR 30059262[uid]) AND "AURA3"'
+        return httpx.Response(200, json={'esearchresult': {'idlist': []}})
+    monkeypatch.setattr(http, 'request', request)
+    plan = {'evidence_tasks': [{'role':'primary_oncology','query':'private fixture','provider':'pubmed',
+                                'external_terms':['PMID:30059262','AURA3','PMID:27959700']}]}
+    result = run_mdt(PATIENT, config(external_tools=['pubmed']), output_root=tmp_path, provider=ScriptedProvider({'prepare':[plan]}))
+    assert next(r for r in read(result, 'sources/retrieval.json') if r['provider']=='pubmed')['outcome']=='empty'
+
+
 def test_unrelated_shared_paper_does_not_clear_pharmacy_targets(tmp_path):
     class UnsupportedCheck(MedicationProvider):
         def reply(self, stage, context):
@@ -216,7 +262,11 @@ def test_unrelated_shared_paper_does_not_clear_pharmacy_targets(tmp_path):
     settings = config(guideline_manifest=str(manifest(tmp_path / 'guides', 'unrelated')))
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=UnsupportedCheck())
     checks = read(result, 'roles/oncology_pharmacy/output.json')['specialty_details']['checks']
-    assert checks and all(item['status'] == 'unreviewed' and not item['e_refs'] for item in checks)
+    # Actual medication reconciliation can reach 'reviewed' via P refs alone — no external evidence needed.
+    # Component, combination and procedure checks must not be cleared by an unrelated shared guideline.
+    assert checks and not any(item['e_refs'] for item in checks), 'unrelated evidence should not be cited'
+    non_reconciliation = [c for c in checks if not c['target'].startswith('actual_medications/')]
+    assert non_reconciliation and all(item['status'] == 'unreviewed' for item in non_reconciliation)
 
 
 def test_pubmed_filters_date_before_selecting_and_requires_substantive_abstract(tmp_path, monkeypatch):

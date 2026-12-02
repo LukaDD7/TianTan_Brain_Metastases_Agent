@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from mdt_v10.llm import OutputValidationError
 
+from .pharmacy import needs_pharmacy_review
+
 
 DRAFT_SECTIONS = (
     'current_status', 'timeline', 'actions', 'sequence', 'specialist_differences',
@@ -40,6 +42,38 @@ def corrective_targets(draft):
     return {item.target for item in draft.specialist_dispositions if item.disposition in CORRECTIVE_DISPOSITIONS}
 
 
+def repeated_source_assertions(draft, specialists):
+    """Locate whole assertions repeated in the effective decision after a correction."""
+    statements = [row.statement for row in [*draft.current_status, *draft.timeline, *draft.sequence,
+                                            *draft.specialist_differences]]
+    statements.extend(row.statement for row in draft.specialist_dispositions
+                      if row.disposition not in CORRECTIVE_DISPOSITIONS)
+    statements.extend(draft.uncertainties)
+    if draft.no_action_reason:
+        statements.append(draft.no_action_reason)
+    for gap in draft.decision_gaps:
+        statements.extend((gap.missing_information, gap.why_it_matters, gap.how_to_obtain, gap.decision_branch))
+    for action in draft.actions:
+        statements.extend((action.action, action.rationale, *action.risks, *action.prerequisites,
+                           *action.alternatives, *action.pharmacy_conditions))
+        statements.extend(condition for parameter in action.parameters for condition in parameter.conditions)
+    effective = {s.strip() for s in statements}
+    opinions = {run.record.role: run.opinion for run in specialists if run.opinion}
+    repeated = set()
+    for path in corrective_targets(draft):
+        _, role, *fields = path.split('/')
+        item = opinions.get(role)
+        for field in fields:
+            item = item[int(field)] if isinstance(item, list) else getattr(item, field, None)
+        # Names, dates, action titles and shared pieces of a multi-field plan cannot
+        # establish that a clinical assertion is still in use. Qualified quotations
+        # and the disposition itself are also distinct from an effective assertion.
+        assertion = getattr(item, 'statement', None) or getattr(item, 'claim', None)
+        if assertion and assertion.strip() in effective:
+            repeated.add(path)
+    return repeated
+
+
 def validate_dispositions(draft, specialists):
     active = {run.record.role for run in specialists if run.record.execution_status == 'completed' and run.opinion}
     if any(set(item.roles) - active for item in draft.specialist_differences):
@@ -67,6 +101,16 @@ def revision_view(draft):
     return draft.model_copy(update={'actions': actions})
 
 
+def _carry_pharmacy_scope(previous, replacement, reason):
+    if replacement.pharmacy_change:
+        return replacement
+    conditions = replacement.pharmacy_conditions or previous.pharmacy_conditions
+    change = previous.pharmacy_change
+    if needs_pharmacy_review(previous) and not (conditions or needs_pharmacy_review(replacement) or change):
+        change = '修订已移除原行动的药学核对对象，需确认范围变更。' + reason
+    return replacement.model_copy(update={'pharmacy_change': change, 'pharmacy_conditions': conditions})
+
+
 def apply_revision(initial, revision):
     updates = {}
     original_ids = {action.action_id for action in initial.actions}
@@ -83,12 +127,21 @@ def apply_revision(initial, revision):
                     raise OutputValidationError(f'{field} append requires replacement content')
                 if field == 'actions' and replacement.action_id in original_ids:
                     raise OutputValidationError('appended action must use a new local action_id')
+                if field == 'actions' and not needs_pharmacy_review(replacement):
+                    # A different local ID does not remove the scope of a verbatim proposal.
+                    for previous in initial.actions:
+                        if (previous.action, previous.kind, previous.intent) == (
+                                replacement.action, replacement.kind, replacement.intent) and needs_pharmacy_review(previous):
+                            replacement = _carry_pharmacy_scope(previous, replacement, edit.reason)
                 appended.append(replacement)
                 continue
             if index >= len(original) or index in replacements:
-                raise OutputValidationError(f'{field} edit index must identify a distinct original item')
+                raise OutputValidationError(f'{field} edit index {index} must identify a distinct original item '
+                                            f'(original count {len(original)}, zero-based). To add an item, use index null.')
             if field == 'actions' and replacement is not None and replacement.action_id != original[index].action_id:
                 raise OutputValidationError('an action replacement must preserve its original action_id')
+            if field == 'actions' and replacement is not None:
+                replacement = _carry_pharmacy_scope(original[index], replacement, edit.reason)
             replacements[index] = replacement
         if replacements or appended:
             updates[field] = [replacements.get(i, value) for i, value in enumerate(original)
@@ -102,47 +155,95 @@ def apply_revision(initial, revision):
     return initial.model_copy(update=updates)
 
 
-def unresolved_findings(initial, draft, prior_findings, audit):
+def _reviewed_value(field, item, category):
+    if field != 'actions' or item is None:
+        return item
+    ignore = {'priority', 'action_id', 'pharmacy_change'}
+    if category != 'pharmacy':
+        ignore.update({'pharmacy_review_status', 'pharmacy_match'})
+    return item.model_dump(exclude=ignore)
+
+
+def _section_changed(field, initial, draft, category):
+    before = [_reviewed_value(field, row, category) for row in getattr(initial, field)]
+    after = [_reviewed_value(field, row, category) for row in getattr(draft, field)]
+    if field == 'actions':
+        # Reordering an action list can leave every clinical proposal identical.
+        for item in before:
+            if item not in after:
+                return True
+            after.remove(item)
+        return bool(after)
+    return before != after
+
+
+def _linked_change(field, initial, draft, edits, finding_index, category):
+    if edits is None or not _section_changed(field, initial, draft, category):
+        return False
+    original = getattr(initial, field)
+    final_actions = {action.action_id: action for action in draft.actions} if field == 'actions' else {}
+    for edit in getattr(edits, field):
+        if finding_index not in edit.finding_indices:
+            continue
+        if edit.index is None or edit.replacement is None:
+            return True
+        item = final_actions[edit.replacement.action_id] if field == 'actions' else edit.replacement
+        if _reviewed_value(field, item, category) != _reviewed_value(field, original[edit.index], category):
+            return True
+    return False
+
+
+def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=()):
     if not audit:
         return []
     unresolved = []
     resolved = set(audit.resolved_prior_findings)
-    new_corrective = {
-        row.target for row in draft.specialist_dispositions
-        if row.disposition in CORRECTIVE_DISPOSITIONS and row not in initial.specialist_dispositions
-    }
+    corrections = corrective_targets(draft)
+    new_corrections = {row.target for row in draft.specialist_dispositions
+                       if row.target in corrections and row not in initial.specialist_dispositions}
     source_only = {finding.target for finding in audit.findings if finding.scope == 'source_opinion'}
     for finding_index, former in enumerate(prior_findings):
-        if former.severity == 'minor' or former.scope == 'source_opinion':
+        if former.severity == 'minor':
             continue
+        if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
+            unresolved.append(former.model_copy(update={'scope': 'decision'}))
+            continue
+        if former.scope == 'source_opinion':
+            retained = any(row in initial.specialist_dispositions and row.target == former.target
+                           and row.disposition in CORRECTIVE_DISPOSITIONS for row in draft.specialist_dispositions)
+            if retained or former.target in source_only:
+                continue
+            former = former.model_copy(update={'scope': 'decision'})
         field, _, index = former.target.partition('/')
         if field == 'specialists':
-            # An original opinion remains immutable. Closure depends on the Chair's sourced
-            # disposition and the independent review of how the decision now uses the opinion.
-            handled = any(path == former.target or path.startswith(former.target + '/')
-                          for path in new_corrective | source_only)
+            handled = former.target in new_corrections or former.target in source_only
+            if not handled and former.target in corrections:
+                handled = any(_linked_change(section, initial, draft, edits, finding_index, former.category)
+                              for section in DRAFT_SECTIONS)
+            if not handled and edits is not None:
+                handled = any(finding_index in edit.finding_indices and edit.replacement is not None
+                              and edit.replacement.target in new_corrections
+                              and edit.replacement.target.startswith(former.target + '/')
+                              for edit in edits.specialist_dispositions)
             if finding_index in resolved and handled:
                 continue
             targets = [former.target]
-        elif field in {'report', 'no_action_reason'}:
-            before = initial.model_dump() if field == 'report' else initial.no_action_reason
-            after = draft.model_dump() if field == 'report' else draft.no_action_reason
-            targets = [former.target] if before == after or finding_index not in resolved else []
+        elif field == 'report':
+            changed = (edits is not None and finding_index in edits.no_action_reason_finding_indices
+                       and initial.no_action_reason != draft.no_action_reason) or any(
+                _linked_change(section, initial, draft, edits, finding_index, former.category)
+                for section in DRAFT_SECTIONS)
+            targets = [] if changed and finding_index in resolved else ['report']
+        elif field == 'no_action_reason':
+            targets = [] if initial.no_action_reason != draft.no_action_reason and finding_index in resolved else [field]
         elif field in DRAFT_SECTIONS:
             before, after = getattr(initial, field), getattr(draft, field)
             if not index:
-                targets = [field] if before == after else []
+                targets = [] if _linked_change(field, initial, draft, edits, finding_index, former.category) else [field]
             else:
-                def clinical_value(item):
-                    if field != 'actions':
-                        return item
-                    ignore = {'priority', 'action_id', 'pharmacy_change'}
-                    if former.category != 'pharmacy':
-                        ignore.update({'pharmacy_review_status', 'pharmacy_match'})
-                    return item.model_dump(exclude=ignore)
-
-                old = clinical_value(before[int(index)])
-                targets = [f'{field}/{position}' for position, item in enumerate(after) if clinical_value(item) == old]
+                old = _reviewed_value(field, before[int(index)], former.category)
+                targets = [f'{field}/{position}' for position, item in enumerate(after)
+                           if _reviewed_value(field, item, former.category) == old]
             if not targets and finding_index not in resolved:
                 targets = [field]
         else:

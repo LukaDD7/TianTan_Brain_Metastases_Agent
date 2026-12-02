@@ -17,7 +17,10 @@ from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
-from .decision import apply_revision, audit_targets, corrective_targets, revision_view, specialist_targets, unresolved_findings, validate_dispositions
+from .decision import (
+    DRAFT_SECTIONS, apply_revision, audit_targets, corrective_targets, repeated_source_assertions,
+    revision_view, specialist_targets, unresolved_findings, validate_dispositions,
+)
 from .evidence import RunEvidence
 from .pharmacy import action_statuses, audited_actions, collect_targets, complete_checks, delta_targets
 from .render import ROLE_NAMES, render_markdown
@@ -366,19 +369,31 @@ class Run:
         schema, prompt = MDTDraft, 'orchestrator.md'
         original = None
         if previous is not None:
-            original = revision_view(previous) if historical else previous
+            historical = historical or isinstance(previous, dict)
+            parsed = MDTDraft.model_validate(previous)
+            original = revision_view(parsed) if historical else parsed
             schema, prompt = DraftRevision, 'revise.md'
             payload.update(draft_to_revise=original.model_dump(mode='json'), draft_sha256=digest(previous),
+                           original_section_counts={section: len(getattr(original, section)) for section in DRAFT_SECTIONS},
+                           original_action_indices={action.action_id: i for i, action in enumerate(original.actions)},
                            findings=[compact(finding) for finding in findings])
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
 
         def check(value):
+            if original is not None:
+                indices = [i for field in DRAFT_SECTIONS for edit in getattr(value, field) for i in edit.finding_indices]
+                if any(i >= len(findings) for i in [*indices, *value.no_action_reason_finding_indices]):
+                    raise OutputValidationError('edit finding_indices must refer to the supplied initial findings')
+                if value.no_action_reason_finding_indices and not value.no_action_reason:
+                    raise OutputValidationError('link findings to the actual replacement no_action_reason')
             draft = apply_revision(original, value) if original is not None else value
             validate_dispositions(draft, self.specialists)
             validate_draft_structure(draft)
             validate_refs(draft, {span.id for span in self.spans}, {item.id for item in self.evidence})
-            draft.actions = action_statuses(draft.actions, targets, checks)
+            fresh_ids = {edit.replacement.action_id for edit in value.actions
+                         if edit.replacement and edit.replacement.pharmacy_change} if original is not None else set()
+            draft.actions = action_statuses(draft.actions, targets, checks, fresh_ids=fresh_ids)
             return draft
 
         draft, _ = self.generate(stage, 'orchestrator', schema, prompt, payload, check=check)
@@ -423,31 +438,37 @@ class Run:
             self.skip(stage, 'evidence_auditor', '没有生成可审核的主席稿。')
             return None
         targets = audit_targets(draft, self.specialists)
+        repeated = repeated_source_assertions(draft, self.specialists)
+        corrected = corrective_targets(draft) - repeated
+        action_ids = {action.action_id for action in draft.actions}
+        eligible = [action.action_id for action in draft.actions if action.pharmacy_match
+                    and action.pharmacy_match.status in {'conditional', 'reviewed'}]
         identifier = digest(draft)
         pharmacy_targets, _ = self.pharmacy_coverage()
         payload = {**self.context(), 'draft': draft.model_dump(mode='json'), 'draft_sha256': identifier,
                    'upstream_opinions': upstream_view(self.specialists), 'audit_targets': targets,
+                   'source_opinion_targets': sorted(corrected), 'eligible_pharmacy_action_ids': eligible,
+                   'corrected_assertions_repeated_in_decision': sorted(repeated),
                    'pharmacy_targets': [compact(target) for target in pharmacy_targets],
                    'pharmacy_delta_checks': [compact(check) for check in self.delta_checks]}
         prior_findings = [*prior.findings, *prior.unresolved_prior_findings] if prior else []
         if prior is not None:
+            if digest(initial) != prior.draft_sha256:
+                raise ValueError('prior review does not correspond to the supplied original draft')
             payload['prior_findings'] = [compact(finding) for finding in prior_findings]
             payload['prior_draft_sha256'] = prior.draft_sha256
-            payload['prior_draft'] = initial.model_dump(mode='json')
+            payload['prior_draft'] = initial if isinstance(initial, dict) else initial.model_dump(mode='json')
             if edits is not None:
                 payload['revision_edits'] = compact(edits)
 
         def check(output):
-            if any(finding.target not in targets for finding in output.findings):
-                raise OutputValidationError('audit finding must reference a supplied target')
-            if any(finding.scope == 'source_opinion' and finding.target not in corrective_targets(draft)
-                   for finding in output.findings):
-                raise OutputValidationError('source_opinion requires an exact sourced Chair correction or nonadoption')
-            proposed = {action.action_id for action in draft.actions if action.pharmacy_match
-                        and action.pharmacy_match.status in {'conditional', 'reviewed'}}
+            invalid = [i for i, finding in enumerate(output.findings) if finding.target not in targets]
+            if invalid:
+                raise OutputValidationError(f'findings at indices {invalid} must use exact paths from audit_targets. '
+                                            'Specialist action paths use proposed_actions.')
             confirmed = output.confirmed_pharmacy_actions
-            if len(set(confirmed)) != len(confirmed) or not set(confirmed) <= proposed:
-                raise OutputValidationError('confirmed_pharmacy_actions must use distinct eligible action IDs')
+            if len(set(confirmed)) != len(confirmed) or not set(confirmed) <= action_ids:
+                raise OutputValidationError(f'confirmed_pharmacy_actions must use distinct IDs from eligible_pharmacy_action_ids: {eligible}')
             if isinstance(output, ReReviewOutput):
                 resolved = output.resolved_prior_findings
                 if len(set(resolved)) != len(resolved) or not set(resolved) <= set(range(len(prior_findings))):
@@ -456,9 +477,25 @@ class Run:
 
         schema = AuditorOutput if initial is None else ReReviewOutput
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check)
-        findings = list(result.findings) if result else []
-        unresolved = unresolved_findings(initial, draft, prior_findings, result) if prior else []
-        return ReviewRecord(draft_sha256=identifier, execution=record, findings=findings,
+        # Retain the submitted opinion in roles/. Apply only verifiable bindings to the effective review.
+        notes = []
+        if result:
+            findings = list(result.findings)
+            for index, finding in enumerate(findings):
+                if finding.scope == 'source_opinion' and finding.target not in corrected:
+                    findings[index] = finding.model_copy(update={'scope': 'decision'})
+                    reason = ('原意见的完整陈述仍逐字出现在有效综合稿中' if finding.target in repeated
+                              else '所指条目缺少有来源的主席纠正或不采纳记录')
+                    notes.append(f'第 {index + 1} 条原报为原始专科意见问题。{reason}，本稿仍按有效决策问题审阅。')
+            unsupported = [aid for aid in result.confirmed_pharmacy_actions if aid not in eligible]
+            if unsupported:
+                notes.append('药学确认缺少可继承的核对记录，相关行动仍按原核对状态展示。涉及 ' + '、'.join(unsupported))
+            result = result.model_copy(update={'findings': findings, 'confirmed_pharmacy_actions': [
+                aid for aid in result.confirmed_pharmacy_actions if aid in eligible]})
+        unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
+                                         repeated=repeated) if prior else []
+        return ReviewRecord(draft_sha256=identifier, execution=record, findings=result.findings if result else [],
+                            verification_notes=notes,
                             unresolved_prior_findings=unresolved,
                             confirmed_pharmacy_actions=result.confirmed_pharmacy_actions if result else [],
                             resolved_prior_findings=result.resolved_prior_findings if isinstance(result, ReReviewOutput) else [])
@@ -473,10 +510,6 @@ class Run:
         revision = self.chair(prepared, previous=initial, findings=review.findings)
         if revision is None:
             self.skip('re_review', 'evidence_auditor', '修订未产生有效稿件。')
-            return initial, review
-        if revision == initial:
-            self.write('drafts/revision.json', revision)
-            self.skip('re_review', 'evidence_auditor', '修订稿与已审核稿相同。')
             return initial, review
         initial_delta = self.delta_targets, self.delta_checks
         revision = self.review_changes(revision)
@@ -572,16 +605,20 @@ class Run:
         if draft:
             full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
                                 execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
+            folder = self.run_dir / 'drafts'
+            history = [ReviewRecord.model_validate_json(path.read_bytes())
+                       for filename in ('initial_review.json', 'revision_review.json')
+                       if (path := folder / filename).is_file()]
+            edits = (DraftRevision.model_validate_json((folder / 'revision_edits.json').read_bytes())
+                     if (folder / 'revision_edits.json').is_file() else None)
+            original = MDTDraft.model_validate_json((folder / 'initial.json').read_bytes()) if edits else None
             research = report.model_copy(update={
                 'decision': reviewed_draft, 'specialists': full_specialists, 'specialist_dispositions': draft.specialist_dispositions,
                 'pharmacy_delta_checks': self.delta_checks,
                 'audit_findings': [*review.findings, *review.unresolved_prior_findings] if reviewed else [],
+                'review_history': history, 'revision_edits': edits,
+                'selected_review_stage': review.execution.stage if reviewed else None,
             })
-            edits = None
-            original = None
-            if reviewed and review.execution.stage == 're_review':
-                edits = DraftRevision.model_validate_json((self.run_dir / 'drafts/revision_edits.json').read_text(encoding='utf-8'))
-                original = MDTDraft.model_validate_json((self.run_dir / 'drafts/initial.json').read_text(encoding='utf-8'))
             self.write('drafts/research_review.json', research)
             atomic_write_text(self.run_dir / 'drafts/research_review.md',
                               render_markdown(research, research=True, initial=original, revision_edits=edits))
