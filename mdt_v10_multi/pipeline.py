@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -20,13 +19,14 @@ from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, 
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repeated_source_assertions,
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences
-from .recovery import CandidateRecovery, LocalError, Problem
+from .recovery import CandidateRecovery
+from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
 from .pharmacy import (action_statuses, audited_actions, collect_targets, complete_checks, delta_targets,
                        supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
-    draft_has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
+    draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
     validate_draft_structure,
 )
 from .models import (
@@ -37,7 +37,6 @@ from .models import (
 
 PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
-INLINE_REF = re.compile(r'(?<![A-Za-z0-9])([PE]\d{4})(?![A-Za-z0-9])')
 
 
 def _json_value(value):
@@ -71,22 +70,9 @@ def _write_json(path, value):
     atomic_write_text(path, data + '\n')
 
 
-def validate_refs(value, patient_ids, evidence_ids):
-    def visit(node):
-        if isinstance(node, dict):
-            for field, child in node.items():
-                if field in {'p_refs', 'e_refs'}:
-                    allowed = patient_ids if field == 'p_refs' else evidence_ids
-                    if not isinstance(child, list) or any(not isinstance(ref, str) or ref not in allowed for ref in child):
-                        raise OutputValidationError(f'{field} contains a reference outside the visible source view')
-                visit(child)
-        elif isinstance(node, list):
-            for child in node:
-                visit(child)
-        elif isinstance(node, str) and set(INLINE_REF.findall(node)) - (patient_ids | evidence_ids):
-            raise OutputValidationError('inline reference outside the visible source view')
-
-    visit(value.model_dump(mode='json') if isinstance(value, BaseModel) else value)
+def stage_prompt(instruction, payload):
+    visible = {key: value for key, value in payload.items() if key not in ('draft_sha256', 'prior_draft_sha256')}
+    return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
 
 
 class RunResult(StrictModel):
@@ -231,7 +217,6 @@ class Run:
         first_candidate = len(self.llm.candidates)
         p_refs = [row['id'] for row in payload['patient_spans']]
         e_refs = [row['id'] for row in payload['evidence']]
-        patient_ids, evidence_ids = set(p_refs), set(e_refs)
         start = time.monotonic()
         prompt_hash = None
         output = None
@@ -243,10 +228,6 @@ class Run:
         later = [name for name in INITIAL_STAGES if name != stage and name not in {row.stage for row in self.stages}]
         LOGGER.info('stage %s starting, upcoming=%s', stage, ','.join(later) or 'finalize or review if needed')
 
-        def validate(value):
-            validate_refs(value, patient_ids, evidence_ids)
-            return check(value) if check else value
-
         refs = refs if refs is not None else LocalReferences()
 
         def before_request(request_model, current_prompt):
@@ -257,29 +238,30 @@ class Run:
             attempt = 1 + len(self.budget.calls) - first_call
             self.write(f'roles/{stage}/request_{attempt}.json', {'prompt': current_prompt, 'schema': wire_schema})
 
-        recovery = CandidateRecovery(stage, schema, refs, payload,
-                                     lambda raw: validate_refs(raw, patient_ids, evidence_ids), validate, before_request)
+        def make_recovery():
+            return CandidateRecovery(stage, schema, refs, payload, validate=check, before_request=before_request)
+
+        recovery = make_recovery()
 
         try:
             instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
             if isinstance(self.provider, StageBoyue):
                 self.provider.stage = stage
 
-            def make_prompt():
-                return instruction + INPUT_SEPARATOR + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
-
-            prompt = make_prompt()
+            prompt = stage_prompt(instruction, payload)
             if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
                 # The logical retry reuses the patient record and can add validation feedback.
-                while catalog and self.provider.estimate_input_tokens(response_model=schema, prompt=prompt) > retry_input_limit - 512:
+                while catalog and self.provider.estimate_input_tokens(response_model=recovery.contract.schema, prompt=prompt) > retry_input_limit - 512:
                     catalog.pop()
-                    prompt = make_prompt()
+                    recovery = make_recovery()
+                    prompt = stage_prompt(instruction, payload)
             prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
-            wire_schema = schema.model_json_schema()
+            request_model = recovery.contract.schema
+            wire_schema = request_model.model_json_schema()
             if isinstance(self.provider, StageBoyue):
-                wire_schema = self.provider._body(schema, prompt)['tools'][0]['function']['parameters']
+                wire_schema = self.provider._body(request_model, prompt)['tools'][0]['function']['parameters']
             self.budget.start_stage(stage, wire_schema, self.reserve_after(stage), draft_sha256=payload.get('draft_sha256'))
             if refs.by_id:
                 self.write(f'roles/{stage}/references.json', {
@@ -287,7 +269,7 @@ class Run:
                     'draft_sha256': payload.get('draft_sha256'), 'view_sha256': digest(payload),
                     'specialist_output_hashes': {r.record.role: r.record.output_sha256 for r in refs.specialists},
                     'targets': refs.by_id, 'prior_findings': recovery.findings})
-            output = self.llm.generate(stage=stage, response_model=schema, prompt=prompt, recovery=recovery)
+            output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery)
             self.last_submission = recovery.accepted_input
             if isinstance(output, MDTDraft) and recovery.isolated:
                 output = output.model_copy(update={'unresolved_items': [*output.unresolved_items, *recovery.isolated]})
@@ -323,7 +305,11 @@ class Run:
         try:
             if error_detail:
                 self.write(f'{role_dir}/error.json', {'error': error_detail})
-            self.write(f'{role_dir}/candidates.json', self.llm.candidates[first_candidate:])
+            candidates = self.llm.candidates[first_candidate:]
+            self.write(f'{role_dir}/candidates.json', candidates)
+            self.write(f'{role_dir}/recovery.json', {'original_candidate': candidates[0]['value'] if candidates else None,
+                       'validation_attempts': recovery.attempts, 'final_status': status,
+                       'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {}})
             if isinstance(self.provider, StageBoyue):
                 replies = self.provider.responses[wire_start:]
                 self.write(f'{role_dir}/provider_outputs.json', replies)
@@ -388,7 +374,7 @@ class Run:
         stage = 'orchestrator' if previous is None else 'revise'
         targets, checks = self.pharmacy_coverage()
         original = revision_view(MDTDraft.model_validate(previous)) if previous is not None else None
-        refs = LocalReferences(self.specialists, targets, original)
+        refs = LocalReferences(self.specialists, targets, original, revision=original is not None)
         payload = {**self.context(), 'prepare_limitations': prepared.limitations,
                    'upstream_opinions': refs.specialist_view(self.specialists),
                    'pharmacy_checks': refs.checks_view(checks),
@@ -399,8 +385,6 @@ class Run:
             historical = historical or isinstance(previous, dict)
             schema, prompt = DraftRevision, 'revise.md'
             payload.update(draft_to_revise=refs.draft_view(original), draft_sha256=digest(previous),
-                           original_section_counts={section: len(getattr(original, section)) for section in DRAFT_SECTIONS},
-                           original_action_indices={action.action_id: i for i, action in enumerate(original.actions)},
                            findings=refs.findings_view(findings))
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
@@ -413,13 +397,14 @@ class Run:
                 if value.no_action_reason_finding_indices and not value.no_action_reason:
                     raise OutputValidationError('link findings to the actual replacement no_action_reason')
             draft = apply_revision(original, value) if original is not None else value
-            try:
-                validate_dispositions(draft, self.specialists)
-                validate_draft_structure(draft)
-            except LocalError as exc:
-                if original is None:
-                    raise
-                raise LocalError(*revision_problems(original, value, exc.problems)) from exc
+            problems = []
+            for validator in (lambda d: validate_dispositions(d, self.specialists), validate_draft_structure):
+                try:
+                    validator(draft)
+                except LocalError as exc:
+                    problems.extend(exc.problems)
+            if problems:
+                raise LocalError(*(revision_problems(original, value, problems) if original is not None else problems))
             validate_refs(draft, {span.id for span in self.spans}, {item.id for item in self.evidence})
             fresh_ids = {edit.replacement.action_id for edit in value.actions
                          if edit.replacement and edit.replacement.pharmacy_change} if original is not None else set()
@@ -432,7 +417,7 @@ class Run:
         return draft
 
     def non_specialist_isolations(self):
-        return [item.model_dump(mode='json') for record in self.stages
+        return [item.notice() for record in self.stages
                 if record.stage in ('prepare', 'pharmacy_delta') for item in record.isolated_items]
 
     def review_changes(self, draft):
@@ -492,7 +477,7 @@ class Run:
             payload['prior_draft_sha256'] = prior.draft_sha256
             payload['prior_draft'] = prior_refs.draft_view(prior_draft)
             if edits is not None:
-                payload['revision_edits'] = prior_refs.edits_view(edits)
+                payload['revision_edits'] = prior_refs.edits_view(edits, refs)
 
         def check(output):
             confirmed = output.confirmed_pharmacy_actions
@@ -617,10 +602,13 @@ class Run:
         patient = {span.id: span.text for span in self.spans}
         timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
+        held_limits = [msg for msg in prepared.limitations if has_unstructured_instruction(msg)]
+        if held_limits:
+            limitations.append('准备阶段限制中含待核实的执行参数，原文见授权研究稿。')
         decision = None
         if safe:
             actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of)
-            withheld = len(actions) != len(draft.actions) or draft_has_unstructured_instruction(draft)
+            withheld = len(actions) != len(draft.actions) or draft_has_unstructured_instruction(draft, patient)
             if withheld:
                 limitations.append('部分行动的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动和综合时序。')
             if withheld:
@@ -630,11 +618,11 @@ class Run:
                     decision = MDTDraft(current_status=[summary], timeline=timeline, actions=actions)
             else:
                 decision = reviewed_draft
-                limitations.extend(prepared.limitations)
+                limitations.extend(msg for msg in prepared.limitations if msg not in held_limits)
         else:
             withheld = bool(draft and draft.actions)
         evidence_limited = not self.evidence and bool(draft and draft.actions)
-        status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited else 'complete'
+        status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited or held_limits else 'complete'
         if draft is None:
             review_status = 'not_generated'
         elif not reviewed:
@@ -668,6 +656,7 @@ class Run:
             original = MDTDraft.model_validate_json((folder / 'initial.json').read_bytes()) if edits else None
             research = report.model_copy(update={
                 'decision': reviewed_draft, 'specialists': full_specialists,
+                'limitations': [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)],
                 'specialist_dispositions': draft.specialist_dispositions if draft else [],
                 'isolated_items': isolated,
                 'pharmacy_delta_checks': self.delta_checks,

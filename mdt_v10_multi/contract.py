@@ -1,0 +1,170 @@
+"""V10.1 function parameters and reference vocabulary for one visible source snapshot."""
+from __future__ import annotations
+
+from copy import copy
+from functools import reduce
+from operator import or_
+from types import UnionType
+from typing import Annotated, Literal, Union, get_args, get_origin
+
+from pydantic import BaseModel, Field, create_model
+from typing_extensions import TypeAliasType
+
+from mdt_v10.models import StrictModel
+from .interface import finding_id
+from .models import (ActionProposal, AuditFinding, ClinicalRoles, DraftRevision, EvidenceTask,
+                     MDTAction, MolecularEvidenceQuery, PharmacyCheck, Procedure, SpecialistDifference,
+                     SpecialistDisposition, TOOL_ARGUMENTS)
+from .validation import validate_refs
+
+
+# These aliases are local to one answer. A descriptive key can be used before a formal ID exists.
+ActionKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
+TaskRole = TypeAliasType('TaskRole', EvidenceTask.model_fields['role'].annotation)
+
+
+def vocabulary(name, values):
+    values = tuple(sorted(set(values)))
+    # A required reference with an empty domain has no valid scalar value. Lists can still be empty.
+    scalar = Literal[values] if values else Annotated[str, Field(min_length=1, max_length=0)]
+    return TypeAliasType(name, scalar)
+
+
+class RequestContract:
+    """Use the same Pydantic field types for provider parameters, local intake and patches."""
+    def __init__(self, stage, schema, refs, payload):
+        self.stage = stage
+        self.paths = dict(refs.by_id)
+        self.patient = frozenset(row['id'] for row in payload['patient_spans'])
+        self.evidence = frozenset(row['id'] for row in payload['evidence'])
+        self.corpora = frozenset(row['corpus_id'] for row in payload.get('available_guidelines', []))
+        findings = payload.get('prior_findings', payload.get('findings', []))
+        self.findings = {finding_id(i): i for i in range(len(findings))}
+        if {row['finding_id'] for row in findings} != self.findings.keys():
+            raise ValueError('findings view does not match its original snapshot')
+        self.rx = frozenset(row['id'] for row in payload.get('pharmacy_targets', []) if row['id'] in self.paths)
+        self.active_roles = {r.record.role for r in refs.specialists if r.opinion and r.record.execution_status == 'completed'}
+        self.specialist = {key for key, path in self.paths.items()
+                           if path.startswith('specialists/') and path.split('/')[1] in self.active_roles}
+        self.audit = {key for key, path in self.paths.items() if not key.startswith('RX')}
+        # Canonical positions belong to the original snapshot, independent of display order.
+        self.originals = {}
+        self.actions = {}
+        for section, rows in payload.get('draft_to_revise', {}).items():
+            if section not in DraftRevision.model_fields or not isinstance(rows, list):
+                continue
+            labels = [row['target_id'] for row in rows]
+            indices = refs.originals.get(section, {})
+            if len(labels) != len(set(labels)) or set(labels) != indices.keys():
+                raise ValueError('revision view does not match its original snapshot')
+            self.originals[section] = dict(indices)
+        if 'draft_to_revise' in payload:
+            self.actions = {label: formal for formal, label in refs.action_labels.items()}
+        self.domains = {field: vocabulary(name, values) for field, name, values in (
+            ('p_refs', 'PatientSource', self.patient), ('e_refs', 'ExternalSource', self.evidence),
+            ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', self.findings),
+            ('rx', 'PharmacyTargetId', self.rx), ('s', 'SpecialistItem', self.specialist),
+            ('audit', 'AuditTarget', self.audit), ('existing_action', 'OriginalAction', self.actions),
+            ('confirmed_pharmacy_actions', 'ReviewedAction', [r['target_id'] for r in payload.get('draft', {}).get('actions', [])]))}
+        self._models = {}
+        self.schema = self._model(schema)
+
+    def validate_sources(self, value):
+        validate_refs(value, self.patient, self.evidence)
+
+    def dependent_edits(self, section, indices, action_keys, *, pending_keys):
+        """Only missing edits to these original dependents may be appended to the first answer."""
+        targets = [label for label, index in self.originals[section].items() if index in indices]
+        edit_type, = get_args(self.schema.model_fields[section].annotation)
+        fields = {'target_id': (vocabulary('Affected' + section.title(), targets), ...)}
+        item_type = next(t for t in get_args(edit_type.model_fields['replacement'].annotation) if t is not type(None))
+        if 'action_refs' in item_type.model_fields:
+            allowed = vocabulary('RetainedAction', action_keys)
+            linked = list[allowed | ActionKey] if pending_keys else list[allowed]
+            links = Field(min_length=1) if section == 'sequence' else Field(default_factory=list)
+            item_type = create_model('Linked' + item_type.__name__, __base__=item_type, action_refs=(linked, links))
+            fields['replacement'] = (item_type | None, ...)
+        constrained = create_model('Dependent' + edit_type.__name__, __base__=edit_type, **fields)
+        return Annotated[list[constrained], Field(min_length=len(targets), max_length=len(targets))]
+
+    def _type(self, annotation):
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            return self._model(annotation)
+        args = get_args(annotation)
+        origin = get_origin(annotation)
+        if origin is list:
+            return list[self._type(args[0])]
+        if origin in (Union, UnionType):
+            return reduce(or_, (self._type(member) for member in args))
+        return annotation
+
+    def _task(self):
+        branches = []
+        for provider, applicable in TOOL_ARGUMENTS.items():
+            names = {'provider', 'query', 'role', 'p_refs'} | applicable
+            fields = self._fields(EvidenceTask, names=names)
+            fields['provider'] = (Literal[provider], ...)
+            fields['role'] = (TaskRole, ...)
+            if provider == 'pubmed':
+                fields['external_terms'] = (fields['external_terms'][0], Field(min_length=1, max_length=6))
+            elif provider == 'oncokb':
+                fields['molecular'] = (self._model(MolecularEvidenceQuery), ...)
+                fields['p_refs'] = (list[self.domains['p_refs']], Field(min_length=1))
+            branches.append(create_model(provider.title() + 'Task', __base__=StrictModel, **fields))
+        return Annotated[Union[tuple(branches)], Field(discriminator='provider')]
+
+    def _model(self, model, section=None):
+        key = (model, section)
+        if key not in self._models:
+            if model is EvidenceTask:
+                self._models[key] = self._task()
+            else:
+                name = section.title().replace('_', '') + 'Edit' if section else model.__name__
+                self._models[key] = create_model(name, __base__=StrictModel, **self._fields(model, section=section))
+        return self._models[key]
+
+    def _fields(self, model, *, section=None, names=None):
+        fields = {}
+        for name, field in model.model_fields.items():
+            if names is not None and name not in names:
+                continue
+            if name in ('pharmacy_match', 'pharmacy_review_status', 'pharmacy_procedure', 'unresolved_items'):
+                continue
+            if name == 'role' and self.stage in ClinicalRoles and 'specialty_details' in model.model_fields:
+                continue
+            definition = copy(field)
+            if name == 'execution_status' and self.stage in ClinicalRoles:
+                name, annotation = 'applicability', Literal['applicable', 'not_applicable']
+                definition = Field(default='applicable', description='Clinical applicability of this specialty.')
+            elif name in ('p_refs', 'e_refs', 'corpus_ids', 'confirmed_pharmacy_actions'):
+                annotation = list[self.domains[name]]
+            elif model is DraftRevision and get_origin(field.annotation) is list and 'finding_indices' not in name:
+                item = get_args(field.annotation)[0]
+                annotation = list[self._model(item, section=name)]
+            elif section and name == 'index':
+                name = 'target_id'
+                annotation = vocabulary(section.title().replace('_','') + 'Target', self.originals.get(section, ())) | None
+                definition = Field(description='Reference attached to the original item. Use null to append.')
+            elif name in ('finding_indices', 'no_action_reason_finding_indices', 'resolved_prior_findings'):
+                name = {'resolved_prior_findings':'resolved_finding_ids'}.get(name, name.replace('indices', 'ids'))
+                annotation = list[self.domains['findings']]
+                definition.description = 'Distinct references attached to the original findings.'
+            elif model is MDTAction and name == 'action_id':
+                name, annotation = 'action_key', ActionKey | None
+                definition = Field(default=None, description='Optional short semantic key for links in this submission.')
+            elif model is SpecialistDifference and name == 'roles':
+                annotation = list[vocabulary('CompletedSpecialty', self.active_roles)]
+            elif name == 'action_ids':
+                name = 'action_refs'
+                element = (self.domains['existing_action'] | ActionKey) if self.actions else ActionKey
+                annotation = list[element]
+                definition.description = 'References to original actions or semantic keys from this answer.'
+            elif issubclass(model, ActionProposal) and name == 'procedure':
+                annotation = Procedure | None
+            elif name == 'target' and model in (AuditFinding, PharmacyCheck, SpecialistDisposition):
+                annotation = self.domains[{AuditFinding:'audit', PharmacyCheck:'rx', SpecialistDisposition:'s'}[model]]
+                definition.description = 'Exact reference supplied alongside the corresponding item.'
+            else:
+                annotation = self._type(field.annotation)
+            fields[name] = (annotation, definition)
+        return fields

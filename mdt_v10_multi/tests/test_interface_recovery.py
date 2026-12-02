@@ -35,7 +35,9 @@ def test_typed_patch_preserves_other_items_and_real_error_positions(tmp_path):
     assert result.stages[0].candidate_integrity=='partial'
     assert read(result,'drafts/research_review.json')['isolated_items']==[raw]
     assert raw['submitted_json'] not in (result.run_dir/'report.md').read_text()
-    assert next(r[2] for r in provider.requests if r[0]=='evidence_auditor')['upstream_isolated_items']==[raw]
+    notice, = next(r[2] for r in provider.requests if r[0]=='evidence_auditor')['upstream_isolated_items']
+    assert notice == {'stage': 'prepare', 'section': 'evidence_tasks', 'status': 'unverified', 'reason': raw['reason']}
+    assert 'still invalid' not in str(notice)
     assert result.report.decision is None
 
 
@@ -57,8 +59,8 @@ def test_repair_fixes_only_the_submitted_procedure_risk(tmp_path):
 
 def test_one_invalid_disposition_keeps_draft_review_bound_and_default_restricted(tmp_path):
     initial=ScriptedProvider().reply('orchestrator',{})
-    step={'statement':'Retrieve report first','action_ids':['A1'],'p_refs':['P0001']}
-    item={'action_id':'A1','action':'Retrieve report','kind':'testing','intent':'consider','rationale':'Fixture','p_refs':['P0001']}
+    step={'statement':'Retrieve report first','action_refs':['retrieve'],'p_refs':['P0001']}
+    item={'action_key':'retrieve','action':'Retrieve report','kind':'testing','intent':'consider','rationale':'Fixture','p_refs':['P0001']}
     initial.update(actions=[item],sequence=[step],no_action_reason=None,specialist_dispositions=[
         {'target':'S002','disposition':'adopt','statement':'Valid opinion','p_refs':['P0001']},
         {'target':'RX005','disposition':'adopt','statement':'Unbound fixture','p_refs':['P0001']}])
@@ -68,7 +70,9 @@ def test_one_invalid_disposition_keeps_draft_review_bound_and_default_restricted
     assert len(draft['actions'])==len(draft['sequence'])==len(draft['specialist_dispositions'])==1
     assert draft['sequence'][0]['statement']==step['statement']
     isolated,=draft['unresolved_items']
-    assert isolated['location']=='specialist_dispositions/1' and 'prior.D001' in isolated['submitted_json']
+    assert isolated['location']=='specialist_dispositions/1' and 'RX005' in isolated['submitted_json']
+    patch = read(result, 'roles/orchestrator/candidates.json')[1]
+    assert patch['status'] == 'rejected' and patch['value'] == {'edit_1': 'prior.D001'}
     review=read(result,'drafts/initial_review.json')
     assert digest(draft)==review['draft_sha256']==result.report.selected_draft_sha256
     assert review['execution']['execution_status']=='completed' and result.report.decision is None
@@ -100,9 +104,9 @@ def test_prior_local_targets_are_rejected_in_current_audit(tmp_path):
 
 
 def test_object_in_revision_finding_ids_never_enters_a_retry(tmp_path):
-    edit = {'index': 0, 'replacement': {'statement': 'Fixture', 'p_refs': ['P0001']},
+    edit = { 'replacement': {'statement': 'Fixture', 'p_refs': ['P0001']},
             'reason': 'Fixture change', 'finding_ids': [{'extra': 'ForeignFixtureMarker'}]}
-    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=RevisingProvider({'revise': [{'current_status': [edit]}]}))
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=RevisingProvider({'revise': [lambda ctx: {'current_status': [{**edit, 'target_id': ctx['draft_to_revise']['current_status'][0]['target_id']}]}]}))
     assert 'ForeignFixtureMarker' not in read(result, 'roles/revise/request_2.json')['prompt']
 
 
@@ -110,14 +114,21 @@ def test_whole_sequence_edit_patch_uses_the_same_wire_finding_ids(tmp_path):
     initial = ScriptedProvider().reply('orchestrator', {})
     initial.pop('no_action_reason')
     initial['actions'] = [
-        {'action_id': aid, 'action': 'Check ' + aid, 'rationale': 'Fixture', 'kind': 'testing',
+        {'action_key': aid.lower(), 'action': 'Check ' + aid, 'rationale': 'Fixture', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']} for aid in ('A1', 'A2')]
-    step = {'statement': 'Check first', 'action_ids': ['A1'], 'p_refs': ['P0001']}
+    step = {'statement': 'Check first', 'action_refs': ['a1'], 'p_refs': ['P0001']}
     initial['sequence'] = [step]
-    withdraw = {'index': 0, 'replacement': None, 'reason': 'Fixture withdrawal', 'finding_ids': ['F001']}
-    fix = {'index': 0, 'replacement': {**step, 'action_ids': ['A2']},
-           'reason': 'Adjust the dependent sequence', 'finding_ids': ['F001']}
-    provider = RevisingProvider({'orchestrator': [initial], 'revise': [{'actions': [withdraw]}, {'edit_1': [fix]}]})
+    def withdraw(ctx):
+        target = ctx['draft_to_revise']['actions'][0]['target_id']
+        return {'actions': [{'target_id': target, 'replacement': None, 'reason': 'Fixture withdrawal', 'finding_ids': ['F001']}]}
+
+    def fix(ctx):
+        draft = ctx['draft_to_revise']
+        return {'edit_1': [{'target_id': draft['sequence'][0]['target_id'],
+                            'replacement': {**step, 'action_refs': [draft['actions'][1]['target_id']]},
+                            'reason': 'Adjust the dependent sequence', 'finding_ids': ['F001']}]}
+
+    provider = RevisingProvider({'orchestrator': [initial], 'revise': [withdraw, fix]})
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     edits = read(result, 'drafts/revision_edits.json')
     assert edits['actions'][0]['finding_indices'] == edits['sequence'][0]['finding_indices'] == [0]

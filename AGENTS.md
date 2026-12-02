@@ -5,6 +5,25 @@
 
 医院交付需要独立运行 Imaging、Primary Oncology、Molecular Pathology、Neurosurgery、Radiation、Oncology Pharmacy、Evidence Auditor 和 MDT Orchestrator。V10.1 简化各角色的工程执行、专科交接和审核。先按 [迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) 做设计和合成验证。实施改动后做一次独立对抗式复核，核对角色隔离、来源、失败路径、预算与最终报告所对应的审阅。真实病例及运行材料留在授权本地环境。
 
+## Agent-centric Interface Design
+
+Agent-facing interfaces should reflect the semantic structure of the task, rather than the implementation structure of the system. **让 Agent 处理语义复杂性，让程序吸收工程复杂性。**
+
+Any change to an Agent-facing interface must first evaluate whether the required information represents task semantics or leaks implementation details. Do not add model-facing fields merely because the Runtime requires them.
+
+Before adding retries, prompts, or schema fields to fix an Agent output error, audit the interface contract, responsibility allocation, and validation boundary first.
+
+| 原则 | 开发要求 |
+| --- | --- |
+| Semantic Abstraction | MUST 在实际任务对象旁提供语义、来源和本次可用的引用。MUST NOT 要求模型拼内部路径、定位数组下标或复制执行 ID。 |
+| Deterministic Offloading | Runtime MUST 分配正式身份、绑定引用、维护状态并装配结构。Agent 判断证据适用性、先后依赖、采纳与不确定性。程序 MUST NOT 猜测临床事实。 |
+| Contract Alignment | 首答、定点修复与本地验证 MUST 从同一请求快照取得允许值和工具参数。跨对象约束及安全验证 MUST 有可定位的验证边界。 |
+| Representation Separation | 模型操作语义视图，Runtime 操作规范对象，持久层保存原答、映射、实际改动和审阅配对。适配器 MUST 可分别测试。 |
+| Locality of Failure | MUST 检查来源、身份及依赖。独立条目可隔离并留存未核实原件。来源链、核心事实或整稿完整性损坏时 MUST 阻止接纳。 |
+| Targeted Repair | MUST 一次收集可独立发现的问题，只开放必要字段，由程序合并并完整复验。MUST 记录尝试、应用、隔离、接纳和失败。 |
+
+修改 Agent、工具、Schema、上下文、交接、身份、校验或失败恢复前 MUST 执行项目级 [agent-interface-audit](.agents/skills/agent-interface-audit/SKILL.md)。验证 MUST 覆盖实际请求、非法引用、同现多错、非目标字段保留、跨请求隔离和下游安全出口。历史原答、人工对照和医生验收分别计数。
+
 ## V10.0 单智能体参考基线
 
 > **基线分支** `v10-minimal-mdt`

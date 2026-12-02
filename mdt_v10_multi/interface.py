@@ -2,64 +2,30 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from uuid import uuid4
 
 from .decision import DRAFT_SECTIONS, specialist_targets
-from .models import ClinicalRoles, TOOL_ARGUMENTS
 
 
-def wire_schema(schema, stage):
-    """Project the frozen storage types into the function parameters the role actually fills."""
-    nodes = [schema, *schema.get('$defs', {}).values()]
-    for node in nodes:
-        props = node.get('properties', {})
-        if not props:
-            continue
-        for key in ('pharmacy_match', 'pharmacy_review_status', 'unresolved_items'):
-            props.pop(key, None)
-        if node is schema and stage in ClinicalRoles:
-            props.pop('role', None)
-        if 'pharmacy_procedure' in props:
-            risk = props.pop('pharmacy_procedure')
-            risk.pop('description', None)
-            props['procedure'] = {'anyOf': [{'type': 'object', 'additionalProperties': False,
-                'properties': {'name': props['procedure'], 'pharmacy_risk': risk},
-                'required': ['name', 'pharmacy_risk']}, {'type': 'null'}],
-                'description': 'Actual procedure and its pharmaceutical risk together. Unknown name stays null.'}
-        for old, new in (('finding_indices', 'finding_ids'), ('resolved_prior_findings', 'resolved_finding_ids'),
-                         ('no_action_reason_finding_indices', 'no_action_reason_finding_ids')):
-            if old in props:
-                del props[old]
-                props[new] = {'type': 'array', 'items': {'type': 'string', 'pattern': '^F[0-9]+$'},
-                              'description': 'F identifiers attached to the relevant original findings.'}
-        node['required'] = list(props)
-    definitions = schema.get('$defs', {})
-    definitions.pop('IsolatedItem', None)
-    task = definitions.get('EvidenceTask')
-    if task:
-        fields = task['properties']
-        branches = []
-        for provider, specific in TOOL_ARGUMENTS.items():
-            props = {k: v for k, v in fields.items() if k in {'role', 'query', 'p_refs'} | specific}
-            props['provider'] = {'type': 'string', 'enum': [provider]}
-            branches.append({'type': 'object', 'properties': props, 'required': list(props),
-                             'additionalProperties': False})
-        definitions['EvidenceTask'] = {'anyOf': branches}
-    return schema
+def finding_id(index):
+    return f'F{index + 1:03d}'
 
 
 class LocalReferences:
     """A mapping belongs to one request's source snapshot. Never search by similar text."""
-    def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False):
+    def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False, revision=False):
         self.by_path = {}
         self.by_id = {}
         self.specialists = specialists
         self.pharmacy = pharmacy
+        self.action_labels = {}
+        self.originals = {}
         for i, path in enumerate(specialist_targets(specialists), 1):
             self.add(path, f'S{i:03d}')
         for i, target in enumerate(pharmacy, 1):
             self.add(target.id, f'RX{i:03d}')
         if draft is not None:
-            prefix = 'prior.' if prior else ''
+            prefix = 'prior.' if prior else (f'T{uuid4().hex[:10]}.' if revision else '')
             self.add('report', prefix + 'report')
             self.add('no_action_reason', prefix + 'no_action_reason')
             count = 0
@@ -69,6 +35,9 @@ class LocalReferences:
                     count += 1
                     label = getattr(item, 'action_id', None) or f'D{count:03d}'
                     self.add(f'{field}/{i}', prefix + label)
+                    self.originals.setdefault(field, {})[prefix + label] = i
+                    if field == 'actions' and item.action_id is not None:
+                        self.action_labels[item.action_id] = prefix + label
 
     def add(self, path, label):
         if path in self.by_path or label in self.by_id:
@@ -99,8 +68,8 @@ class LocalReferences:
 
     def _label(self, path, value, key):
         row = dict(value) if isinstance(value, dict) else {'value': value}
-        if 'target' in row and isinstance(row['target'], str) and row['target'] in self.by_path:
-            row['target'] = self.by_path[row['target']]
+        if path.startswith('specialists/oncology_pharmacy/specialty_details/checks/'):
+            row['target'] = self.by_path.get(row['target'], 'unbound')
         return {key: self.by_path[path], **row}
 
     def pharmacy_view(self, targets):
@@ -112,8 +81,8 @@ class LocalReferences:
                 path = f'specialists/{owner}/proposed_actions/{position}'
                 if path in self.by_path:
                     row['action_ref'] = self.by_path[path]
-                elif owner.startswith('chair') and position in self.by_id and self.by_id[position].startswith('actions/'):
-                    row['action_ref'] = position
+                elif owner.startswith('chair') and position in self.action_labels:
+                    row['action_ref'] = self.action_labels[position]
             rows.append({'id': self.by_path[target.id], **row})
         return rows
 
@@ -130,8 +99,10 @@ class LocalReferences:
             rows.append(row)
         return rows
 
-    def draft_view(self, draft, *, historical=False):
+    def draft_view(self, draft):
         result = draft.model_dump(mode='json')
+        if draft.unresolved_items:
+            result['unresolved_items'] = [item.notice() for item in draft.unresolved_items]
         for field in DRAFT_SECTIONS:
             for index, value in enumerate(result[field]):
                 path = f'{field}/{index}'
@@ -142,26 +113,34 @@ class LocalReferences:
                 if field == 'actions' and row.get('pharmacy_match'):
                     match = row['pharmacy_match']
                     match['check_targets'] = [self.by_path.get(k, 'unbound') for k in match['check_targets']]
-                if not historical:
-                    row['target_id'] = label
+                if field == 'actions':
+                    row.pop('action_id', None)
+                if field in ('sequence', 'decision_gaps'):
+                    row['action_refs'] = [self.action_labels.get(key, 'unbound') for key in row.pop('action_ids')]
+                row['target_id'] = label
                 result[field][index] = row
         return result
 
     def findings_view(self, findings):
         return [{**finding.model_dump(mode='json'), 'target': self.by_path.get(finding.target, 'unbound'),
-                 'finding_id': f'F{i:03d}'} for i, finding in enumerate(findings, 1)]
+                 'finding_id': finding_id(i)} for i, finding in enumerate(findings)]
 
-    def edits_view(self, edits):
+    def edits_view(self, edits, current):
         value = deepcopy(edits.model_dump(mode='json', exclude_defaults=True))
         for field in DRAFT_SECTIONS:
             for edit in value.get(field, []):
+                index = edit.pop('index')
+                edit['target_id'] = self.by_path[f'{field}/{index}'] if index is not None else None
                 if 'finding_indices' in edit:
-                    edit['finding_ids'] = [f'F{i+1:03d}' for i in edit.pop('finding_indices')]
+                    edit['finding_ids'] = [finding_id(i) for i in edit.pop('finding_indices')]
                 replacement = edit.get('replacement')
                 if field == 'specialist_dispositions' and replacement:
                     replacement['target'] = self.by_path.get(replacement['target'], 'unbound')
                 if field == 'actions' and replacement:
                     replacement.pop('pharmacy_match', None)
+                    replacement['target_id'] = current.action_labels[replacement.pop('action_id')]
+                if field in ('sequence', 'decision_gaps') and replacement:
+                    replacement['action_refs'] = [current.action_labels[key] for key in replacement.pop('action_ids', [])]
         if 'no_action_reason_finding_indices' in value:
-            value['no_action_reason_finding_ids'] = [f'F{i+1:03d}' for i in value.pop('no_action_reason_finding_indices')]
+            value['no_action_reason_finding_ids'] = [finding_id(i) for i in value.pop('no_action_reason_finding_indices')]
         return value

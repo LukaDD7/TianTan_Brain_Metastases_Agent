@@ -10,7 +10,7 @@ from mdt_v10.models import StrictModel
 
 from .evidence import LABEL_ALIASES, label_identity, matches_label_form, normalized
 from .models import DrugComponent, EvidenceParameter, MDTAction, MedicationUse, PRef, PharmacyCheck, PharmacyMatch, ProcedureSafety
-from .recovery import LocalError, Problem
+from .validation import LocalError, pharmacy_check_problems
 
 
 class MedicationReport(StrictModel):
@@ -187,17 +187,11 @@ def _sourced_check(target, check, evidence):
 def complete_checks(checks, targets, evidence, *, field=('checks',)):
     allowed = {target.id: target for target in targets}
     assigned = {}
-    ids = [check.target for check in checks]
-    problems = []
-    for i, check in enumerate(checks):
-        row = (*field, i)
-        if check.target not in allowed or ids.count(check.target) > 1:
-            problems.append(Problem((*row, 'target'), 'pharmacy check target must be unique and supplied', str, row))
-            continue
+    problems = list(pharmacy_check_problems([check.model_dump() for check in checks], allowed, field))
+    if problems:
+        raise LocalError(*problems)
+    for check in checks:
         target = allowed[check.target]
-        if not (set(check.p_refs) & set(target.p_refs)):
-            problems.append(Problem((*row, 'p_refs'), 'pharmacy check must cite a patient source from the target', list[PRef], row))
-            continue
         if target.kind == 'actual_medication' and check.status in {'reviewed', 'conditional'}:
             # Keep any external rule separate from the patient evidence of actual use.
             quote = (check.support_excerpt or '').strip()
@@ -213,8 +207,6 @@ def complete_checks(checks, targets, evidence, *, field=('checks',)):
                     'assessment': '同一用药的来源状态有分歧，需对账。' + check.assessment})
         # A negative safety assessment is retained for independent verification even if it relies on P alone.
         assigned[check.target] = check
-    if problems:
-        raise LocalError(*problems)
     return [assigned.get(target.id) or PharmacyCheck(target=target.id, status='unreviewed',
             assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs) for target in targets]
 

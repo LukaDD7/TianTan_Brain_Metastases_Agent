@@ -17,7 +17,6 @@ from mdt_v10.llm import BudgetExhausted, RequestBudget
 from mdt_v10.models import ProviderResponse, RunConfig, TokenUsage, ToolCallRecord
 
 from .models import ModelRequest
-from .interface import wire_schema
 
 LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
@@ -104,12 +103,14 @@ class StageBoyue(BoyueProvider):
         self.execution_id = uuid4().hex
         return prompt
 
+    def _parameters(self, response_model):
+        schema = response_model.model_json_schema()
+        _compact_schema(schema)
+        return schema
+
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
         body['max_tokens'] = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
-        schema = body['tools'][0]['function']['parameters']
-        _compact_schema(schema)
-        wire_schema(schema, self.stage)
         if self.execution_id:
             # The forced function name binds the response to this dispatch without a clinical output field.
             name = f'{response_model.__name__[:30]}_{self.execution_id}'

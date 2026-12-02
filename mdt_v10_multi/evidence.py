@@ -18,8 +18,8 @@ from mdt_v10.llm import BudgetExhausted, OutputValidationError
 from mdt_v10.models import EvidenceCandidate, LabelDrug, StrictModel
 from mdt_v10.retrieval import LiveEvidenceProvider
 
-from .models import ClinicalRole, ERef, EvidenceTask, PRef, PublicPaper, SearchTerm, MolecularEvidenceQuery
-from .recovery import LocalError, Problem
+from .models import ClinicalRole, ERef, EvidenceTask, PRef, PublicPaper
+from .validation import LocalError, task_problems
 
 LOGGER = logging.getLogger(__name__)
 
@@ -296,21 +296,8 @@ class RunEvidence:
                 or preparation.decision_gaps or preparation.limitations):
             raise OutputValidationError('preparation requires a sourced finding, evidence plan, or explicit limitation')
         known_ids = {item['corpus_id'] for item in visible_catalog}
-        problems = []
-        for i, task in enumerate(preparation.evidence_tasks):
-            row = ('evidence_tasks', i)
-            if set(task.corpus_ids) - known_ids:
-                problems.append(Problem((*row, 'corpus_ids'), 'use exact IDs from available_guidelines, or [] for cross-corpus search', list[str], row))
-            if task.provider == 'pubmed' and not task.external_terms:
-                problems.append(Problem((*row, 'external_terms'), 'PubMed requires controlled search terms', list[SearchTerm], row))
-            if task.fallback_terms and (task.provider != 'pubmed' or not (task.fallback_purpose or '').strip()
-                                        or set(task.fallback_terms) >= set(task.external_terms)):
-                problems.append(Problem((*row, 'fallback_terms'), 'PubMed fallback requires a medical purpose and a reformulation beyond adding terms; omit unused fallback with []', list[SearchTerm], row))
-            if task.provider == 'oncokb' and (not task.molecular or not task.p_refs):
-                if not task.molecular:
-                    problems.append(Problem((*row, 'molecular'), 'OncoKB requires an explicit sourced molecular result', MolecularEvidenceQuery, row))
-                if not task.p_refs:
-                    problems.append(Problem((*row, 'p_refs'), 'supply the P source for the molecular result', list[PRef], row))
+        problems = [issue for i, task in enumerate(preparation.evidence_tasks)
+                    for issue in task_problems(task.model_dump(), ('evidence_tasks', i), known_ids)]
         if problems:
             raise LocalError(*problems)
         return preparation

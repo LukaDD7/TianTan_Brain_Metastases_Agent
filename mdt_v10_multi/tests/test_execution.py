@@ -26,6 +26,8 @@ class ScriptedProvider:
         self.requests.append((stage, instruction, context, response_model))
         overrides = self.overrides.get(stage, [])
         result = overrides.pop(0) if overrides else self.reply(stage, context)
+        if callable(result):
+            result = result(context)
         if isinstance(result, Exception):
             raise result
         if isinstance(result, ProviderResponse):
@@ -88,7 +90,8 @@ def test_role_isolation_execution_and_complete_audit_input(tmp_path):
     draft = read(result, 'drafts/initial.json')
     review = read(result, 'drafts/initial_review.json')
     assert_annotated_draft(contexts['evidence_auditor']['draft'], draft)
-    assert review['draft_sha256'] == digest(draft) == contexts['evidence_auditor']['draft_sha256']
+    assert review['draft_sha256'] == digest(draft) == review['execution']['draft_sha256']
+    assert 'draft_sha256' not in contexts['evidence_auditor']
     assert result.report.input_sha256 == sha256(PATIENT).hexdigest()
     assert result.report.patient_sources[1].start == PATIENT.index(b'2026-01-02')
     assert not result.report.clinical_approval
@@ -244,7 +247,15 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
     assert first['status'] == 'failed'
     assert first['input_tokens'] == (None if invalid == 'usage_shape' else 80)
     wire_schema = sent[0]['tools'][0]['function']['parameters']
-    assert set(wire_schema['required']) == set(wire_schema['properties'])
+    from mdt_v10_multi.contract import RequestContract
+    from mdt_v10_multi.interface import LocalReferences
+    from mdt_v10_multi.models import Preparation
+    payload = decode_context(sent[0]['messages'][1]['content'])[0]
+    expected = RequestContract('prepare', Preparation, LocalReferences(), payload).schema
+    from mdt_v10_multi.budget import _compact_schema
+    expected_schema = expected.model_json_schema()
+    _compact_schema(expected_schema)
+    assert wire_schema == expected_schema  # Including each tool branch and its required fields.
     assert 'title' not in wire_schema
     assert first['schema_sha256'] == sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
     assert calls[-1]['draft_sha256'] == read(result, 'drafts/initial_review.json')['draft_sha256']

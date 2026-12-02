@@ -2,34 +2,21 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import replace
+from typing import Annotated, get_args, get_origin
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
-from .models import ClinicalRoles, IsolatedItem, Procedure
-
-
-@dataclass(frozen=True)
-class Problem:
-    path: tuple
-    reason: str
-    annotation: Any = str
-    isolate: tuple | None = None
-
-
-class LocalError(OutputValidationError):
-    def __init__(self, *problems):
-        self.problems = problems
-        super().__init__(' | '.join(f'{location(p.path)}: {p.reason}' for p in problems))
-
-
-def location(path):
-    return '/'.join(map(str, path))
+from .contract import RequestContract, ActionKey, vocabulary
+from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction,
+                     ObservationTiming, PatientFinding, TOOL_ARGUMENTS)
+from .validation import (LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems,
+                         location, pharmacy_check_problems, require_decision_content, task_problems)
 
 
 def at(value, path):
@@ -60,6 +47,15 @@ def check_error_shape(exc):
             raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema') from exc
 
 
+def discard_legacy_field(row, key, model):
+    value = row.pop(key)
+    if contains_object(value):
+        try:
+            TypeAdapter(model.model_fields[key].rebuild_annotation()).validate_python(value)
+        except ValidationError as exc:
+            raise OutputValidationError('unexpected structure in an inapplicable field') from exc
+
+
 def json_object(value):
     if isinstance(value, BaseModel):
         value = value.model_dump(mode='json')
@@ -73,223 +69,627 @@ def json_object(value):
     return value
 
 
+def ordered_problems(issues):
+    """One repair slot per distinct semantic unit. Preserve a non-isolatable diagnosis."""
+    unique = {}
+    for issue in issues:
+        old = unique.get(issue.path)
+        if old is None:
+            unique[issue.path] = issue
+        elif old != issue:
+            reasons = list(dict.fromkeys((old.reason, issue.reason)))
+            unique[issue.path] = replace(old, reason=' | '.join(reasons),
+                                         isolate=old.isolate if old.isolate == issue.isolate else None)
+    # Whole-group repairs (e.g. a missing sequence edit) own their child fields.
+    return [unique[path] for path in sorted(unique)
+            if not any(path[:i] in unique and not unique[path[:i]].dependent_rows and (not unique[path[:i]].members
+                       or path[i] in unique[path[:i]].members) for i in range(1, len(path)))]
+
+
+def object_refs(value):
+    if isinstance(value, dict):
+        yield from value.get('p_refs', [])
+        for child in value.values():
+            yield from object_refs(child)
+    elif isinstance(value, list):
+        for item in value:
+            yield from object_refs(item)
+
+
+def leaf_paths(value, prefix=()):
+    if isinstance(value, dict) and value:
+        for key, child in value.items():
+            yield from leaf_paths(child, (*prefix, key))
+    elif isinstance(value, list) and value:
+        for i, child in enumerate(value):
+            yield from leaf_paths(child, (*prefix, i))
+    else:
+        yield list(prefix)
+
+
+def model_type(annotation, raw=None):
+    if get_origin(annotation) is Annotated:
+        return model_type(get_args(annotation)[0], raw)
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    choices = [m for m in get_args(annotation) if isinstance(m, type) and issubclass(m, BaseModel)]
+    if len(choices) == 1:
+        return choices[0]
+    if choices and isinstance(raw, dict):
+        return next((m for m in choices if 'provider' in m.model_fields and
+                     raw.get('provider') in get_args(m.model_fields['provider'].annotation)), None)
+    return None
+
+
+def typed_locations(schema, value, path=(), *, check_shape=False):
+    """Walk fields in the branch selected by the submitted discriminator."""
+    yield path, schema, value
+    plain = get_args(schema)[0] if get_origin(schema) is Annotated else schema
+    if isinstance(value, list) and get_origin(plain) is list:
+        item_type, = get_args(plain)
+        for i, row in enumerate(value):
+            yield from typed_locations(item_type, row, (*path, i), check_shape=check_shape)
+    elif isinstance(value, dict):
+        model = model_type(schema, value)
+        if model is None and check_shape and path[:1] == ('evidence_tasks',) and len(path) == 2:
+            # A typo in the discriminator may be repaired, but a task with no known
+            # branch must not carry arbitrary tool parameters into a second request.
+            if value.keys() <= {'provider', 'query', 'role', 'p_refs'}:
+                model = EvidenceTask
+        if check_shape and (model is None or value.keys() - model.model_fields.keys()):
+            raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema')
+        if model:
+            for name, field in model.model_fields.items():
+                if check_shape and name in ('p_refs', 'e_refs') and field.is_required() and not value.get(name):
+                    raise OutputValidationError('required source is missing from submitted content')
+                yield from typed_locations(field.rebuild_annotation(), value.get(name), (*path, name),
+                                           check_shape=check_shape)
+    elif check_shape and contains_object(value):
+        raise OutputValidationError('unexpected nested object in candidate; regenerate within the role schema')
+
+
+def list_rows(value, field):
+    rows = value.get(field) if isinstance(value, dict) else None
+    return enumerate(rows) if isinstance(rows, list) else ()
+
+
 class Repair:
     def __init__(self, original, issues):
         self.original = deepcopy(original)
         self.issues = issues
+        self.attempted_fields = []
         self.applied_fields = []
-        fields = {f'edit_{i}': (p.annotation, Field(description=f'{location(p.path)} — {p.reason}'))
+        fields = {f'edit_{i}': (p.annotation, Field(description=p.reason))
                   for i, p in enumerate(issues, 1)}
         self.schema = create_model('FieldCorrections', __base__=StrictModel, **fields)
 
     def prompt(self, original_prompt):
-        request = {'previous_candidate': self.original, 'allowed_fields': {
-            f'edit_{i}': {'location': list(p.path), 'reason': p.reason} for i, p in enumerate(self.issues, 1)}}
-        return (original_prompt + '\n\n仅修复下列字段。原稿的其余内容由程序保留。'
-                '根据本次来源填写相应替换值。\n' + json.dumps(request, ensure_ascii=False, separators=(',', ':')))
+        marked = deepcopy(self.original)
+        tasks = {}
+        for i, issue in enumerate(self.issues, 1):
+            parent = issue.path if issue.members else issue.path[:-1]
+            key = f'edit_{i}'
+            at(marked, parent).setdefault('_repair', {})[key] = list(issue.members) or [issue.path[-1]]
+            tasks[key] = {'section': issue.path[0], 'reason': issue.reason}
+        request = {'previous_candidate': marked, 'allowed_fields': tasks}
+        return (original_prompt + '\n\n仅提交所列修复项。请根据本次来源填写替换值，其余内容由程序保留。\n'
+                + json.dumps(request, ensure_ascii=False, separators=(',', ':')))
 
-    def apply(self, raw):
-        self.schema.model_validate(raw)
-        candidate = deepcopy(self.original)
-        for i, p in enumerate(self.issues, 1):
-            at(candidate, p.path[:-1])[p.path[-1]] = deepcopy(raw[f'edit_{i}'])
-        self.applied_fields = [list(p.path) for p in self.issues]
-        return candidate
+    def note_attempt(self, raw):
+        self.attempted_fields = []
+        for key, value in raw.items():
+            if key not in self.schema.model_fields:
+                self.attempted_fields.append(['unexpected_repair_field', key])
+                continue
+            issue = self.issues[int(key[5:]) - 1]
+            paths = [(*issue.path, member) for member in value] if issue.members and isinstance(value, dict) else [issue.path]
+            self.attempted_fields.extend(list(path) for path in paths)
 
-    def valid_edits(self, raw):
+    def _merge(self, raw, *, partial):
+        self.note_attempt(raw)
+        self.applied_fields = []
         candidate = deepcopy(self.original)
         if raw.keys() - self.schema.model_fields.keys():
-            return candidate
+            raise OutputValidationError('repair contains fields outside its authorized scope')
+        for _ in typed_locations(self.schema, raw, check_shape=True):
+            pass
+        if not partial:
+            self.schema.model_validate(raw)
         for i, issue in enumerate(self.issues, 1):
             key = f'edit_{i}'
             if key not in raw:
                 continue
-            field = TypeAdapter(issue.annotation)
-            try:
-                field.validate_python(raw[key])
-            except ValidationError:
-                continue
-            at(candidate, issue.path[:-1])[issue.path[-1]] = deepcopy(raw[key])
-            self.applied_fields.append(list(issue.path))
+            value = raw[key]
+            if partial:
+                try:
+                    TypeAdapter(issue.annotation).validate_python(value)
+                except ValidationError:
+                    continue
+            for path in issue.fields:
+                parent, name = at(candidate, path[:-1]), path[-1]
+                replacement = value[name] if issue.members else value
+                if issue.dependent_rows:
+                    destination = parent.setdefault(name, [])
+                    for replacement_edit in replacement:
+                        self.applied_fields.append([*path, len(destination)])
+                        destination.append(deepcopy(replacement_edit))
+                # Preserve JSON types in the merge and receipt (Python considers 1 and True equal).
+                elif name not in parent or json.dumps(parent[name], sort_keys=True) != json.dumps(replacement, sort_keys=True):
+                    parent[name] = deepcopy(replacement)
+                    self.applied_fields.append(list(path))
         return candidate
+
+    def apply(self, raw):
+        return self._merge(raw, partial=False)
+
+    def valid_edits(self, raw):
+        return self._merge(raw, partial=True)
+
+
+class TimingCorrection(ObservationTiming):
+    # Both fields must be explicitly supplied, including null / unknown.
+    observation_date: str | None
+    date_precision: ObservationTiming.model_fields['date_precision'].annotation
 
 
 class CandidateRecovery:
-    def __init__(self, stage, schema, refs, payload, guard, validate, before_request=None):
+    def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
-        self.original = self.accepted_input = None
+        self.submitted = self.accepted_input = self.merged = None
+        self.detected = []
+        self.final_fields = []
         self.isolated = []
+        self.attempts = []
         self.patch_error = None
         self.before_request = before_request
         self.repair = None
-        self.findings = {row['finding_id']: i for i, row in enumerate(
-            payload.get('prior_findings', payload.get('findings', [])))}
-        self.rx = {row['id'] for row in payload.get('pharmacy_targets', [])}
+        self.contract = RequestContract(stage, schema, refs, payload)
+        self.findings = self.contract.findings
+        self.action_mapping = {}
 
-    def _decode(self, candidate):
+    def _semantic_input(self, candidate):
+        """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
         value = deepcopy(candidate)
+        if self.stage in ClinicalRoles:
+            value.pop('role', None)  # submit already checked the claimed role
+            if 'execution_status' in value:
+                previous = value.pop('execution_status')
+                if previous not in ('completed', 'not_applicable'):
+                    raise OutputValidationError('unexpected specialist execution status')
+                applicability = 'applicable' if previous == 'completed' else 'not_applicable'
+                if value.setdefault('applicability', applicability) != applicability:
+                    raise OutputValidationError('conflicting submitted specialty applicability')
+        for _, task in list_rows(value, 'evidence_tasks'):
+            provider = task.get('provider') if isinstance(task, dict) else None
+            if not isinstance(provider, str) or provider not in TOOL_ARGUMENTS:
+                continue
+            for key in set().union(*TOOL_ARGUMENTS.values()) - TOOL_ARGUMENTS[provider]:
+                if key in task:
+                    discard_legacy_field(task, key, EvidenceTask)
+        field = 'proposed_actions' if self.stage in ClinicalRoles else 'actions'
+        for _, row in list_rows(value, field):
+            if isinstance(row, dict) and self.stage == 'revise':
+                row = row.get('replacement')
+            if not isinstance(row, dict):
+                continue
+            for name in ('pharmacy_match', 'pharmacy_review_status'):
+                if name in row:
+                    discard_legacy_field(row, name, MDTAction)
+            if isinstance(row.get('procedure'), str) or 'pharmacy_procedure' in row:
+                if isinstance(row.get('procedure'), dict):
+                    raise OutputValidationError('use one procedure object for its name and risk')
+                canonical = ActionProposal.legacy_surgical_scope(row)
+                row['procedure'] = {'name': row.get('procedure'), 'pharmacy_risk': canonical.get('pharmacy_procedure')}
+                row.pop('pharmacy_procedure', None)
+        details = value.get('specialty_details', value)
+        for _, check in list_rows(details, 'checks'):
+            if not isinstance(check, dict) or not isinstance(check.get('target'), str):
+                continue
+            token = check['target']
+            first = token.split(maxsplit=1)
+            if (len(first) == 2 and first[0] in self.contract.rx
+                    and set(re.findall(r'RX[0-9]+', token, flags=re.IGNORECASE)) == {first[0]}):
+                # The reference is explicit. Preserve the separate annotation as submitted.
+                note = check.get('target_note')
+                if note is None or isinstance(note, str):
+                    check['target'] = first[0]
+                    check['target_note'] = (note + '\n' if note else '') + first[1]
+        return value
+
+    def _action_bindings(self, value, problems):
+        contract = self.contract
+        revision = self.stage == 'revise'
+        aliases = dict(contract.actions)
+        original_ids = set(aliases.values())
+        next_number = max((int(a[1:]) for a in original_ids), default=0) + 1
+        seen = set()
+        unnamed = []
+        for i, submitted in list_rows(value, 'actions'):
+            if not isinstance(submitted, dict):
+                continue
+            target = submitted.get('target_id') if revision else None
+            row = submitted.get('replacement') if revision else submitted
+            path = ('actions', i, 'replacement') if revision else ('actions', i)
+            if not isinstance(row, dict):
+                if row is None and isinstance(target, str):
+                    aliases.pop(target, None)
+                continue
+            if isinstance(target, str) and target in contract.actions:
+                formal = contract.actions[target]
+            else:
+                formal = f'A{next_number}'
+                next_number += 1
+            row['action_id'] = formal
+            alias = row.pop('action_key', None)
+            if isinstance(alias, str):
+                if alias in seen or alias in contract.actions:
+                    problems.append(Problem((*path, 'action_key'), 'use a distinct semantic key for each action', ActionKey | None))
+                else:
+                    seen.add(alias)
+                    aliases[alias] = formal
+            elif not target:
+                unnamed.append((*path, 'action_key'))
+        self.action_mapping = aliases
+        for section in ('sequence', 'decision_gaps'):
+            for i, row in list_rows(value, section):
+                if revision and isinstance(row, dict):
+                    row = row.get('replacement')
+                if not isinstance(row, dict):
+                    continue
+                ids = row.pop('action_refs', [])
+                path = (section, i, 'replacement', 'action_refs') if revision else (section, i, 'action_refs')
+                if (not isinstance(ids, list) or any(not isinstance(key, str) or key not in aliases for key in ids)
+                        or len(ids) != len(set(ids)) or section == 'sequence' and not ids):
+                    if not aliases and not unnamed and not revision:
+                        raise OutputValidationError('sequence requires a sourced decision in actions before it can refer to that decision')
+                    if unnamed:
+                        problems.extend(Problem(key, 'supply a short semantic key so the action can be linked', ActionKey)
+                                        for key in unnamed)
+                    link_type = vocabulary('LinkedAction', aliases) if not unnamed else ActionKey | contract.domains['existing_action']
+                    problems.append(Problem(path, 'link distinct actions present in this submission; timing requires an action',
+                                            list[link_type]))
+                else:
+                    row['action_ids'] = [aliases[key] for key in ids]
+
+    def _decode(self, value):
+        value = deepcopy(value)
+        contract = self.contract
         problems = []
 
-        def bind(row, key, prefix, namespace, *, isolate=None):
-            if not isinstance(row, dict) or key not in row:
+        def finding_ids(row, wire, stored, path):
+            if wire not in row:
                 return
-            token = row[key]
-            path = self.refs.by_id.get(token) if isinstance(token, str) else None
-            valid = path is not None
-            if namespace == 'S':
-                valid = valid and path.startswith('specialists/')
-                if valid:
-                    parts = path.split('/')
-                    active = {run.record.role for run in self.refs.specialists if run.opinion
-                              and run.record.execution_status == 'completed'}
-                    valid = parts[1] in active and (row.get('disposition') not in ('correct', 'decline') or len(parts) > 2)
-            elif namespace == 'RX':
-                valid = valid and token in self.rx
-            else:
-                valid = valid and not token.startswith('RX')
-            if valid:
-                row[key] = path
-            else:
-                problems.append(Problem((*prefix, key), f'use the exact {namespace} ID attached to the relevant item in this request',
-                                        str, isolate))
-
-        def finding_ids(row, name, old, prefix):
-            if not isinstance(row, dict):
-                return
-            if old in row:
-                raise OutputValidationError(f'use the supplied F IDs in {name}')
-            if name not in row:
-                return
-            ids = row.pop(name)
-            if contains_object(ids):
-                raise OutputValidationError('finding references contain an unexpected object')
-            if not isinstance(ids, list) or any(not isinstance(x, str) or x not in self.findings for x in ids) or len(set(ids)) != len(ids):
-                problems.append(Problem((*prefix, name), 'use distinct supplied F identifiers', list[str]))
-            else:
-                row[old] = [self.findings[x] for x in ids]
+            ids = row.pop(wire)
+            if isinstance(ids, list) and all(isinstance(i, str) and i in self.findings for i in ids):
+                if len(ids) == len(set(ids)):
+                    row[stored] = [self.findings[i] for i in ids]
+                else:
+                    problems.append(Problem((*path, wire), 'use distinct original findings', list[contract.domains['findings']]))
 
         if self.stage in ClinicalRoles:
             value['role'] = self.stage
-        if 'unresolved_items' in value:
-            raise OutputValidationError('isolation records are assigned by runtime')
-        action_field = 'proposed_actions' if self.stage in ClinicalRoles else 'actions'
-        rows = value.get(action_field)
-        for i, row in enumerate(rows if isinstance(rows, list) else []):
-            path = (action_field, i)
-            if self.stage == 'revise' and isinstance(row, dict):
-                path += ('replacement',)
-                row = row.get('replacement')
-            if not isinstance(row, dict) or not isinstance(row.get('procedure'), dict):
-                continue
-            try:
-                Procedure.model_validate(row['procedure'])
-            except ValidationError as exc:
-                for error in exc.errors(include_input=False):
-                    name, = error['loc']
-                    if name not in Procedure.model_fields:
-                        raise OutputValidationError('unexpected procedure object field') from exc
-                    problems.append(Problem((*path, 'procedure', name), error['msg'],
-                        Procedure.model_fields[name].rebuild_annotation(), path if action_field == 'proposed_actions' else None))
+            applicability = value.pop('applicability', 'applicable')
+            if applicability in ('applicable', 'not_applicable'):
+                value['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
         if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
-            prefix = ('specialty_details', 'checks') if self.stage == 'oncology_pharmacy' else ('checks',)
-            details = value.get('specialty_details', {}) if self.stage == 'oncology_pharmacy' else value
-            checks = details.get('checks') if isinstance(details, dict) else None
-            for i, check in enumerate(checks if isinstance(checks, list) else []):
-                bind(check, 'target', (*prefix, i), 'RX', isolate=(*prefix, i))
-        for key in ('specialist_dispositions', 'findings'):
-            rows = value.get(key, [])
-            for i, row in enumerate(rows if isinstance(rows, list) else []):
-                path = (key, i)
-                if self.stage == 'revise':
-                    row = row.get('replacement') if isinstance(row, dict) else None
-                    path += ('replacement',)
-                isolated = (key, i) if self.stage == 'orchestrator' else None
-                bind(row, 'target', path, 'S' if key == 'specialist_dispositions' else 'audit', isolate=isolated)
+            for _, check in list_rows(value.get('specialty_details', value), 'checks'):
+                token = check.get('target') if isinstance(check, dict) else None
+                if isinstance(token, str) and token in contract.rx:
+                    check['target'] = contract.paths[token]
+        if self.stage in ('orchestrator', 'revise'):
+            self._action_bindings(value, problems)
+        for key, allowed in [('specialist_dispositions', contract.specialist), ('findings', contract.audit)]:
+            for i, row in list_rows(value, key):
+                if self.stage == 'revise' and isinstance(row, dict):
+                    row = row.get('replacement')
+                token = row.get('target') if isinstance(row, dict) else None
+                if isinstance(token, str) and token in allowed:
+                    row['target'] = contract.paths[token]
         if self.stage == 'revise':
             from .decision import DRAFT_SECTIONS
-            for key in DRAFT_SECTIONS:
-                edits = value.get(key, [])
-                for i, edit in enumerate(edits if isinstance(edits, list) else []):
-                    finding_ids(edit, 'finding_ids', 'finding_indices', (key, i))
+            for field in DRAFT_SECTIONS:
+                seen = set()
+                originals = contract.originals.get(field, {})
+                for i, edit in list_rows(value, field):
+                    if not isinstance(edit, dict):
+                        continue
+                    token = edit.pop('target_id', None)
+                    if token is None:
+                        edit['index'] = None
+                    elif isinstance(token, str) and token in originals:
+                        edit['index'] = originals[token]
+                        if token in seen:
+                            problems.append(Problem((field,i,'target_id'), 'an original item can be edited only once'))
+                        seen.add(token)
+                    finding_ids(edit, 'finding_ids', 'finding_indices', (field,i))
             finding_ids(value, 'no_action_reason_finding_ids', 'no_action_reason_finding_indices', ())
         if self.stage == 're_review':
             finding_ids(value, 'resolved_finding_ids', 'resolved_prior_findings', ())
-        if problems:
-            # A local reference error must not hide out-of-contract fields in an item
-            # before it is quoted to another model or handed to the independent auditor.
+        return value, problems
+
+    def _observation_scope(self, candidate, path):
+        # A spare observation on another subject cannot establish that losing this fact
+        # is safe. Require a valid copy with the same content, date literal and sources.
+        if len(path) != 2 or path[0] != 'patient_findings' or not isinstance(path[1], int):
+            return None
+        row = at(candidate, path)
+        if not isinstance(row, dict) or not row.get('p_refs'):
+            return None
+        retained = {k: v for k, v in candidate.items() if k != 'patient_findings'}
+        others = [r for i, r in enumerate(candidate['patient_findings']) if i != path[1]]
+        if not others or set(row['p_refs']).intersection(object_refs(retained)):
+            return None
+        content = {k: v for k, v in row.items() if k != 'date_precision'}
+        for other in others:
+            if not isinstance(other, dict) or {k: v for k, v in other.items() if k != 'date_precision'} != content:
+                continue
             try:
-                self.schema.model_validate(value)
-            except ValidationError as exc:
-                check_error_shape(exc)
-            raise LocalError(*problems)
-        return value
+                PatientFinding.model_validate(other)
+                return path
+            except ValidationError:
+                pass
+        return None
+
+    def _scope(self, path):
+        if self.stage != 'revise' and not {'p_refs', 'e_refs'}.intersection(path):
+            for i, part in enumerate(path[:-1]):
+                if part in ('evidence_tasks', 'proposed_actions', 'specialist_dispositions', 'checks') and isinstance(path[i+1], int):
+                    return path[:i+2]
+        return None
+
+    def _field_errors(self, exc, nodes, *, wire):
+        check_error_shape(exc)
+        issues = []
+        for error in exc.errors(include_input=False, include_url=False):
+            path, reason = error['loc'], error['msg']
+            if not path:
+                raise OutputValidationError(reason) from exc
+            if path[:1] == ('evidence_tasks',) and len(path) >= 2:
+                if error['type'].startswith('union_tag_'):
+                    issues.append(Problem((*path,'provider'), 'choose a provider for this task',
+                                          EvidenceTask.model_fields['provider'].annotation, path))
+                    continue
+                if len(path) > 2 and path[2] in TOOL_ARGUMENTS:
+                    path = (*path[:2], *path[3:])
+            # Scalar list vocabularies and union alternatives belong to one field.
+            while path and path not in nodes:
+                path = path[:-1]
+            if not path:
+                raise OutputValidationError(reason) from exc
+            typ, raw = nodes[path]
+            model = model_type(typ, raw)
+            if model and issubclass(model, PatientFinding) and error['type'] == 'value_error':
+                continue  # captured by the independent two-field date validator
+            if isinstance(path[-1], int):
+                if model:
+                    if error['type'] == 'model_type':
+                        raise OutputValidationError('expected a complete item within the role schema') from exc
+                    raise OutputValidationError(reason) from exc
+                path = path[:-1]
+            if not path or path not in nodes:
+                raise OutputValidationError(reason) from exc
+            if path[-1] in ('p_refs', 'e_refs') and error['type'] in ('missing', 'too_short'):
+                raise OutputValidationError('required source is missing from submitted content') from exc
+            if wire and path[-1] in ('target','target_id'):
+                reason = 'use the exact reference attached to the applicable item in this request'
+            issues.append(Problem(path, reason, nodes[path][0], self._scope(path)))
+        return issues
+
+    def _revision_effects(self, semantic):
+        """A known withdrawal can break an untouched link even if a sibling edit cannot parse."""
+        action_edits = [row for _, row in list_rows(semantic, 'actions')]
+        if any(not isinstance(e, dict) or 'replacement' not in e or 'target_id' not in e for e in action_edits):
+            return
+        targets = [e['target_id'] for e in action_edits if e['target_id'] is not None]
+        if (any(not isinstance(key, str) or key not in self.contract.actions for key in targets)
+                or len(set(targets)) != len(targets)):
+            return
+        withdrawn = {e['target_id'] for e in action_edits if e['target_id'] and e['replacement'] is None}
+        remaining = self.contract.actions.keys() - withdrawn
+        has_actions = remaining or any(e['replacement'] is not None for e in action_edits)
+        if issue := action_reason_problem(has_actions, semantic.get('no_action_reason')):
+            yield issue
+        if not withdrawn:
+            return
+        original = self.payload['draft_to_revise']
+        if not has_actions and not (semantic.get('no_action_reason') or original.get('no_action_reason')):
+            yield Problem(('no_action_reason',), 'Explain the clinical reason for withdrawing the remaining actions.',
+                          Annotated[str, Field(min_length=1)])
+        needs_links = False
+        for section in ('sequence', 'decision_gaps'):
+            edits = [row for _, row in list_rows(semantic, section)]
+            if any(not isinstance(e, dict) or 'target_id' not in e for e in edits):
+                continue
+            indices = self.contract.originals.get(section, {})
+            changed = [e['target_id'] for e in edits if e['target_id'] is not None]
+            if any(not isinstance(key, str) or key not in indices for key in changed):
+                continue
+            affected = [indices[row['target_id']] for row in original.get(section, [])
+                        if row['target_id'] not in changed and withdrawn.intersection(row['action_refs'])]
+            if affected:
+                needs_links = True
+                yield dependent_edit_problem(section, affected)
+        if needs_links:
+            for i, edit in enumerate(action_edits):
+                new = edit['replacement']
+                if edit['target_id'] is None and isinstance(new, dict) and not new.get('action_key'):
+                    yield Problem(('actions', i, 'replacement', 'action_key'),
+                                  'Give this new action a semantic key if a corrected step should link to it.',
+                                  ActionKey | None)
 
     def _validated(self, candidate):
-        decoded = self._decode(candidate)
+        semantic = self._semantic_input(candidate)
+        wire = self.contract.schema
+        slots = {p:(t,v) for p,t,v in typed_locations(wire, semantic, check_shape=True)}
+        issues = []
+        if self.stage == 'orchestrator' and not semantic.get('current_status'):
+            raise OutputValidationError('current patient status requires original P references')
+        if self.stage in ClinicalRoles and semantic.get('applicability') == 'not_applicable':
+            details = semantic.get('specialty_details')
+            if (not semantic.get('limitations') or semantic.get('proposed_actions')
+                    or isinstance(details, dict) and (details.get('plans') or details.get('checks'))):
+                raise OutputValidationError('not_applicable requires a reason and no proposed plans or actions')
+        try:
+            wire.model_validate(semantic)
+        except ValidationError as exc:
+            issues.extend(self._field_errors(exc, slots, wire=True))
+        decoded, bindings = self._decode(semantic)
+        issues.extend(bindings)
+        if self.stage == 'orchestrator':
+            require_decision_content(decoded.get('actions'), decoded.get('no_action_reason'))
+            if issue := action_reason_problem(decoded.get('actions'), decoded.get('no_action_reason')):
+                issues.append(issue)
+            allowed = {self.contract.paths[s] for s in self.contract.specialist}
+            differences = [row for _, row in list_rows(decoded, 'specialist_differences')]
+            dispositions = [row for _, row in list_rows(decoded, 'specialist_dispositions')]
+            issues.extend(disposition_problems(differences, dispositions, self.contract.active_roles, allowed))
+        elif self.stage == 'revise':
+            issues.extend(self._revision_effects(semantic))
+        for i, task in list_rows(semantic, 'evidence_tasks'):
+            if isinstance(task, dict):
+                issues.extend(task_problems(task, ('evidence_tasks', i), self.contract.corpora))
+        if self.stage in ('pharmacy_delta', 'oncology_pharmacy'):
+            details = decoded.get('specialty_details', decoded)
+            field = ('specialty_details', 'checks') if self.stage == 'oncology_pharmacy' else ('checks',)
+            if isinstance(details, dict) and isinstance(details.get('checks'), list):
+                targets = {target.id: target for target in self.refs.pharmacy}
+                issues.extend(pharmacy_check_problems(details['checks'], targets, field))
+        nodes = {p:(t,v) for p,t,v in typed_locations(self.schema, decoded)}
+        for path, (typ, raw) in nodes.items():
+            model = model_type(typ, raw)
+            if model is None or not isinstance(raw, dict):
+                continue
+            if issubclass(model, AssessmentItem) and not (raw.get('p_refs') or raw.get('e_refs')):
+                raise OutputValidationError('assessment requires a P or E reference')
+            if path[:1] == ('current_status',) and issubclass(model, AssessmentItem) and not raw.get('p_refs'):
+                raise OutputValidationError('current patient status requires original P references')
+            if not issubclass(model, PatientFinding):
+                continue
+            try:
+                ObservationTiming.model_validate({k: raw[k] for k in ObservationTiming.model_fields if k in raw})
+            except ValidationError as timing:
+                check_error_shape(timing)
+                issues.append(Problem(path, 'Verify observation_date and date_precision together against the cited patient source.',
+                                      TimingCorrection, self._observation_scope(candidate, path),
+                                      tuple(ObservationTiming.model_fields), 'related_fields'))
         try:
             typed = self.schema.model_validate(decoded)
         except ValidationError as exc:
-            check_error_shape(exc)
-            problems = []
-            for error in exc.errors(include_input=False, include_url=False):
-                path = error['loc']
-                # Use the schema of the item field. A bad list member never authorizes replacing its siblings.
-                if not path or error['type'] == 'extra_forbidden':
-                    raise
-                scope = None
-                if path[0] == 'specialty_details' and len(path) > 3 and isinstance(path[2], int):
-                    container = self.schema.model_fields['specialty_details'].annotation
-                    start = 1
-                else:
-                    container = self.schema
-                    start = 0
-                if len(path) < start + 3 or not isinstance(path[start + 1], int):
-                    raise
+            if not issues:
+                issues.extend(self._field_errors(exc, nodes, wire=False))
+            else:
+                check_error_shape(exc)
+                # Canonical business validators can still locate additional errors on independent rows.
+                independent = [e for e in exc.errors() if e['type'] == 'value_error']
+                if independent:
+                    issues.extend(self._field_errors(ValidationError.from_exception_data(self.schema.__name__, independent),
+                                                     nodes, wire=False))
+        else:
+            # Never apply an edit with a failed target binding to a different original item.
+            if not issues or self.stage != 'revise':
                 try:
-                    row_type = container.model_fields[path[start]].annotation.__args__[0]
-                    field = row_type.model_fields[path[start + 2]]
-                    field_path = path[:start + 3]
-                    if not isinstance(at(candidate, field_path[:-1]), dict):
-                        raise TypeError
-                except (KeyError, IndexError, AttributeError, TypeError):
-                    raise exc
-                if (path[start] in {'evidence_tasks', 'proposed_actions', 'specialist_dispositions', 'checks'}
-                        and self.stage != 'revise' and not {'p_refs', 'e_refs'}.intersection(path)):
-                    scope = field_path[:-1]
-                issue = Problem(field_path, error['msg'], field.rebuild_annotation(), scope)
-                if not any(p.path == issue.path for p in problems):
-                    problems.append(issue)
-            raise LocalError(*problems) from exc
-        final = self.validate(typed)
-        self.accepted_input = typed
-        return final
+                    self.contract.validate_sources(typed)
+                    final = self.validate(typed.model_copy(deep=True)) if self.validate else typed
+                except LocalError as exc:
+                    issues.extend(exc.problems)
+                else:
+                    if not issues:
+                        self.accepted_input = typed
+                        return final
+        issues = self._wire_scopes(issues, slots)
+        raise LocalError(*ordered_problems(issues))
+
+    def _wire_scopes(self, issues, slots):
+        result = []
+        pending_keys = any(issue.path[-1] == 'action_key' for issue in issues)
+        for issue in issues:
+            path = issue.path
+            # Canonical draft validators use stored names. A repair always edits the semantic answer.
+            if path[-1] == 'action_ids':
+                path = (*path[:-1], 'action_refs')
+                annotation = list[vocabulary('LinkedAction', self.action_mapping)]
+                issue = replace(issue, reason='Link distinct actions retained in this submission. Each sequence step needs an action.')
+            elif issue.dependent_rows:
+                annotation = self.contract.dependent_edits(path[0], issue.dependent_rows, self.action_mapping,
+                                                            pending_keys=pending_keys)
+            elif issue.members or path == ('no_action_reason',) and issue.annotation != str:
+                annotation = issue.annotation
+            elif path[-1] in ('action_refs', 'action_key') and issue.annotation != str:
+                annotation = issue.annotation
+            else:
+                annotation = slots.get(path, (issue.annotation, None))[0]
+            result.append(replace(issue, path=path, annotation=annotation))
+        return result
 
     def submit(self, raw, *, repair=None, last=False):
-        raw = json_object(raw)
-        check_submission_identity(raw)
-        if 'role' in raw and (repair or self.stage not in ClinicalRoles or raw['role'] != self.stage):
-            raise OutputValidationError('wrong role for this submission')
-        # Check even excluded or quarantinable fields before copying any of them into another request.
-        self.guard(raw)
-        candidate = raw
-        if repair:
-            try:
-                candidate = repair.apply(raw)
-            except ValidationError as exc:
-                self.patch_error = '; '.join(f"{location(e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False))
-                candidate = repair.valid_edits(raw)
-        self.original = candidate
-        self.guard(candidate)
+        record = {'mode': 'repair' if repair else 'submission', 'status': 'rejected',
+                  'detected_problems': [], 'attempted_fields': [], 'applied_fields': [],
+                  'final_accepted_fields': [], 'isolated_items': []}
+        self.attempts.append(record)
+        self.detected = []
+        self.merged = None
+        self.patch_error = None
+        self.final_fields, self.isolated = [], []
+        self.accepted_input = None
+        if repair is not None:
+            repair.applied_fields = []
+            record['allowed_scope'] = [p.record() for p in repair.issues]
+        else:
+            self.repair = None
         try:
-            result = self._validated(candidate)
-        except LocalError as exc:
-            if last and all(p.isolate for p in exc.problems):
-                return self._isolate(candidate, exc.problems)
-            if not last:
-                self.repair = Repair(candidate, exc.problems)
+            raw = json_object(raw)
+            if repair is not None:
+                repair.note_attempt(raw)
+            else:
+                self.submitted = deepcopy(raw)
+            check_submission_identity(raw)
+            if 'role' in raw and (repair or self.stage not in ClinicalRoles or raw['role'] != self.stage):
+                raise OutputValidationError('wrong role for this submission')
+            self.contract.validate_sources(raw)
+            if self.guard:
+                self.guard(raw)
+            candidate = raw
+            if repair is not None:
+                try:
+                    candidate = repair.apply(raw)
+                except ValidationError as exc:
+                    self.patch_error = ' | '.join(f"{location(e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False))
+                    candidate = repair.valid_edits(raw)
+            if repair:
+                self.contract.validate_sources(candidate)
+                if self.guard:
+                    self.guard(candidate)
+            self.merged = candidate
+            try:
+                result = self._validated(candidate)
+            except LocalError as exc:
+                self.detected = list(exc.problems)
+                if not last:
+                    self.repair = Repair(self._semantic_input(candidate), exc.problems)
+                    record['allowed_scope'] = [p.record() for p in self.repair.issues]
+                if not last or not exc.problems or not all(p.isolate for p in exc.problems):
+                    raise
+                result = self._isolate(candidate, exc.problems)
+            else:
+                self.final_fields = list(leaf_paths(self._semantic_input(candidate)))
+        except (OutputValidationError, ValidationError) as exc:
+            record['rejection_reason'] = str(exc)
+            if not self.detected:
+                record['detected_problems'] = [{'category': 'submission', 'reason': str(exc), 'allowed_fields': []}]
             raise
-        return result
+        else:
+            record.update(status='partial' if self.isolated else 'accepted',
+                          final_accepted_fields=self.final_fields,
+                          isolated_items=[item.location for item in self.isolated])
+            return result
+        finally:
+            if self.detected:
+                record['detected_problems'] = [p.record() for p in self.detected]
+            if repair is not None:
+                record.update(attempted_fields=repair.attempted_fields, applied_fields=repair.applied_fields,
+                              repair_validation_error=self.patch_error,
+                              merged_candidate=self.merged)
 
     def _isolate(self, candidate, problems):
         removed = {}
@@ -309,10 +709,23 @@ class CandidateRecovery:
             try:
                 result = self._validated(remaining)
             except LocalError as exc:
+                if not exc.problems:
+                    raise
                 # Validators run in order. Each pass removes at least one distinct original row.
                 problems = exc.problems
                 continue
+            self.final_fields = [p for p in leaf_paths(self._semantic_input(candidate))
+                                 if not any(tuple(p[:len(row)]) == row for row in removed)]
+            def original_item(path):
+                # A repair of the enclosing collection may introduce or reorder rows.
+                # Its original is in the submission receipt and has no item-level pairing.
+                if self.repair and any(tuple(p) == path[:len(p)] for p in self.repair.applied_fields):
+                    return None
+                raw = at(self.submitted, path)
+                return json.dumps(raw, ensure_ascii=False) if raw != at(candidate, path) else None
+
             self.isolated = [IsolatedItem(stage=self.stage, location=location(path),
-                reason=' | '.join(reasons), submitted_json=json.dumps(at(candidate, path), ensure_ascii=False))
+                reason=' | '.join(reasons), submitted_json=json.dumps(at(candidate, path), ensure_ascii=False),
+                original_json=original_item(path))
                 for path, reasons in sorted(removed.items())]
             return result

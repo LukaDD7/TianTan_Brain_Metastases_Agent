@@ -10,7 +10,7 @@ from .models import (
     RadiationDetails, SpecialistSection, SpecialistStatus,
 )
 from .pharmacy import missing_surgical_target, undefined_regimen
-from .recovery import LocalError, Problem
+from .validation import LocalError, Problem, action_reason_problem, require_decision_content
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
@@ -50,9 +50,11 @@ def has_unstructured_instruction(value):
     return False
 
 
-def draft_has_unstructured_instruction(draft):
+def draft_has_unstructured_instruction(draft, patient):
     prose = draft.model_dump(exclude={'timeline', 'actions', 'sequence'})
-    return has_unstructured_instruction(prose) or any(contains_exec_parameter(step.statement) for step in draft.sequence)
+    return (has_unstructured_instruction(prose)
+            or observations_have_instruction(draft.timeline, patient)
+            or any(contains_exec_parameter(step.statement) for step in draft.sequence))
 
 
 def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
@@ -80,11 +82,10 @@ def validate_draft_structure(draft):
     if not ids and any(step.action_ids for step in [*draft.sequence, *draft.decision_gaps]):
         raise OutputValidationError('actions is empty but sequence or gaps reference absent decisions. Supply the '
                                     'actual sourced actions and their local IDs, then link the sequence to them.')
-    if not ids and not (draft.no_action_reason or '').strip():
-        raise OutputValidationError('provide no_action_reason when there is no justified action')
+    require_decision_content(ids, draft.no_action_reason)
     problems = []
-    if ids and draft.no_action_reason is not None:
-        problems.append(Problem(('no_action_reason',), 'no_action_reason is only allowed when there are no actions', type(None)))
+    if issue := action_reason_problem(ids, draft.no_action_reason):
+        problems.append(issue)
     for field in ('sequence', 'decision_gaps'):
         for index, item in enumerate(getattr(draft, field)):
             if (field == 'sequence' and not item.action_ids or set(item.action_ids) - ids
@@ -124,11 +125,31 @@ def restrict_actions(actions, evidence, clinical_as_of):
     return [action for action in actions if not action_needs_limitation(action, evidence, clinical_as_of)]
 
 
+def source_matches(item, patient):
+    statement = normalized_text(item.statement).strip()
+    return bool(statement) and any(statement == normalized_text(patient[ref]).strip() for ref in item.p_refs)
+
+
+def history_has_instruction(value, patient, refs=()):
+    """Historical fields can quote a sourced order. Check the whole span, including negation."""
+    if isinstance(value, dict):
+        refs = value.get('p_refs', refs)
+        return any(history_has_instruction(child, patient, refs) for key, child in value.items()
+                   if key not in ('p_refs', 'e_refs'))
+    if isinstance(value, list):
+        return any(history_has_instruction(child, patient, refs) for child in value)
+    return (isinstance(value, str) and has_unstructured_instruction(value)
+            and not any(normalized_text(value).strip() == normalized_text(patient[ref]).strip() for ref in refs))
+
+
+def observations_have_instruction(findings, patient):
+    return any(history_has_instruction(item.model_dump(), patient) for item in findings)
+
+
 def source_observations(findings, patient):
     observations = []
     for item in findings:
-        statement = normalized_text(item.statement).strip()
-        if statement and any(statement == normalized_text(patient[ref]).strip() for ref in item.p_refs):
+        if source_matches(item, patient):
             observations.append(item.model_copy(update={'observation_date': None, 'date_precision': 'unknown',
                                       'comparison_target': None, 'anatomical_compartment': None, 'certainty': 'reported'}))
     return observations
@@ -138,10 +159,12 @@ def publish_specialist(run, *, withheld, patient, corrected):
     opinion = run.opinion
     if opinion is not None:
         prose = opinion.model_dump(exclude={'proposed_actions', 'patient_findings', 'specialty_details'})
-        specialty_prose = opinion.specialty_details.model_dump(exclude={
-            'plans', 'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results',
-        })
-        withheld = withheld or corrected or has_unstructured_instruction(prose) or has_unstructured_instruction(specialty_prose)
+        historical = {'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results'}
+        details = opinion.specialty_details
+        withheld = (withheld or corrected or has_unstructured_instruction(prose)
+                    or has_unstructured_instruction(details.model_dump(exclude=historical))
+                    or history_has_instruction(details.model_dump(include=historical), patient)
+                    or observations_have_instruction(opinion.patient_findings, patient))
         if withheld:
             opinion = opinion.model_copy(update={
                 'assessment': [], 'evidence_uses': [], 'proposed_actions': [],

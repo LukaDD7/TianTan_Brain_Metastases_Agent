@@ -19,7 +19,7 @@ class RevisingProvider(ScriptedProvider):
         if stage == 'evidence_auditor':
             response['findings'] = [MAJOR]
         if stage == 'revise':
-            response = {'current_status': [{'index': 0, 'replacement': {'statement': 'Corrected as described in the fixture.', 'p_refs': ['P0001']}, 'reason': 'Fixture correction'}]}
+            response = {'current_status': [{'target_id': context['draft_to_revise']['current_status'][0]['target_id'], 'replacement': {'statement': 'Corrected as described in the fixture.', 'p_refs': ['P0001']}, 'reason': 'Fixture correction'}]}
         if stage == 're_review':
             response['resolved_finding_ids'] = ['F001']
         return response
@@ -36,8 +36,9 @@ def test_one_revision_and_re_review_exact_pair(tmp_path):
     assert digest(first) != digest(second)
     last_context = provider.requests[-1][2]
     assert_annotated_draft(last_context['draft'], second)
-    assert last_context['draft_sha256'] == digest(second)
-    assert last_context['prior_draft_sha256'] == digest(first)
+    assert revision_review['execution']['draft_sha256'] == digest(second)
+    assert initial_review['execution']['draft_sha256'] == digest(first)
+    assert {'draft_sha256', 'prior_draft_sha256'}.isdisjoint(last_context)
     assert result.report.status == 'complete'
 
 
@@ -48,7 +49,7 @@ def test_failed_or_unresolved_review_keeps_safe_report(tmp_path, attempts):
         overrides['re_review'] = [LLMCallError('fixture failure')]
     elif attempts == 'unrelated_revision':
         # Revise stage expects DraftRevision edits, not full drafts
-        overrides['revise'] = [{'uncertainties': [{'index': None, 'replacement': 'Changed only a different field.', 'reason': 'Fixture modification'}]}]
+        overrides['revise'] = [{'uncertainties': [{'target_id': None, 'replacement': 'Changed only a different field.', 'reason': 'Fixture modification'}]}]
     else:
         overrides['evidence_auditor'] = [{'findings': [{**MAJOR, 'target': 'actions/999'}]}] * 2
     provider = RevisingProvider(overrides)
@@ -80,12 +81,12 @@ class DeltaProvider(RevisingProvider):
     def reply(self, stage, context):
         result = super().reply(stage, context)
         if stage == 'orchestrator':
-            result['actions'] = [action(candidate('pemetrexed'), action_id='A1')]
+            result['actions'] = [action(candidate('pemetrexed'))]
             result['actions'][0]['pharmacy_review_status'] = 'reviewed'
             result.pop('no_action_reason', None)
         if stage == 'revise':
             # Return edit that replaces the action with a different drug
-            result = {'actions': [{'index': 0, 'replacement': action(candidate('carboplatin'), action_id='A1'), 'reason': 'Changed drug for fixture testing'}]}
+            result = {'actions': [{'target_id': context['draft_to_revise']['actions'][0]['target_id'], 'replacement': action(candidate('carboplatin')), 'reason': 'Changed drug for fixture testing'}]}
         if stage == 'pharmacy_delta':
             return {'checks': []}
         return result
@@ -181,11 +182,11 @@ def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default
 def test_re_review_cannot_clear_unchanged_action_by_reprioritizing(tmp_path):
     option = {'action': 'Consider repeat imaging.', 'rationale': 'Synthetic concern.', 'kind': 'followup',
               'intent': 'conditional', 'p_refs': ['P0001'], 'prerequisites': ['Synthetic prerequisite.'],
-              'action_id': 'A1'}
+              'action_key': 'repeat'}
     initial = {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
                'timeline': [ScriptedProvider.fact()], 'actions': [option], 'no_action_reason': None}
     # DraftRevision: only change priority of action A1, keeping clinical content identical
-    revision_edits = {'actions': [{'index': 0, 'replacement': {**option, 'priority': 'preferred'}, 'reason': 'Reprioritized only'}]}
+    revision_edits = lambda ctx: {'actions': [{'target_id': ctx['draft_to_revise']['actions'][0]['target_id'], 'replacement': {**option, 'priority': 'preferred'}, 'reason': 'Reprioritized only'}]}
     provider = ScriptedProvider({'orchestrator': [initial], 'revise': [revision_edits],
         'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'A1'}]}],
         're_review': [{'findings': [], 'resolved_finding_ids': ['F001']}]})
@@ -220,7 +221,7 @@ def test_unstructured_action_in_gap_and_specialist_prose_stays_in_research(tmp_p
 def test_pharmacy_limit_applies_on_nonpreferred_or_repeated_actions(tmp_path, intent):
     statement = 'Order the synthetic intervention immediately.'
     draft = {'current_status': [{'statement': statement, 'p_refs': ['P0001']}],
-             'actions': [{**action(candidate(), action_id='A1'), 'intent': intent, 'action': statement}]}
+             'actions': [{**action(candidate()), 'intent': intent, 'action': statement}]}
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
     assert result.report.status == 'restricted' and result.report.decision is None
     assert statement not in (result.run_dir / 'report.md').read_text()

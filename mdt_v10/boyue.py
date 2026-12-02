@@ -33,7 +33,7 @@ class BoyueProvider:
         if self.configuration_error:
             raise LLMCallError(self.configuration_error)
 
-    def _body(self, response_model, prompt):
+    def _parameters(self, response_model):
         schema = response_model.model_json_schema()
         def require_explicit_fields(node):
             if isinstance(node, dict):
@@ -46,6 +46,9 @@ class BoyueProvider:
                 for child in node:
                     require_explicit_fields(child)
         require_explicit_fields(schema)
+        return schema
+
+    def _body(self, response_model, prompt):
         body = {
             "model": self.config.model_name,
             "temperature": self.config.temperature,
@@ -55,7 +58,7 @@ class BoyueProvider:
             "tools": [{"type": "function", "function": {
                 "name": response_model.__name__,
                 "description": "Return the complete structured result for this stage.",
-                "parameters": schema,
+                "parameters": self._parameters(response_model),
             }}],
             "tool_choice": {"type": "function", "function": {"name": response_model.__name__}},
         }

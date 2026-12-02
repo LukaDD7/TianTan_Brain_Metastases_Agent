@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from pydantic import SkipValidation
-
 from mdt_v10.llm import OutputValidationError
 
 from .pharmacy import needs_pharmacy_review
-from .models import DraftRevision
-from .recovery import LocalError, Problem
+from .validation import LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems
 
 
 DRAFT_SECTIONS = (
@@ -80,16 +77,9 @@ def repeated_source_assertions(draft, specialists):
 
 def validate_dispositions(draft, specialists):
     active = {run.record.role for run in specialists if run.record.execution_status == 'completed' and run.opinion}
-    problems = [Problem(('specialist_differences', i, 'roles'), 'a difference must refer to completed specialists',
-                        list[str], ('specialist_differences', i))
-                for i, item in enumerate(draft.specialist_differences) if set(item.roles) - active]
-    allowed = set(specialist_targets(specialists))
-    paths = [item.target for item in draft.specialist_dispositions]
-    for i, path in enumerate(paths):
-        if (paths.count(path) > 1 or path not in allowed or path.split('/')[1] not in active
-                or path in corrective_targets(draft) and path.count('/') < 2):
-            row = ('specialist_dispositions', i)
-            problems.append(Problem((*row, 'target'), 'choose a distinct applicable S ID; correct or decline a specific original item', str, row))
+    allowed = {path for path in specialist_targets(specialists) if path.split('/')[1] in active}
+    problems = list(disposition_problems([i.model_dump() for i in draft.specialist_differences],
+                                         [i.model_dump() for i in draft.specialist_dispositions], active, allowed))
     if problems:
         raise LocalError(*problems)
 
@@ -112,13 +102,12 @@ def revision_problems(initial, edits, problems):
         if edit is None:
             # A withdrawal elsewhere can invalidate a link in a previously untouched section.
             path = (field,)
-            # A whole edit list still uses wire F identifiers. Decode and validate it
-            # with the other edits after the replacement is applied to the candidate.
-            result[path] = Problem(path, issue.reason, SkipValidation[DraftRevision.model_fields[field].annotation])
+            previous_rows = result[path].dependent_rows if path in result else ()
+            result[path] = dependent_edit_problem(field, {*previous_rows, positions[tail[0]]})
         else:
             path = (field, edit, 'replacement', *tail[1:])
             result[path] = Problem(path, issue.reason, issue.annotation)
-    return [p for p in result.values() if len(p.path) == 1 or (p.path[0],) not in result]
+    return list(result.values())
 
 
 def revision_view(draft):
@@ -182,8 +171,8 @@ def apply_revision(initial, revision):
             updates[field] = [replacements.get(i, value) for i, value in enumerate(original)
                               if i not in replacements or replacements[i] is not None] + appended
     if updates.get('actions', initial.actions):
-        if revision.no_action_reason is not None:
-            raise OutputValidationError('no_action_reason is only allowed when there are no actions')
+        if issue := action_reason_problem(True, revision.no_action_reason):
+            raise LocalError(issue)
         updates['no_action_reason'] = None
     elif revision.no_action_reason is not None:
         updates['no_action_reason'] = revision.no_action_reason

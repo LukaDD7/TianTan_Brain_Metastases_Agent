@@ -138,9 +138,6 @@ patients_folder/
 # Public repository safety exclusions
 # =============================================================================
 
-# Local agent/plugin cache
-.agents/
-
 # Patient/private inputs
 patient_input/
 patients_folder/
@@ -205,8 +202,11 @@ test_output_*/
 *.sqlite3
 *.db
 
-# Local caches and bundles
-.agents/
+# Local caches and bundles (project skills are selected above)
+**/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/agent-interface-audit/
 .cache/
 cache/
 *cache*/

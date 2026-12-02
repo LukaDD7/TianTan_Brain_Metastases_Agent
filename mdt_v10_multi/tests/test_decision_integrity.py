@@ -67,9 +67,9 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
     draft = ScriptedProvider().reply('orchestrator', {})
     draft['no_action_reason'] = None
     draft['actions'] = [
-        {'action_id': 'A1', 'action': 'Assess the support option', 'rationale': 'Fixture', 'kind': 'supportive',
+        {'action_key': 'support', 'action': 'Assess the support option', 'rationale': 'Fixture', 'kind': 'supportive',
          'intent': 'conditional', 'p_refs': ['P0001'], 'pharmacy_conditions': ['Unknown medication component']},
-        {'action_id': 'A2', 'action': 'Collect the prior record', 'rationale': 'Fixture', 'kind': 'testing',
+        {'action_key': 'collect', 'action': 'Collect the prior record', 'rationale': 'Fixture', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']},
     ]
     source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
@@ -269,8 +269,10 @@ def test_prior_source_finding_reappears_in_new_gap_after_revision(tmp_path):
     gap = dict(missing_information='Fixture measurement', how_to_obtain='Read existing report',
                responsible_specialty='Radiation', decision_branch='Discuss the result',
                why_it_matters='radiation fixture opinion')
-    changes = provider.reply('revise', {})
-    changes['decision_gaps'] = [{'index': None, 'replacement': gap, 'reason': 'Explain why comparison matters'}]
+    def changes(context):
+        edits = provider.reply('revise', context)
+        edits['decision_gaps'] = [{'target_id': None, 'replacement': gap, 'reason': 'Explain why comparison matters'}]
+        return edits
     source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
     provider.overrides = {'orchestrator': [first], 'evidence_auditor': [{'findings': [MAJOR, source]}],
                           'revise': [changes], 're_review': [{'findings': [], 'resolved_finding_ids': ['F001', 'F002']}]}
@@ -307,7 +309,7 @@ def test_reconciliation_conflict_and_routine_procedure_scope():
 
 @pytest.mark.parametrize('risk,matched', [(None, True), ('Fixture risk', False), ('New material risk', False)])
 def test_same_delta_requires_auditor_and_new_risk_cannot_reuse_it(tmp_path, risk, matched):
-    option = {**action(candidate(), action_id='A1'), 'pharmacy_change': 'Fixture risk'}
+    option = {**action(candidate()), 'pharmacy_change': 'Fixture risk'}
     draft = ScriptedProvider().reply('orchestrator', {})
     draft.update(actions=[option], no_action_reason=None)
     replacement = {**option, 'pharmacy_change': risk, 'rationale': 'Rephrased', 'p_refs': ['P0001','P0002'],
@@ -316,8 +318,8 @@ def test_same_delta_requires_auditor_and_new_risk_cannot_reuse_it(tmp_path, risk
     check = {'target': 'RX001', 'status': 'conditional',
              'assessment': 'Fixture safety condition', 'p_refs': ['P0001'], 'e_refs': ['E0001']}
     provider = RevisingProvider({'prepare': [prepare], 'orchestrator': [draft], 'pharmacy_delta': [{'checks': [check]}],
-        'evidence_auditor': [{'findings': [MAJOR], 'confirmed_pharmacy_actions': ['A1']}], 'revise': [{'actions': [
-        {'index': 0, 'replacement': replacement, 'reason': 'Fixture edit'}]}]})
+        'evidence_auditor': [{'findings': [MAJOR], 'confirmed_pharmacy_actions': ['A1']}], 'revise': [lambda ctx: {'actions': [
+        {'target_id': ctx['draft_to_revise']['actions'][0]['target_id'], 'replacement': replacement, 'reason': 'Fixture edit'}]}]})
     result = run_mdt(PATIENT, config(guideline_manifest=str(manifest(tmp_path / 'guides', 'pemetrexed'))),
                      output_root=tmp_path, provider=provider)
     revised = read(result, 'drafts/revision.json')['actions'][0]

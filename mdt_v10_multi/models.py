@@ -4,7 +4,7 @@ import re
 from datetime import date
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import Field, StrictInt, field_validator, model_validator
+from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
 from typing_extensions import TypeAliasType
 
 from mdt_v10.models import (
@@ -33,14 +33,9 @@ ERef = Annotated[str, Field(pattern=r'^E\d{4}$')]
 ActionID = Annotated[str, Field(pattern=r'^A[1-9][0-9]*$')]
 
 
-class PatientFinding(StrictModel):
-    statement: NonEmpty
-    p_refs: list[PRef] = Field(min_length=1)
+class ObservationTiming(StrictModel):
     observation_date: str | None = None
     date_precision: DatePrecision = 'unknown'
-    anatomical_compartment: str | None = None
-    certainty: Literal['observed', 'reported', 'uncertain', 'conflicting'] = 'reported'
-    comparison_target: str | None = None
 
     @model_validator(mode='after')
     def check_date(self):
@@ -52,6 +47,14 @@ class PatientFinding(StrictModel):
         suffix = {'year': '-01-01', 'month': '-01', 'day': ''}[self.date_precision]
         date.fromisoformat(self.observation_date + suffix)
         return self
+
+
+class PatientFinding(ObservationTiming):
+    statement: NonEmpty
+    p_refs: list[PRef] = Field(min_length=1)
+    anatomical_compartment: str | None = None
+    certainty: Literal['observed', 'reported', 'uncertain', 'conflicting'] = 'reported'
+    comparison_target: str | None = None
 
 
 class EvidenceUse(StrictModel):
@@ -97,14 +100,15 @@ class MedicationUse(StrictModel):
     event_date: str | None = Field(default=None, description='Documented date of this medication event, at known YYYY, YYYY-MM or YYYY-MM-DD precision.')
     historical_relevance: NonEmpty | None = Field(default=None, description='Why a stopped or historical exposure affects the current decision, if applicable.')
 
-    @model_validator(mode='after')
-    def check_event_date(self):
-        if self.event_date is not None:
-            suffix = {4: '-01-01', 7: '-01', 10: ''}.get(len(self.event_date))
-            if suffix is None or not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', self.event_date):
+    @field_validator('event_date')
+    @classmethod
+    def check_event_date(cls, value):
+        if value is not None:
+            suffix = {4: '-01-01', 7: '-01', 10: ''}.get(len(value))
+            if suffix is None or not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', value):
                 raise ValueError('event_date must use known YYYY, YYYY-MM or YYYY-MM-DD precision')
-            date.fromisoformat(self.event_date + suffix)
-        return self
+            date.fromisoformat(value + suffix)
+        return value
 
 
 class EvidenceParameter(StrictModel):
@@ -219,6 +223,7 @@ class RadiationDetails(StrictModel):
 
 class PharmacyCheck(StrictModel):
     target: NonEmpty
+    target_note: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
     status: CheckStatus
     assessment: NonEmpty
     p_refs: list[PRef] = Field(min_length=1)
@@ -383,6 +388,11 @@ class IsolatedItem(StrictModel):
     location: NonEmpty
     reason: NonEmpty
     submitted_json: NonEmpty
+    original_json: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    def notice(self):
+        return {'stage': self.stage, 'section': self.location.split('/')[0],
+                'status': 'unverified', 'reason': self.reason}
 
 
 class MDTDraft(StrictModel):
@@ -429,7 +439,7 @@ class AuditFinding(StrictModel):
     p_refs: list[PRef] = Field(default_factory=list)
     e_refs: list[ERef] = Field(default_factory=list)
     required_change: NonEmpty
-    repairable_with_current_sources: bool
+    repairable_with_current_sources: StrictBool
     scope: Literal['decision', 'source_opinion'] = 'decision'
 
 
@@ -459,7 +469,10 @@ class RoleExecutionRecord(StrictModel):
     candidate_integrity: Literal['full', 'partial'] | None = None
 
     def handoff(self):
-        return self.model_dump(include={'role', 'execution_status', 'detail', 'candidate_integrity', 'isolated_items'}, mode='json')
+        view = self.model_dump(include={'role', 'execution_status', 'detail', 'candidate_integrity'}, mode='json')
+        if self.isolated_items:
+            view['isolated_items'] = [item.notice() for item in self.isolated_items]
+        return view
 
 
 class SpecialistRun(StrictModel):
