@@ -10,10 +10,11 @@ from mdt_v10.models import StrictModel
 
 from .evidence import LABEL_ALIASES, label_identity, matches_label_form, normalized
 from .models import DrugComponent, EvidenceParameter, MDTAction, MedicationUse, PRef, PharmacyCheck, PharmacyMatch, ProcedureSafety
+from .recovery import LocalError, Problem
 
 
 class MedicationReport(StrictModel):
-    role: Literal['prepare', 'primary_oncology']
+    role: Literal['prepare', 'primary_oncology', 'oncology_pharmacy']
     medication: MedicationUse
 
 
@@ -44,11 +45,13 @@ def medication_episode_key(medication):
     return (*component_key(medication.component), medication.event_date, past_only)
 
 
-def collect_targets(prepared, upstream, *, chair_actions=()):
+def collect_targets(prepared, upstream, *, chair_actions=(), reconciled=()):
     medications = [('prepare', prepared.actual_medications)]
     for run in upstream:
         if run.record.role == 'primary_oncology' and run.opinion:
             medications.append(('primary_oncology', run.opinion.specialty_details.actual_medications))
+    if reconciled:
+        medications.append(('oncology_pharmacy', reconciled))
     episodes = {}
     for role, rows in medications:
         for row in rows:
@@ -88,9 +91,28 @@ def action_targets(actions, owner):
                                           components=[component], **scope))
         if len(action.components) > 1:
             targets.append(PharmacyTarget(id=f'{prefix}/combination', kind='combination', components=action.components, **scope))
-        if procedure_safety:
+        if procedure_safety and identified_name(action.procedure):
             targets.append(PharmacyTarget(id=f'{prefix}/procedure', kind='procedure', components=action.components, **scope))
     return targets
+
+
+def supplement_reconciliation(prepared, upstream, pharmacist, original_targets, evidence):
+    """Attach the pharmacist's P-backed observations after base review, keeping its original target IDs."""
+    new = collect_targets(prepared, upstream, reconciled=pharmacist.reconciled_medications)
+    positions = {medication_episode_key(t.medication_reports[0].medication): i for i, t in enumerate(original_targets)
+                 if t.kind == 'actual_medication'}
+    targets = list(original_targets)
+    next_id = len(positions)
+    for target in new:
+        if target.kind != 'actual_medication':
+            continue
+        index = positions.get(medication_episode_key(target.medication_reports[0].medication))
+        if index is None:
+            targets.append(target.model_copy(update={'id': f'actual_medications/{next_id}'}))
+            next_id += 1
+        else:
+            targets[index] = target.model_copy(update={'id': original_targets[index].id})
+    return targets, complete_checks(pharmacist.checks, targets, evidence)
 
 
 def target_key(target):
@@ -101,28 +123,34 @@ def target_key(target):
     return target.kind, components, regimen, parameters, target.procedure_safety, normalized(target.procedure)
 
 
-def identified_ingredient(name):
+def identified_name(name):
     # Explicit missing values from reconciliation can remain in the record.
-    return any(c.isalnum() for c in name) and normalized(name) not in {
+    value = re.sub(r'^[\W_]+|[\W_]+$', '', normalized(name or ''))
+    if re.fullmatch(r'(?:操作(?:名称)?|术式|药物(?:名称)?|药品(?:名称)?|药名)[\s:：]*(?:不详|未知|未明确|不明确|未注明|未提供|待定|待核实)', value):
+        return False
+    return bool(value) and value not in {
         'unknown', 'unspecified', 'unidentified', 'not known', 'not reported', 'not specified',
         'unknown medication', 'unknown drug', 'n/a', 'na', 'none', 'null',
         '未知', '不详', '不明确', '未明确', '未注明', '未提供', '药名不详', '药物不详',
+        'unknown procedure', 'unspecified procedure', '操作不详', '术式不详', '待定', '待核实',
     }
 
 
 def _names_in(excerpt, names):
     normalized_excerpt = normalized(excerpt)
-    return bool(names) and all(identified_ingredient(name) and
+    return bool(names) and all(identified_name(name) and
                                re.search(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])', normalized_excerpt)
                                for name in names)
 
 
 def _sourced_check(target, check, evidence):
-    if any(not identified_ingredient(c.name) for c in [*target.components, *target.regimen]):
+    if any(not identified_name(c.name) for c in [*target.components, *target.regimen]):
         return False
     if target.kind == 'actual_medication':
         return all(set(row.medication.p_refs) & set(check.p_refs) for row in target.medication_reports)
     if target.kind == 'procedure':
+        if not identified_name(target.procedure):
+            return False
         procedure = normalized(target.procedure or '')
         for item in evidence:
             if item.source_type not in {'guideline', 'paper', 'label'}:
@@ -156,15 +184,20 @@ def _sourced_check(target, check, evidence):
     return False
 
 
-def complete_checks(checks, targets, evidence):
+def complete_checks(checks, targets, evidence, *, field=('checks',)):
     allowed = {target.id: target for target in targets}
     assigned = {}
-    for check in checks:
-        if check.target not in allowed or check.target in assigned:
-            raise OutputValidationError('pharmacy check target must be unique and supplied')
+    ids = [check.target for check in checks]
+    problems = []
+    for i, check in enumerate(checks):
+        row = (*field, i)
+        if check.target not in allowed or ids.count(check.target) > 1:
+            problems.append(Problem((*row, 'target'), 'pharmacy check target must be unique and supplied', str, row))
+            continue
         target = allowed[check.target]
         if not (set(check.p_refs) & set(target.p_refs)):
-            raise OutputValidationError('pharmacy check must cite a patient source from the target')
+            problems.append(Problem((*row, 'p_refs'), 'pharmacy check must cite a patient source from the target', list[PRef], row))
+            continue
         if target.kind == 'actual_medication' and check.status in {'reviewed', 'conditional'}:
             # Keep any external rule separate from the patient evidence of actual use.
             quote = (check.support_excerpt or '').strip()
@@ -180,12 +213,14 @@ def complete_checks(checks, targets, evidence):
                     'assessment': '同一用药的来源状态有分歧，需对账。' + check.assessment})
         # A negative safety assessment is retained for independent verification even if it relies on P alone.
         assigned[check.target] = check
+    if problems:
+        raise LocalError(*problems)
     return [assigned.get(target.id) or PharmacyCheck(target=target.id, status='unreviewed',
             assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs) for target in targets]
 
 
 def _matching_groups(required, targets):
-    if any(not identified_ingredient(c.name) for target in required for c in target.regimen):
+    if any(not identified_name(c.name) for target in required for c in target.regimen):
         return []
     by_path = {}
     for target in targets:
@@ -197,13 +232,19 @@ def _matching_groups(required, targets):
 
 
 def missing_surgical_target(action):
-    return (action.kind == 'surgery' and action.intent in {'consider', 'conditional'}
-            and not (action.procedure and action.pharmacy_procedure))
+    return bool(action.pharmacy_procedure and not identified_name(action.procedure)
+                or action.kind == 'surgery' and action.intent in {'consider', 'conditional'}
+                and not (identified_name(action.procedure) and action.pharmacy_procedure))
 
 
 def needs_pharmacy_review(action):
     return bool(action.components or action.pharmacy_procedure or action.pharmacy_conditions
-                or getattr(action, 'pharmacy_change', None) or missing_surgical_target(action))
+                or getattr(action, 'pharmacy_change', None) or missing_surgical_target(action)
+                or undefined_regimen(action))
+
+
+def undefined_regimen(action):
+    return action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components
 
 
 def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
@@ -226,7 +267,8 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
                 reviewed_path = f'chair_delta/actions/{required_action.action_id}'
                 compatible = [target for target in targets if target.action_path == reviewed_path]
 
-        for group in _matching_groups(required, compatible) if required and not missing_surgical_target(required_action) else ():
+        identified = not (missing_surgical_target(required_action) or undefined_regimen(required_action))
+        for group in _matching_groups(required, compatible) if required and identified else ():
             if not all(target.id in by_id for target in group):
                 continue
             states = {by_id[target.id].status for target in group}

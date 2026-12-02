@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from pydantic import SkipValidation
+
 from mdt_v10.llm import OutputValidationError
 
 from .pharmacy import needs_pharmacy_review
+from .models import DraftRevision
+from .recovery import LocalError, Problem
 
 
 DRAFT_SECTIONS = (
@@ -76,14 +80,45 @@ def repeated_source_assertions(draft, specialists):
 
 def validate_dispositions(draft, specialists):
     active = {run.record.role for run in specialists if run.record.execution_status == 'completed' and run.opinion}
-    if any(set(item.roles) - active for item in draft.specialist_differences):
-        raise OutputValidationError('a difference must refer to completed specialists')
+    problems = [Problem(('specialist_differences', i, 'roles'), 'a difference must refer to completed specialists',
+                        list[str], ('specialist_differences', i))
+                for i, item in enumerate(draft.specialist_differences) if set(item.roles) - active]
     allowed = set(specialist_targets(specialists))
     paths = [item.target for item in draft.specialist_dispositions]
-    if len(set(paths)) != len(paths) or any(path not in allowed or path.split('/')[1] not in active for path in paths):
-        raise OutputValidationError('each specialist disposition must identify one distinct completed opinion in specialist_targets')
-    if any(target.count('/') < 2 for target in corrective_targets(draft)):
-        raise OutputValidationError('a correction or nonadoption must identify the specific original opinion item')
+    for i, path in enumerate(paths):
+        if (paths.count(path) > 1 or path not in allowed or path.split('/')[1] not in active
+                or path in corrective_targets(draft) and path.count('/') < 2):
+            row = ('specialist_dispositions', i)
+            problems.append(Problem((*row, 'target'), 'choose a distinct applicable S ID; correct or decline a specific original item', str, row))
+    if problems:
+        raise LocalError(*problems)
+
+
+def revision_problems(initial, edits, problems):
+    """Translate validation of the assembled draft back to positions in the submitted edits."""
+    result = {}
+    for issue in problems:
+        field, *tail = issue.path
+        if len(tail) < 2:
+            result[issue.path] = issue
+            continue
+        changed = getattr(edits, field)
+        original = list(range(len(getattr(initial, field))))
+        withdrawn = {e.index for e in changed if e.replacement is None}
+        positions = [i for i in original if i not in withdrawn]
+        sources = [next((j for j, e in enumerate(changed) if e.index == i), None) for i in positions]
+        sources.extend(j for j, e in enumerate(changed) if e.index is None)
+        edit = sources[tail[0]]
+        if edit is None:
+            # A withdrawal elsewhere can invalidate a link in a previously untouched section.
+            path = (field,)
+            # A whole edit list still uses wire F identifiers. Decode and validate it
+            # with the other edits after the replacement is applied to the candidate.
+            result[path] = Problem(path, issue.reason, SkipValidation[DraftRevision.model_fields[field].annotation])
+        else:
+            path = (field, edit, 'replacement', *tail[1:])
+            result[path] = Problem(path, issue.reason, issue.annotation)
+    return [p for p in result.values() if len(p.path) == 1 or (p.path[0],) not in result]
 
 
 def revision_view(draft):
@@ -118,15 +153,15 @@ def apply_revision(initial, revision):
         original = getattr(initial, field)
         replacements = {}
         appended = []
-        for edit in getattr(revision, field):
+        for j, edit in enumerate(getattr(revision, field)):
             index, replacement = edit.index, edit.replacement
             if not edit.reason.strip():
-                raise OutputValidationError(f'{field} edits require a substantive reason')
+                raise LocalError(Problem((field, j, 'reason'), f'{field} edits require a substantive reason'))
             if index is None:
                 if replacement is None:
                     raise OutputValidationError(f'{field} append requires replacement content')
                 if field == 'actions' and replacement.action_id in original_ids:
-                    raise OutputValidationError('appended action must use a new local action_id')
+                    raise LocalError(Problem((field, j, 'replacement', 'action_id'), 'appended action must use a new local action_id'))
                 if field == 'actions' and not needs_pharmacy_review(replacement):
                     # A different local ID does not remove the scope of a verbatim proposal.
                     for previous in initial.actions:
@@ -136,10 +171,10 @@ def apply_revision(initial, revision):
                 appended.append(replacement)
                 continue
             if index >= len(original) or index in replacements:
-                raise OutputValidationError(f'{field} edit index {index} must identify a distinct original item '
-                                            f'(original count {len(original)}, zero-based). To add an item, use index null.')
+                raise LocalError(Problem((field, j, 'index'), f'{field} edit index {index} must identify a distinct original item '
+                                         f'(original count {len(original)}, zero-based). To add an item, use index null.', int | None))
             if field == 'actions' and replacement is not None and replacement.action_id != original[index].action_id:
-                raise OutputValidationError('an action replacement must preserve its original action_id')
+                raise LocalError(Problem((field, j, 'replacement', 'action_id'), 'an action replacement must preserve its original action_id'))
             if field == 'actions' and replacement is not None:
                 replacement = _carry_pharmacy_scope(original[index], replacement, edit.reason)
             replacements[index] = replacement

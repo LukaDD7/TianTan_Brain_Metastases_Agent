@@ -136,10 +136,20 @@ class ActionProposal(StrictModel):
     @model_validator(mode='before')
     @classmethod
     def legacy_surgical_scope(cls, data):
+        if isinstance(data, dict) and isinstance(data.get('procedure'), dict):
+            procedure = Procedure.model_validate(data['procedure'])
+            if 'pharmacy_procedure' in data:
+                raise ValueError('use one procedure object for its name and risk')
+            return {**data, 'procedure': procedure.name, 'pharmacy_procedure': procedure.pharmacy_risk}
         if (isinstance(data, dict) and 'pharmacy_procedure' not in data
                 and data.get('kind') == 'surgery' and data.get('procedure')):
             return {**data, 'pharmacy_procedure': 'invasive'}
         return data
+
+
+class Procedure(StrictModel):
+    name: NonEmpty | None = None
+    pharmacy_risk: ProcedureSafety | None = None
 
 
 class DecisionGap(StrictModel):
@@ -316,6 +326,21 @@ class EvidenceTask(StrictModel):
     molecular: MolecularEvidenceQuery | None = None
     p_refs: list[PRef] = Field(default_factory=list)
 
+    @model_validator(mode='before')
+    @classmethod
+    def applicable_arguments(cls, data):
+        if not isinstance(data, dict) or not isinstance(data.get('provider'), str) or data['provider'] not in TOOL_ARGUMENTS:
+            return data
+        unused = set().union(*TOOL_ARGUMENTS.values()) - TOOL_ARGUMENTS[data['provider']]
+        return {key: value for key, value in data.items() if key not in unused}
+
+
+TOOL_ARGUMENTS = {
+    'guideline': {'corpus_ids'},
+    'pubmed': {'external_terms', 'fallback_terms', 'fallback_purpose'},
+    'oncokb': {'molecular'},
+}
+
 
 class Preparation(StrictModel):
     patient_findings: list[PatientFinding] = Field(default_factory=list)
@@ -330,7 +355,7 @@ class SpecialistDifference(AssessmentItem):
 
 
 class SpecialistDisposition(AssessmentItem):
-    target: NonEmpty = Field(description='Exact path in specialist_targets for the original opinion.')
+    target: NonEmpty = Field(description='S identifier attached to the original specialist item.')
     disposition: Literal['adopt', 'conditional', 'correct', 'decline']
 
 
@@ -353,6 +378,13 @@ class MDTDecisionGap(DecisionGap):
     action_ids: list[ActionID] = Field(default_factory=list, description='Affected existing actions, if any.')
 
 
+class IsolatedItem(StrictModel):
+    stage: NonEmpty
+    location: NonEmpty
+    reason: NonEmpty
+    submitted_json: NonEmpty
+
+
 class MDTDraft(StrictModel):
     current_status: list[AssessmentItem] = Field(min_length=1)
     timeline: list[PatientFinding] = Field(default_factory=list)
@@ -363,6 +395,7 @@ class MDTDraft(StrictModel):
     decision_gaps: list[MDTDecisionGap] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
     no_action_reason: NonEmpty | None = None
+    unresolved_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
 
 
 EditValue = TypeVar('EditValue')
@@ -422,9 +455,11 @@ class RoleExecutionRecord(StrictModel):
     draft_sha256: str | None = None
     p_refs: list[PRef] = Field(default_factory=list)
     e_refs: list[ERef] = Field(default_factory=list)
+    isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
+    candidate_integrity: Literal['full', 'partial'] | None = None
 
     def handoff(self):
-        return self.model_dump(include={'role', 'execution_status', 'detail'}, mode='json')
+        return self.model_dump(include={'role', 'execution_status', 'detail', 'candidate_integrity', 'isolated_items'}, mode='json')
 
 
 class SpecialistRun(StrictModel):
@@ -447,6 +482,7 @@ class PharmacyDeltaOutput(StrictModel):
 
 
 class ReviewRecord(StrictModel):
+    run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     draft_sha256: str
     execution: RoleExecutionRecord
     findings: list[AuditFinding] = Field(default_factory=list)
@@ -494,6 +530,7 @@ class MDTReport(StrictModel):
     pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
     audit_findings: list[AuditFinding] = Field(default_factory=list)
     review_history: list[ReviewRecord] = Field(default_factory=list)
+    isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     selected_review_stage: Literal['evidence_auditor', 're_review'] | None = None
     revision_edits: DraftRevision | None = None
     limitations: list[str] = Field(default_factory=list)

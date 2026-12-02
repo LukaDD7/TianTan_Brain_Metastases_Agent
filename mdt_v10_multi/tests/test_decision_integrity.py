@@ -72,7 +72,7 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
         {'action_id': 'A2', 'action': 'Collect the prior record', 'rationale': 'Fixture', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']},
     ]
-    source = {**MAJOR, 'target': 'specialists/radiation/assessment/0', 'scope': 'source_opinion'}
+    source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
     submitted = {'findings': [source] if flag_source else [], 'confirmed_pharmacy_actions': ['A1']}
     provider = ScriptedProvider({'orchestrator': [draft], 'evidence_auditor': [submitted]})
     result = run_mdt(PATIENT, config(allow_revision=False), output_root=tmp_path, provider=provider)
@@ -169,7 +169,7 @@ def test_closure_compares_effective_action_with_pharmacy_match(target):
 
 def test_research_records_both_audits_and_only_selected_decision_is_published(tmp_path):
     first = ScriptedProvider().reply('orchestrator', {})
-    path = 'specialists/primary_oncology/assessment/0'
+    path = 'S004'
     first['specialist_dispositions'] = [{'target': path, 'disposition': 'correct', 'statement': 'Sourced correction',
                                        'p_refs': ['P0001']}]
     source = {**MAJOR, 'target': path, 'scope': 'source_opinion', 'description': 'Original error'}
@@ -241,11 +241,11 @@ def test_corrected_source_assertion_in_effective_decision(tmp_path, quoted):
     specialist = ScriptedProvider().reply('radiation', {})
     specialist['assessment'][0]['statement'] = source_text
     first = ScriptedProvider().reply('orchestrator', {})
-    first['specialist_dispositions'] = [{'target': target, 'disposition': 'correct',
+    first['specialist_dispositions'] = [{'target': 'S010', 'disposition': 'correct',
                                         'statement': 'The synthetic finding is right-sided.', 'p_refs': ['P0001']}]
     first['current_status'][0]['statement'] = (f'The source wording “{source_text}” is incorrect. See P0001.'
                                                if quoted else source_text)
-    finding = {**MAJOR, 'target': target, 'scope': 'source_opinion'}
+    finding = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
     provider = RevisingProvider({'radiation': [specialist], 'orchestrator': [first],
                                  'evidence_auditor': [{'findings': [finding]}], 'revise': [{}]})
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
@@ -264,16 +264,16 @@ def test_prior_source_finding_reappears_in_new_gap_after_revision(tmp_path):
     provider = RevisingProvider()
     first = provider.reply('orchestrator', {})
     target = 'specialists/radiation/assessment/0'
-    first['specialist_dispositions'] = [{'target': target, 'disposition': 'decline',
+    first['specialist_dispositions'] = [{'target': 'S010', 'disposition': 'decline',
                                         'statement': 'Documented fixture correction.', 'p_refs': ['P0001']}]
     gap = dict(missing_information='Fixture measurement', how_to_obtain='Read existing report',
                responsible_specialty='Radiation', decision_branch='Discuss the result',
                why_it_matters='radiation fixture opinion')
     changes = provider.reply('revise', {})
     changes['decision_gaps'] = [{'index': None, 'replacement': gap, 'reason': 'Explain why comparison matters'}]
-    source = {**MAJOR, 'target': target, 'scope': 'source_opinion'}
+    source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
     provider.overrides = {'orchestrator': [first], 'evidence_auditor': [{'findings': [MAJOR, source]}],
-                          'revise': [changes], 're_review': [{'findings': [], 'resolved_prior_findings': [0, 1]}]}
+                          'revise': [changes], 're_review': [{'findings': [], 'resolved_finding_ids': ['F001', 'F002']}]}
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert read(result, 'drafts/initial_review.json')['findings'][1]['scope'] == 'source_opinion'
     retained, = read(result, 'drafts/revision_review.json')['unresolved_prior_findings']
@@ -313,7 +313,7 @@ def test_same_delta_requires_auditor_and_new_risk_cannot_reuse_it(tmp_path, risk
     replacement = {**option, 'pharmacy_change': risk, 'rationale': 'Rephrased', 'p_refs': ['P0001','P0002'],
                    'pharmacy_match': {'check_targets': ['forged'], 'status': 'reviewed'}}
     prepare = {'evidence_tasks': [{'role': 'shared', 'query': 'shared', 'corpus_ids': ['shared'], 'provider': 'guideline'}]}
-    check = {'target': 'chair_delta/actions/A1/components/0', 'status': 'conditional',
+    check = {'target': 'RX001', 'status': 'conditional',
              'assessment': 'Fixture safety condition', 'p_refs': ['P0001'], 'e_refs': ['E0001']}
     provider = RevisingProvider({'prepare': [prepare], 'orchestrator': [draft], 'pharmacy_delta': [{'checks': [check]}],
         'evidence_auditor': [{'findings': [MAJOR], 'confirmed_pharmacy_actions': ['A1']}], 'revise': [{'actions': [

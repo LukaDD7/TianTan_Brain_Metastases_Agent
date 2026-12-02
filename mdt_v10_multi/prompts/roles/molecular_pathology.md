@@ -12,4 +12,4 @@ Return this role's schema in Chinese. Use P IDs for original patient findings an
 
 Keep the handoff concise. Use short, distinct observations and proposals. Avoid repeating patient spans, evidence excerpts or the same point in multiple fields. Preserve the important limitations and relevant clinical detail.
 
-Use `pharmacy_procedure` for an actual operation with pharmacy implications, choosing invasive, anesthesia, antithrombotic, antiangiogenic, contrast or other. State the operation in `procedure`. For ordinary review, records retrieval or general consultation leave `pharmacy_procedure` null. Use `pharmacy_conditions` for material medication and procedure safety, including concurrent drugs, monitoring, and administration timing.
+Describe an actual procedure and its pharmaceutical risk together in the procedure object. If the procedure is unidentified, leave name null and state what must be clarified. Use null for ordinary record review or consultation. Keep material medication safety conditions with the relevant action. A reasoned treatment direction with components still undecided can be discussed conditionally with an empty components list.

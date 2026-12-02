@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from .decision import DRAFT_SECTIONS
+from .pharmacy import missing_surgical_target, undefined_regimen
 from .models import (
     ImagingDetails, MolecularDetails, NeurosurgeryDetails, OncologyDetails, PharmacyDetails,
     RadiationDetails,
@@ -87,6 +88,10 @@ def _action_lines(action, *, research=False):
         lines.append('  - 成分 ' + '、'.join(text(_component(component)) for component in action.components))
     if action.procedure:
         lines.append('  - 操作 ' + text(action.procedure))
+    if research and undefined_regimen(action):
+        lines.append('  - 治疗方向待明确具体成分，药学及给药条件待核实。')
+    if research and missing_surgical_target(action):
+        lines.append('  - 操作名称或对应的药学安全范围待核实。')
     if getattr(action, 'action_id', None):
         lines.append(f'  - 药学核对 {PHARMACY_NAMES[action.pharmacy_review_status]}')
         match = action.pharmacy_match
@@ -213,8 +218,11 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
              f'报告完整性 **{REPORT_STATES[report.status]}**']
     if research:
         lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
-        selected = {'evidence_auditor': '初稿', 're_review': '修订稿'}.get(report.selected_review_stage, '待核验稿件')
-        lines.append(f'本报告采用 **{selected}**。稿件 SHA-256 `{report.selected_draft_sha256}`。')
+        if report.selected_draft_sha256:
+            selected = {'evidence_auditor': '初稿', 're_review': '修订稿'}.get(report.selected_review_stage, '待核验稿件')
+            lines.append(f'本报告采用 **{selected}**。稿件 SHA-256 `{report.selected_draft_sha256}`。')
+        else:
+            lines.append('本次主席稿缺席。以下保留已取得的专科原件。')
     if report.clinical_as_of:
         lines.append(f'临床时点 {text(report.clinical_as_of)}')
     if report.last_observation_date:
@@ -243,7 +251,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         details = _specialty_lines(opinion.specialty_details)
         _section(lines, '### 专科结果', [*map(_assessment_line, opinion.assessment), *details])
         _section(lines, '### 证据适用性', map(_evidence_line, opinion.evidence_uses))
-        _section(lines, '### 讨论方案', (line for action in opinion.proposed_actions for line in _action_lines(action)))
+        _section(lines, '### 讨论方案', (line for action in opinion.proposed_actions for line in _action_lines(action, research=research)))
         _section(lines, '### 决策缺口', map(_gap_line, opinion.decision_gaps))
         _section(lines, '### 专科限制', (_entry(item) for item in opinion.limitations))
 
@@ -264,6 +272,9 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     if not research:
         _section(lines, '### 专科意见处置', map(_disposition_line, report.specialist_dispositions))
     if research:
+        _section(lines, '## 已隔离且未核实的提交', (
+            _entry(f'{item.stage} · {item.location} · {item.reason}。提交原文 {item.submitted_json}')
+            for item in report.isolated_items))
         _section(lines, '### 药学变更复核', map(_check_line, report.pharmacy_delta_checks))
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))

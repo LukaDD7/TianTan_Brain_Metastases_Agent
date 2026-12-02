@@ -5,10 +5,10 @@ from mdt_v10_multi.budget import INITIAL_STAGES
 from mdt_v10_multi.pipeline import digest, run_mdt
 
 from test_evidence import PlannedProvider, action, candidate, manifest
-from test_execution import PATIENT, ScriptedProvider, config, read
+from test_execution import PATIENT, ScriptedProvider, assert_annotated_draft, config, read
 
 
-MAJOR = {'severity': 'major', 'category': 'patient_fact', 'target': 'current_status/0',
+MAJOR = {'severity': 'major', 'category': 'patient_fact', 'target': 'D001',
          'description': 'Synthetic issue.', 'p_refs': ['P0001'],
          'required_change': 'Correct the fixture finding.', 'repairable_with_current_sources': True}
 
@@ -21,7 +21,7 @@ class RevisingProvider(ScriptedProvider):
         if stage == 'revise':
             response = {'current_status': [{'index': 0, 'replacement': {'statement': 'Corrected as described in the fixture.', 'p_refs': ['P0001']}, 'reason': 'Fixture correction'}]}
         if stage == 're_review':
-            response['resolved_prior_findings'] = [0]
+            response['resolved_finding_ids'] = ['F001']
         return response
 
 
@@ -35,7 +35,7 @@ def test_one_revision_and_re_review_exact_pair(tmp_path):
     assert revision_review['draft_sha256'] == digest(second) == result.report.selected_draft_sha256
     assert digest(first) != digest(second)
     last_context = provider.requests[-1][2]
-    assert last_context['draft'] == second
+    assert_annotated_draft(last_context['draft'], second)
     assert last_context['draft_sha256'] == digest(second)
     assert last_context['prior_draft_sha256'] == digest(first)
     assert result.report.status == 'complete'
@@ -156,7 +156,7 @@ def test_default_actions_require_the_correct_number_and_complete_unit():
 
 @pytest.mark.parametrize('target', ['specialists/primary_oncology', 'report'])
 def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_path, target):
-    provider = RevisingProvider({'evidence_auditor': [{'findings': [{**MAJOR, 'target': target}]}]})
+    provider = RevisingProvider({'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S003' if target.startswith('specialists/') else target}]}]})
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert result.report.status == 'restricted'
     assert result.report.review_status == 'major_findings'
@@ -187,8 +187,8 @@ def test_re_review_cannot_clear_unchanged_action_by_reprioritizing(tmp_path):
     # DraftRevision: only change priority of action A1, keeping clinical content identical
     revision_edits = {'actions': [{'index': 0, 'replacement': {**option, 'priority': 'preferred'}, 'reason': 'Reprioritized only'}]}
     provider = ScriptedProvider({'orchestrator': [initial], 'revise': [revision_edits],
-        'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'actions/0'}]}],
-        're_review': [{'findings': [], 'resolved_prior_findings': [0]}]})
+        'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'A1'}]}],
+        're_review': [{'findings': [], 'resolved_finding_ids': ['F001']}]})
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert result.report.status == 'restricted'
     assert read(result, 'drafts/revision_review.json')['unresolved_prior_findings'][0]['target'] == 'actions/0'

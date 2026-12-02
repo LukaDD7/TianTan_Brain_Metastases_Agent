@@ -146,25 +146,31 @@ class StructuredLLM(Generic[T]):
         self.config = config
         self.candidates = []
 
-    def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None):
+    def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None, recovery=None):
         validator = getattr(self.provider, "validate_configuration", None)
         if validator:
             validator()
         prepare_request_prompt = getattr(self.provider, "prepare_request_prompt", None)
         validation_error = None
         for attempt in range(2):
+            repair = recovery.repair if recovery is not None and attempt else None
+            request_model = repair.schema if repair else response_model
             current_prompt = prompt
-            if validation_error is not None:
+            if repair:
+                current_prompt = repair.prompt(prompt)
+            elif validation_error is not None:
                 current_prompt = (
                     f"{prompt}\n\n上一次输出未通过结构校验：{validation_error}。"
                     "只返回符合指定 schema 的完整结果，不要解释错误。"
                 )
             if prepare_request_prompt is not None:
                 current_prompt = prepare_request_prompt(current_prompt)
+            if recovery is not None and recovery.before_request is not None:
+                recovery.before_request(request_model, current_prompt)
             estimator = getattr(self.provider, "estimate_input_tokens", None)
             estimated = (
-                estimator(response_model=response_model, prompt=current_prompt)
-                if estimator else len(current_prompt.encode("utf-8")) + len(json.dumps(response_model.model_json_schema(), ensure_ascii=False).encode("utf-8")) + 512
+                estimator(response_model=request_model, prompt=current_prompt)
+                if estimator else len(current_prompt.encode("utf-8")) + len(json.dumps(request_model.model_json_schema(), ensure_ascii=False).encode("utf-8")) + 512
             )
             request_number = len(self.budget.calls) + 1
             estimated, timeout = self.budget.before_request(current_prompt, estimated)
@@ -175,7 +181,7 @@ class StructuredLLM(Generic[T]):
                 logging.getLogger(__name__).info("model request %s %s attempt=%s", request_number, stage, attempt + 1)
                 response = self.provider.complete(
                     stage=stage,
-                    response_model=response_model,
+                    response_model=request_model,
                     prompt=current_prompt,
                     timeout_seconds=timeout,
                 )
@@ -183,6 +189,10 @@ class StructuredLLM(Generic[T]):
                                     "value": response.value.model_dump(mode="json") if isinstance(response.value, BaseModel) else response.value,
                                     "status": "rejected", "error": None}
                 self.candidates.append(candidate_record)
+                if recovery is not None:
+                    candidate_record["mode"] = "field_repair" if repair else "regenerate" if attempt else "initial"
+                    if repair:
+                        candidate_record["allowed_fields"] = [list(issue.path) for issue in repair.issues]
                 elapsed = time.monotonic() - started
                 if elapsed > timeout:
                     raise TimeoutError(
@@ -190,13 +200,15 @@ class StructuredLLM(Generic[T]):
                     )
                 if response.invalid_reason:
                     raise OutputValidationError(response.invalid_reason)
-                validated = (
-                    response_model.model_validate_json(response.value)
-                    if isinstance(response.value, str)
-                    else response_model.model_validate(response.value)
-                )
-                if validate_output is not None:
-                    validated = validate_output(validated)
+                if recovery is None:
+                    validated = (response_model.model_validate_json(response.value)
+                                 if isinstance(response.value, str) else response_model.model_validate(response.value))
+                    if validate_output is not None:
+                        validated = validate_output(validated)
+                else:
+                    validated = recovery.submit(response.value, repair=repair, last=attempt == 1)
+                    if recovery.isolated:
+                        candidate_record["isolated_locations"] = [item.location for item in recovery.isolated]
             except BudgetExhausted:
                 raise
             except (ValidationError, OutputValidationError) as exc:
@@ -236,6 +248,7 @@ class StructuredLLM(Generic[T]):
                     raise
                 raise LLMCallError(f"{type(exc).__name__}: {exc}") from exc
             else:
+                patch_error = recovery.patch_error if recovery is not None else None
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,
@@ -243,8 +256,13 @@ class StructuredLLM(Generic[T]):
                     usage=response.usage,
                     model_name=response.model_name,
                     finish_reason=response.finish_reason,
+                    error=patch_error,
                 )
                 self.budget.check_input_usage()
-                candidate_record["status"] = "accepted"
+                if patch_error:
+                    candidate_record.update(status="rejected", error=patch_error, retained_from_attempt=1,
+                                            applied_fields=repair.applied_fields)
+                else:
+                    candidate_record["status"] = "partial" if recovery is not None and recovery.isolated else "accepted"
                 return validated
         raise AssertionError("unreachable")

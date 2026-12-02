@@ -59,6 +59,20 @@ def read(result, name):
     return json.loads((result.run_dir / name).read_text())
 
 
+def assert_annotated_draft(view, saved):
+    from copy import deepcopy
+    from mdt_v10_multi.decision import DRAFT_SECTIONS
+    original = deepcopy(view)
+    labels = []
+    for field in DRAFT_SECTIONS:
+        for i, row in enumerate(original[field]):
+            labels.append(row.pop('target_id'))
+            if not isinstance(saved[field][i], dict):
+                original[field][i] = row['value']
+    assert all(labels) and len(set(labels)) == len(labels)
+    assert original == saved
+
+
 def test_role_isolation_execution_and_complete_audit_input(tmp_path):
     provider = ScriptedProvider()
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
@@ -73,7 +87,7 @@ def test_role_isolation_execution_and_complete_audit_input(tmp_path):
         assert tuple(row['opinion']['role'] for row in contexts[stage]['upstream_opinions']) == ClinicalRoles
     draft = read(result, 'drafts/initial.json')
     review = read(result, 'drafts/initial_review.json')
-    assert contexts['evidence_auditor']['draft'] == draft
+    assert_annotated_draft(contexts['evidence_auditor']['draft'], draft)
     assert review['draft_sha256'] == digest(draft) == contexts['evidence_auditor']['draft_sha256']
     assert result.report.input_sha256 == sha256(PATIENT).hexdigest()
     assert result.report.patient_sources[1].start == PATIENT.index(b'2026-01-02')
@@ -198,9 +212,9 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
         stage = adapter.stage
         context = json['messages'][1]['content']
         body = decode_context(context)[0]
-        arguments = encode_reply({**replies.reply(stage, body),
-                                  'execution_id': 'different-run' if invalid == 'wrong_execution' and len(sent) == 1
-                                  else body['execution_id']})
+        arguments = encode_reply(replies.reply(stage, body))
+        if invalid == 'wrong_execution' and len(sent) == 1:
+            tool = 'DifferentRequest'
         reply = {'id': f'fixture-{len(sent)}', 'model': 'synthetic',
                  'usage': {'prompt_tokens': 80, 'completion_tokens': 6},
                  'choices': [{'finish_reason': 'tool_calls',
@@ -212,7 +226,7 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
             elif invalid == 'tool_shape':
                 reply['choices'][0]['message']['tool_calls'][0]['function'] = None
             elif invalid == 'nonce_only':
-                reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = encode_reply({'execution_id': body['execution_id']})
+                reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = encode_reply({})
             elif invalid == 'truncated':
                 reply['choices'][0]['finish_reason'] = 'length'
                 reply['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = '{"partial":'
@@ -234,7 +248,8 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
     assert 'title' not in wire_schema
     assert first['schema_sha256'] == sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
     assert calls[-1]['draft_sha256'] == read(result, 'drafts/initial_review.json')['draft_sha256']
-    sent_ids = [decode_context(request['messages'][1]['content'])[0]['execution_id'] for request in sent]
+    assert all('execution_id' not in req['tools'][0]['function']['parameters']['properties'] for req in sent)
+    sent_ids = [req['tool_choice']['function']['name'] for req in sent]
     assert len(set(sent_ids)) == len(sent_ids)
     assert calls[1]['retry_reason'] == calls[0]['error']
     if invalid == 'truncated':
@@ -297,7 +312,7 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
         tool_name = json['tool_choice']['function']['name']
         return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 250},
             'choices': [{'finish_reason': 'tool_calls', 'message': {'tool_calls': [{'function': {
-                'name': tool_name, 'arguments': {**reply, 'execution_id': body['execution_id']},
+                'name': tool_name, 'arguments': reply,
             }}]}}]})
 
     monkeypatch.setattr(http, 'request', request)
@@ -329,7 +344,7 @@ def test_actual_wire_retry_after_truncation_spends_larger_reserved_cap(tmp_path,
         stage = adapter.stage
         seen.append((stage, json['max_tokens']))
         truncated = stage == 'imaging' and sum(row[0] == 'imaging' for row in seen) == 1
-        value = '{"truncated":' if truncated else {**provider.reply(stage, body), 'execution_id': body['execution_id']}
+        value = '{"truncated":' if truncated else provider.reply(stage, body)
         return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 5000 if truncated else 250},
             'choices': [{'finish_reason': 'length' if truncated else 'tool_calls', 'message': {'tool_calls': [{'function': {
                 'name': json['tool_choice']['function']['name'], 'arguments': value,

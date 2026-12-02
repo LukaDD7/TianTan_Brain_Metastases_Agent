@@ -17,6 +17,7 @@ from mdt_v10.llm import BudgetExhausted, RequestBudget
 from mdt_v10.models import ProviderResponse, RunConfig, TokenUsage, ToolCallRecord
 
 from .models import ModelRequest
+from .interface import wire_schema
 
 LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
@@ -100,24 +101,20 @@ class StageBoyue(BoyueProvider):
     ledger = None
 
     def prepare_request_prompt(self, prompt):
-        instruction, separator, context = prompt.partition(INPUT_SEPARATOR)
-        payload, end = json.JSONDecoder().raw_decode(context)
         self.execution_id = uuid4().hex
-        payload['execution_id'] = self.execution_id
-        return instruction + separator + json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + context[end:]
+        return prompt
 
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
         body['max_tokens'] = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
         schema = body['tools'][0]['function']['parameters']
         _compact_schema(schema)
-        for definition in schema.get('$defs', {}).values():
-            properties = definition.get('properties', {})
-            for field in ('pharmacy_match', 'pharmacy_review_status'):
-                if properties.pop(field, None) is not None:
-                    definition['required'].remove(field)
-        schema['properties']['execution_id'] = {'type': 'string', 'description': 'Copy execution_id exactly from the request.'}
-        schema.setdefault('required', []).append('execution_id')
+        wire_schema(schema, self.stage)
+        if self.execution_id:
+            # The forced function name binds the response to this dispatch without a clinical output field.
+            name = f'{response_model.__name__[:30]}_{self.execution_id}'
+            body['tools'][0]['function']['name'] = name
+            body['tool_choice']['function']['name'] = name
         instruction, separator, context = prompt.partition(INPUT_SEPARATOR)
         if separator:
             body['messages'] = [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
@@ -129,9 +126,10 @@ class StageBoyue(BoyueProvider):
 
     def complete(self, *, stage, response_model, prompt, timeout_seconds):
         self.validate_configuration()
+        body = self._body(response_model, prompt)
         response = http.request('POST', self.url, timeout_seconds=timeout_seconds,
                                 headers={'Authorization': f'Bearer {self.api_key}'},
-                                json=self._body(response_model, prompt))
+                                json=body)
         try:
             envelope = response.json()
         except ValueError:
@@ -154,7 +152,8 @@ class StageBoyue(BoyueProvider):
         tool = tool_calls[0] if isinstance(tool_calls, list) and len(tool_calls) == 1 and isinstance(tool_calls[0], dict) else {}
         function = tool.get('function')
         arguments = function.get('arguments') if isinstance(function, dict) else None
-        usable = isinstance(function, dict) and function.get('name') == response_model.__name__
+        expected = body['tool_choice']['function']['name']
+        usable = bool(self.execution_id) and isinstance(function, dict) and function.get('name') == expected
         invalid_reason = None if usable else f'return one complete {response_model.__name__} tool call'
         value = arguments
         if usable:
@@ -162,15 +161,15 @@ class StageBoyue(BoyueProvider):
                 output = json.loads(arguments) if isinstance(arguments, str) else arguments
             except ValueError:
                 output = None
-            usable = bool(self.execution_id) and isinstance(output, dict) and output.get('execution_id') == self.execution_id
+            usable = isinstance(output, dict)
             if usable:
-                value = {key: item for key, item in output.items() if key != 'execution_id'}
+                value = output
             else:
-                invalid_reason = ('return valid JSON tool arguments' if not isinstance(output, dict)
-                                  else 'copy the current execution_id exactly')
+                invalid_reason = 'return valid JSON tool arguments'
         finish_reason = first.get('finish_reason')
         finish_reason = finish_reason if isinstance(finish_reason, str) else None
         receipt = {'stage': stage, 'response': {'id': envelope.get('id'), 'usage': usage_data},
+                   'expected_function': expected, 'returned_function': function.get('name') if isinstance(function, dict) else None,
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
         if isinstance(message, dict) and isinstance(message.get('content'), str):
             receipt['assistant_text'] = message['content']

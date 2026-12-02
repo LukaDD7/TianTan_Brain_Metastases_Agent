@@ -9,6 +9,8 @@ from mdt_v10.llm import OutputValidationError
 from .models import (
     RadiationDetails, SpecialistSection, SpecialistStatus,
 )
+from .pharmacy import missing_surgical_target, undefined_regimen
+from .recovery import LocalError, Problem
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
@@ -69,36 +71,33 @@ def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
     return any(pair.search(normalized_text(evidence[ref].excerpt)) for ref in parameter.e_refs)
 
 
-def validate_action_structure(actions):
-    for index, action in enumerate(actions):
-        label = getattr(action, 'action_id', None) or f'actions/{index}'
-        if action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components:
-            raise OutputValidationError(f'{label}: systemic proposals require structured components')
-        if action.pharmacy_procedure and not (action.procedure or '').strip():
-            raise OutputValidationError(f'{label}: pharmacy_procedure requires an identified procedure')
-
-
 def validate_draft_structure(draft):
-    validate_action_structure(draft.actions)
     if not draft.current_status or any(not item.p_refs for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
     ids = {action.action_id for action in draft.actions}
     if None in ids or len(ids) != len(draft.actions):
         raise OutputValidationError('every action must have a distinct local action_id such as A1')
+    if not ids and any(step.action_ids for step in [*draft.sequence, *draft.decision_gaps]):
+        raise OutputValidationError('actions is empty but sequence or gaps reference absent decisions. Supply the '
+                                    'actual sourced actions and their local IDs, then link the sequence to them.')
     if not ids and not (draft.no_action_reason or '').strip():
         raise OutputValidationError('provide no_action_reason when there is no justified action')
+    problems = []
     if ids and draft.no_action_reason is not None:
-        raise OutputValidationError('no_action_reason is only allowed when there are no actions')
-    if any(not step.action_ids for step in draft.sequence):
-        raise OutputValidationError('each sequence step must organize at least one structured action')
+        problems.append(Problem(('no_action_reason',), 'no_action_reason is only allowed when there are no actions', type(None)))
     for field in ('sequence', 'decision_gaps'):
         for index, item in enumerate(getattr(draft, field)):
-            if set(item.action_ids) - ids or len(set(item.action_ids)) != len(item.action_ids):
-                raise OutputValidationError(f'{field}/{index} links {item.action_ids}; use distinct existing action IDs '
-                                            f'from {sorted(ids)}. Include actual action append edits for new decisions.')
+            if (field == 'sequence' and not item.action_ids or set(item.action_ids) - ids
+                    or len(set(item.action_ids)) != len(item.action_ids)):
+                problems.append(Problem((field, index, 'action_ids'), f'{field}/{index} links {item.action_ids}; '
+                    f'use distinct existing action IDs from {sorted(ids)}. Each sequence step needs a linked action.', list[str]))
+    if problems:
+        raise LocalError(*problems)
 
 
 def action_needs_limitation(action, evidence, clinical_as_of):
+    if missing_surgical_target(action) or undefined_regimen(action):
+        return True
     if action.pharmacy_review_status in {'unreviewed', 'conditional', 'unsafe'}:
         return True
     if action.kind in TREATMENT and (not action.e_refs or not action.prerequisites):
