@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from .decision import DRAFT_SECTIONS
 from .models import (
     ImagingDetails, MolecularDetails, NeurosurgeryDetails, OncologyDetails, PharmacyDetails,
     RadiationDetails,
@@ -14,9 +15,12 @@ ROLE_NAMES = {
 }
 STATUS_NAMES = {'completed': '已完成', 'not_applicable': '经评估不适用', 'failed': '评估失败', 'not_attempted': '未执行'}
 REPORT_STATES = {'complete': '已完成独立自动审核', 'restricted': '受限', 'incomplete': '评估不完整'}
-PHARMACY_NAMES = {'unreviewed': '待核实', 'conditional': '带条件', 'reviewed': '已核对', 'not_applicable': '无相关组件或操作'}
+PHARMACY_NAMES = {'unreviewed': '来源或适用性待核实', 'conditional': '已核对，实施仍需满足条件',
+                  'reviewed': '已核对', 'unsafe': '发现安全或适用性问题', 'not_applicable': '无需药学核对'}
 PRIORITY_NAMES = {'preferred': '首选讨论', 'alternative': '备选讨论', 'supporting': '配套行动'}
 INTENT_NAMES = {'consider': '拟议', 'conditional': '有条件', 'defer': '暂缓', 'avoid': '避免'}
+DISPOSITION_NAMES = {'adopt': '采纳', 'conditional': '有条件采纳', 'correct': '已纠正', 'decline': '未采纳'}
+DRAFT_SECTION_NAMES = dict(zip(DRAFT_SECTIONS, ('当前状态', '时间线', '行动', '时序', '专科差异', '专科处置', '信息缺口', '未确定事项')))
 
 
 def text(value):
@@ -52,7 +56,12 @@ def _assessment_line(item):
 
 def _gap_line(gap):
     return _entry(f'{gap.missing_information}。影响 {gap.why_it_matters}。由 {gap.responsible_specialty} 获取，'
-                  f'{gap.how_to_obtain}。决策分支 {gap.decision_branch}')
+                  f'{gap.how_to_obtain}。决策分支 {gap.decision_branch}' + _action_refs(gap))
+
+
+def _action_refs(item):
+    ids = getattr(item, 'action_ids', ())
+    return '（涉及 ' + '、'.join(ids) + '）' if ids else ''
 
 
 def _component(component):
@@ -61,7 +70,8 @@ def _component(component):
 
 def _medication_line(item):
     status = {'current': '当前', 'recent': '近期', 'held': '暂停', 'stopped': '停用', 'historical': '既往', 'unknown': '待核实'}
-    return _entry(f'{_component(item.component)}（{status[item.status]}） {item.actual_use}', item.p_refs)
+    context = ' · '.join(part for part in (item.event_date, item.actual_use, item.historical_relevance) if part)
+    return _entry(f'{_component(item.component)}（{status[item.status]}） {context}', item.p_refs)
 
 
 def _parameter_line(parameter):
@@ -69,20 +79,50 @@ def _parameter_line(parameter):
     return _entry(display + '。前提 ' + '、'.join(parameter.conditions), e_refs=parameter.e_refs)
 
 
-def _action_lines(action):
-    title = f'{PRIORITY_NAMES[action.priority]} · {INTENT_NAMES[action.intent]} · {action.action}'
+def _action_lines(action, *, research=False):
+    title = ' · '.join(part for part in (getattr(action, 'action_id', None), PRIORITY_NAMES[action.priority],
+                                         INTENT_NAMES[action.intent], action.action) if part)
     lines = [_entry(title, action.p_refs, action.e_refs), f'  - {text(action.rationale)}']
     if action.components:
         lines.append('  - 成分 ' + '、'.join(text(_component(component)) for component in action.components))
     if action.procedure:
         lines.append('  - 操作 ' + text(action.procedure))
-    if action.pharmacy_review_status != 'not_applicable':
+    if getattr(action, 'action_id', None):
         lines.append(f'  - 药学核对 {PHARMACY_NAMES[action.pharmacy_review_status]}')
-    for label, values in [('执行前提', action.prerequisites), ('风险', action.risks), ('备选', action.alternatives)]:
+        match = action.pharmacy_match
+        if research and match:
+            lines.append('  - 对应药学记录 ' + '、'.join(text(target) for target in match.check_targets))
+        if research and action.pharmacy_change:
+            lines.append('  - 药学变化 ' + text(action.pharmacy_change))
+    for label, values in [('执行前提', action.prerequisites), ('药学条件', action.pharmacy_conditions),
+                          ('风险', action.risks), ('备选', action.alternatives)]:
         if values:
             lines.append(f'  - {label} ' + '、'.join(text(value) for value in values))
     lines.extend('  ' + _parameter_line(parameter) for parameter in action.parameters)
     return lines
+
+
+def _check_line(check):
+    return _entry(f'{check.target} · {PHARMACY_NAMES[check.status]} · {check.assessment}', check.p_refs, check.e_refs)
+
+
+def _disposition_line(item):
+    role = ROLE_NAMES[item.target.split('/')[1]]
+    return _entry(f'{role} · {DISPOSITION_NAMES[item.disposition]} · {item.statement}（{item.target}）', item.p_refs, item.e_refs)
+
+
+def _revision_lines(edits, initial):
+    for field in DRAFT_SECTIONS:
+        for edit in getattr(edits, field):
+            name = DRAFT_SECTION_NAMES[field]
+            if edit.index is None:
+                yield _entry(f'补充{name}。{edit.reason}')
+                continue
+            item = getattr(initial, field)[edit.index]
+            location = (f'{item.action_id or f"A{edit.index + 1}"} {item.action}' if field == 'actions'
+                        else f'原稿第 {edit.index + 1} 项')
+            operation = '撤回' if edit.replacement is None else '修订'
+            yield _entry(f'{operation}{name}（{location}）。{edit.reason}')
 
 
 def _specialty_lines(details):
@@ -118,8 +158,7 @@ def _specialty_lines(details):
                     yield '  ' + _parameter_line(parameter)
     elif isinstance(details, PharmacyDetails):
         yield from map(_medication_line, details.reconciled_medications)
-        for check in details.checks:
-            yield _entry(f'{check.target} · {PHARMACY_NAMES[check.status]} · {check.assessment}', check.p_refs, check.e_refs)
+        yield from map(_check_line, details.checks)
         yield from map(_assessment_line, details.interactions + details.perioperative_conditions + details.monitoring)
 
 
@@ -129,7 +168,7 @@ def _evidence_line(use):
     return _entry(' · '.join(part for part in parts if part), e_refs=use.e_refs)
 
 
-def render_markdown(report, *, research=False):
+def render_markdown(report, *, research=False, initial=None, revision_edits=None):
     title = '# 脑转移多专科 MDT 授权研究稿' if research else '# 脑转移多专科 MDT 报告'
     lines = [title, '', report.research_notice, '',
              f'报告完整性 **{REPORT_STATES[report.status]}**']
@@ -155,6 +194,9 @@ def render_markdown(report, *, research=False):
         if not opinion:
             lines.extend(['', '该专业意见缺席，涉及该科的判断仍需临床核查。'])
             continue
+        if research:
+            dispositions = [item for item in report.specialist_dispositions if item.target.split('/')[1] == record.role]
+            _section(lines, '### 主席对原始意见的处置', map(_disposition_line, dispositions))
         _section(lines, '### 病历观察', map(_patient_line, opinion.patient_findings))
         details = _specialty_lines(opinion.specialty_details)
         _section(lines, '### 专科结果', [*map(_assessment_line, opinion.assessment), *details])
@@ -166,14 +208,27 @@ def render_markdown(report, *, research=False):
     lines.extend(['', '## MDT 综合决策', ''])
     if report.decision:
         decision = report.decision
-        lines.extend(line for action in decision.actions for line in _action_lines(action))
-        _section(lines, '### 局部与系统治疗时序', map(_assessment_line, decision.sequence))
+        lines.extend(line for action in decision.actions for line in _action_lines(action, research=research))
+        if decision.no_action_reason:
+            lines.append(text(decision.no_action_reason))
+        _section(lines, '### 行动时序', (_entry(step.statement + _action_refs(step), step.p_refs, step.e_refs)
+                                          for step in decision.sequence))
         _section(lines, '### 专科意见差异', (
             _entry('、'.join(ROLE_NAMES[role] for role in item.roles) + ' · ' + item.statement, item.p_refs, item.e_refs)
             for item in decision.specialist_differences))
         _section(lines, '### 信息获取与决策分支', map(_gap_line, decision.decision_gaps))
     else:
         lines.append('综合行动待临床团队核查。')
+    if not research:
+        _section(lines, '### 专科意见处置', map(_disposition_line, report.specialist_dispositions))
+    if research:
+        _section(lines, '### 药学变更复核', map(_check_line, report.pharmacy_delta_checks))
+        if revision_edits and initial:
+            _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
+        _section(lines, '## 独立审核意见', (
+            _entry(f'{"原始专科意见" if finding.scope == "source_opinion" else "有效决策"} · '
+                   f'{finding.target} · {finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
+            for finding in report.audit_findings))
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:
         lines.append(f'- <a id="{item.id.lower()}"></a> **{item.id}** · {text(item.title)} · {text(item.locator)}')

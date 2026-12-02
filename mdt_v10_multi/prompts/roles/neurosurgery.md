@@ -13,3 +13,5 @@ Return this role's schema in Chinese. Use P IDs for original patient findings an
 Keep the handoff concise. Use short, distinct observations and proposals. Avoid repeating patient spans, evidence excerpts or the same point in multiple fields. Preserve the important limitations and relevant clinical detail.
 
 Place measured patient lab values and recorded past doses in sourced patient findings. In action rationale, risks and prerequisites, name the required lab or historical plan without repeating its numbers. Use a structured prospective parameter only when the read E window contains the value and unit.
+
+Use `pharmacy_procedure` for an actual operation with pharmacy implications, choosing invasive, anesthesia, antithrombotic, antiangiogenic, contrast or other. State the operation in `procedure`. For ordinary review, records retrieval or general consultation leave `pharmacy_procedure` null. Use `pharmacy_conditions` for material medication and procedure safety, including concurrent drugs, monitoring, and administration timing.

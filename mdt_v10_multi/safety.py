@@ -9,7 +9,6 @@ from mdt_v10.llm import OutputValidationError
 from .models import (
     RadiationDetails, SpecialistSection, SpecialistStatus,
 )
-from .pharmacy import action_statuses
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
@@ -74,16 +73,30 @@ def validate_action_structure(actions):
     for action in actions:
         if action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components:
             raise OutputValidationError('systemic proposals require structured components')
+        if action.pharmacy_procedure and not (action.procedure or '').strip():
+            raise OutputValidationError('pharmacy_procedure requires an identified procedure')
 
 
 def validate_draft_structure(draft):
     validate_action_structure(draft.actions)
-    if any(not item.p_refs for item in draft.current_status):
+    if not draft.current_status or any(not item.p_refs for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
+    ids = {action.action_id for action in draft.actions}
+    if None in ids or len(ids) != len(draft.actions):
+        raise OutputValidationError('every action must have a distinct local action_id such as A1')
+    if not ids and not (draft.no_action_reason or '').strip():
+        raise OutputValidationError('provide no_action_reason when there is no justified action')
+    if ids and draft.no_action_reason is not None:
+        raise OutputValidationError('no_action_reason is only allowed when there are no actions')
+    if any(not step.action_ids for step in draft.sequence):
+        raise OutputValidationError('each sequence step must organize at least one structured action')
+    for item in [*draft.sequence, *draft.decision_gaps]:
+        if set(item.action_ids) - ids or len(set(item.action_ids)) != len(item.action_ids):
+            raise OutputValidationError('sequence and decision_gaps must use distinct existing action IDs')
 
 
 def action_needs_limitation(action, evidence, clinical_as_of):
-    if action.pharmacy_review_status in {'unreviewed', 'conditional'}:
+    if action.pharmacy_review_status in {'unreviewed', 'conditional', 'unsafe'}:
         return True
     if action.kind in TREATMENT and (not action.e_refs or not action.prerequisites):
         return True
@@ -92,6 +105,7 @@ def action_needs_limitation(action, evidence, clinical_as_of):
            for parameter in action.parameters):
         return True
     operational_text = [action.action, action.procedure, action.rationale, *action.prerequisites, *action.alternatives,
+                        *action.pharmacy_conditions,
                         *action.risks,
                         *(condition for param in action.parameters for condition in param.conditions)]
     if any(contains_exec_parameter(text) for text in operational_text):
@@ -118,29 +132,25 @@ def source_observations(findings, patient):
     return observations
 
 
-def publish_specialist(run, *, withheld, patient, evidence, clinical_as_of, pharmacy_coverage):
+def publish_specialist(run, *, withheld, patient, corrected):
     opinion = run.opinion
     if opinion is not None:
         prose = opinion.model_dump(exclude={'proposed_actions', 'patient_findings', 'specialty_details'})
         specialty_prose = opinion.specialty_details.model_dump(exclude={
             'plans', 'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results',
         })
-        withheld = withheld or has_unstructured_instruction(prose) or has_unstructured_instruction(specialty_prose)
+        withheld = withheld or corrected or has_unstructured_instruction(prose) or has_unstructured_instruction(specialty_prose)
         if withheld:
             opinion = opinion.model_copy(update={
                 'assessment': [], 'evidence_uses': [], 'proposed_actions': [],
                 'patient_findings': source_observations(opinion.patient_findings, patient),
                 'specialty_details': type(opinion.specialty_details)(),
                 'decision_gaps': [],
-                'limitations': ['专科解释和行动须独立核查。病历原文见来源附录。'],
+                'limitations': [
+                    '主席已处置该科部分原始意见。该科完整意见及处置记录见授权研究稿。' if corrected
+                    else '专科解释和行动须独立核查。病历原文见来源附录。'],
             })
         else:
-            targets, checks = pharmacy_coverage
-            proposals = action_statuses(list(opinion.proposed_actions), targets, checks)
-            accepted = restrict_actions(proposals, evidence, clinical_as_of)
-            limitations = list(opinion.limitations)
-            if len(accepted) < len(proposals):
-                limitations.append('部分行动的证据、执行前提或药学状态待核实。')
             # Exact radiation parameters belong to the audited Chair actions.
             specialty = opinion.specialty_details
             if isinstance(specialty, RadiationDetails):
@@ -148,5 +158,5 @@ def publish_specialist(run, *, withheld, patient, evidence, clinical_as_of, phar
                          for plan in specialty.plans
                          if not any(contains_exec_parameter(text) for text in (plan.technique, plan.target))]
                 specialty = specialty.model_copy(update={'plans': plans})
-            opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': accepted, 'limitations': limitations})
+            opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': []})
     return SpecialistSection(record=SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status), opinion=opinion)

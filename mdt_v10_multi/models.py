@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import Field, StrictInt, model_validator
 
@@ -23,10 +23,13 @@ Local: tuple[ClinicalRole, ...] = ('neurosurgery', 'radiation')
 ClinicalRoles: tuple[ClinicalRole, ...] = (*Foundation, *Local, 'oncology_pharmacy')
 ExecutionStatus = Literal['completed', 'not_applicable', 'failed', 'not_attempted']
 DatePrecision = Literal['day', 'month', 'year', 'unknown']
-PharmacyStatus = Literal['not_applicable', 'unreviewed', 'conditional', 'reviewed']
+CheckStatus = Literal['unreviewed', 'conditional', 'reviewed', 'unsafe']
+PharmacyStatus = Literal['not_applicable', 'unreviewed', 'conditional', 'reviewed', 'unsafe']
+ProcedureSafety = Literal['invasive', 'anesthesia', 'antithrombotic', 'antiangiogenic', 'contrast', 'other']
 NonEmpty = Annotated[str, Field(min_length=1)]
 PRef = Annotated[str, Field(pattern=r'^P\d{4}$')]
 ERef = Annotated[str, Field(pattern=r'^E\d{4}$')]
+ActionID = Annotated[str, Field(pattern=r'^A[1-9][0-9]*$')]
 
 
 class PatientFinding(StrictModel):
@@ -83,6 +86,17 @@ class MedicationUse(StrictModel):
     status: Literal['current', 'recent', 'held', 'stopped', 'historical', 'unknown']
     actual_use: NonEmpty
     p_refs: list[PRef] = Field(min_length=1)
+    event_date: str | None = Field(default=None, description='Documented date of this medication event, at known YYYY, YYYY-MM or YYYY-MM-DD precision.')
+    historical_relevance: NonEmpty | None = Field(default=None, description='Why a stopped or historical exposure affects the current decision, if applicable.')
+
+    @model_validator(mode='after')
+    def check_event_date(self):
+        if self.event_date is not None:
+            suffix = {4: '-01-01', 7: '-01', 10: ''}.get(len(self.event_date))
+            if suffix is None or not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', self.event_date):
+                raise ValueError('event_date must use known YYYY, YYYY-MM or YYYY-MM-DD precision')
+            date.fromisoformat(self.event_date + suffix)
+        return self
 
 
 class EvidenceParameter(StrictModel):
@@ -106,6 +120,8 @@ class ActionProposal(StrictModel):
     e_refs: list[ERef] = Field(default_factory=list)
     components: list[DrugComponent] = Field(default_factory=list)
     procedure: str | None = None
+    pharmacy_procedure: ProcedureSafety | None = Field(default=None, description='Pharmaceutical safety scope of an actual procedure, if applicable.')
+    pharmacy_conditions: list[NonEmpty] = Field(default_factory=list, description='Material drug and procedural safety conditions, including concurrent medicines, monitoring and administration timing.')
     parameters: list[EvidenceParameter] = Field(default_factory=list)
     pharmacy_review_status: PharmacyStatus = 'unreviewed'
 
@@ -177,17 +193,10 @@ class RadiationDetails(StrictModel):
 
 class PharmacyCheck(StrictModel):
     target: NonEmpty
-    status: Literal['unreviewed', 'conditional', 'reviewed']
+    status: CheckStatus
     assessment: NonEmpty
     p_refs: list[PRef] = Field(min_length=1)
     e_refs: list[ERef] = Field(default_factory=list)
-
-    @model_validator(mode='after')
-    def require_evidence_for_review(self):
-        if self.status in {'conditional', 'reviewed'} and not self.e_refs:
-            raise ValueError('a sourced pharmacy conclusion requires evidence')
-        return self
-
 
 class PharmacyDetails(StrictModel):
     reconciled_medications: list[MedicationUse] = Field(default_factory=list)
@@ -290,14 +299,61 @@ class SpecialistDifference(AssessmentItem):
     roles: list[ClinicalRole] = Field(min_length=2)
 
 
+class SpecialistDisposition(AssessmentItem):
+    target: NonEmpty = Field(description='Exact path in specialist_targets for the original opinion.')
+    disposition: Literal['adopt', 'conditional', 'correct', 'decline']
+
+
+class PharmacyMatch(StrictModel):
+    check_targets: list[str] = Field(min_length=1)
+    status: CheckStatus
+
+
+class MDTAction(ActionProposal):
+    action_id: ActionID | None = Field(default=None, description='Unique report-local identifier such as A1. Preserve it when replacing an action.')
+    pharmacy_change: NonEmpty | None = Field(default=None, description='A substantive new pharmacy safety condition that needs fresh review. Leave null for wording, ordering or source changes.')
+    pharmacy_match: PharmacyMatch | None = Field(default=None, description='Filled by runtime. Omit from model submissions.')
+
+
+class SequenceStep(AssessmentItem):
+    action_ids: list[ActionID] = Field(default_factory=list, description='Existing actions organized by this timing, dependency, parallelism or trigger.')
+
+
+class MDTDecisionGap(DecisionGap):
+    action_ids: list[ActionID] = Field(default_factory=list, description='Affected existing actions, if any.')
+
+
 class MDTDraft(StrictModel):
     current_status: list[AssessmentItem] = Field(min_length=1)
     timeline: list[PatientFinding] = Field(default_factory=list)
-    actions: list[ActionProposal] = Field(default_factory=list)
-    sequence: list[AssessmentItem] = Field(default_factory=list)
+    actions: list[MDTAction] = Field(default_factory=list)
+    sequence: list[SequenceStep] = Field(default_factory=list)
     specialist_differences: list[SpecialistDifference] = Field(default_factory=list)
-    decision_gaps: list[DecisionGap] = Field(default_factory=list)
+    specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
+    decision_gaps: list[MDTDecisionGap] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
+    no_action_reason: NonEmpty | None = None
+
+
+EditValue = TypeVar('EditValue')
+
+
+class DraftEdit(StrictModel, Generic[EditValue]):
+    index: Annotated[StrictInt, Field(ge=0)] | None = Field(default=None, description='Original section index, null to append.')
+    replacement: EditValue | None = Field(default=None, description='Complete replacement or appended item, null to withdraw the original item.')
+    reason: NonEmpty
+
+
+class DraftRevision(StrictModel):
+    current_status: list[DraftEdit[AssessmentItem]] = Field(default_factory=list)
+    timeline: list[DraftEdit[PatientFinding]] = Field(default_factory=list)
+    actions: list[DraftEdit[MDTAction]] = Field(default_factory=list)
+    sequence: list[DraftEdit[SequenceStep]] = Field(default_factory=list)
+    specialist_differences: list[DraftEdit[SpecialistDifference]] = Field(default_factory=list)
+    specialist_dispositions: list[DraftEdit[SpecialistDisposition]] = Field(default_factory=list)
+    decision_gaps: list[DraftEdit[MDTDecisionGap]] = Field(default_factory=list)
+    uncertainties: list[DraftEdit[NonEmpty]] = Field(default_factory=list)
+    no_action_reason: NonEmpty | None = None
 
 
 class AuditFinding(StrictModel):
@@ -309,10 +365,12 @@ class AuditFinding(StrictModel):
     e_refs: list[ERef] = Field(default_factory=list)
     required_change: NonEmpty
     repairable_with_current_sources: bool
+    scope: Literal['decision', 'source_opinion'] = 'decision'
 
 
 class AuditorOutput(StrictModel):
     findings: list[AuditFinding]
+    confirmed_pharmacy_actions: list[ActionID] = Field(default_factory=list)
 
 
 class ReReviewOutput(AuditorOutput):
@@ -361,11 +419,13 @@ class ReviewRecord(StrictModel):
     execution: RoleExecutionRecord
     findings: list[AuditFinding] = Field(default_factory=list)
     unresolved_prior_findings: list[AuditFinding] = Field(default_factory=list)
+    resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
+    confirmed_pharmacy_actions: list[ActionID] = Field(default_factory=list)
 
     @property
     def material_findings(self):
         return [finding for finding in [*self.findings, *self.unresolved_prior_findings]
-                if finding.severity in {'critical', 'major'}]
+                if finding.scope == 'decision' and finding.severity in {'critical', 'major'}]
 
 
 class ModelRequest(ModelCallRecord):
@@ -397,4 +457,7 @@ class MDTReport(StrictModel):
     review_status: Literal['reviewed', 'major_findings', 'unavailable', 'not_generated']
     selected_draft_sha256: str | None = None
     decision: MDTDraft | None = None
+    specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
+    pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
+    audit_findings: list[AuditFinding] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)

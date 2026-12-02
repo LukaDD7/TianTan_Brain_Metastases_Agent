@@ -79,9 +79,12 @@ def candidate(name='pemetrexed', route='intravenous'):
     return {'name': name, 'route': route, 'formulation': None}
 
 
-def action(*components, procedure=None):
-    return {'action': 'Synthetic fixture option', 'rationale': 'Fixture only', 'kind': 'surgery' if procedure else 'systemic',
-            'intent': 'conditional', 'p_refs': ['P0001'], 'components': list(components), 'procedure': procedure}
+def action(*components, procedure=None, action_id=None):
+    result = {'action': 'Synthetic fixture option', 'rationale': 'Fixture only', 'kind': 'surgery' if procedure else 'systemic',
+              'intent': 'conditional', 'p_refs': ['P0001'], 'components': list(components), 'procedure': procedure}
+    if action_id is not None:
+        result['action_id'] = action_id
+    return result
 
 
 class MedicationProvider(PlannedProvider):
@@ -97,7 +100,7 @@ class MedicationProvider(PlannedProvider):
         if stage == 'neurosurgery':
             result['proposed_actions'] = [action(procedure='synthetic biopsy')]
         if stage == 'orchestrator':
-            result['actions'] = [action(candidate(), candidate('carboplatin'))]
+            result['actions'] = [action(candidate(), candidate('carboplatin'), action_id='A1')]
         return result
 
 

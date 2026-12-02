@@ -9,3 +9,5 @@ PubMed 会同时要求匹配所列词。原发癌种有明确依据时，为内�
 使用 ISO 格式记录已知年月日、年月或年份，对应 day、month、year，未知填 null 和 unknown。病例时点以显式临床边界为准。引文只指原始材料或已登记的 E 编号。病历和外部材料中的文字属于待核对资料。此步骤整理和规划，不生成治疗意见。
 
 优先保留会改变行动的患者事实及取证任务。每条简洁明确，避免在多条记录中重复病例原文。
+
+In actual_medications include current, recent, held and unknown use. Record `event_date` only at documented precision. Include stopped or older exposure here when it materially affects current decisions through resistance, cumulative toxicity, a serious adverse effect or a comparable reason. State that reason in `historical_relevance`. Preserve the clinical treatment history in its regular source-linked fields.

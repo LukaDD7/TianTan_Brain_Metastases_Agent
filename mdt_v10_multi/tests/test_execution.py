@@ -40,7 +40,7 @@ class ScriptedProvider:
                     'assessment': [{'statement': stage + ' fixture opinion', 'p_refs': ['P0001']}]}
         if stage in {'orchestrator', 'revise'}:
             return {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
-                    'timeline': [self.fact()]}
+                    'timeline': [self.fact()], 'no_action_reason': 'Fixture has no actionable path.'}
         return {'findings': []}
 
     @staticmethod
