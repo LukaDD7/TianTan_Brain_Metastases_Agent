@@ -24,7 +24,7 @@ def _repetition(text):
     return repeated_grams or max(counts.values(), default=0) >= 2
 
 
-def assess_content(value, *, review_short_chinese=True):
+def assess_content(value, *, review_short_chinese=True, review_single_english=True):
     if not isinstance(value, str):
         return 'degenerate', 'content must be a string'
     text = unicodedata.normalize('NFKC', value).strip()
@@ -55,15 +55,16 @@ def assess_content(value, *, review_short_chinese=True):
         return 'degenerate', 'one isolated Chinese character does not express a comprehensible decision'
     if review_short_chinese and compact in SHORT_REVIEW:
         return 'needs_review', 'a plausible short clinical expression still needs its target, condition or rationale reviewed'
-    if ENGLISH_TOKEN.fullmatch(semantic):
+    if review_single_english and ENGLISH_TOKEN.fullmatch(semantic):
         return 'needs_review', 'one English token needs its intended clinical action or rationale reviewed'
     if review_short_chinese and re.search(r'[\u3400-\u9fff]', compact) and len(compact) <= 4:
         return 'needs_review', 'very short Chinese content needs semantic review rather than automatic acceptance'
     return 'adequate', None
 
 
-def content_problem(path, value, *, isolate=None, review_short_chinese=True):
-    status, reason = assess_content(value, review_short_chinese=review_short_chinese)
+def content_problem(path, value, *, isolate=None, review_short_chinese=True, review_single_english=True):
+    status, reason = assess_content(value, review_short_chinese=review_short_chinese,
+                                    review_single_english=review_single_english)
     if status == 'adequate':
         return None
     label = 'DEGENERATE' if status == 'degenerate' else 'NEEDS_REVIEW'
@@ -98,6 +99,12 @@ def chair_content_problems(value):
             for field in fields:
                 problem = content_problem((section, index, field), row.get(field), isolate=location,
                                           review_short_chinese=section not in {'current_status', 'timeline'})
+                if problem is not None:
+                    problems.append(problem)
+            if section == 'decision_gaps':
+                problem = content_problem((section, index, 'responsible_specialty'),
+                                          row.get('responsible_specialty'), isolate=location,
+                                          review_short_chinese=False, review_single_english=False)
                 if problem is not None:
                     problems.append(problem)
             if section == 'actions':

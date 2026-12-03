@@ -117,6 +117,17 @@ def test_model_selection_never_falls_back_when_exact_comparator_is_absent():
             matrix.model_selection(discovery, comparator)
 
 
+def test_discovery_records_the_actual_comparator_separately_from_legacy_pro(tmp_path, monkeypatch):
+    provider = SimpleNamespace(url='https://' + matrix.HOST + '/v1/chat/completions', api_key='synthetic',
+                               validate_configuration=lambda: None)
+    rows = [{'id': matrix.FLASH}, {'id': 'deepseek-v4-pro'}]
+    monkeypatch.setattr(matrix.http, 'request', lambda *args, **kwargs: httpx.Response(200, json={'data': rows}))
+    result = matrix.discover_models(provider, tmp_path, comparator='deepseek-v4-pro')
+    assert result['pro_available'] is False
+    assert result['comparator_available'] is True
+    assert {row['id'] for row in result['selected_models']} == {matrix.FLASH, 'deepseek-v4-pro'}
+
+
 def test_four_call_preflight_blocks_all_posts_if_either_model_is_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(matrix, 'require_run2', lambda run2: run2)
     monkeypatch.setattr(matrix, 'verify_freeze', lambda out: {})
@@ -394,6 +405,29 @@ def test_repetition_detection_does_not_require_length_finish_reason():
     evaluation = matrix.evaluate('B', reply, ctx, {})
     assert evaluation['repeated_char_24gram_ratio'] >= 0.2
     assert evaluation['repetition_loop_detected']
+    assert evaluation['acceptance_basis'] == 'current-code replay of the saved wire arguments'
+
+
+def test_repetition_metrics_exclude_structural_enums_keys_and_references():
+    answer = {
+        'current_status': [{'statement': 'Synthetic current status', 'p_refs': ['P0001']}],
+        'actions': [
+            {'action_key': f'action_{index}', 'action': f'Review synthetic item {index}',
+             'rationale': f'Synthetic rationale for item {index}', 'kind': 'testing',
+             'intent': 'conditional', 'priority': 'preferred', 'p_refs': ['P0001']}
+            for index in range(7)
+        ],
+        'no_action_reason': None,
+        'sequence': [{'statement': 'Complete all synthetic reviews', 'action_refs': [f'action_{i}' for i in range(7)]}],
+        'specialist_differences': [
+            {'statement': statement, 'roles': ['imaging', 'radiation']}
+            for statement in ('First distinct synthetic statement', 'Second separate synthetic statement',
+                              'Third independent synthetic statement')
+        ],
+    }
+    metrics = matrix.text_metrics(answer, None)
+    assert metrics['maximum_sentence_repetitions'] == 1
+    assert metrics['repeated_char_24gram_ratio'] < 0.2
 
 
 def test_original_wire_action_references_use_the_frozen_action_key_vocabulary():

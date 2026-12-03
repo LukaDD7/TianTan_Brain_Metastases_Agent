@@ -366,6 +366,23 @@ def test_two_sequence_rows_and_mixed_gap_keep_valid_siblings_during_isolation():
     assert {row.location for row in rec.isolated} == {'actions/0', 'sequence/0'}
 
 
+@pytest.mark.parametrize('specialty,valid', [('放', False), ('Imaging', True), ('放疗及分子病理', True)])
+def test_decision_gap_responsible_specialty_rejects_degeneration_without_rejecting_role_names(specialty, valid):
+    draft = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic current status', 'p_refs': ['P0001']}],
+        'actions': [], 'no_action_reason': 'No further synthetic action is justified by the frozen record.',
+        'decision_gaps': [{'missing_information': 'Synthetic missing report details',
+                           'why_it_matters': 'It changes the synthetic decision branch',
+                           'how_to_obtain': 'Retrieve the complete synthetic report',
+                           'responsible_specialty': specialty,
+                           'decision_branch': 'Review the retained decision after retrieval'}]})
+    if valid:
+        validate_draft_structure(draft)
+    else:
+        with pytest.raises(OutputValidationError, match='decision_gaps/0/responsible_specialty'):
+            validate_draft_structure(draft)
+
+
 def test_no_effect_disposition_is_explicit_and_covers_an_independent_opinion():
     from mdt_v10_multi.content import chair_task_adequacy
     run = source_run()

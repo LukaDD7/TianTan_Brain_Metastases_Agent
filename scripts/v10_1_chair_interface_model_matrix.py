@@ -504,7 +504,7 @@ def invocation_config(model, input_cap):
                        external_tools=[], max_tool_calls=0, max_http_calls=0)
 
 
-def discover_models(provider, out):
+def discover_models(provider, out, comparator=None):
     provider.validate_configuration()
     if urlsplit(provider.url).hostname != HOST:
         raise ValueError('unexpected authorized provider host')
@@ -516,16 +516,20 @@ def discover_models(provider, out):
         envelope = response.json()
         rows = envelope.get('data', []) if isinstance(envelope, dict) else []
         ids = [row.get('id') for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str)]
-        selected = [row for row in rows if isinstance(row, dict) and row.get('id') in {FLASH, PRO}]
+        selected_ids = {FLASH, PRO} | ({comparator} if comparator else set())
+        selected = [row for row in rows if isinstance(row, dict) and row.get('id') in selected_ids]
         result = {'status': 'VERIFIED', 'http_status': response.status_code,
                   'elapsed_seconds': time.monotonic() - started, 'available_ids': ids,
                   'selected_models': selected,
                   'model_records': {row['id']: row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str)},
                   'flash_available': FLASH in ids, 'pro_available': PRO in ids,
+                  'comparator_model_id': comparator,
+                  'comparator_available': comparator in ids if comparator else None,
                   'pro_fallback_allowed': False, 'monetary_price': 'UNKNOWN'}
     except Exception as exc:
         result = {'status': 'UNKNOWN', 'elapsed_seconds': time.monotonic() - started,
                   'error_type': type(exc).__name__, 'flash_available': False, 'pro_available': False,
+                  'comparator_model_id': comparator, 'comparator_available': False if comparator else None,
                   'pro_fallback_allowed': False, 'monetary_price': 'UNKNOWN'}
     write(out / 'provider_models.json', result)
     return result
@@ -556,15 +560,22 @@ def model_selection(discovery, comparator):
 
 def text_metrics(value, raw):
     strings = []
-    def collect(item):
+    structural_fields = {
+        'action_key', 'action_refs', 'p_refs', 'e_refs', 'target', 'source_ref', 'id', 'role', 'roles',
+        'kind', 'intent', 'priority', 'disposition', 'status', 'execution_status', 'applicability',
+        'certainty', 'date_precision', 'pharmacy_risk', 'name', 'route', 'formulation',
+    }
+    def collect(item, field=None):
+        if field in structural_fields:
+            return
         if isinstance(item, str):
             strings.append(item)
         elif isinstance(item, dict):
-            for child in item.values():
-                collect(child)
+            for key, child in item.items():
+                collect(child, key)
         elif isinstance(item, list):
             for child in item:
-                collect(child)
+                collect(child, field)
     collect(value)
     text = re.sub(r'\s+', '', '\n'.join(strings) if strings else (raw or ''))
     width = 24
@@ -654,7 +665,8 @@ def evaluate(condition, reply, context, original_payload):
                                                  for row in dispositions if isinstance(row, dict)
                                                  and isinstance(row.get('target'), str)
                                                  and context['refs'].by_id.get(row.get('target'), '').startswith('specialists/')}),
-            'repetition_loop_detected': repetition_loop, **repetition}
+            'repetition_loop_detected': repetition_loop, **repetition,
+            'acceptance_basis': 'current-code replay of the saved wire arguments'}
 
 
 def execute_one(condition, repeat, row, context, original_payload, patient, out, campaign):
@@ -966,7 +978,7 @@ def main(argv=None):
     if args.discover_only:
         args.out.mkdir(parents=True, mode=0o700, exist_ok=False)
         provider = StageBoyue(MultiConfig(model_name=FLASH, budget_mode='governed'))
-        result = discover_models(provider, args.out)
+        result = discover_models(provider, args.out, comparator=args.comparator)
         print(json.dumps({'status': result['status'], 'available_ids': result.get('available_ids', [])},
                          ensure_ascii=False, indent=2))
         return 0
@@ -1005,7 +1017,7 @@ def main(argv=None):
         discovery_dir = out / 'live_discovery'
         discovery_dir.mkdir(mode=0o700, exist_ok=False)
         provider = StageBoyue(MultiConfig(model_name=FLASH, budget_mode='governed'))
-        models = discover_models(provider, discovery_dir)
+        models = discover_models(provider, discovery_dir, comparator=args.comparator)
         selection = model_selection(models, args.comparator)
         if (selection['flash_model_id'], selection['comparator_model_id'], selection['provider']) != (
                 frozen_selection['flash_model_id'], frozen_selection['comparator_model_id'], frozen_selection['provider']):
