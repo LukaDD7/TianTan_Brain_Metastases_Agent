@@ -375,7 +375,7 @@ class SpecialistDifference(AssessmentItem):
 
 class SpecialistDisposition(AssessmentItem):
     target: NonEmpty = Field(description='S identifier attached to the original specialist item.')
-    disposition: Literal['adopt', 'conditional', 'correct', 'decline']
+    disposition: Literal['adopt', 'conditional', 'correct', 'decline', 'no_effect']
 
 
 class PharmacyMatch(StrictModel):
@@ -558,6 +558,11 @@ class ModelRequest(ModelCallRecord):
     draft_sha256: str | None = None
     max_output_tokens: int
     context_input_estimate: int | None = None
+    estimate_deviation: int | None = None
+    reservation_overrun: dict[str, int] = Field(default_factory=dict)
+    global_budget_overrun: dict[str, int] = Field(default_factory=dict)
+    remaining_capacity_insufficient: dict[str, int] = Field(default_factory=dict)
+    calibration_warnings: list[str] = Field(default_factory=list)
     started_at: str | None = None
     retry_reason: str | None = None
     wire_output_chars: int | None = None

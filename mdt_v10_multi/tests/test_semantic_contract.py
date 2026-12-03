@@ -7,7 +7,8 @@ from pydantic import ValidationError
 from mdt_v10.llm import OutputValidationError
 from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import (ChairDraft, DraftRevision, ImagingAssessment, MDTDraft, MolecularAssessment,
-                                  OncologyAssessment, PharmacyAssessment, PharmacyDeltaOutput, Preparation, ReReviewOutput)
+                                  NeurosurgeryAssessment, OncologyAssessment, PharmacyAssessment, PharmacyDeltaOutput,
+                                  Preparation, ReReviewOutput)
 from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.pharmacy import PharmacyTarget
@@ -28,7 +29,7 @@ def test_first_repair_collects_24_bad_references_and_linked_date_without_rewriti
                for i in range(24)]
     refs = LocalReferences(pharmacy=targets)
     recovery = boundary('oncology_pharmacy', PharmacyAssessment, refs, pharmacy_targets=refs.pharmacy_view(targets))
-    checks = [dict(target=f'unknown{i}', status='unreviewed', assessment='Verify', p_refs=['P0001'])
+    checks = [dict(target=f'unknown{i}', status='unreviewed', assessment='Verify the synthetic source and target', p_refs=['P0001'])
               for i in range(24)]
     answer = dict(execution_status='completed', patient_findings=[fact('Observation')],
                   specialty_details={'checks': checks}, limitations=['Preserve this'])
@@ -248,9 +249,9 @@ def test_tool_specific_schema_and_empty_evidence_vocabulary():
 
 def test_new_action_identity_and_dangling_links_are_repaired_together():
     rec = boundary('orchestrator', ChairDraft)
-    raw = dict(current_status=[dict(statement='Fixture', p_refs=['P0001'])], actions=[action('Retrieve')],
-               no_action_reason=None,
-               sequence=[dict(statement='First', p_refs=['P0001'], action_refs=['retrieve'])])
+    raw = dict(current_status=[dict(statement='Current synthetic patient status', p_refs=['P0001'])],
+               actions=[action('Retrieve the missing report')], no_action_reason=None,
+               sequence=[dict(statement='Retrieve the synthetic report first', p_refs=['P0001'], action_refs=['retrieve'])])
     with pytest.raises(LocalError):
         rec.submit(raw)
     edits = {f'edit_{i}': ('retrieve' if p.path[-1] == 'action_key' else ['retrieve'])
@@ -258,34 +259,155 @@ def test_new_action_identity_and_dangling_links_are_repaired_together():
     result = rec.submit(edits, repair=rec.repair, last=True)
     validate_draft_structure(result)
     assert result.actions[0].action_id == 'A1' and result.sequence[0].action_ids == ['A1']
-    assert raw['actions'] == [action('Retrieve')]
+    assert raw['actions'] == [action('Retrieve the missing report')]
 
 
 def test_revision_targets_survive_reordering_and_bind_add_replace_withdraw_and_gap():
-    initial = MDTDraft.model_validate(dict(current_status=[dict(statement='Original', p_refs=['P0001'])],
-        actions=[dict(action('First'), action_id='A5'), dict(action('Second'), action_id='A2')]))
+    initial = MDTDraft.model_validate(dict(current_status=[dict(statement='Original synthetic current status', p_refs=['P0001'])],
+        actions=[dict(action('Complete first review'), action_id='A5'),
+                 dict(action('Complete second review'), action_id='A2')]))
     refs = LocalReferences(draft=initial, revision=True)
     view = refs.draft_view(initial)
     first, second = [row['target_id'] for row in view['actions']]
     view['actions'].reverse()
     rec = boundary('revise', DraftRevision, refs, draft_to_revise=view)
-    gap = dict(missing_information='Fixture', why_it_matters='Fixture', how_to_obtain='Fixture',
-               responsible_specialty='Imaging', decision_branch='Discuss', action_refs=['collect'])
+    gap = dict(missing_information='The synthetic report is missing', why_it_matters='It changes the synthetic decision',
+               how_to_obtain='Retrieve the complete synthetic report', responsible_specialty='Imaging',
+               decision_branch='Review the synthetic options after retrieval', action_refs=['collect'])
     edit = lambda target, replacement: dict(target_id=target, reason='Fixture change', replacement=replacement)
-    raw = dict(actions=[edit(second, None), edit(None, dict(action('New'),action_key='collect')),
-                        edit(first, action('Corrected first'))],
+    raw = dict(actions=[edit(second, None), edit(None, dict(action('Collect new evidence'),action_key='collect')),
+                        edit(first, action('Correct the first review'))],
                sequence=[edit(None, dict(statement='Subsequent step', p_refs=['P0001'], action_refs=[first,'collect']))],
                decision_gaps=[edit(None,gap)])
     patched = apply_revision(initial, rec.submit(raw))
     validate_draft_structure(patched)
-    assert [(a.action_id, a.action) for a in patched.actions] == [('A5','Corrected first'), ('A6','New')]
+    assert [(a.action_id, a.action) for a in patched.actions] == [
+        ('A5','Correct the first review'), ('A6','Collect new evidence')]
     assert patched.sequence[0].action_ids == ['A5','A6'] and patched.decision_gaps[0].action_ids == ['A6']
-    assert [a.action for a in initial.actions] == ['First','Second']
+    assert [a.action for a in initial.actions] == ['Complete first review','Complete second review']
     stale = LocalReferences(draft=initial, revision=True).draft_view(initial)['actions'][0]['target_id']
     for invalid in ([edit(stale,None)], [edit('A999',None)], [edit(first,None), edit(first,None)],
                     [dict(index=0, replacement=None, reason='Fixture')]):
         with pytest.raises(OutputValidationError):
             rec.submit({'actions':invalid}, last=True)
+
+
+def test_revision_isolates_only_a_degenerate_append_and_preserves_a_valid_replacement():
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Original synthetic current status', 'p_refs': ['P0001']}],
+        'actions': [dict(action('Complete the original synthetic review'), action_id='A1')],
+    })
+    refs = LocalReferences(draft=initial, revision=True)
+    view = refs.draft_view(initial)
+    target = view['actions'][0]['target_id']
+    edit = lambda target_id, replacement: {
+        'target_id': target_id, 'replacement': replacement,
+        'reason': 'Address the synthetic review finding', 'finding_ids': ['F001']}
+    raw = {'actions': [
+        edit(target, action('Complete the corrected synthetic review')),
+        edit(None, dict(action('调'), action_key='bad', rationale='左')),
+    ], 'sequence': [
+        edit(None, {'statement': 'This step depends only on the degenerate addition', 'p_refs': ['P0001'],
+                    'action_refs': ['bad']}),
+    ], 'decision_gaps': [
+        edit(None, {'missing_information': 'The synthetic report remains incomplete',
+                    'why_it_matters': 'It determines whether the retained review is sufficient',
+                    'how_to_obtain': 'Retrieve the complete synthetic report',
+                    'responsible_specialty': 'Imaging',
+                    'decision_branch': 'Retain the corrected review while removing the invalid addition',
+                    'action_refs': ['bad', target]}),
+    ]}
+    rec = CandidateRecovery('revise', DraftRevision, refs, {
+        'patient_spans': [{'id': 'P0001'}], 'evidence': [],
+        'draft_to_revise': view, 'findings': [{'finding_id': 'F001'}],
+    })
+    def validate(value):
+        from mdt_v10_multi.decision import apply_revision, revision_problems
+        draft = apply_revision(initial, value)
+        try:
+            validate_draft_structure(draft)
+        except LocalError as exc:
+            raise LocalError(*revision_problems(initial, value, exc.problems)) from exc
+        return draft
+    rec.validate = validate
+    out = rec.submit(raw, last=True)
+    assert [row.action for row in out.actions] == ['Complete the corrected synthetic review']
+    assert len(out.sequence) == 0 and len(out.decision_gaps) == 1
+    assert out.decision_gaps[0].action_ids == ['A1']
+    revised = out
+    assert [row.action for row in revised.actions] == ['Complete the corrected synthetic review']
+    assert revised.sequence == [] and revised.decision_gaps[0].action_ids == ['A1']
+    assert [row.location for row in rec.isolated] == ['actions/1', 'sequence/0']
+    detected = rec.attempts[-1]['detected_problems']
+    assert {tuple(row['path']) for row in detected} == {
+        ('actions', 1, 'replacement', 'action'), ('actions', 1, 'replacement', 'rationale')}
+    assert all(row['category'] == 'content_degenerate' for row in detected)
+
+
+def test_bad_replacement_isolates_new_dependents_but_preserves_original_and_valid_status_edit():
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Original synthetic current status', 'p_refs': ['P0001']}],
+        'actions': [dict(action('Complete the original synthetic review'), action_id='A1')],
+    })
+    refs = LocalReferences(draft=initial, revision=True)
+    view = refs.draft_view(initial)
+    action_target = view['actions'][0]['target_id']
+    status_target = view['current_status'][0]['target_id']
+
+    def edit(target_id, replacement):
+        return {'target_id': target_id, 'replacement': replacement,
+                'reason': 'Address the synthetic review finding', 'finding_ids': ['F001']}
+
+    bad = dict(action('调'), action_key='bad', rationale='左')
+    raw = {
+        'current_status': [edit(status_target, {'statement': 'Preserve this valid corrected status',
+                                                'p_refs': ['P0001']})],
+        'actions': [edit(action_target, bad)],
+        'sequence': [edit(None, {'statement': 'This new step uses the rejected replacement',
+                                 'p_refs': ['P0001'], 'action_refs': ['bad']})],
+        'decision_gaps': [edit(None, {
+            'missing_information': 'The synthetic report remains incomplete',
+            'why_it_matters': 'It changes the synthetic decision branch',
+            'how_to_obtain': 'Retrieve the complete synthetic report',
+            'responsible_specialty': 'Imaging',
+            'decision_branch': 'Review the original action after retrieving the report',
+            'action_refs': ['bad']})],
+    }
+    rec = CandidateRecovery('revise', DraftRevision, refs, {
+        'patient_spans': [{'id': 'P0001'}], 'evidence': [], 'draft_to_revise': view,
+        'findings': [{'finding_id': 'F001'}],
+    })
+
+    def validate(value):
+        from mdt_v10_multi.decision import revision_problems
+        draft = apply_revision(initial, value)
+        try:
+            validate_draft_structure(draft)
+        except LocalError as exc:
+            raise LocalError(*revision_problems(initial, value, exc.problems)) from exc
+        return draft
+
+    rec.validate = validate
+    out = rec.submit(raw, last=True)
+    assert out.current_status[0].statement == 'Preserve this valid corrected status'
+    assert [row.action for row in out.actions] == ['Complete the original synthetic review']
+    assert out.sequence == [] and out.decision_gaps[0].action_ids == []
+    assert [row.location for row in rec.isolated] == ['actions/0', 'sequence/0']
+
+
+@pytest.mark.parametrize('details,path', [
+    ({'urgency': {'statement': '调', 'p_refs': ['P0001']}},
+     ('specialty_details', 'urgency', 'statement')),
+    ({'procedure_goals': [{'statement': '调', 'p_refs': ['P0001']}]},
+     ('specialty_details', 'procedure_goals', 0, 'statement')),
+])
+def test_neurosurgery_degenerate_content_has_a_model_visible_repair_path(details, path):
+    rec = boundary('neurosurgery', NeurosurgeryAssessment)
+    with pytest.raises(LocalError) as caught:
+        rec.submit({'specialty_details': details})
+    assert [problem.path for problem in caught.value.problems] == [path]
+    out = rec.submit({'edit_1': '评估合成病例的手术目标与紧迫程度'}, repair=rec.repair, last=True)
+    assert out.execution_status == 'completed'
 
 
 def test_clinical_applicability_replaces_execution_state_and_rejects_spoofed_or_conflicting_status():
@@ -312,9 +434,9 @@ def test_sourced_specialty_details_are_clinical_content_without_requiring_duplic
 
 
 def test_chair_collects_independent_field_and_mutual_exclusion_in_the_first_repair():
-    answer = dict(current_status=[dict(statement='Synthetic', p_refs=['P0001'])],
-                  actions=[{**action('Test'), 'intent': 'mistyped', 'pharmacy_review_status': 'reviewed'}],
-                  no_action_reason='No action')
+    answer = dict(current_status=[dict(statement='Current synthetic patient status', p_refs=['P0001'])],
+                  actions=[{**action('Test the structured contract'), 'intent': 'mistyped', 'pharmacy_review_status': 'reviewed'}],
+                  no_action_reason='No synthetic action is currently justified')
     rec = boundary('orchestrator', ChairDraft)
     with pytest.raises(LocalError):
         rec.submit(answer)
@@ -361,8 +483,10 @@ def test_revision_dependency_repair_preserves_completed_sibling_and_rejects_reta
 
     draft = ScriptedProvider().reply('orchestrator', {})
     draft['no_action_reason'] = None
-    draft['actions'] = [dict(action(key), action_key=key) for key in ('first', 'second')]
-    draft['sequence'] = [dict(statement=key, action_refs=[key], p_refs=['P0001']) for key in ('first', 'second')]
+    draft['actions'] = [dict(action('Complete ' + key + ' synthetic review'), action_key=key)
+                        for key in ('first', 'second')]
+    draft['sequence'] = [dict(statement='Complete the ' + key + ' synthetic review', action_refs=[key], p_refs=['P0001'])
+                         for key in ('first', 'second')]
 
     def step(label, target):
         return dict(statement=label, action_refs=[target], p_refs=['P0001'])
@@ -381,8 +505,9 @@ def test_revision_dependency_repair_preserves_completed_sibling_and_rejects_reta
         a, b = [item['target_id'] for item in old['actions']]
         s0, s1 = [item['target_id'] for item in old['sequence']]
         schema = provider.requests[-1][3]
-        for wrong in ([edit(s1, step('Overwrite', b))], [edit(s0, step('Stale', a))],
-                      [edit(s0, step('Use bare canonical ID', 'A2'))]):
+        for wrong in ([edit(s1, step('Overwrite the synthetic step', b))],
+                      [edit(s0, step('Replace with a stale synthetic link', a))],
+                      [edit(s0, step('Use a bare canonical synthetic ID', 'A2'))]):
             with pytest.raises(ValidationError):
                 schema.model_validate({'edit_1': wrong})
         corrections = {'edit_1': [edit(s0, step('Fix the other step', b))]}
@@ -429,7 +554,7 @@ def test_withdrawal_can_relink_an_original_step_to_an_initially_unnamed_addition
 
     draft = ScriptedProvider().reply('orchestrator', {})
     draft['no_action_reason'] = None
-    draft.update(actions=[dict(action('First'), action_key='first')],
+    draft.update(actions=[dict(action('Complete first synthetic review'), action_key='first')],
                  sequence=[dict(statement='First step', action_refs=['first'], p_refs=['P0001'])])
 
     def withdraw(ctx):

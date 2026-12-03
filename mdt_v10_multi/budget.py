@@ -390,7 +390,7 @@ class GlobalBudget(RequestBudget):
         inputs = (self.config.input_limit(stage) for stage in stages)
         return (len(stages), sum(inputs), sum(self.config.output_limit(stage) for stage in stages))
 
-    def _check_governed_capacity(self, additional=(0, 0, 0), stages=None, *, consume_recovery=False):
+    def _governed_capacity_shortfalls(self, additional=(0, 0, 0), stages=None, *, consume_recovery=False):
         used = self.totals()
         stages = self.reserve if stages is None else stages
         conditional = tuple(stage for stage in stages if stage in CONDITIONAL_STAGES)
@@ -400,7 +400,7 @@ class GlobalBudget(RequestBudget):
         recovery = self._remaining_recovery()
         current_recovery = additional if consume_recovery else (0, 0, 0)
         if current_recovery[0] + conditional_need[0] > recovery[0]:
-            raise BudgetExhausted('governed recovery request budget exhausted')
+            return {'recovery_requests': current_recovery[0] + conditional_need[0] - recovery[0]}
         recovery = tuple(max(0, remaining - requested) for remaining, requested in
                          zip(recovery, tuple(sum(values) for values in zip(current_recovery, conditional_need))))
         required = tuple(sum(values) for values in zip(used, additional, downstream, conditional_need, recovery))
@@ -411,13 +411,45 @@ class GlobalBudget(RequestBudget):
         total_required = required[1] + required[2]
         if total_required > self.config.max_total_tokens:
             shortfalls['total_tokens'] = total_required - self.config.max_total_tokens
+        return shortfalls
+
+    def _check_governed_capacity(self, additional=(0, 0, 0), stages=None, *, consume_recovery=False):
+        shortfalls = self._governed_capacity_shortfalls(additional, stages, consume_recovery=consume_recovery)
+        if 'recovery_requests' in shortfalls:
+            raise BudgetExhausted('governed recovery request budget exhausted')
         if shortfalls:
             raise BudgetExhausted('governed budget exhausted: ' + json.dumps(shortfalls, sort_keys=True))
-        return required
+        used = self.totals()
+        stages = self.reserve if stages is None else stages
+        return tuple(sum(values) for values in zip(used, additional, self._downstream_need(stages)))
 
-    def _trace(self, event, reservation, *, decision='allowed', reason=None, budget_before=None):
+    def _global_overrun(self):
+        used = self.totals()
+        caps = (self.config.max_physical_requests, self.config.max_input_tokens,
+                self.config.max_total_output_tokens)
+        overrun = {name: value - cap for name, value, cap in
+                   zip(('physical_requests', 'input_tokens', 'output_tokens'), used, caps) if value > cap}
+        if used[1] + used[2] > self.config.max_total_tokens:
+            overrun['total_tokens'] = used[1] + used[2] - self.config.max_total_tokens
+        return overrun
+
+    def _trace(self, event, reservation, *, decision='allowed', reason=None, budget_before=None, call=None):
         before = self.totals() if budget_before is None else budget_before
         count, inputs, outputs = self.totals()
+        classification = None
+        if call is not None:
+            row_overrun = {name: actual - reserved for name, actual, reserved in (
+                ('input_tokens', reservation.actual_input_tokens, reservation.input_tokens),
+                ('output_tokens', reservation.actual_output_tokens, reservation.output_tokens),
+            ) if actual is not None and actual > reserved}
+            classification = {
+                'estimate_deviation': call.estimate_deviation,
+                'reservation_overrun': row_overrun,
+                'call_reservation_overrun': call.reservation_overrun,
+                'global_budget_overrun': call.global_budget_overrun,
+                'remaining_capacity_insufficient': call.remaining_capacity_insufficient,
+                'calibration_warnings': call.calibration_warnings,
+            }
         self.budget_trace.append({
             'event': event, 'role': reservation.role, 'stage': reservation.stage,
             'request_type': reservation.request_type, 'logical_request_id': reservation.logical_request_id,
@@ -435,6 +467,7 @@ class GlobalBudget(RequestBudget):
             'budget_before': dict(zip(('physical_requests', 'input_tokens_upper', 'output_tokens_upper'), before)),
             'budget_after': {'physical_requests': count, 'input_tokens_upper': inputs, 'output_tokens_upper': outputs},
             'dispatch_decision': decision, 'rejection_reason': reason,
+            'usage_classification': classification,
         })
 
     def preflight(self, downstream):
@@ -475,8 +508,8 @@ class GlobalBudget(RequestBudget):
                                   'context_input_estimate': 'UTF-8 body bytes / 4 + 1024; calibrated against local history, not a tokenizer guarantee'},
             'campaign_allocation': self.campaign_allocation,
             'shortfalls': shortfalls, 'feasible': not shortfalls,
-            'input_estimate_method': 'actual UTF-8 body bytes plus 512 at dispatch; preflight uses historical expectations and configured maxima',
-            'output_hard_cap_scope': 'Provider max_tokens is the reservation authority; overrun or absent usage stops later dispatch and remains auditable',
+            'input_estimate_method': 'The provider records its dispatch byte estimate; preflight uses historical expectations and configured maxima',
+            'output_hard_cap_scope': 'Provider max_tokens is the reservation authority; actual usage is settled, global/downstream shortfalls stop later dispatch, and absent usage remains conservatively occupied',
             'monetary_cost': 'UNKNOWN',
         }
 
@@ -500,8 +533,15 @@ class GlobalBudget(RequestBudget):
                 active.update(physical_requests=active['physical_requests'] + 1,
                               input_tokens=active['input_tokens'] + inputs,
                               output_tokens=active['output_tokens'] + outputs)
+        upper = {key: confirmed[key] + uncertain[key] for key in confirmed}
+        remaining = {
+            'physical_requests': max(0, self.config.max_physical_requests - upper['physical_requests']),
+            'input_tokens': max(0, self.config.max_input_tokens - upper['input_tokens']),
+            'output_tokens': max(0, self.config.max_total_output_tokens - upper['output_tokens']),
+            'total_tokens': max(0, self.config.max_total_tokens - upper['input_tokens'] - upper['output_tokens']),
+        }
         return {'confirmed': confirmed, 'uncertain': uncertain, 'active_reservations': active,
-                'estimated_upper_bound': {key: confirmed[key] + uncertain[key] for key in confirmed},
+                'estimated_upper_bound': upper, 'remaining_capacity': remaining,
                 'actual_monetary_cost': 'UNKNOWN'}
 
     def counts(self, *, delta=False):
@@ -713,7 +753,9 @@ class GlobalBudget(RequestBudget):
             for index, row in enumerate(rows):
                 attempt = by_attempt.get(row.attempt_id)
                 known_unsent = (attempt is not None and not attempt.outcome_unknown and not attempt.response_received
-                                and 'REQUEST_WRITING' not in attempt.phases)
+                                and 'REQUEST_WRITING' not in attempt.phases) or (
+                                    attempt is None and not call.transport_attempts and call.provider == 'boyue'
+                                    and call.transport_status == 'TRANSPORT_FAILED')
                 before = self.totals()
                 if known_unsent:
                     row.status = 'released'
@@ -833,28 +875,54 @@ class GlobalBudget(RequestBudget):
         if self.receipt:
             self.receipt(call)
         if self.config.governed:
+            if call.input_tokens is not None and call.context_input_estimate is not None:
+                call.estimate_deviation = call.input_tokens - call.context_input_estimate
+                if call.estimate_deviation > 0:
+                    warning = f'input usage exceeded the point estimate by {call.estimate_deviation} tokens'
+                    call.calibration_warnings.append(warning)
+                    self.warnings.append({'metric': 'input_point_estimate_deviation', 'value': call.estimate_deviation,
+                                          'threshold': 0, 'logical_request_id': call.logical_request_id,
+                                          'elapsed_seconds': time.monotonic() - self.started})
             try:
                 self.settle(call)
-            except BudgetExhausted as exc:
-                self.tripped = str(exc)
-        if call.input_tokens is not None and call.input_tokens > estimated:
-            if self.config.bounded or self.config.governed:
-                self.tripped = 'provider usage exceeded the reserved tokens'
-            else:
-                self.warn('input_tokens_above_byte_estimate', call.input_tokens, estimated)
-        if (self.config.governed and call.input_tokens is not None
-                and call.input_tokens > call.context_input_estimate):
-            self.tripped = 'provider usage exceeded the calibrated context estimate'
-        if call.output_tokens is not None and call.output_tokens > call.max_output_tokens:
-            if self.config.bounded or self.config.governed:
-                self.tripped = 'provider usage exceeded the reserved tokens'
-            else:
-                self.warn('output_tokens_above_requested_limit', call.output_tokens, call.max_output_tokens)
+            except BudgetExhausted:
+                call.global_budget_overrun = self._global_overrun()
+                if call.global_budget_overrun:
+                    self.tripped = 'global_budget_overrun: ' + json.dumps(call.global_budget_overrun, sort_keys=True)
+                else:
+                    call.remaining_capacity_insufficient = self._governed_capacity_shortfalls()
+                    self.tripped = ('remaining_capacity_insufficient: '
+                                    + json.dumps(call.remaining_capacity_insufficient, sort_keys=True))
+            overrun = {}
+            rows = [row for row in self._accounted_reservations
+                    if row.logical_request_id == call.logical_request_id and row.status != 'released']
+            for row in rows:
+                for name, actual, reserved in (
+                    ('input_tokens', row.actual_input_tokens, row.input_tokens),
+                    ('output_tokens', row.actual_output_tokens, row.output_tokens),
+                ):
+                    if actual is not None and actual > reserved:
+                        overrun[name] = overrun.get(name, 0) + actual - reserved
+            call.reservation_overrun = overrun
+            for row in rows:
+                self._trace('usage_classified', row, reason=self.tripped,
+                            decision='blocked_following_dispatch' if self.tripped else 'allowed', call=call)
+        else:
+            if call.input_tokens is not None and call.input_tokens > estimated:
+                if self.config.bounded:
+                    self.tripped = 'provider usage exceeded the reserved tokens'
+                else:
+                    self.warn('input_tokens_above_byte_estimate', call.input_tokens, estimated)
+            if call.output_tokens is not None and call.output_tokens > call.max_output_tokens:
+                if self.config.bounded:
+                    self.tripped = 'provider usage exceeded the reserved tokens'
+                else:
+                    self.warn('output_tokens_above_requested_limit', call.output_tokens, call.max_output_tokens)
         if not self.config.bounded and call.input_tokens is not None and call.output_tokens is not None:
             context_tokens = call.input_tokens + call.output_tokens
             if context_tokens > self.config.context_window_tokens:
                 self.warn('usage_above_configured_context_reference', context_tokens, self.config.context_window_tokens)
-        call.error = self.tripped or error
+        call.error = (self.tripped or error) if self.config.bounded else error
         call.status = 'failed' if call.error else 'completed'
         if call.transport_attempts:
             last = call.transport_attempts[-1]
@@ -873,7 +941,7 @@ class GlobalBudget(RequestBudget):
                     stage, call.attempt, call.status, call.finish_reason, call.input_tokens, call.output_tokens,
                     call.reasoning_tokens, call.text_tokens, call.elapsed_seconds)
         self.checkpoint()
-        if self.tripped and error is None:
+        if self.tripped and error is None and not self.config.governed:
             raise BudgetExhausted(self.tripped)
 
     def tool(self, phase, operation, function, *, network=False):

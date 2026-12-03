@@ -11,14 +11,15 @@ from test_transport import Gateway, returned
 def valid_probe_result(body):
     name = body['tool_choice']['function']['name'].rsplit('_',1)[0]
     ctx = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
-    observation = {'statement':'lilac','p_refs':['P0001'],'e_refs':['E0001']}
+    observation = {'statement':'The synthetic card is lilac.','p_refs':['P0001'],'e_refs':['E0001']}
     action = {'action':'Read the lilac card.','rationale':'Check the colour.','kind':'testing','intent':'consider',
               'action_key':'read_card','p_refs':['P0001']}
     if name in {'MDTDraft', 'ChairDraft'}:
         target = ctx['upstream_opinions'][0]['opinion']['assessment'][0]['source_id']
         return {'current_status':[observation], 'actions':[action], 'no_action_reason':None,
                 'sequence':[dict(observation,action_refs=['read_card'])],
-                'specialist_dispositions':[dict(observation,target=target,disposition='adopt')]}
+                'specialist_dispositions':[dict(observation,statement='Adopt the lilac imaging assessment.',
+                                                 target=target,disposition='adopt')]}
     if name == 'DraftRevision':
         target = ctx['draft_to_revise']['actions'][0]['target_id']
         return {'actions':[{'target_id':target, 'replacement':dict(action, action_key='read_lilac'),
@@ -35,7 +36,7 @@ def valid_probe_result(body):
         return {'edit_1':'RX001'}
     details = {}
     if name == 'PharmacyAssessment':
-        details = {'checks':[{'target':'RX001','status':'unreviewed','assessment':'token','p_refs':['P0003']}]}
+        details = {'checks':[{'target':'RX001','status':'unreviewed','assessment':'Assess the imaginary token reconciliation.','p_refs':['P0003']}]}
     return {'assessment':[observation], 'specialty_details':details}
 
 

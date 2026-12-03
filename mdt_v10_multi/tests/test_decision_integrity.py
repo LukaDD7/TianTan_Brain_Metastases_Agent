@@ -22,7 +22,7 @@ from test_safety import MAJOR, RevisingProvider
 
 def test_targeted_withdrawal_and_dependencies():
     proposal = MDTAction.model_validate(action(candidate(), action_id='A1'))
-    initial = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}],
+    initial = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
                        actions=[proposal, proposal.model_copy(update={'action_id': 'A2'})],
                        sequence=[{'action_ids': ['A2'], 'statement': 'Later', 'p_refs': ['P0001']}])
     edits = {'actions': [{'index': 1, 'replacement': None, 'reason': 'Inapplicable fixture route'}]}
@@ -37,9 +37,9 @@ def test_targeted_withdrawal_and_dependencies():
 
 
 def test_revision_feedback_identifies_original_bounds_dangling_link_and_pharmacy_scope():
-    initial = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}],
+    initial = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
                        actions=[MDTAction.model_validate(action(candidate(), action_id='A1'))])
-    fact = {'statement': 'Follow-up', 'p_refs': ['P0001']}
+    fact = {'statement': 'Follow up on the synthetic action', 'p_refs': ['P0001']}
     initial.current_status *= 13
     row = {'index': 13, 'reason': 'Add observation', 'replacement': fact}
     with pytest.raises(OutputValidationError, match=r'index 13.*original count 13.*index null'):
@@ -51,7 +51,7 @@ def test_revision_feedback_identifies_original_bounds_dangling_link_and_pharmacy
     revised = apply_revision(initial, edits)
     with pytest.raises(OutputValidationError, match=r'sequence/0.*A2.*A1'):
         validate_draft_structure(revised)
-    test = MDTAction(action_id='A2', action='Review images', rationale='Fixture', kind='testing', intent='consider',
+    test = MDTAction(action_id='A2', action='Review images', rationale='Synthetic clinical rationale', kind='testing', intent='consider',
                      p_refs=['P0001'], pharmacy_conditions=['Check counts before administration'])
     revised.actions.append(test)
     validate_draft_structure(revised)
@@ -67,9 +67,9 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
     draft = ScriptedProvider().reply('orchestrator', {})
     draft['no_action_reason'] = None
     draft['actions'] = [
-        {'action_key': 'support', 'action': 'Assess the support option', 'rationale': 'Fixture', 'kind': 'supportive',
+        {'action_key': 'support', 'action': 'Assess the support option', 'rationale': 'Synthetic clinical rationale', 'kind': 'supportive',
          'intent': 'conditional', 'p_refs': ['P0001'], 'pharmacy_conditions': ['Unknown medication component']},
-        {'action_key': 'collect', 'action': 'Collect the prior record', 'rationale': 'Fixture', 'kind': 'testing',
+        {'action_key': 'collect', 'action': 'Collect the prior record', 'rationale': 'Synthetic clinical rationale', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']},
     ]
     source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
@@ -102,7 +102,7 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
 @pytest.mark.parametrize('location', ['actions/0', 'actions', 'report'])
 def test_aggregation_cannot_hide_same_clinical_error(location):
     option = MDTAction.model_validate(action(candidate(), action_id='A1'))
-    old = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}], actions=[option])
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}], actions=[option])
     edit = DraftRevision(actions=[{'index': 0, 'reason': 'Reordered', 'finding_indices': [0],
                                    'replacement': option.model_copy(update={'priority': 'preferred'})}])
     prior = [AuditFinding.model_validate({**MAJOR, 'target': location})]
@@ -115,7 +115,7 @@ def test_aggregation_cannot_hide_same_clinical_error(location):
 def test_changed_source_disposition_needs_reverification():
     disposition = SpecialistDisposition(target='specialists/radiation/assessment/0', disposition='correct',
                                         statement='Fixture population restriction', e_refs=['E0001'])
-    old = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}], specialist_dispositions=[disposition])
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}], specialist_dispositions=[disposition])
     finding = AuditFinding.model_validate({**MAJOR, 'target': disposition.target, 'scope': 'source_opinion'})
     audit = ReReviewOutput(findings=[])
     assert not unresolved_findings(old, old, [finding], audit)
@@ -126,7 +126,7 @@ def test_changed_source_disposition_needs_reverification():
 
 
 def test_aggregate_closure_needs_link_to_edited_item_or_no_action_reason():
-    old = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}],
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
                    no_action_reason='Pending fixture context')
     audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
     prior = [AuditFinding.model_validate({**MAJOR, 'target': 'report'})]
@@ -146,7 +146,7 @@ def test_aggregate_closure_needs_link_to_edited_item_or_no_action_reason():
 def test_existing_disputed_specialist_correction_needs_a_real_change():
     item = SpecialistDisposition(target='specialists/radiation/assessment/0', disposition='correct',
                                  statement='Original correction', e_refs=['E0001'])
-    old = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}], specialist_dispositions=[item])
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}], specialist_dispositions=[item])
     edit = DraftRevision(specialist_dispositions=[{'index': 0, 'replacement': item,
                                                    'reason': 'No change', 'finding_indices': [0]}])
     review = ReReviewOutput(findings=[], resolved_prior_findings=[0])
@@ -160,7 +160,7 @@ def test_closure_compares_effective_action_with_pharmacy_match(target):
     a1 = MDTAction.model_validate({**action(candidate(), action_id='A1'),
                                    'pharmacy_match': {'check_targets': ['target'], 'status': 'reviewed'}})
     a2 = a1.model_copy(update={'action_id': 'A2'})
-    old = MDTDraft(current_status=[{'statement': 'Fixture', 'p_refs': ['P0001']}], actions=[a1, a2])
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}], actions=[a1, a2])
     edit = DraftRevision(actions=[
         {'index': 0, 'replacement': a1.model_copy(update={'priority': 'preferred', 'pharmacy_match': None}),
          'reason': 'Reprioritize', 'finding_indices': [0]},
@@ -208,7 +208,7 @@ def test_component_identity_and_positive_source_require_a_name(name):
 @pytest.mark.parametrize('prior_scope', [{'pharmacy_conditions': ['Identify the safety prerequisite']},
                                          {'components': [candidate()]}])
 def test_same_action_cannot_discard_its_last_safety_binding(prior_scope):
-    routine = MDTAction(action_id='A1', action='Synthetic follow-up', rationale='Fixture',
+    routine = MDTAction(action_id='A1', action='Synthetic follow-up', rationale='Synthetic clinical rationale',
                         kind='followup', intent='consider', p_refs=['P0001'])
     old = MDTDraft(current_status=[{'statement': 'Synthetic status', 'p_refs': ['P0001']}],
                    actions=[MDTAction.model_validate({**routine.model_dump(), **prior_scope})])
@@ -292,7 +292,7 @@ def test_reconciliation_conflict_and_routine_procedure_scope():
     medication = MedicationUse(component=candidate(), status='current', actual_use='Fixture use',
                                p_refs=['P0001'])
     stopped = medication.model_copy(update={'status': 'stopped', 'p_refs': ['P0002']})
-    imaging = ActionProposal(action='Review earlier imaging', rationale='Fixture', kind='testing', intent='consider',
+    imaging = ActionProposal(action='Review earlier imaging', rationale='Synthetic clinical rationale', kind='testing', intent='consider',
                              procedure='Read MRI', p_refs=['P0001'])
     upstream = SimpleNamespace(record=SimpleNamespace(role='primary_oncology'), opinion=SimpleNamespace(
         specialty_details=SimpleNamespace(actual_medications=[stopped]), proposed_actions=[imaging]))
@@ -317,7 +317,7 @@ def test_same_delta_requires_auditor_and_new_risk_cannot_reuse_it(tmp_path, risk
     option = {**action(candidate()), 'pharmacy_change': 'Fixture risk'}
     draft = ScriptedProvider().reply('orchestrator', {})
     draft.update(actions=[option], no_action_reason=None)
-    replacement = {**option, 'pharmacy_change': risk, 'rationale': 'Rephrased', 'p_refs': ['P0001','P0002'],
+    replacement = {**option, 'pharmacy_change': risk, 'rationale': 'Synthetic rephrased clinical rationale', 'p_refs': ['P0001','P0002'],
                    'pharmacy_match': {'check_targets': ['forged'], 'status': 'reviewed'}}
     prepare = {'evidence_tasks': [{'role': 'shared', 'query': 'shared', 'corpus_ids': ['shared'], 'provider': 'guideline'}]}
     check = {'target': 'RX001', 'status': 'conditional',

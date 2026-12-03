@@ -78,7 +78,7 @@ def disposition_problems(differences, dispositions, active, allowed):
         if not isinstance(target, str):
             continue
         if (target not in allowed or counts[target] > 1
-                or item.get('disposition') in ('correct', 'decline') and target.count('/') < 2):
+                or item.get('disposition') in ('correct', 'decline', 'no_effect') and target.count('/') < 2):
             row = ('specialist_dispositions', i)
             yield Problem((*row, 'target'), 'Choose a distinct applicable S ID. Correct or decline a specific original item.', str, row)
 

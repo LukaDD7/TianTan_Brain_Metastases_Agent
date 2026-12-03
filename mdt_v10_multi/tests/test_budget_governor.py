@@ -1,5 +1,6 @@
 """Governed campaign accounting; all provider traffic is synthetic."""
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -80,22 +81,46 @@ def test_missing_usage_retains_uncertain_upper_bound(tmp_path, monkeypatch):
     assert 'synthetic-key' not in json.dumps(requests) and 'Authorization' not in json.dumps(requests)
 
 
+def test_deadline_before_first_attempt_is_known_unsent_not_uncertain_usage(tmp_path, monkeypatch):
+    run = governed_run(tmp_path)
+    start_stage = run.budget.start_stage
+    def expire_after_stage_start(*args, **kwargs):
+        start_stage(*args, **kwargs)
+        run.budget.stage_deadline = time.monotonic() - 1
+    monkeypatch.setattr(run.budget, 'start_stage', expire_after_stage_start)
+    monkeypatch.setattr(http, 'request', lambda *args, **kwargs: pytest.fail('must not dispatch'))
+    result, _ = imaging(run)
+    assert result is None
+    call, = run.budget.calls
+    assert call.provider == 'boyue' and not call.transport_attempts
+    assert call.transport_status == 'TRANSPORT_FAILED'
+    assert run.budget.totals() == (0, 0, 0)
+    accounting = run.budget.accounting()
+    assert all(not any(accounting[key].values()) for key in ('confirmed', 'uncertain', 'active_reservations'))
+    assert any(row['event'] == 'released_unsent' for row in run.budget.budget_trace)
+
+
 def test_outcome_unknown_and_retry_have_independent_reservations(tmp_path, monkeypatch):
     run = governed_run(tmp_path)
     def handle(req, body, n):
         if n == 1:
             raise httpx.ReadTimeout('synthetic')
-        return returned(body)
+        response = returned(body).json()
+        response['usage']['prompt_tokens'] = run.budget.pending.estimated_input_tokens + 1
+        return httpx.Response(200, json=response)
     Gateway(monkeypatch, handle)
     assert imaging(run)[0]
     call, = run.budget.calls
     assert [a.outcome_unknown for a in call.transport_attempts] == [True, False]
-    assert run.budget.totals() == (2, call.estimated_input_tokens + 80, 512 + 15)
+    assert run.budget.totals() == (2, 2 * call.estimated_input_tokens + 1, 512 + 15)
     accounting = run.budget.accounting()
     assert accounting['uncertain']['physical_requests'] == 1
     assert accounting['uncertain']['output_tokens'] == 512
     assert accounting['confirmed']['output_tokens'] == 15
     assert len({r['attempt_id'] for r in run.budget.budget_trace if r['event'] == 'reserved'}) == 2
+    classified = [r for r in run.budget.budget_trace if r['event'] == 'usage_classified']
+    assert [r['usage_classification']['reservation_overrun'] for r in classified] == [{}, {'input_tokens': 1}]
+    assert all(r['usage_classification']['call_reservation_overrun'] == {'input_tokens': 1} for r in classified)
 
 
 def test_settlement_is_single_assignment_and_releases_only_unused_known_usage(tmp_path, monkeypatch):
@@ -313,3 +338,72 @@ def test_real_acceptance_script_configuration_remains_preflight_feasible(second)
     assert report['feasible'], report['shortfalls']
     assert report['conservative_reservation_requirement']['input_tokens'] == (
         1_412_736 if second else 1_172_736)
+
+
+def settle_input(run, actual, *, estimated=1_000, point_estimate=100, reserve=()):
+    run.budget.start_stage('imaging', {}, reserve)
+    run.budget.before_request('synthetic', estimated)
+    call = run.budget.pending
+    call.context_input_estimate = point_estimate
+    run.budget.record(stage='imaging', estimated=estimated, started=run.budget.started,
+                      usage=TokenUsage(input_tokens=actual, output_tokens=10))
+    return call
+
+
+def test_point_estimate_deviation_is_a_warning_not_a_hard_failure(tmp_path):
+    run = governed_run(tmp_path, max_input_tokens=5_000, max_recovery_requests=0)
+    call = settle_input(run, 178)
+    assert call.estimate_deviation == 78
+    assert call.calibration_warnings == ['input usage exceeded the point estimate by 78 tokens']
+    assert call.reservation_overrun == {}
+    assert call.global_budget_overrun == {}
+    assert call.remaining_capacity_insufficient == {}
+    assert call.status == 'completed' and call.error is None
+    assert run.budget.tripped is None
+    assert run.budget.accounting()['remaining_capacity']['input_tokens'] == 4_822
+
+
+def test_usage_below_estimate_settles_and_releases_unused_reservation(tmp_path):
+    run = governed_run(tmp_path, max_input_tokens=5_000, max_recovery_requests=0)
+    call = settle_input(run, 50)
+    assert call.estimate_deviation == -50
+    assert call.reservation_overrun == {}
+    assert run.budget.tripped is None
+    assert run.budget.totals() == (1, 50, 10)
+    assert run.budget.accounting()['active_reservations']['input_tokens'] == 0
+
+
+def test_reservation_overrun_resettles_actual_usage_when_global_capacity_suffices(tmp_path):
+    run = governed_run(tmp_path, max_input_tokens=5_000, max_recovery_requests=0)
+    call = settle_input(run, 1_001)
+    assert call.estimate_deviation == 901
+    assert call.reservation_overrun == {'input_tokens': 1}
+    assert call.global_budget_overrun == {}
+    assert call.remaining_capacity_insufficient == {}
+    assert call.status == 'completed' and run.budget.tripped is None
+    assert run.budget.totals() == (1, 1_001, 10)
+
+
+def test_global_budget_overrun_is_distinct_and_blocks_the_next_dispatch(tmp_path):
+    run = governed_run(tmp_path, max_input_tokens=1_000, max_recovery_requests=0)
+    call = settle_input(run, 1_001)
+    assert call.reservation_overrun == {'input_tokens': 1}
+    assert call.global_budget_overrun == {'input_tokens': 1}
+    assert call.remaining_capacity_insufficient == {}
+    assert call.status == 'completed' and call.error is None
+    assert 'global_budget_overrun' in run.budget.tripped
+    with pytest.raises(BudgetExhausted, match='global_budget_overrun'):
+        run.budget.before_request('synthetic', 1)
+
+
+def test_actual_usage_can_leave_insufficient_required_downstream_capacity(tmp_path):
+    run = governed_run(tmp_path, max_input_tokens=4_000, max_request_input_tokens=3_000,
+                       max_total_tokens=10_000, max_recovery_requests=0)
+    call = settle_input(run, 1_500, reserve=('orchestrator',))
+    assert call.global_budget_overrun == {}
+    assert call.reservation_overrun == {'input_tokens': 500}
+    assert call.remaining_capacity_insufficient == {'input_tokens': 500}
+    assert call.status == 'completed' and call.error is None
+    assert 'remaining_capacity_insufficient' in run.budget.tripped
+    with pytest.raises(BudgetExhausted, match='remaining_capacity_insufficient'):
+        run.budget.before_request('synthetic', 1)

@@ -6,6 +6,7 @@ import unicodedata
 from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
+from .content import chair_content_problems
 from .models import (
     ChairReadiness, ClinicalRoles, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
 )
@@ -125,7 +126,7 @@ def validate_draft_structure(draft):
     if not ids and any(step.action_ids for step in [*draft.sequence, *draft.decision_gaps]):
         raise OutputValidationError('actions is empty but sequence or gaps reference absent decisions. Supply the '
                                     'actual sourced actions and their local IDs, then link the sequence to them.')
-    problems = []
+    problems = list(chair_content_problems(draft))
     for rule in (decision_content_problem, action_reason_problem):
         if issue := rule(ids, draft.no_action_reason):
             problems.append(issue)

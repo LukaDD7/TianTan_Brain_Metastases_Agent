@@ -148,7 +148,7 @@ def test_research_delta_checks_identify_selected_component(tmp_path, monkeypatch
                                       assessment='核对本次作用范围。', e_refs=[source['id']])
         elif stage == 'revise' and edit != 'unchanged':
             original = ctx['draft_to_revise']['actions'][1]
-            replacement = {'action': '核对改后组分', 'rationale': '测试变更', 'kind': 'supportive',
+            replacement = {'action': '核对改后组分', 'rationale': '核对合成组分变更后的安全范围。', 'kind': 'supportive',
                            'intent': 'conditional', 'p_refs': ['P0007'], 'components': [{
                                'name': 'Lakewing' if edit == 'replace_component' else 'Paperfold',
                                'route': 'oral', 'formulation': 'tablet'}]}

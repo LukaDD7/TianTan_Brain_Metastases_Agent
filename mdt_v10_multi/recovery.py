@@ -14,6 +14,7 @@ from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
 from .fields import TIMING, WireModel
+from .content import chair_content_problems, specialist_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
@@ -583,10 +584,13 @@ class CandidateRecovery:
             for rule in (decision_content_problem, action_reason_problem):
                 if issue := rule(decoded.get('actions'), decoded.get('no_action_reason')):
                     issues.append(issue)
+            issues.extend(chair_content_problems(semantic))
             allowed = {self.contract.paths[s] for s in self.contract.specialist}
             differences = [row for _, row in list_rows(decoded, 'specialist_differences')]
             dispositions = [row for _, row in list_rows(decoded, 'specialist_dispositions')]
             issues.extend(disposition_problems(differences, dispositions, self.contract.active_roles, allowed))
+        elif self.stage in ClinicalRoles:
+            issues.extend(specialist_content_problems(semantic, self.stage))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         for i, task in list_rows(semantic, 'evidence_tasks'):
@@ -649,6 +653,15 @@ class CandidateRecovery:
         pending_keys = any(issue.path[-1] == 'action_key' for issue in issues)
         for issue in issues:
             path = issue.path
+            # Canonical validation runs after source-only adoptions are hydrated. Map any
+            # resulting finding back to the model-visible adoption instead of a hidden field.
+            if (path not in slots and len(path) >= 3 and path[0] in {'current_status', 'timeline'}
+                    and isinstance(slots.get(path[:2], (None, None))[1], dict)
+                    and slots[path[:2]][1].get('source_ref')):
+                path = (*path[:2], 'source_ref')
+                issue = replace(issue, path=path,
+                                reason='Review the visible adopted source; its hydrated content is not acceptable here. '
+                                       + issue.reason)
             # Canonical draft validators use stored names. A repair always edits the semantic answer.
             if path not in slots and path[-1] != 'action_ids':
                 raise RuntimeError('repair target outside the model-facing contract')
@@ -803,6 +816,45 @@ class CandidateRecovery:
             remaining = deepcopy(candidate)
             for path in sorted(removed, reverse=True):
                 at(remaining, path[:-1]).pop(path[-1])
+            if self.stage in {'orchestrator', 'revise'}:
+                dependent_locations = {}
+                withdrawn = set()
+                for path in removed:
+                    if len(path) != 2 or path[0] != 'actions':
+                        continue
+                    row = at(candidate, path)
+                    if not isinstance(row, dict):
+                        continue
+                    if self.stage == 'revise':
+                        # Removing a replacement retains the original action, but its temporary
+                        # key must not survive in newly added dependent objects.
+                        row = row.get('replacement')
+                    if isinstance(row, dict) and row.get('action_key'):
+                        withdrawn.add(row['action_key'])
+                for section in ('sequence', 'decision_gaps'):
+                    available = [i for i in range(len(candidate.get(section, []))) if (section, i) not in removed]
+                    for index, edit in list_rows(remaining, section):
+                        row = edit.get('replacement') if self.stage == 'revise' and isinstance(edit, dict) else edit
+                        refs = row.get('action_refs') if isinstance(row, dict) else None
+                        if not isinstance(refs, list) or not withdrawn.intersection(refs):
+                            continue
+                        retained = [ref for ref in refs if ref not in withdrawn]
+                        if section == 'sequence' and not retained:
+                            dependent_locations[('sequence', available[index])] = [
+                                'This timing step depended only on an isolated action; no dangling reference is retained.']
+                        else:
+                            row['action_refs'] = retained
+                if dependent_locations:
+                    removed.update(dependent_locations)
+                    remaining = deepcopy(candidate)
+                    for path in sorted(removed, reverse=True):
+                        at(remaining, path[:-1]).pop(path[-1])
+                    for section in ('sequence', 'decision_gaps'):
+                        for _, edit in list_rows(remaining, section):
+                            row = edit.get('replacement') if self.stage == 'revise' and isinstance(edit, dict) else edit
+                            refs = row.get('action_refs') if isinstance(row, dict) else None
+                            if isinstance(refs, list):
+                                row['action_refs'] = [ref for ref in refs if ref not in withdrawn]
             try:
                 result = self._validated(remaining)
             except LocalError as exc:

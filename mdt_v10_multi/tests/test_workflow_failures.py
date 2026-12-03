@@ -339,7 +339,7 @@ def test_revision_uses_pharmacy_scope_of_selected_draft(tmp_path, monkeypatch, c
             return httpx.Response(401)
         if stage == 'revise' and change in ('change_component', 'withdraw_after_failure'):
             target = ctx['draft_to_revise']['actions'][1]['target_id']
-            replacement = {'action': '核对改后组分', 'rationale': '模拟变更', 'kind': 'supportive', 'intent': 'conditional',
+            replacement = {'action': '核对改后组分', 'rationale': '核对合成组分变更后的安全范围。', 'kind': 'supportive', 'intent': 'conditional',
                            'p_refs': ['P0007'], 'components': [{'name': 'Lakewing', 'route': 'oral', 'formulation': 'tablet'}]}
             value['actions'] = [{'target_id': target, 'reason': '核对变更', 'finding_ids': [],
                                  'replacement': replacement if change == 'change_component' else None}]

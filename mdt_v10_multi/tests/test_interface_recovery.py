@@ -12,8 +12,8 @@ from test_safety import MAJOR, RevisingProvider
 @pytest.mark.parametrize('name', [None, '不详', ' — ', 'unknown procedure', '不详。', '术式未明确', '操作名称不详', '操作名称：不详'])
 def test_unidentified_procedure_cannot_be_verified_or_released(name):
     raw = {'action_id':'A1','action':'Discuss procedure','kind':'surgery','intent':'conditional',
-           'rationale':'Fixture','p_refs':['P0001'],'procedure':{'name':name,'pharmacy_risk':'invasive'}}
-    draft=MDTDraft.model_validate({'current_status':[{'statement':'Fixture','p_refs':['P0001']}], 'actions':[raw]})
+           'rationale':'Synthetic clinical rationale','p_refs':['P0001'],'procedure':{'name':name,'pharmacy_risk':'invasive'}}
+    draft=MDTDraft.model_validate({'current_status':[{'statement':'Current synthetic patient status','p_refs':['P0001']}], 'actions':[raw]})
     actions=audited_actions(action_statuses(draft.actions,[],[]),['A1'])
     assert not action_targets(actions,'chair') and actions[0].pharmacy_review_status=='unreviewed'
     assert restrict_actions(actions,{},None)==[]
@@ -41,8 +41,21 @@ def test_typed_patch_preserves_other_items_and_real_error_positions(tmp_path):
     assert result.report.decision is None
 
 
+def test_degenerate_specialist_assessment_is_isolated_and_blocks_final_chair(tmp_path):
+    raw = {'assessment': [{'statement': '调', 'p_refs': ['P0001']}],
+           'patient_findings': [ScriptedProvider.fact()], 'specialty_details': {}}
+    result = run_mdt(PATIENT, config(), output_root=tmp_path,
+                     provider=ScriptedProvider({'imaging': [raw, {}]}))
+    imaging = result.stages[1]
+    assert imaging.execution_status == 'completed' and imaging.candidate_integrity == 'partial'
+    assert [row.location for row in imaging.isolated_items] == ['assessment/0']
+    assert result.report.synthesis_mode == 'provisional'
+    assert not result.report.chair_readiness.final_ready and result.report.decision is None
+    assert read(result, 'roles/imaging/output.json')['patient_findings']
+
+
 def test_repair_fixes_only_the_submitted_procedure_risk(tmp_path):
-    row={'action':'Evaluate operation','rationale':'Fixture','kind':'testing','intent':'consider',
+    row={'action':'Evaluate operation','rationale':'Synthetic clinical rationale','kind':'testing','intent':'consider',
          'procedure':{'name':'Synthetic biopsy','pharmacy_risk':'typo'},'p_refs':['P0001']}
     raw=ScriptedProvider().reply('imaging',{})
     raw['proposed_actions']=[row]
@@ -60,14 +73,15 @@ def test_repair_fixes_only_the_submitted_procedure_risk(tmp_path):
 def test_one_invalid_disposition_keeps_draft_review_bound_and_default_restricted(tmp_path):
     initial=ScriptedProvider().reply('orchestrator',{})
     step={'statement':'Retrieve report first','action_refs':['retrieve'],'p_refs':['P0001']}
-    item={'action_key':'retrieve','action':'Retrieve report','kind':'testing','intent':'consider','rationale':'Fixture','p_refs':['P0001']}
+    item={'action_key':'retrieve','action':'Retrieve report','kind':'testing','intent':'consider','rationale':'Synthetic clinical rationale','p_refs':['P0001']}
     initial.update(actions=[item],sequence=[step],no_action_reason=None,specialist_dispositions=[
         {'target':'S002','disposition':'adopt','statement':'Valid opinion','p_refs':['P0001']},
         {'target':'RX005','disposition':'adopt','statement':'Unbound fixture','p_refs':['P0001']}])
     provider=ScriptedProvider({'orchestrator':[initial,{'edit_1':'prior.D001'}]})
     result=run_mdt(PATIENT,config(),output_root=tmp_path,provider=provider)
     draft=read(result,'drafts/initial.json')
-    assert len(draft['actions'])==len(draft['sequence'])==len(draft['specialist_dispositions'])==1
+    assert len(draft['actions']) == len(draft['sequence']) == 1
+    assert len(draft['specialist_dispositions']) == 6
     assert draft['sequence'][0]['statement']==step['statement']
     isolated,=draft['unresolved_items']
     assert isolated['location']=='specialist_dispositions/1' and 'RX005' in isolated['submitted_json']
@@ -104,7 +118,7 @@ def test_prior_local_targets_are_rejected_in_current_audit(tmp_path):
 
 
 def test_object_in_revision_finding_ids_never_enters_a_retry(tmp_path):
-    edit = { 'replacement': {'statement': 'Fixture', 'p_refs': ['P0001']},
+    edit = { 'replacement': {'statement': 'Current synthetic patient status', 'p_refs': ['P0001']},
             'reason': 'Fixture change', 'finding_ids': [{'extra': 'ForeignFixtureMarker'}]}
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=RevisingProvider({'revise': [lambda ctx: {'current_status': [{**edit, 'target_id': ctx['draft_to_revise']['current_status'][0]['target_id']}]}]}))
     assert 'ForeignFixtureMarker' not in read(result, 'roles/revise/request_2.json')['prompt']
@@ -114,7 +128,7 @@ def test_whole_sequence_edit_patch_uses_the_same_wire_finding_ids(tmp_path):
     initial = ScriptedProvider().reply('orchestrator', {})
     initial['no_action_reason'] = None
     initial['actions'] = [
-        {'action_key': aid.lower(), 'action': 'Check ' + aid, 'rationale': 'Fixture', 'kind': 'testing',
+        {'action_key': aid.lower(), 'action': 'Check synthetic finding ' + aid, 'rationale': 'Synthetic clinical rationale', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']} for aid in ('A1', 'A2')]
     step = {'statement': 'Check first', 'action_refs': ['a1'], 'p_refs': ['P0001']}
     initial['sequence'] = [step]

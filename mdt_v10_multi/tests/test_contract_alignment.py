@@ -59,9 +59,9 @@ def test_auditor_action_vocabulary_is_the_eligible_set_not_all_actions():
     draft = MDTDraft.model_validate({
         'current_status': [{'statement': 'Synthetic', 'p_refs': ['P0001']}],
         'actions': [
-            {'action_id': 'A1', 'action': 'First', 'rationale': 'Synthetic', 'kind': 'testing',
+            {'action_id': 'A1', 'action': 'First', 'rationale': 'Synthetic clinical rationale', 'kind': 'testing',
              'intent': 'consider', 'p_refs': ['P0001']},
-            {'action_id': 'A2', 'action': 'Second', 'rationale': 'Synthetic', 'kind': 'testing',
+            {'action_id': 'A2', 'action': 'Second', 'rationale': 'Synthetic clinical rationale', 'kind': 'testing',
              'intent': 'consider', 'p_refs': ['P0001']},
         ],
     })

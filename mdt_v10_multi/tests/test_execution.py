@@ -32,6 +32,12 @@ class ScriptedProvider:
             raise result
         if isinstance(result, ProviderResponse):
             return result
+        if stage == 'orchestrator' and isinstance(result, dict) and 'current_status' in result:
+            defaults = self.reply(stage, context)['specialist_dispositions']
+            supplied = result.get('specialist_dispositions') or []
+            targets = {row.get('target') for row in supplied if isinstance(row, dict)}
+            result = {**result, 'specialist_dispositions': [
+                *supplied, *(row for row in defaults if row['target'] not in targets)]}
         return ProviderResponse(value=result, model_name='synthetic', usage=TokenUsage(input_tokens=900, output_tokens=250))
 
     def reply(self, stage, context):
@@ -41,9 +47,34 @@ class ScriptedProvider:
             return {'role': stage, 'execution_status': 'completed', 'specialty_details': {},
                     'assessment': [{'statement': stage + ' fixture opinion', 'p_refs': ['P0001']}]}
         if stage in {'orchestrator', 'revise'}:
-            return {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
-                    'timeline': [self.fact()], 'actions': [],
-                    'no_action_reason': 'Fixture has no actionable path.'}
+            result = {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
+                      'timeline': [self.fact()], 'actions': [],
+                      'no_action_reason': 'Fixture has no actionable path.'}
+            if stage == 'orchestrator':
+                detail_judgments = {
+                    'neurosurgery': ('procedure_goals', 'urgency', 'operative_conditions_and_risks'),
+                    'radiation': ('plans',),
+                    'oncology_pharmacy': ('checks', 'interactions', 'perioperative_conditions', 'monitoring'),
+                }
+                judgments = []
+                for upstream in context.get('upstream_opinions', []):
+                    opinion = upstream.get('opinion')
+                    if not opinion:
+                        continue
+                    for field in ('assessment', 'proposed_actions', 'decision_gaps'):
+                        judgments.extend((upstream['role'], field, item) for item in opinion.get(field, []))
+                    details = opinion.get('specialty_details', {})
+                    for field in detail_judgments.get(upstream['role'], ()):
+                        items = details.get(field) or []
+                        if isinstance(items, dict):
+                            items = [items]
+                        judgments.extend((upstream['role'], f'specialty_details.{field}', item) for item in items)
+                result['specialist_dispositions'] = [
+                    {'target': item['source_id'], 'disposition': 'adopt',
+                     'statement': f'Adopt the {role} synthetic {field} judgment.',
+                     'p_refs': item.get('p_refs') or ['P0001']}
+                    for role, field, item in judgments if item.get('source_id')]
+            return result
         return {'findings': []}
 
     @staticmethod
@@ -70,6 +101,9 @@ def assert_annotated_draft(view, saved):
     for field in DRAFT_SECTIONS:
         for i, row in enumerate(original[field]):
             labels.append(row.pop('target_id'))
+            if field == 'specialist_dispositions':
+                assert row['target'].startswith('S')
+                row['target'] = saved[field][i]['target']
             if not isinstance(saved[field][i], dict):
                 original[field][i] = row['value']
     assert all(labels) and len(set(labels)) == len(labels)

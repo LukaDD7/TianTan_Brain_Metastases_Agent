@@ -23,7 +23,8 @@ PHARMACY_NAMES = {'unreviewed': '来源或适用性待核实', 'conditional': '�
                   'reviewed': '已核对', 'unsafe': '发现安全或适用性问题', 'not_applicable': '无需药学核对'}
 PRIORITY_NAMES = {'preferred': '首选讨论', 'alternative': '备选讨论', 'supporting': '配套行动'}
 INTENT_NAMES = {'consider': '拟议', 'conditional': '有条件', 'defer': '暂缓', 'avoid': '避免'}
-DISPOSITION_NAMES = {'adopt': '采纳', 'conditional': '有条件采纳', 'correct': '已纠正', 'decline': '未采纳'}
+DISPOSITION_NAMES = {'adopt': '采纳', 'conditional': '有条件采纳', 'correct': '已纠正', 'decline': '未采纳',
+                     'no_effect': '不影响当前决策'}
 DRAFT_SECTION_NAMES = dict(zip(DRAFT_SECTIONS, ('当前状态', '时间线', '行动', '时序', '专科差异', '专科处置', '信息缺口', '未确定事项')))
 
 

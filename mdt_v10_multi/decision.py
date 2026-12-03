@@ -76,11 +76,42 @@ def repeated_source_assertions(draft, specialists):
     return repeated
 
 
+def independent_judgment_targets(specialists):
+    judgment_fields = {'assessment', 'proposed_actions', 'decision_gaps'}
+    specialty_judgments = {
+        'neurosurgery': {'procedure_goals', 'urgency', 'operative_conditions_and_risks'},
+        'radiation': {'plans'},
+        'oncology_pharmacy': {'checks', 'interactions', 'perioperative_conditions', 'monitoring'},
+    }
+    result = {}
+    for run in specialists:
+        if run.record.execution_status != 'completed' or run.opinion is None:
+            continue
+        for path in specialist_targets([run]):
+            parts = path.split('/')
+            if len(parts) < 3:
+                continue
+            if parts[2] in judgment_fields or (len(parts) > 3 and parts[2] == 'specialty_details'
+                                               and parts[3] in specialty_judgments.get(parts[1], set())):
+                result.setdefault(parts[1], set()).add(path)
+    return result
+
+
 def validate_dispositions(draft, specialists):
     active = {run.record.role for run in specialists if run.record.execution_status == 'completed' and run.opinion}
     allowed = {path for path in specialist_targets(specialists) if path.split('/')[1] in active}
+    dispositions = [i.model_dump() for i in draft.specialist_dispositions]
     problems = list(disposition_problems([i.model_dump() for i in draft.specialist_differences],
-                                         [i.model_dump() for i in draft.specialist_dispositions], active, allowed))
+                                         dispositions, active, allowed))
+    targets = independent_judgment_targets(specialists)
+    covered = {role for role, paths in targets.items()
+               if any(item.target in paths for item in draft.specialist_dispositions)}
+    missing = sorted(targets.keys() - covered)
+    if missing:
+        problems.append(Problem(('specialist_dispositions',),
+                                'Address every visible independent specialty judgment with adopt, conditional adoption, '
+                                'correction, decline with reason, or an explicit no-effect rationale. Missing specialties: '
+                                + ', '.join(missing)))
     if problems:
         raise LocalError(*problems)
 
@@ -107,7 +138,10 @@ def revision_problems(initial, edits, problems):
             result[path] = dependent_edit_problem(field, {*previous_rows, positions[tail[0]]})
         else:
             path = (field, edit, 'replacement', *tail[1:])
-            result[path] = Problem(path, issue.reason, issue.annotation)
+            result[path] = Problem(path, issue.reason, issue.annotation,
+                                   isolate=(field, edit) if issue.isolate is not None else None,
+                                   members=issue.members, category=issue.category,
+                                   dependent_rows=issue.dependent_rows)
     return list(result.values())
 
 
