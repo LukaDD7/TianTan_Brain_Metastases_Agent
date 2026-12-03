@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-import re
 from copy import deepcopy
 from dataclasses import replace
 from typing import Annotated, get_args, get_origin
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model, model_validator
+from pydantic_core import from_json
 from typing_extensions import TypeAliasType
 
 from mdt_v10.llm import OutputValidationError
@@ -17,6 +17,7 @@ from .fields import TIMING, WireModel
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS)
+from .pharmacy import pharmacy_reference
 from .validation import (LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems,
                          location, pharmacy_check_problems, require_decision_content, task_problems)
 
@@ -296,15 +297,13 @@ class CandidateRecovery:
         for _, check in list_rows(details, 'checks'):
             if not isinstance(check, dict) or not isinstance(check.get('target'), str):
                 continue
-            token = check['target']
-            first = token.split(maxsplit=1)
-            if (len(first) == 2 and first[0] in self.contract.rx
-                    and set(re.findall(r'RX[0-9]+', token, flags=re.IGNORECASE)) == {first[0]}):
+            label, annotation = pharmacy_reference(check['target'], self.contract.rx)
+            if annotation is not None:
                 # The reference is explicit. Preserve the separate annotation as submitted.
                 note = check.get('target_note')
                 if note is None or isinstance(note, str):
-                    check['target'] = first[0]
-                    check['target_note'] = (note + '\n' if note else '') + first[1]
+                    check['target'] = label
+                    check['target_note'] = (note + '\n' if note else '') + annotation
         return value
 
     def _action_bindings(self, value, problems):
@@ -706,6 +705,43 @@ class CandidateRecovery:
                 record.update(attempted_fields=repair.attempted_fields, applied_fields=repair.applied_fields,
                               repair_validation_error=self.patch_error,
                               merged_candidate=self.merged)
+
+    def retain_original_after_failed_patch(self, reason):
+        """Revalidate the first complete submission under its original isolation rules."""
+        if not self.repair or not self.detected or any(p.isolate is None for p in self.detected):
+            return None
+        try:
+            return self.submit(self.submitted, last=True)
+        except (OutputValidationError, ValidationError):
+            return None
+        finally:
+            self.attempts[-1]['mode'] = 'local_revalidation_after_' + reason
+
+    def check_unusable_patch_boundary(self, arguments):
+        """Check the readable portion of a failed reply before revalidating the original."""
+        if arguments is None:
+            return
+        partial = False
+        if isinstance(arguments, str):
+            try:
+                value = json.loads(arguments)
+            except ValueError:
+                partial = True
+                try:
+                    value = from_json(arguments, allow_partial=True)
+                except ValueError:
+                    return
+        else:
+            value = arguments
+        if not isinstance(value, dict):
+            raise OutputValidationError('patch arguments must be an object')
+        check_submission_identity(value)
+        self.contract.validate_sources(value)
+        if value.keys() - self.repair.schema.model_fields.keys():
+            raise OutputValidationError('patch contains fields outside its authorized scope')
+        if not partial:
+            for _ in typed_locations(self.repair.schema, value, check_shape=True):
+                pass
 
     def _isolate(self, candidate, problems):
         removed = {}

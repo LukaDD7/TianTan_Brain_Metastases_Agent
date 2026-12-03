@@ -1,0 +1,12 @@
+{
+  "corpora": [
+    {
+      "corpus_id": "synthetic_orbit",
+      "title": "SYNTHETIC_TEST_ONLY · Orbit rehearsal",
+      "tier": "practice",
+      "text_path": "evidence.txt",
+      "text_sha256": "c136e6e15a521d9cefeaddea3f03db08fff9ebc4bf0c4caf2937e585048cbfe3",
+      "published_at": "2030-01-01"
+    }
+  ]
+}

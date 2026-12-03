@@ -180,8 +180,13 @@ class StageBoyue(BoyueProvider):
         function = tool.get('function')
         arguments = function.get('arguments') if isinstance(function, dict) else None
         expected = body['tool_choice']['function']['name']
-        usable = bool(self.execution_id) and isinstance(function, dict) and function.get('name') == expected
+        ambiguous = (isinstance(choices, list) and len(choices) > 1
+                     or isinstance(message, dict) and message.get('function_call') is not None)
+        matched = (not ambiguous and bool(self.execution_id)
+                   and isinstance(function, dict) and function.get('name') == expected)
+        usable = matched
         invalid_reason = None if usable else f'return one complete {response_model.__name__} tool call'
+        invalid_arguments = False
         value = arguments
         if usable:
             try:
@@ -192,6 +197,7 @@ class StageBoyue(BoyueProvider):
             if usable:
                 value = output
             else:
+                invalid_arguments = True
                 invalid_reason = 'return valid JSON tool arguments'
         finish_reason = first.get('finish_reason')
         if finish_reason is not None and finish_reason not in ('stop','tool_calls','length','content_filter','function_call'):
@@ -203,6 +209,10 @@ class StageBoyue(BoyueProvider):
                    'expected_function': expected, 'returned_function': transport.safe_id(function.get('name'), self.api_key)
                    if isinstance(function, dict) else None,
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
+        if invalid_arguments:
+            receipt['invalid_arguments'] = True
+        if ambiguous or not matched and tool_calls not in (None, []):
+            receipt['unexpected_tool_call'] = True
         if isinstance(message, dict) and isinstance(message.get('content'), str):
             receipt['assistant_text'] = message['content']
         self.responses.append(receipt)
@@ -491,7 +501,8 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('tool time reserved for downstream stages or exhausted')
         record = ToolCallRecord(operation=operation, status='failed', elapsed_seconds=0, error='tool outcome unavailable')
         self.tool_operations.append(record)
-        self.tool_details.append({'phase': phase, 'http': network, 'call': record})
+        self.tool_details.append({'phase': phase, 'http': network, 'started_at': datetime.now(timezone.utc).isoformat(),
+                                  'call': record})
         try:
             self.checkpoint()
         except (OSError, KeyboardInterrupt):

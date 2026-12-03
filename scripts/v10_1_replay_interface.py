@@ -22,7 +22,8 @@ from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import (ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
                                  PharmacyDeltaOutput, Preparation, ReReviewOutput, ReviewRecord, RoleExecutionRecord,
                                  SPECIALTY_MODELS, SpecialistRun)
-from mdt_v10_multi.pharmacy import PharmacyTarget, collect_targets, delta_targets, supplement_reconciliation
+from mdt_v10_multi.pharmacy import (PharmacyTarget, bind_delta_isolations, collect_targets, delta_targets,
+                                   supplement_reconciliation)
 from mdt_v10_multi.pipeline import PROMPTS, Run, digest, stage_prompt
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError, at
 from scripts.v10_1_freeze_candidates import matches_completion
@@ -111,7 +112,7 @@ def review_snapshot(run, folder, stages):
     reconciliation = read(folder / 'roles/oncology_pharmacy/reconciliation.json')
     view.pharmacy_targets = [PharmacyTarget.model_validate(t) for t in reconciliation['targets']]
     view.reconciliation_checks = [PharmacyCheck.model_validate(c) for c in reconciliation['checks']]
-    view.delta_targets, view.delta_checks = [], []
+    view.delta_targets, view.delta_checks, view.delta_isolations = [], [], []
     for i, record in enumerate(view.stages):
         if record.stage != 'pharmacy_delta' or not record.draft_sha256:
             continue
@@ -120,6 +121,12 @@ def review_snapshot(run, folder, stages):
         if digest(original) != record.draft_sha256:
             raise ValueError('pharmacy delta does not match the submitted chair draft')
         view.delta_targets = delta_targets(MDTDraft.model_validate(original).actions, view.pharmacy_targets, owner='chair_delta')
+        if record.isolated_items:
+            refs = read(folder / 'roles/pharmacy_delta/references.json')
+            if (refs['run_id'] != folder.name or refs['input_sha256'] != run.input_sha256
+                    or refs['stage'] != record.stage or refs['draft_sha256'] != record.draft_sha256):
+                raise ValueError('pharmacy references do not belong to the archived request')
+            view.delta_isolations = bind_delta_isolations(record.isolated_items, view.delta_targets, refs['targets'])
         if record.output_sha256:
             delta = read(folder / 'roles/pharmacy_delta/output.json')
             if digest(delta) != record.output_sha256:
@@ -217,12 +224,10 @@ def stage_context(run, prep, folder, stage, *, source_run=None):
         return archived_re_review(run, folder, source_run or folder)
     if stage == 'evidence_auditor':
         initial = MDTDraft.model_validate(read(folder / 'drafts/initial.json'))
-        path = folder / 'roles/pharmacy_delta/output.json'
-        if path.exists():
-            chair = MDTDraft.model_validate(read(folder / 'roles/orchestrator/output.json'))
-            run.delta_targets = delta_targets(chair.actions, run.pharmacy_targets, owner='chair_delta')
-            run.delta_checks = PharmacyDeltaOutput.model_validate(read(path)).checks
-        return capture(run, lambda: run.audit(initial))
+        stages = read(folder / 'execution.json')['stages']
+        before_audit = stages[:next(i for i, r in enumerate(stages) if r['stage'] == stage)]
+        view = review_snapshot(run, folder, before_audit)
+        return capture(view, lambda: view.audit(initial))
     raise ValueError(f'unsupported archive stage {stage}')
 
 

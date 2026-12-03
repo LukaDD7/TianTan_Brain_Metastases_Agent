@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .fields import handoff_dump
 from .decision import DRAFT_SECTIONS, specialist_targets
+from .pharmacy import action_targets
 
 
 def finding_id(index):
@@ -20,6 +21,7 @@ class LocalReferences:
         self.specialists = specialists
         self.pharmacy = pharmacy
         self.action_labels = {}
+        self.draft_actions = {action.action_id: action for action in draft.actions} if draft is not None else {}
         self.originals = {}
         for i, path in enumerate(specialist_targets(specialists), 1):
             self.add(path, f'S{i:03d}')
@@ -82,8 +84,11 @@ class LocalReferences:
                 path = f'specialists/{owner}/proposed_actions/{position}'
                 if path in self.by_path:
                     row['action_ref'] = self.by_path[path]
-                elif owner.startswith('chair') and position in self.action_labels:
-                    row['action_ref'] = self.action_labels[position]
+                elif owner.startswith('chair') and position in self.draft_actions:
+                    # A revision preserves the action ID even when the medication, route
+                    # or conditions change. Only label the exact assessed action scope.
+                    if target in action_targets([self.draft_actions[position]], owner):
+                        row['action_ref'] = self.action_labels[position]
             rows.append({'id': self.by_path[target.id], **row})
         return rows
 

@@ -19,17 +19,18 @@ from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, 
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repeated_source_assertions,
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences
-from .fields import PROMPT_FIELDS, handoff_dump
+from .fields import PROMPT_FIELDS, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
-from .pharmacy import (action_statuses, audited_actions, collect_targets, complete_checks, delta_targets,
-                       supplement_reconciliation)
+from .pharmacy import (action_statuses, action_targets, audited_actions, bind_delta_isolations, collect_targets,
+                       complete_checks, delta_targets, selected_delta_checks, supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
     draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
     validate_draft_structure,
 )
+from .transport import TransportFailure
 from .models import (
     AssessmentItem, AuditorOutput, DraftRevision, Foundation, Local, MDTDraft, MDTReport, PharmacyDeltaOutput, Preparation,
     SpecialistSection, SpecialistStatus,
@@ -74,6 +75,29 @@ def _write_json(path, value):
 def stage_prompt(instruction, payload, stage):
     visible = {key: value for key, value in payload.items() if key in PROMPT_FIELDS[stage]}
     return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
+
+
+def unavailable_patch_reason(exc, call, replies):
+    """Only the first, complete submission may be salvaged when its patch is unavailable."""
+    if isinstance(exc, TransportFailure):
+        # A denied resend after a physical failure costs no tokens to revalidate
+        # locally. A pre-dispatch budget error never supplies a failed attempt.
+        return 'unavailable_patch' if call.transport_attempts else None
+    if not isinstance(exc.__cause__, OutputValidationError):
+        return None
+    if not replies:
+        # A non-Boyue adapter may provide a length receipt without a wire envelope.
+        return 'truncated_patch' if call.provider != 'boyue' and call.finish_reason == 'length' else None
+    reply = replies[-1]
+    expected, returned = reply['expected_function'], reply['returned_function']
+    if (reply.get('unexpected_tool_call') or reply['stage'] != call.stage
+            or not expected.endswith('_' + call.logical_request_id)):
+        return None
+    if call.finish_reason == 'length' and returned in (None, expected):
+        return 'truncated_patch'
+    if returned == expected and call.finish_reason in {'stop', 'tool_calls'} and reply.get('invalid_arguments'):
+        return 'malformed_patch'
+    return None
 
 
 def specialist_validator(role, targets, evidence):
@@ -128,6 +152,7 @@ class Run:
         self.pharmacy_targets = []
         self.delta_targets = []
         self.delta_checks = []
+        self.delta_isolations = []
         self.delta_attempted = False
         self.reconciliation_checks = None
         self.review_digests = {}
@@ -199,8 +224,7 @@ class Run:
         return {
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'patient_spans': [{'id': span.id, 'text': span.text} for span in self.spans],
-            'evidence': [handoff_dump(item, exclude_none=True)
-                         for item in view],
+            'evidence': [evidence_handoff(item) for item in view],
         }
 
     def reserve_after(self, stage):
@@ -291,7 +315,26 @@ class Run:
                     'draft_sha256': payload.get('draft_sha256'), 'view_sha256': digest(payload),
                     'specialist_output_hashes': {r.record.role: r.record.output_sha256 for r in refs.specialists},
                     'targets': refs.by_id, 'prior_findings': recovery.findings})
-            output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery)
+            try:
+                output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery)
+            except LLMCallError as exc:
+                calls = self.budget.calls[first_call:]
+                if len(calls) != 2 or calls[-1].operation != 'field_repair' or self.budget.tripped:
+                    raise
+                replies = getattr(self.provider, 'responses', [])[wire_start:]
+                reason = unavailable_patch_reason(exc, calls[-1], replies)
+                if reason is None:
+                    raise
+                if reason in {'truncated_patch', 'malformed_patch'} and replies:
+                    try:
+                        recovery.check_unusable_patch_boundary(replies[-1]['wire_arguments'])
+                    except OutputValidationError as conflict:
+                        raise LLMCallError(f'unusable patch violates its request boundary: {conflict}') from conflict
+                output = recovery.retain_original_after_failed_patch(reason)
+                if output is None:
+                    raise
+                self.llm.candidates[first_candidate].update(status='partial', accepted_after=reason,
+                    isolated_locations=[item.location for item in recovery.isolated])
             self.last_submission = recovery.accepted_input
             if isinstance(output, MDTDraft) and recovery.isolated:
                 output = output.model_copy(update={'unresolved_items': [*output.unresolved_items, *recovery.isolated]})
@@ -317,7 +360,8 @@ class Run:
         calls = self.budget.calls[first_call:]
         transport_status = calls[-1].transport_status if calls else None
         if transport_status in ('TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'):
-            detail = '未获得本次调用的完整模型结果。'
+            detail = ('定点补丁未取得，已重验首答并保留独立有效条目。' if output is not None
+                      else '未获得本次调用的完整模型结果。')
         record = RoleExecutionRecord(
             role=role, stage=stage, execution_status=status, detail=detail,
             elapsed_seconds=time.monotonic() - start,
@@ -373,14 +417,35 @@ class Run:
         evidence = self.retrieval.view(role, upstream)
         refs = LocalReferences(upstream, self.pharmacy_targets if role == 'oncology_pharmacy' else ())
         payload = {**self.context(evidence=evidence), 'role': role,
-                   'upstream_isolated_items': self.non_specialist_isolations(),
+                   'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations()],
                    'prepared': compact(prepared.model_copy(update={'evidence_tasks': []})),
                    'upstream_opinions': refs.specialist_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
 
-        check = specialist_validator(role, self.pharmacy_targets, evidence)
+        validate_opinion = specialist_validator(role, self.pharmacy_targets, evidence)
+        effective_targets = self.pharmacy_targets
+
+        def validate_reconciliation(output):
+            nonlocal effective_targets
+            opinion = validate_opinion(output)
+            effective_targets = self.pharmacy_targets
+            details = opinion.specialty_details
+            if opinion.execution_status == 'not_applicable' and collect_targets(
+                    prepared, upstream, reconciled=details.reconciled_medications):
+                raise OutputValidationError('pharmacy reported a medication episode requiring reconciliation; '
+                                            'assess it with its P source or correct the inconsistent submission')
+            if opinion.execution_status == 'completed' and details.reconciled_medications:
+                effective_targets, details.checks = supplement_reconciliation(
+                    prepared, upstream, details, self.pharmacy_targets, {item.id: item for item in evidence})
+            return opinion
+
+        check = validate_opinion
         if role == 'oncology_pharmacy':
             payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
+            check = validate_reconciliation
+
         output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload, check=check, refs=refs)
+        if role == 'oncology_pharmacy' and output is not None:
+            self.pharmacy_targets = effective_targets
         self.specialists.append(SpecialistRun(record=record, opinion=output))
 
     def pharmacy_coverage(self):
@@ -399,7 +464,7 @@ class Run:
                    'upstream_opinions': refs.specialist_view(self.specialists),
                    'pharmacy_checks': refs.checks_view(checks),
                    'pharmacy_targets': refs.pharmacy_view(targets),
-                   'upstream_isolated_items': self.non_specialist_isolations()}
+                   'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(original)]}
         schema, prompt = MDTDraft, 'orchestrator.md'
         if previous is not None:
             historical = historical or isinstance(previous, dict)
@@ -442,9 +507,16 @@ class Run:
 
         return check
 
-    def non_specialist_isolations(self):
-        return [item.notice() for record in self.stages
-                if record.stage in ('prepare', 'pharmacy_delta') for item in record.isolated_items]
+    def non_specialist_isolations(self, draft=None):
+        items = [item for record in self.stages if record.stage == 'prepare' for item in record.isolated_items]
+        if draft is None or not self.delta_targets or not self.delta_isolations:
+            return items
+        current = action_targets(draft.actions, 'chair_delta')
+        matched = {key for action in draft.actions if action.pharmacy_match for key in action.pharmacy_match.check_targets}
+        active = {t.id for t in self.delta_targets if t in current or t.id in matched}
+        # A check with no resolvable target remains a limitation while any target
+        # from the originating delta is still relevant to the selected draft.
+        return items + [item for key, item in self.delta_isolations if key in active or (key is None and active)]
 
     def review_changes(self, draft):
         if draft is None or self.delta_attempted:
@@ -461,6 +533,7 @@ class Run:
         refs = LocalReferences(self.specialists, [*self.pharmacy_targets, *targets], draft)
         payload = {**self.context(), 'draft_sha256': digest(draft),
                    'pharmacy_targets': refs.pharmacy_view(targets),
+                   'prior_pharmacy_targets': refs.pharmacy_view(self.pharmacy_targets),
                    'draft_actions': refs.draft_view(draft)['actions'],
                    'upstream_opinions': refs.specialist_view(self.specialists)}
 
@@ -468,8 +541,9 @@ class Run:
             output.checks = complete_checks(output.checks, targets, {item.id: item for item in self.evidence})
             return output
 
-        output, _ = self.generate('pharmacy_delta', 'oncology_pharmacy', PharmacyDeltaOutput,
-                                  'pharmacy_delta.md', payload, check=check, refs=refs)
+        output, record = self.generate('pharmacy_delta', 'oncology_pharmacy', PharmacyDeltaOutput,
+                                       'pharmacy_delta.md', payload, check=check, refs=refs)
+        self.delta_isolations = bind_delta_isolations(record.isolated_items, targets, refs.by_id)
         if not output:
             return draft
         self.delta_checks = output.checks
@@ -487,7 +561,7 @@ class Run:
         pharmacy_targets, checks = self.pharmacy_coverage()
         refs = LocalReferences(self.specialists, pharmacy_targets, draft)
         payload = {**self.context(), 'draft': refs.draft_view(draft), 'draft_sha256': identifier,
-                   'upstream_isolated_items': self.non_specialist_isolations(),
+                   'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(draft)],
                    'upstream_opinions': refs.specialist_view(self.specialists),
                    'source_opinion_targets': sorted(refs.by_path[k] for k in corrected), 'eligible_pharmacy_action_ids': eligible,
                    'corrected_assertions_repeated_in_decision': sorted(refs.by_path[k] for k in repeated),
@@ -570,14 +644,14 @@ class Run:
         if revision is None:
             self.skip('re_review', 'evidence_auditor', '修订未产生有效稿件。')
             return initial, review
-        initial_delta = self.delta_targets, self.delta_checks
+        initial_delta = self.delta_targets, self.delta_checks, self.delta_isolations
         revision = self.review_changes(revision)
         self.write('drafts/revision.json', revision)
         reassessment = self.audit(revision, initial=initial, prior=review, edits=self.revision_edits)
         self.write('drafts/revision_review.json', reassessment)
         if self.audit_matches(revision, reassessment):
             return revision, reassessment
-        self.delta_targets, self.delta_checks = initial_delta
+        self.delta_targets, self.delta_checks, self.delta_isolations = initial_delta
         return initial, review
 
     def audit_matches(self, draft, review):
@@ -618,14 +692,16 @@ class Run:
         if not self.evidence:
             limitations.append('本次取证未登记可用外部原文。相关疗效、安全及参数需要补证。')
         evidence_by_id = {item.id: item for item in self.evidence}
-        isolated = [item for record in self.stages if record.stage in (*SPECIALTY_MODELS, 'prepare', 'pharmacy_delta')
+        isolated = [item for record in self.stages if record.stage in SPECIALTY_MODELS
                     for item in record.isolated_items]
+        isolated.extend(self.non_specialist_isolations(draft))
         if draft:
             isolated.extend(draft.unresolved_items)
         if isolated:
             limitations.append(f'有 {len(isolated)} 个未核实的隔离条目，独审及各科需结合原件核查。')
-        delta_failed = any(r.stage == 'pharmacy_delta' and r.execution_status in {'failed', 'not_attempted'}
-                           for r in self.stages)
+        delta_failed = bool(draft and any(r.stage == 'pharmacy_delta' and r.execution_status in
+                            {'failed', 'not_attempted'} for r in self.stages)
+                            and delta_targets(draft.actions, self.pharmacy_targets))
         if delta_failed:
             limitations.append('药学增量复核未完成，相关行动保留在科研稿中。')
         safe = reviewed and not material and not incomplete and not isolated and not delta_failed
@@ -673,24 +749,32 @@ class Run:
             limitations=limitations, review_status=review_status, decision=decision,
             specialist_dispositions=draft.specialist_dispositions if safe and not withheld else [],
             selected_draft_sha256=digest(draft) if draft else None,
+            selected_review_stage=review.execution.stage if reviewed else None,
         )
         if draft or self.specialists:
             full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
                                 execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
+            # A replacement can retain A2 and its component path while changing the
+            # assessed medication. The original delta receipt stays in its stage.
+            selected_checks = selected_delta_checks(draft.actions if draft else (), self.delta_targets,
+                                                   self.delta_checks, confirmed)
+            research_limits = [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)]
+            if len(selected_checks) < len(self.delta_checks):
+                research_limits.append('本稿未采用的药学变更核对保存在 roles/pharmacy_delta/，可按原始稿件指纹追溯。')
             research = report.model_copy(update={
                 'decision': reviewed_draft, 'specialists': full_specialists,
-                'limitations': [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)],
+                'limitations': research_limits,
                 'specialist_dispositions': draft.specialist_dispositions if draft else [],
                 'isolated_items': isolated,
-                'pharmacy_delta_checks': self.delta_checks,
+                'pharmacy_delta_checks': selected_checks,
                 'audit_findings': [*review.findings, *review.unresolved_prior_findings] if reviewed else None,
-                'review_history': self.review_history, 'revision_edits': self.revision_edits,
-                'selected_review_stage': review.execution.stage if reviewed else None,
+                'review_history': self.review_history,
+                'revision_edits': self.revision_edits if report.selected_review_stage == 're_review' else None,
             })
             self.write('drafts/research_review.json', research)
             atomic_write_text(self.run_dir / 'drafts/research_review.md',
                               render_markdown(research, research=True, initial=self.revision_original,
-                                              revision_edits=self.revision_edits))
+                                              revision_edits=research.revision_edits))
         self.write('report.json', report)
         atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report),
@@ -718,13 +802,8 @@ class Run:
         self.retrieval.labels(self.pharmacy_targets)
         self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), tasks)
         self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
-        pharmacist = self.specialists[-1].opinion
         missing_upstream = any(r.role in {'prepare', 'primary_oncology'} and r.execution_status != 'completed'
                                for r in self.stages)
-        if pharmacist and pharmacist.execution_status == 'completed' and missing_upstream:
-            self.pharmacy_targets, self.reconciliation_checks = supplement_reconciliation(
-                prepared, self.specialists[:-1], pharmacist.specialty_details, self.pharmacy_targets,
-                {item.id: item for item in self.retrieval.view('oncology_pharmacy', self.specialists[:-1])})
         self.write('roles/oncology_pharmacy/reconciliation.json', {'targets': self.pharmacy_targets,
                    'checks': self.pharmacy_coverage()[1], 'upstream_missing': missing_upstream})
         self.evidence = self.retrieval.freeze()

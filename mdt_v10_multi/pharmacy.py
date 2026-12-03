@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Literal
 
@@ -32,6 +33,30 @@ class PharmacyTarget(StrictModel):
     prerequisites: list[str] = Field(default_factory=list)
     p_refs: list[PRef]
     medication_reports: list[MedicationReport] = Field(default_factory=list)
+
+
+def pharmacy_reference(value, allowed):
+    """Resolve an explicit RX label, optionally followed by a single annotation."""
+    if not isinstance(value, str):
+        return None, None
+    if value in allowed:
+        return value, None
+    parts = value.split(maxsplit=1)
+    if (len(parts) == 2 and parts[0] in allowed
+            and set(re.findall(r'RX[0-9]+', value, flags=re.IGNORECASE)) == {parts[0]}):
+        return parts[0], parts[1]
+    return None, None
+
+
+def bind_delta_isolations(items, targets, by_id):
+    allowed = {target.id for target in targets}
+    aliases = {label: path for label, path in by_id.items() if path in allowed}
+    bound = []
+    for item in items:
+        row = json.loads(item.submitted_json)
+        label, _ = pharmacy_reference(row.get('target') if isinstance(row, dict) else None, aliases)
+        bound.append((aliases.get(label), item))
+    return bound
 
 
 def component_key(component):
@@ -284,6 +309,23 @@ def audited_actions(actions, confirmed):
     return [action.model_copy(update={'pharmacy_review_status': action.pharmacy_match.status})
             if action.pharmacy_match and (action.action_id in confirmed or action.pharmacy_match.status == 'unsafe')
             else action for action in actions]
+
+
+def selected_delta_checks(actions, targets, checks, confirmed):
+    """Keep original checks for an exact target and checks applied to a compatible replacement."""
+    original = {target.id: target for target in targets}
+    selected = set()
+    for action in actions:
+        if not action.pharmacy_match:
+            continue
+        current = action_targets([action], 'chair_delta')
+        # A matched safety objection already restricts this action. Only positive
+        # inheritance requires independent confirmation.
+        inherited = action.pharmacy_match.status == 'unsafe' or action.action_id in confirmed
+        for key in action.pharmacy_match.check_targets:
+            if key in original and (original[key] in current or inherited):
+                selected.add(key)
+    return [check for check in checks if check.target in selected]
 
 
 def delta_targets(actions, targets, *, owner='chair'):

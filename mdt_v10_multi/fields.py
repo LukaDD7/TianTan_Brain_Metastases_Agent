@@ -1,6 +1,9 @@
 """Reviewed canonical inputs to the wire adapters. Extending storage never grants visibility."""
 from __future__ import annotations
 
+from pathlib import PurePosixPath, PureWindowsPath
+import re
+
 from pydantic import BaseModel
 
 from mdt_v10.models import EvidenceItem, StrictModel
@@ -89,7 +92,7 @@ AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions'
 PROMPT_FIELDS = {
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
-    'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'draft_actions', 'upstream_opinions'),
+    'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),
     'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'historical_input'),
     'evidence_auditor': AUDIT_INPUT, 're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits'),
 }
@@ -118,3 +121,14 @@ def _include(value):
 
 def handoff_dump(value, **options):
     return value.model_dump(mode='json', by_alias=False, include=_include(value), **options)
+
+
+def evidence_handoff(item):
+    row = handoff_dump(item, exclude_none=True)
+    locator = item.locator
+    if item.source_type == 'guideline' and (PurePosixPath(locator).is_absolute() or PureWindowsPath(locator).is_absolute()):
+        # Keep the registered document and exact read window visible. The filesystem
+        # location belongs to the canonical evidence receipt on the research host.
+        window = re.search(r'#L\d+-L\d+(?:;(?:chars|matched_chars|paragraph_chars)=\d+:\d+|;paragraph_coverage=(?:complete|partial)|;excerpt_chars=\d+:\d+/\d+)*\Z', locator)
+        row['locator'] = item.id + (window.group() if window else '')
+    return row

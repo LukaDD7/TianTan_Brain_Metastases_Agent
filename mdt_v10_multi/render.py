@@ -16,6 +16,9 @@ ROLE_NAMES = {
 }
 STATUS_NAMES = {'completed': '已完成', 'not_applicable': '经评估不适用', 'failed': '评估失败', 'not_attempted': '未执行'}
 REPORT_STATES = {'complete': '已完成独立自动审核', 'restricted': '受限', 'incomplete': '评估不完整'}
+REVIEW_STATES = {'reviewed': '已审核', 'major_findings': '有待解决的重要问题',
+                 'unavailable': '未取得有效审阅，问题数量未知', 'not_generated': '无可供审阅的主席稿'}
+CERTAINTY = {'observed': '已观察', 'reported': '据报', 'uncertain': '不确定', 'conflicting': '记录有分歧'}
 PHARMACY_NAMES = {'unreviewed': '来源或适用性待核实', 'conditional': '已核对，实施仍需满足条件',
                   'reviewed': '已核对', 'unsafe': '发现安全或适用性问题', 'not_applicable': '无需药学核对'}
 PRIORITY_NAMES = {'preferred': '首选讨论', 'alternative': '备选讨论', 'supporting': '配套行动'}
@@ -45,7 +48,7 @@ def _section(lines, heading, entries):
 
 
 def _patient_line(item):
-    context = [part for part in (item.observation_date, item.anatomical_compartment,
+    context = [part for part in (CERTAINTY[item.certainty], item.observation_date, item.anatomical_compartment,
                                  f'对照 {item.comparison_target}' if item.comparison_target else None) if part]
     suffix = '（' + '，'.join(context) + '）' if context else ''
     return _entry(item.statement + suffix, item.p_refs)
@@ -111,6 +114,14 @@ def _check_line(check):
     return _entry(f'{check.target} · {PHARMACY_NAMES[check.status]} · {check.assessment}', check.p_refs, check.e_refs)
 
 
+def _delta_check_lines(report):
+    for check in report.pharmacy_delta_checks:
+        yield _check_line(check)
+        for action in report.decision.actions if report.decision else ():
+            if action.pharmacy_match and check.target in action.pharmacy_match.check_targets:
+                yield f'  - 本稿行动 {text(action.action_id)}（{PHARMACY_NAMES[action.pharmacy_review_status]}）'
+
+
 def _disposition_line(item):
     role = ROLE_NAMES[item.target.split('/')[1]]
     return _entry(f'{role} · {DISPOSITION_NAMES[item.disposition]} · {item.statement}（{item.target}）', item.p_refs, item.e_refs)
@@ -172,9 +183,9 @@ def _findings(findings):
 def _specialty_lines(details):
     if isinstance(details, ImagingDetails):
         for item in details.lesions:
-            date_context = '、'.join(part for part in (item.observation_date, item.anatomical_compartment, item.comparison_target) if part)
-            parts = [item.location, item.size_as_reported, item.imaging_appearance, date_context]
-            yield _entry(' · '.join(part for part in parts if part), item.p_refs)
+            parts = (item.location, item.size_as_reported, item.imaging_appearance, item.statement)
+            statement = ' · '.join(dict.fromkeys(part for part in parts if part))
+            yield _patient_line(item.model_copy(update={'statement': statement}))
     elif isinstance(details, OncologyDetails):
         if details.cancer_type:
             yield _patient_line(details.cancer_type)
@@ -216,6 +227,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     title = '# 脑转移多专科 MDT 授权研究稿' if research else '# 脑转移多专科 MDT 报告'
     lines = [title, '', report.research_notice, '',
              f'报告完整性 **{REPORT_STATES[report.status]}**']
+    review_label = {'evidence_auditor': '初审', 're_review': '重审'}.get(report.selected_review_stage, '独审')
+    lines.append(f'本稿{review_label} · {REVIEW_STATES[report.review_status]}')
     if research:
         lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
         if report.selected_draft_sha256:
@@ -275,7 +288,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         _section(lines, '## 已隔离且未核实的提交', (
             _entry(f'{item.stage} · {item.location} · {item.reason}。提交原文 {item.submitted_json}')
             for item in report.isolated_items))
-        _section(lines, '### 药学变更复核', map(_check_line, report.pharmacy_delta_checks))
+        _section(lines, '### 药学变更复核', _delta_check_lines(report))
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
         for review in report.review_history:
