@@ -56,7 +56,7 @@ class ComplexFixture(PlannedProvider):
             result['specialty_details']['prior_irradiation'] = [prior]
         if stage == 'oncology_pharmacy':
             assert len(context['pharmacy_targets']) == 1
-            result['specialty_details']['reconciled_medications'] = [medication]
+            result['specialty_details']['reconciled_medications'] = [{**medication, 'entry_kind': 'medication'}]
         if stage == 'orchestrator':
             result['timeline'] = [mixed, sequence, uncertain, prior]
             result['decision_gaps'] = [{'missing_information': '原始照射档案与分子报告', 'why_it_matters': '影响定位及策略',

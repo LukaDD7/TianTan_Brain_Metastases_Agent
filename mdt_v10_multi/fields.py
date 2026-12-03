@@ -36,6 +36,7 @@ OUTPUT = {
     m.EvidenceUse: ('claim', 'e_refs', 'population_match', 'disease_compartment', 'treatment_line', 'endpoint', 'limitations'),
     m.DrugComponent: ('name', 'route', 'formulation'),
     m.MedicationUse: ('component', 'status', 'actual_use', 'p_refs', 'event_date', 'historical_relevance'),
+    m.ReconciledMedication: ('component', 'status', 'actual_use', 'p_refs', 'event_date', 'historical_relevance', 'entry_kind'),
     m.EvidenceParameter: ('name', 'value', 'unit', 'e_refs', 'conditions'),
     m.ActionProposal: ACTION, m.Procedure: ('name', 'pharmacy_risk'), m.DecisionGap: GAP,
     m.ImagingDetails: ('lesions',),

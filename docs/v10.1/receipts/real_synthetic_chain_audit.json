@@ -1,0 +1,61 @@
+[
+  {
+    "run_id": "20261203T100446_ff6c529237b5",
+    "checks": {
+      "finished": true,
+      "synthetic_marker": true,
+      "production_output_preserved": true,
+      "no_external_tools": true,
+      "no_external_http": true,
+      "manifest_matches_execution": true,
+      "logical_ids_unique": true,
+      "attempt_ids_unique": true,
+      "every_attempt_has_dispatch_reservation": true,
+      "no_active_reservations_at_finish": true,
+      "global_usage_matches_accounting": true,
+      "all_request_bodies_prompts_schemas_and_identities_match": true,
+      "all_provider_receipts_match_calls": true,
+      "oncology_pharmacy_output_hash": true,
+      "all_available_specialist_handoffs_match_canonical_outputs": true,
+      "unreviewed_report_is_not_published": true,
+      "missing_draft_has_no_fake_review": true
+    },
+    "passed": true,
+    "logical_requests": 14,
+    "transport_attempts": 14,
+    "request_write_attempts": 14,
+    "request_sent_attempts": 14,
+    "http_200_responses": 14
+  },
+  {
+    "run_id": "20261203T102644_a470c819e9f7",
+    "checks": {
+      "finished": true,
+      "synthetic_marker": true,
+      "production_output_preserved": true,
+      "no_external_tools": true,
+      "no_external_http": true,
+      "manifest_matches_execution": true,
+      "logical_ids_unique": true,
+      "attempt_ids_unique": true,
+      "every_attempt_has_dispatch_reservation": true,
+      "no_active_reservations_at_finish": true,
+      "global_usage_matches_accounting": true,
+      "all_request_bodies_prompts_schemas_and_identities_match": true,
+      "all_provider_receipts_match_calls": true,
+      "imaging_output_hash": true,
+      "primary_oncology_output_hash": true,
+      "radiation_output_hash": true,
+      "oncology_pharmacy_output_hash": true,
+      "all_available_specialist_handoffs_match_canonical_outputs": true,
+      "unreviewed_report_is_not_published": true,
+      "missing_draft_has_no_fake_review": true
+    },
+    "passed": true,
+    "logical_requests": 11,
+    "transport_attempts": 11,
+    "request_write_attempts": 10,
+    "request_sent_attempts": 10,
+    "http_200_responses": 10
+  }
+]

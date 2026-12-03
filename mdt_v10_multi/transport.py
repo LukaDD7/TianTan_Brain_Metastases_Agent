@@ -237,15 +237,25 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
         attempts.append(attempt)
         transition(call, 'IN_PROGRESS')
         try:
+            ledger.reserve_physical(call, attempt)
             checkpoint()  # write-ahead, before the POST
+        except BudgetExhausted:
+            attempts.pop()
+            ledger.release_unsent(call, attempt.attempt_id)
+            if attempts:
+                stop('model_or_token_budget')
+            transition(call, 'TRANSPORT_FAILED')
+            raise
         except BaseException:
             attempts.pop()  # no dispatch without a durable reservation
+            ledger.release_unsent(call, attempt.attempt_id)
             transition(call, 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in attempts) else 'TRANSPORT_FAILED')
             raise
         started = time.monotonic()
         remaining = min(remaining, dispatch_window(number))
         if remaining <= 0:
             attempts.pop()  # positively unsent
+            ledger.release_unsent(call, attempt.attempt_id)
             if attempts:
                 stop('deadline')
             transition(call, 'TRANSPORT_FAILED')

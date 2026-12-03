@@ -290,7 +290,8 @@ def test_pharmacist_cannot_close_na_with_a_new_recent_episode(tmp_path, monkeypa
         if stage == 'oncology_pharmacy':
             assert ctx['pharmacy_targets'] == []
             value = {'applicability': 'applicable' if reconcile and number == 2 else 'not_applicable',
-                     'limitations': ['合成核对意见'], 'specialty_details': {'reconciled_medications': [PAPERFOLD]}}
+                     'limitations': ['合成核对意见'], 'specialty_details': {'reconciled_medications': [
+                         {**PAPERFOLD, 'entry_kind': 'medication'}]}}
         return value
 
     gateway = WorkflowGateway(monkeypatch, with_new_medication)
@@ -304,6 +305,27 @@ def test_pharmacist_cannot_close_na_with_a_new_recent_episode(tmp_path, monkeypa
     else:
         assert chair_opinion(gateway, 'oncology_pharmacy')['opinion'] is None
         assert run.report.status == 'incomplete' and run.report.decision is None
+
+
+def test_pharmacy_information_gap_is_preserved_without_becoming_a_medication_target(tmp_path, monkeypatch):
+    from workflow_gateway import PAPERFOLD
+    gap = {'component': {'name': '未记录的合并用药（待补充用药史）'}, 'status': 'unknown',
+           'actual_use': '病历未提供该类别明细。', 'p_refs': ['P0007'], 'entry_kind': 'information_gap'}
+    def classify(stage, number, body, ctx, value):
+        if stage == 'oncology_pharmacy':
+            value['specialty_details']['reconciled_medications'] = [
+                {**PAPERFOLD, 'entry_kind': 'medication'}, gap]
+        return value
+    gateway = WorkflowGateway(monkeypatch, classify)
+    run = run_fixture(tmp_path)
+    opinion = read(run, 'roles/oncology_pharmacy/output.json')
+    assert opinion['specialty_details']['reconciled_medications'][1]['entry_kind'] == 'information_gap'
+    assert any('未记录的合并用药' in row for row in opinion['limitations'])
+    reconciliation = read(run, 'roles/oncology_pharmacy/reconciliation.json')
+    assert all(target['context'] != gap['component']['name'] for target in reconciliation['targets'])
+    chair = next(ctx for stage, _, ctx in gateway.bodies if stage == 'orchestrator')
+    assert all(target['context'] != gap['component']['name'] for target in chair['pharmacy_targets'])
+    assert gap['component']['name'] in str(chair['upstream_opinions'])
 
 
 @pytest.mark.parametrize('change', ['same', 'change_component', 'withdraw_after_failure', 'remain_after_failure'])

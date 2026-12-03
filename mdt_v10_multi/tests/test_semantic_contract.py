@@ -6,8 +6,8 @@ from pydantic import ValidationError
 
 from mdt_v10.llm import OutputValidationError
 from mdt_v10_multi.interface import LocalReferences
-from mdt_v10_multi.models import (DraftRevision, MDTDraft, MolecularAssessment, PharmacyAssessment,
-                                  PharmacyDeltaOutput, Preparation, ReReviewOutput)
+from mdt_v10_multi.models import (DraftRevision, ImagingAssessment, MDTDraft, MolecularAssessment, OncologyAssessment,
+                                  PharmacyAssessment, PharmacyDeltaOutput, Preparation, ReReviewOutput)
 from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.pharmacy import PharmacyTarget
@@ -93,6 +93,48 @@ def check(target):
 
 def action(label):
     return dict(action=label, rationale='Synthetic rationale', kind='testing', intent='consider', p_refs=['P0001'])
+
+
+def test_reference_only_treatment_episode_is_not_clinical_content():
+    raw = {'execution_status': 'completed', 'specialty_details': {'episodes': [{'p_refs': ['P0001']}]}}
+    with pytest.raises(OutputValidationError):
+        boundary('primary_oncology', OncologyAssessment).submit(raw, last=True)
+    valid = {'execution_status': 'completed', 'specialty_details': {'episodes': [
+        {'treatment_line': 'Synthetic first line', 'p_refs': ['P0001']}]}}
+    out = boundary('primary_oncology', OncologyAssessment).submit(valid, last=True)
+    assert out.specialty_details.episodes[0].treatment_line == 'Synthetic first line'
+    for field, value in [('treatment_line', '   '), ('stop_reason', '   '),
+                         ('administration_dates_as_reported', ['']), ('components', [])]:
+        episode = {'p_refs': ['P0001'], field: value}
+        candidate = {'execution_status': 'completed', 'specialty_details': {'episodes': [episode]}}
+        with pytest.raises(OutputValidationError):
+            boundary('primary_oncology', OncologyAssessment).submit(candidate, last=True)
+
+
+def test_pharmacy_reconciliation_requires_an_explicit_semantic_entry_kind():
+    recovery = boundary('oncology_pharmacy', PharmacyAssessment)
+    schema = recovery.contract.schema.model_json_schema()
+    entry = schema['$defs']['ReconciledMedication']
+    assert 'entry_kind' in entry['required']
+    medication = {'component': {'name': 'Synthetic drug'}, 'status': 'current',
+                  'actual_use': 'Documented use', 'p_refs': ['P0001']}
+    raw = {'execution_status': 'completed', 'specialty_details': {'reconciled_medications': [medication]}}
+    with pytest.raises(OutputValidationError):
+        recovery.submit(raw, last=True)
+    for kind in ('medication', 'information_gap'):
+        answer = {'execution_status': 'completed', 'limitations': ['Synthetic limitation'],
+                  'specialty_details': {'reconciled_medications': [{**medication, 'entry_kind': kind}]}}
+        assert recovery.submit(answer, last=True).specialty_details.reconciled_medications[0].entry_kind == kind
+    repair_recovery = boundary('oncology_pharmacy', PharmacyAssessment)
+    with pytest.raises(LocalError):
+        repair_recovery.submit(raw)
+    repair = repair_recovery.repair
+    assert repair.schema.model_json_schema()['properties']['edit_1']['enum'] == ['medication', 'information_gap']
+    with pytest.raises(ValidationError):
+        repair.schema.model_validate({'edit_1': 'unknown_category'})
+    repaired = repair_recovery.submit({'edit_1': 'information_gap'}, repair=repair, last=True)
+    assert repaired.specialty_details.reconciled_medications[0].component.name == 'Synthetic drug'
+    assert repaired.specialty_details.reconciled_medications[0].actual_use == 'Documented use'
 
 
 def test_rx_reference_vocabulary_matches_retry_and_preserves_separate_note():
@@ -257,6 +299,15 @@ def test_clinical_applicability_replaces_execution_state_and_rejects_spoofed_or_
                   {'applicability': 'not_applicable', 'proposed_actions': [{'intent': 'typo'}]}):
         with pytest.raises(OutputValidationError):
             rec.submit({**base, **extra}, last=True)
+
+
+def test_sourced_specialty_details_are_clinical_content_without_requiring_duplicate_assessment():
+    rec = boundary('imaging', ImagingAssessment)
+    lesion = dict(statement='Synthetic lesion', location='Fixture', imaging_appearance='Enhancing', p_refs=['P0001'])
+    out = rec.submit({'specialty_details': {'lesions': [lesion]}})
+    assert out.execution_status == 'completed' and out.specialty_details.lesions[0].p_refs == ['P0001']
+    with pytest.raises(OutputValidationError, match='completed requires'):
+        rec.submit({'specialty_details': {}}, last=True)
 
 
 def test_chair_collects_independent_field_and_mutual_exclusion_in_the_first_repair():
@@ -632,7 +683,8 @@ def test_preparation_and_specialty_details_keep_unbound_instructions_in_research
                              'actual_medications': [medication('exposure')]},
         'molecular_pathology': {'results': [dict(**ref, statement=instruction('assay'), result_status='pending')]},
         'radiation': {'prior_irradiation': [dict(**ref, statement=instruction('radiation'))]},
-        'oncology_pharmacy': {'reconciled_medications': [medication('reconciliation')]},
+        'oncology_pharmacy': {'reconciled_medications': [
+            {**medication('reconciliation'), 'entry_kind': 'medication'}]},
     }
     fixture = ScriptedProvider()
     replies = {stage: [{**fixture.reply(stage, {}), 'specialty_details': items}] for stage, items in details.items()}

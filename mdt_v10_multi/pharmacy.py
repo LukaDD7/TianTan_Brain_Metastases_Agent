@@ -70,6 +70,11 @@ def medication_episode_key(medication):
     return (*component_key(medication.component), medication.event_date, past_only)
 
 
+def reconciliation_limitations(reconciled):
+    return [f"信息缺口（未作为药物核对目标）：{row.component.name}。{row.actual_use}"
+            for row in reconciled if row.entry_kind == 'information_gap']
+
+
 def collect_targets(prepared, upstream, *, chair_actions=(), reconciled=()):
     medications = [('prepare', prepared.actual_medications)]
     for run in upstream:
@@ -80,6 +85,8 @@ def collect_targets(prepared, upstream, *, chair_actions=(), reconciled=()):
     episodes = {}
     for role, rows in medications:
         for row in rows:
+            if getattr(row, 'entry_kind', 'medication') == 'information_gap':
+                continue
             key = medication_episode_key(row)
             report = MedicationReport(role=role, medication=row)
             group = episodes.setdefault(key, [])

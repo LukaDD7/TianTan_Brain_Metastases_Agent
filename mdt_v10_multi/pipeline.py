@@ -24,7 +24,8 @@ from .recovery import CandidateRecovery
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
 from .pharmacy import (action_statuses, action_targets, audited_actions, bind_delta_isolations, collect_targets,
-                       complete_checks, delta_targets, selected_delta_checks, supplement_reconciliation)
+                       complete_checks, delta_targets, reconciliation_limitations, selected_delta_checks,
+                       supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
     draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
@@ -60,11 +61,11 @@ def _utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _source_hash():
+def _source_hashes():
     local = Path(__file__).parent
     baseline = local.parent / 'mdt_v10'
     files = [*local.glob('*.py'), *PROMPTS.rglob('*.md'), *baseline.glob('*.py'), baseline / 'guidelines.json']
-    return digest({str(file.relative_to(local.parent)): hashlib.sha256(file.read_bytes()).hexdigest() for file in files})
+    return {str(file.relative_to(local.parent)): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
 
 
 def _write_json(path, value):
@@ -103,6 +104,10 @@ def unavailable_patch_reason(exc, call, replies):
 def specialist_validator(role, targets, evidence):
     def check(output):
         output.proposed_actions = action_statuses(output.proposed_actions, (), ())
+        if role == 'oncology_pharmacy':
+            for limitation in reconciliation_limitations(output.specialty_details.reconciled_medications):
+                if limitation not in output.limitations:
+                    output.limitations.append(limitation)
         if role == 'oncology_pharmacy' and targets and output.execution_status == 'not_applicable':
             raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
         if role == 'oncology_pharmacy' and output.execution_status == 'completed':
@@ -111,6 +116,23 @@ def specialist_validator(role, targets, evidence):
                                              field=('specialty_details', 'checks'))
         return output
     return check
+
+
+def validate_provider(config, provider):
+    if provider is None:
+        return
+    if isinstance(provider, BoyueProvider) and not isinstance(provider, StageBoyue):
+        raise ValueError('V10.1 requires its stage-limited Boyue adapter')
+    if isinstance(provider, StageBoyue):
+        if config.provider not in {'boyue', 'fake'}:
+            raise ValueError('StageBoyue requires explicit Boyue or synthetic fixture configuration')
+        if provider.config != config:
+            raise ValueError('provider configuration must match the run budget configuration')
+        return
+    if config.provider == 'boyue':
+        raise ValueError('Boyue runs require StageBoyue; a test provider requires explicit fake configuration')
+    if config.provider != 'fake' or not getattr(provider, 'test_only', False):
+        raise ValueError('a test provider requires explicit fake configuration and test_only=True')
 
 
 class RunResult(StrictModel):
@@ -126,7 +148,8 @@ class RunResult(StrictModel):
 
 
 class Run:
-    def __init__(self, config, output_root, provider, *, input_bytes, clinical_as_of, knowledge_cutoff):
+    def __init__(self, config, output_root, provider, *, input_bytes, clinical_as_of, knowledge_cutoff, campaign=None):
+        validate_provider(config, provider)
         self.config = config
         self.started_at = _utc_now()
         self.input_sha256 = hashlib.sha256(input_bytes).hexdigest()
@@ -136,17 +159,20 @@ class Run:
         self.stages = []
         self.active_stage = 'prepare'
         self.specialists = []
-        self.budget = GlobalBudget(config, self.checkpoint)
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
+        self.run_dir = output_root.resolve() / f'{stamp}_{uuid4().hex[:12]}'
+        self.run_dir.mkdir(parents=True, mode=0o700)
+        self.budget = GlobalBudget(config, self.checkpoint, campaign=campaign, run_id=self.run_dir.name)
         self.provider = provider.for_run(self.budget) if isinstance(provider, StageBoyue) else provider
         self.llm = StructuredLLM(self.provider, config)
         self.llm.budget = self.budget
         self.budget.receipt = self.record_provider_receipt
+        self.budget.request_receipt = self.record_provider_request
+        self.provider_requests = {}
         self.evidence = []
-        self.source_hash = _source_hash()
+        self.source_files = _source_hashes()
+        self.source_hash = digest(self.source_files)
         self.git_commit = _current_commit()
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
-        self.run_dir = output_root.resolve() / f'{stamp}_{uuid4().hex[:12]}'
-        self.run_dir.mkdir(parents=True, mode=0o700)
         self.retrieval = RunEvidence(config, self.budget, knowledge_cutoff=self.knowledge_cutoff,
                                      clinical_as_of=self.clinical_as_of, spans=self.spans, save=self.write)
         self.pharmacy_targets = []
@@ -169,6 +195,13 @@ class Run:
 
     def write(self, name, value):
         _write_json(self.run_dir / name, value)
+
+    def record_provider_request(self, stage, logical_request_id, body):
+        records = self.provider_requests.setdefault(stage, [])
+        if any(row['logical_request_id'] == logical_request_id for row in records):
+            raise RuntimeError('provider request body was already recorded for this logical request')
+        records.append({'logical_request_id': logical_request_id, 'request_sha256': digest(body), 'body': body})
+        self.write(f'roles/{stage}/provider_requests.json', records)
 
     def record_provider_receipt(self, call):
         raw = getattr(self.provider, 'responses', [])
@@ -202,6 +235,8 @@ class Run:
                 call.provider_cost_currency = currency
 
     def checkpoint(self, status='running', **final):
+        if self.config.governed:
+            self.write('budget_trace.json', self.budget.budget_trace)
         self.write('execution.json', {
             'run_id': self.run_dir.name, 'input_sha256': self.input_sha256,
             'commit': self.git_commit, 'source_sha256': self.source_hash,
@@ -637,7 +672,8 @@ class Run:
         if not (self.audit_matches(initial, review) and review.material_findings):
             return initial, review
         can_revise = self.config.allow_revision and any(item.repairable_with_current_sources for item in review.material_findings)
-        if not can_revise or not self.budget.can_reserve(('revise', 'revise', 're_review', 're_review')):
+        recovery_stages = ('revise', 're_review') if self.config.governed else ('revise', 'revise', 're_review', 're_review')
+        if not can_revise or not self.budget.can_reserve(recovery_stages):
             self.skip('revise', 'orchestrator', '本轮修订条件或修订与重审的预留预算不足。')
             return initial, review
         revision = self.chair(prepared, previous=initial, findings=review.findings)
@@ -783,6 +819,16 @@ class Run:
                          tool_calls=len(self.budget.tool_operations))
 
     def execute(self):
+        if self.config.governed:
+            self.write('run_manifest.json', {
+                'run_id': self.run_dir.name, 'input_sha256': self.input_sha256,
+                'commit': self.git_commit, 'source_sha256': self.source_hash, 'source_files': self.source_files,
+                'configuration': self.config, 'campaign_allocation': self.budget.campaign_allocation,
+            })
+            preflight = self.budget.preflight(self.reserve_after('prepare'))
+            self.write('budget_preflight.json', preflight)
+            if not preflight['feasible']:
+                raise BudgetExhausted('infeasible governed preflight: ' + json.dumps(preflight['shortfalls'], sort_keys=True))
         self.checkpoint()
         self.write('sources/patient.json', self.spans)
         prepared = self.prepare()
@@ -828,19 +874,14 @@ class Run:
 
 
 def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provider=None,
-            clinical_as_of=None, knowledge_cutoff=None):
+            clinical_as_of=None, knowledge_cutoff=None, campaign=None):
     if provider is None:
         if config.provider != 'boyue':
             raise ValueError('test configuration requires an explicit test provider')
         provider = StageBoyue(config)
-    if isinstance(provider, BoyueProvider) and not isinstance(provider, StageBoyue):
-        raise ValueError('V10.1 requires its stage-limited Boyue adapter')
-    if isinstance(provider, StageBoyue) and provider.config != config:
-        raise ValueError('provider configuration must match the run budget configuration')
-    if getattr(provider, 'test_only', False) and config.provider != 'fake':
-        raise ValueError('a test provider requires explicit fake configuration')
+    validate_provider(config, provider)
     run = Run(config, output_root, provider, input_bytes=input_bytes, clinical_as_of=clinical_as_of,
-              knowledge_cutoff=knowledge_cutoff)
+              knowledge_cutoff=knowledge_cutoff, campaign=campaign)
     try:
         return run.execute()
     except KeyboardInterrupt:

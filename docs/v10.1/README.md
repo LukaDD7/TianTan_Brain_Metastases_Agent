@@ -6,6 +6,8 @@
 | [功能迁移矩阵](MIGRATION_MATRIX.md) | V9 临床能力、V10.0 现状、各科在 V10.1 的保留方式及历史执行依据 |
 | [证据与执行计划](EVIDENCE_AND_EXECUTION.md) | 工具迁移、共享证据、配置上限和预期代码路径 |
 | [实施与验证记录](IMPLEMENTATION_RECEIPT.md) | 各阶段交付、实际 smoke、预算恢复及 V10.0 初步对照 |
+| [历史资源画像](HISTORICAL_RUNTIME_PROFILE.md) · [预算架构](BUDGET_ARCHITECTURE.md) | 历史逐请求统计、预算调用链、governed 预留与结算 |
+| [本轮中文综合报告](DELIVERY_REPORT_CN.md) · [真实合成 E2E](REAL_PROVIDER_E2E_REPORT.md) · [接口发现](RUNTIME_INTERFACE_FINDINGS.md) | 两次 Boyue 合成运行的实际消耗、17 项结论、未完成闭环、定点修复与临床限制 |
 | [临床决策完整性复验](CLINICAL_DECISION_INTEGRITY.md) | 主席行动、定点修订、药学范围、专科纠错、真实组件诊断与正式复验 |
 | [三版本评测方案](EVALUATION.md) | V9/V10.0/V10.1 历史及受控对照、REQ-01/02、Reviewer 配对和盲评 |
 | [V10.0 离线研究汇总](../v10/CLINICAL_CAPABILITY_OFFLINE_REVIEW.md) · [V10.0 受控实验](../v10/CLINICAL_CAPABILITY_PROTOCOL.md) | 已完成的离线核验和待运行的 E1–E3 实验 |
@@ -15,7 +17,7 @@
 
 V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，主席请求前冻结 P/E。每个阶段最多一次诊断性结构重试，药学变更核对、报告整体修订和重审各最多一轮。
 
-研发默认 `--budget-mode observe`。病例累计 Token、请求次数、取证次数和耗时保存在台账，越过原阈值时告警并继续。模型按串行请求运行，每次受网络请求期限和网关实际边界约束。UTF‑8 字节诊断值与 Provider 返回的 Token 分别记录，`--context-window-tokens` 在观察模式用于实际用量的告警参考。可用 `--budget-mode bounded` 恢复累计预算和阶段配额。默认观察模式向 Flash 请求最多 32,768 个输出 Token，单请求期限 480 秒，可分别用 `--max-output-tokens` 和 `--request-timeout-seconds` 设置。
+研发默认 `--budget-mode observe`。病例累计 Token、请求次数、取证次数和耗时保存在台账，越过原阈值时告警并继续。模型按串行请求运行，每次受网络请求期限和网关实际边界约束。UTF‑8 字节诊断值与 Provider 返回的 Token 分别记录，`--context-window-tokens` 在观察模式用于实际用量的告警参考。可用 `--budget-mode bounded` 恢复累计预算和阶段配额；`governed` 在物理 POST 前执行全局预留、必需下游和共享恢复池检查，并保存 `budget_preflight.json` 与 `budget_trace.json`。默认观察/governed 模式向 Flash 请求最多 32,768 个输出 Token，单请求期限 480 秒，可分别用 `--max-output-tokens` 和 `--request-timeout-seconds` 设置。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \

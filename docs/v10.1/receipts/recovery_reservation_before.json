@@ -1,0 +1,26 @@
+{
+  "configuration": {
+    "recovery": 12,
+    "output": 690000,
+    "total": 1555000
+  },
+  "after_first_response": [
+    1,
+    3453,
+    8578
+  ],
+  "downstream": [
+    "imaging",
+    "primary_oncology",
+    "molecular_pathology",
+    "neurosurgery",
+    "radiation",
+    "oncology_pharmacy",
+    "orchestrator",
+    "evidence_auditor"
+  ],
+  "retry": {
+    "allowed": false,
+    "error": "BudgetExhausted: governed budget exhausted: {\"output_tokens\": 6706}"
+  }
+}

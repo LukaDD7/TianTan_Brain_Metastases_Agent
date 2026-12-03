@@ -183,6 +183,13 @@ class TreatmentEpisode(StrictModel):
     stop_reason: str | None = None
     p_refs: list[PRef] = Field(min_length=1)
 
+    @model_validator(mode='after')
+    def require_episode_content(self):
+        texts = (self.treatment_line, self.stop_reason, *self.administration_dates_as_reported)
+        if not (any(value and value.strip() for value in texts) or self.components or self.responses):
+            raise ValueError('treatment episode requires clinical content beyond its source reference')
+        return self
+
 
 class OncologyDetails(StrictModel):
     cancer_type: PatientFinding | None = None
@@ -231,8 +238,13 @@ class PharmacyCheck(StrictModel):
     e_refs: list[ERef] = Field(default_factory=list)
     support_excerpt: NonEmpty | None = Field(default=None, description='Verbatim passage from a cited E supporting a procedural safety rule, or an external rule used during reconciliation.')
 
+class ReconciledMedication(MedicationUse):
+    entry_kind: Literal['medication', 'information_gap'] = Field(
+        description='Classify this reconciliation entry as an actual medication exposure or a missing-information category.')
+
+
 class PharmacyDetails(StrictModel):
-    reconciled_medications: list[MedicationUse] = Field(default_factory=list)
+    reconciled_medications: list[ReconciledMedication] = Field(default_factory=list)
     checks: list[PharmacyCheck] = Field(default_factory=list)
     interactions: list[AssessmentItem] = Field(default_factory=list)
     perioperative_conditions: list[AssessmentItem] = Field(default_factory=list)
@@ -257,8 +269,9 @@ class SpecialistAssessment(StrictModel):
                     or getattr(self.specialty_details, 'checks', [])):
                 raise ValueError('not_applicable requires a reason and no proposed plans or actions')
         elif not (self.assessment or self.patient_findings or self.evidence_uses
-                  or self.proposed_actions or self.decision_gaps or self.limitations):
-            raise ValueError('completed requires an assessment, finding, action, gap or limitation')
+                  or self.proposed_actions or self.decision_gaps or self.limitations
+                  or self.specialty_details.model_dump(exclude_defaults=True)):
+            raise ValueError('completed requires an assessment, finding, action, gap, limitation or specialty detail')
         return self
 
 
@@ -520,6 +533,7 @@ class ModelRequest(ModelCallRecord):
     schema_sha256: str
     draft_sha256: str | None = None
     max_output_tokens: int
+    context_input_estimate: int | None = None
     started_at: str | None = None
     retry_reason: str | None = None
     wire_output_chars: int | None = None

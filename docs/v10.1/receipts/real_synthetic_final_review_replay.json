@@ -1,0 +1,96 @@
+{
+  "online_requests": 0,
+  "primary_oncology_run_2": {
+    "source": "frozen reply 1",
+    "episode_count": 32,
+    "reference_only_episode_count": 24,
+    "reference_only_indices": [
+      3,
+      4,
+      5,
+      6,
+      8,
+      9,
+      10,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      19,
+      20,
+      22,
+      23,
+      24,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31
+    ],
+    "current_replay": "rejected",
+    "error": "OutputValidationError: Value error, treatment episode requires clinical content beyond its source reference"
+  },
+  "pharmacy_run_1": {
+    "original_reply_without_entry_kind": "rejected",
+    "original_error": "LocalError: patient_findings/0: Verify observation_date and date_precision together against the cited patient source. | specialty_details/checks/0/target: use the exact reference attached to the applicable item in this request | the check must refer to a distinct supplied pharmacy target | specialty_details/checks/1/target: use the exact reference attached to the applicable item in this request | the check must refer to a distinct supplied pharmacy target | specialty_details/reconciled_medications/0/entry_kind: Field required | specialty_details/reconciled_medications/1/entry_kind: Field required | specialty_details/reconciled_medications/2/entry_kind: Field required | specialty_details/reconciled_medications/3/entry_kind: Field required | specialty_details/reconciled_medications/4/entry_kind: Field required | specialty_details/reconciled_medications/5/entry_kind: Field required | specialty_details/reconciled_medications/6/entry_kind: Field required | specialty_details/reconciled_medications/7/entry_kind: Field required | specialty_details/reconciled_medications/8/entry_kind: Field required | specialty_details/reconciled_medications/9/entry_kind: Field required | specialty_details/reconciled_medications/10/entry_kind: Field required | specialty_details/reconciled_medications/11/entry_kind: Field required | specialty_details/reconciled_medications/12/entry_kind: Field required | specialty_details/reconciled_medications/13/entry_kind: Field required | specialty_details/reconciled_medications/14/entry_kind: Field required",
+    "constructed_semantic_correction": "Indices 0, 1 and 9 marked medication; all other categories marked information_gap.",
+    "corrected_entry_count": 15,
+    "generated_medication_targets": 3,
+    "generated_target_names": [
+      "Cloudsail",
+      "Paperfold",
+      "Cloudsail（剂量与疗程未记录）"
+    ],
+    "information_gap_limitations": 12,
+    "clinical_correctness": "REQUIRES CLINICAL REVIEW"
+  },
+  "budget_reviewer_replay": {
+    "downstream_preflight_feasible": false,
+    "downstream_preflight_shortfalls": {
+      "input_tokens": 211120
+    },
+    "conditional_revision_pair_allowed_by_output_cap": {
+      "1024": true,
+      "1536": true
+    },
+    "current_acceptance_preflight": {
+      "first": {
+        "feasible": true,
+        "shortfalls": {},
+        "required": {
+          "physical_requests": 15,
+          "input_tokens": 1172736,
+          "output_tokens": 491520
+        },
+        "limits": {
+          "logical_requests": 22,
+          "physical_requests": 30,
+          "input_tokens": 1200000,
+          "output_tokens": 500000,
+          "total_tokens": 1700000,
+          "wall_time_seconds": 3600.0
+        }
+      },
+      "second": {
+        "feasible": true,
+        "shortfalls": {},
+        "required": {
+          "physical_requests": 20,
+          "input_tokens": 1412736,
+          "output_tokens": 655360
+        },
+        "limits": {
+          "logical_requests": 22,
+          "physical_requests": 30,
+          "input_tokens": 1420000,
+          "output_tokens": 690000,
+          "total_tokens": 2100000,
+          "wall_time_seconds": 3600.0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1474 @@
+[
+  {
+    "run_id": "20261203T100446_ff6c529237b5",
+    "roles": {
+      "imaging": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 7883,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 5020,
+            "total_tokens": 10958,
+            "completion_tokens": 5938,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 5020
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 461,
+              "text_tokens": 5476
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "observation_date",
+              5
+            ],
+            [
+              "p_refs",
+              5
+            ],
+            [
+              "statement",
+              5
+            ],
+            [
+              "anatomical_compartment",
+              4
+            ],
+            [
+              "certainty",
+              4
+            ],
+            [
+              "comparison_target",
+              4
+            ],
+            [
+              "date_precision",
+              4
+            ],
+            [
+              "imaging_appearance",
+              4
+            ],
+            [
+              "location",
+              4
+            ],
+            [
+              "size_as_reported",
+              4
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 64
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1356,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 5048,
+            "total_tokens": 6100,
+            "completion_tokens": 1052,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 5048
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 428,
+              "text_tokens": 623
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "anatomical_compartment",
+              4
+            ],
+            [
+              "certainty",
+              4
+            ],
+            [
+              "date_precision",
+              4
+            ],
+            [
+              "imaging_appearance",
+              4
+            ],
+            [
+              "location",
+              4
+            ],
+            [
+              "observation_date",
+              4
+            ],
+            [
+              "p_refs",
+              4
+            ],
+            [
+              "size_as_reported",
+              4
+            ],
+            [
+              "statement",
+              4
+            ],
+            [
+              "comparison_target",
+              2
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "specialty_details",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "lesions": 4
+          }
+        }
+      ],
+      "molecular_pathology": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1783,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 4941,
+            "total_tokens": 6631,
+            "completion_tokens": 1690,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 4941
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 941,
+              "text_tokens": 748
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "alteration",
+              5
+            ],
+            [
+              "anatomical_compartment",
+              5
+            ],
+            [
+              "assay",
+              5
+            ],
+            [
+              "certainty",
+              5
+            ],
+            [
+              "comparison_target",
+              5
+            ],
+            [
+              "date_precision",
+              5
+            ],
+            [
+              "observation_date",
+              5
+            ],
+            [
+              "p_refs",
+              5
+            ],
+            [
+              "result_status",
+              5
+            ],
+            [
+              "specimen",
+              5
+            ],
+            [
+              "statement",
+              5
+            ],
+            [
+              "applicability",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "results": 5
+          }
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1606,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 4980,
+            "total_tokens": 6293,
+            "completion_tokens": 1313,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 4980
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 593,
+              "text_tokens": 719
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "alteration",
+              4
+            ],
+            [
+              "anatomical_compartment",
+              4
+            ],
+            [
+              "assay",
+              4
+            ],
+            [
+              "certainty",
+              4
+            ],
+            [
+              "comparison_target",
+              4
+            ],
+            [
+              "date_precision",
+              4
+            ],
+            [
+              "observation_date",
+              4
+            ],
+            [
+              "p_refs",
+              4
+            ],
+            [
+              "result_status",
+              4
+            ],
+            [
+              "specimen",
+              4
+            ],
+            [
+              "statement",
+              4
+            ],
+            [
+              "applicability",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "results": 4
+          }
+        }
+      ],
+      "neurosurgery": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 405,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 4947,
+            "total_tokens": 6486,
+            "completion_tokens": 1539,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 4947
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1250,
+              "text_tokens": 288
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "statement",
+              2
+            ],
+            [
+              "specialty_details",
+              1
+            ],
+            [
+              "procedure_goals",
+              1
+            ],
+            [
+              "urgency",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "procedure_goals": 1
+          }
+        },
+        {
+          "reply": 2,
+          "finish_reason": "length",
+          "wire_chars": 36069,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 4977,
+            "total_tokens": 37745,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 4977
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 846,
+              "text_tokens": 31921
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "assessment",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 252
+        }
+      ],
+      "oncology_pharmacy": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 6064,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 6201,
+            "total_tokens": 10209,
+            "completion_tokens": 4008,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 6201
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1038,
+              "text_tokens": 2969
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              18
+            ],
+            [
+              "status",
+              17
+            ],
+            [
+              "actual_use",
+              15
+            ],
+            [
+              "component",
+              15
+            ],
+            [
+              "formulation",
+              15
+            ],
+            [
+              "name",
+              15
+            ],
+            [
+              "route",
+              15
+            ],
+            [
+              "event_date",
+              15
+            ],
+            [
+              "historical_relevance",
+              15
+            ],
+            [
+              "assessment",
+              2
+            ],
+            [
+              "support_excerpt",
+              2
+            ],
+            [
+              "target",
+              2
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 1
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "checks": 2,
+            "reconciled_medications": 15
+          }
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 71,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 6633,
+            "total_tokens": 6991,
+            "completion_tokens": 358,
+            "prompt_tokens_details": {
+              "cached_tokens": 896,
+              "image_tokens": 0,
+              "text_tokens": 6633
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 278,
+              "text_tokens": 79
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "edit_1",
+              1
+            ],
+            [
+              "date_precision",
+              1
+            ],
+            [
+              "observation_date",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false
+        }
+      ],
+      "orchestrator": [
+        {
+          "reply": 1,
+          "finish_reason": "length",
+          "wire_chars": 37806,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 11333,
+            "total_tokens": 44101,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 11333
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 6935,
+              "text_tokens": 25832
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "current_status",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 1
+        }
+      ],
+      "prepare": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 5874,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 3455,
+            "total_tokens": 9346,
+            "completion_tokens": 5891,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 3455
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 3493,
+              "text_tokens": 2397
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              14
+            ],
+            [
+              "anatomical_compartment",
+              8
+            ],
+            [
+              "certainty",
+              8
+            ],
+            [
+              "comparison_target",
+              8
+            ],
+            [
+              "date_precision",
+              8
+            ],
+            [
+              "observation_date",
+              8
+            ],
+            [
+              "statement",
+              8
+            ],
+            [
+              "decision_branch",
+              5
+            ],
+            [
+              "how_to_obtain",
+              5
+            ],
+            [
+              "missing_information",
+              5
+            ],
+            [
+              "responsible_specialty",
+              5
+            ],
+            [
+              "why_it_matters",
+              5
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "actual_medications": 2,
+            "decision_gaps": 5,
+            "evidence_tasks": 4,
+            "limitations": 6,
+            "patient_findings": 8
+          },
+          "has_no_action_reason": false
+        }
+      ],
+      "primary_oncology": [
+        {
+          "reply": 1,
+          "finish_reason": "length",
+          "wire_chars": 51993,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 5390,
+            "total_tokens": 38158,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 5390
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1524,
+              "text_tokens": 31243
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "observation_date",
+              1
+            ],
+            [
+              "p_refs",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 637
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 6570,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 5436,
+            "total_tokens": 10175,
+            "completion_tokens": 4739,
+            "prompt_tokens_details": {
+              "cached_tokens": 768,
+              "image_tokens": 0,
+              "text_tokens": 5436
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 305,
+              "text_tokens": 4433
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "observation_date",
+              1
+            ],
+            [
+              "p_refs",
+              1
+            ],
+            [
+              "statement",
+              1
+            ],
+            [
+              "specialty_details",
+              1
+            ],
+            [
+              "cancer_type",
+              1
+            ],
+            [
+              "episodes",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 1
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "episodes": 0
+          }
+        }
+      ],
+      "radiation": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 28088,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 5338,
+            "total_tokens": 25322,
+            "completion_tokens": 19984,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "image_tokens": 0,
+              "text_tokens": 5338
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2620,
+              "text_tokens": 17363
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "observation_date",
+              1
+            ],
+            [
+              "p_refs",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 263
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1021,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 5366,
+            "total_tokens": 6524,
+            "completion_tokens": 1158,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 5366
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 598,
+              "text_tokens": 559
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "observation_date",
+              7
+            ],
+            [
+              "p_refs",
+              7
+            ],
+            [
+              "statement",
+              7
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "specialty_details",
+              1
+            ],
+            [
+              "prior_irradiation",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 6
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "prior_irradiation": 1
+          }
+        }
+      ]
+    }
+  },
+  {
+    "run_id": "20261203T102644_a470c819e9f7",
+    "roles": {
+      "imaging": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 3481,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 3640,
+            "total_tokens": 6907,
+            "completion_tokens": 3267,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 3640
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1264,
+              "text_tokens": 2002
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              10
+            ],
+            [
+              "statement",
+              10
+            ],
+            [
+              "anatomical_compartment",
+              3
+            ],
+            [
+              "certainty",
+              3
+            ],
+            [
+              "comparison_target",
+              3
+            ],
+            [
+              "date_precision",
+              3
+            ],
+            [
+              "imaging_appearance",
+              3
+            ],
+            [
+              "location",
+              3
+            ],
+            [
+              "observation_date",
+              3
+            ],
+            [
+              "size_as_reported",
+              3
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 7
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "lesions": 3
+          }
+        }
+      ],
+      "molecular_pathology": [],
+      "neurosurgery": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 669,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 6420,
+            "total_tokens": 9419,
+            "completion_tokens": 2999,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 6420
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2571,
+              "text_tokens": 427
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "statement",
+              5
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "specialty_details",
+              1
+            ],
+            [
+              "procedure_goals",
+              1
+            ],
+            [
+              "urgency",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "procedure_goals": 4
+          }
+        },
+        {
+          "reply": 2,
+          "finish_reason": "length",
+          "wire_chars": 51709,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 6449,
+            "total_tokens": 39217,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 6449
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 573,
+              "text_tokens": 32194
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "p_refs",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 444
+        }
+      ],
+      "oncology_pharmacy": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1218,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 8416,
+            "total_tokens": 11191,
+            "completion_tokens": 2775,
+            "prompt_tokens_details": {
+              "cached_tokens": 896,
+              "image_tokens": 0,
+              "text_tokens": 8416
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2091,
+              "text_tokens": 683
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              5
+            ],
+            [
+              "statement",
+              3
+            ],
+            [
+              "actual_use",
+              2
+            ],
+            [
+              "component",
+              2
+            ],
+            [
+              "formulation",
+              2
+            ],
+            [
+              "name",
+              2
+            ],
+            [
+              "route",
+              2
+            ],
+            [
+              "event_date",
+              2
+            ],
+            [
+              "historical_relevance",
+              2
+            ],
+            [
+              "status",
+              2
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 3
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "checks": 0,
+            "reconciled_medications": 2
+          }
+        }
+      ],
+      "orchestrator": [
+        {
+          "reply": 1,
+          "finish_reason": "length",
+          "wire_chars": 36046,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 9925,
+            "total_tokens": 42693,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 1024,
+              "image_tokens": 0,
+              "text_tokens": 9925
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2384,
+              "text_tokens": 30383
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "current_status",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 400
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 2982,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 9971,
+            "total_tokens": 13134,
+            "completion_tokens": 3163,
+            "prompt_tokens_details": {
+              "cached_tokens": 1024,
+              "image_tokens": 0,
+              "text_tokens": 9971
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1371,
+              "text_tokens": 1791
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "statement",
+              10
+            ],
+            [
+              "observation_date",
+              8
+            ],
+            [
+              "p_refs",
+              8
+            ],
+            [
+              "current_status",
+              1
+            ],
+            [
+              "timeline",
+              1
+            ],
+            [
+              "uncertainties",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "current_status": 2,
+            "timeline": 8,
+            "uncertainties": 9
+          },
+          "has_no_action_reason": false
+        }
+      ],
+      "prepare": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 7112,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 3453,
+            "total_tokens": 12031,
+            "completion_tokens": 8578,
+            "prompt_tokens_details": {
+              "cached_tokens": 512,
+              "image_tokens": 0,
+              "text_tokens": 3453
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 5790,
+              "text_tokens": 2787
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              18
+            ],
+            [
+              "anatomical_compartment",
+              10
+            ],
+            [
+              "certainty",
+              10
+            ],
+            [
+              "comparison_target",
+              10
+            ],
+            [
+              "date_precision",
+              10
+            ],
+            [
+              "observation_date",
+              10
+            ],
+            [
+              "statement",
+              10
+            ],
+            [
+              "provider",
+              6
+            ],
+            [
+              "query",
+              6
+            ],
+            [
+              "role",
+              6
+            ],
+            [
+              "decision_branch",
+              5
+            ],
+            [
+              "how_to_obtain",
+              5
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "actual_medications": 2,
+            "decision_gaps": 5,
+            "evidence_tasks": 6,
+            "limitations": 6,
+            "patient_findings": 10
+          },
+          "has_no_action_reason": false
+        }
+      ],
+      "primary_oncology": [
+        {
+          "reply": 1,
+          "finish_reason": "tool_calls",
+          "wire_chars": 5461,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 3913,
+            "total_tokens": 7887,
+            "completion_tokens": 3974,
+            "prompt_tokens_details": {
+              "cached_tokens": 768,
+              "image_tokens": 0,
+              "text_tokens": 3913
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2142,
+              "text_tokens": 1831
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              34
+            ],
+            [
+              "administration_dates_as_reported",
+              32
+            ],
+            [
+              "components",
+              32
+            ],
+            [
+              "responses",
+              32
+            ],
+            [
+              "stop_reason",
+              32
+            ],
+            [
+              "treatment_line",
+              32
+            ],
+            [
+              "anatomical_compartment",
+              2
+            ],
+            [
+              "certainty",
+              2
+            ],
+            [
+              "comparison_target",
+              2
+            ],
+            [
+              "date_precision",
+              2
+            ],
+            [
+              "observation_date",
+              2
+            ],
+            [
+              "statement",
+              2
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 1,
+          "field_counts": {},
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "episodes": 32
+          }
+        }
+      ],
+      "radiation": [
+        {
+          "reply": 1,
+          "finish_reason": "length",
+          "wire_chars": 40522,
+          "valid_json_object": false,
+          "usage": {
+            "prompt_tokens": 6821,
+            "total_tokens": 39589,
+            "completion_tokens": 32768,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 6821
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2382,
+              "text_tokens": 30385
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "observation_date",
+              1
+            ],
+            [
+              "p_refs",
+              1
+            ],
+            [
+              "statement",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 499
+        },
+        {
+          "reply": 2,
+          "finish_reason": "tool_calls",
+          "wire_chars": 1794,
+          "valid_json_object": true,
+          "usage": {
+            "prompt_tokens": 6861,
+            "total_tokens": 8860,
+            "completion_tokens": 1999,
+            "prompt_tokens_details": {
+              "cached_tokens": 640,
+              "image_tokens": 0,
+              "text_tokens": 6861
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 872,
+              "text_tokens": 1126
+            }
+          },
+          "assistant_text_chars": 0,
+          "top_object_keys": [
+            [
+              "p_refs",
+              9
+            ],
+            [
+              "statement",
+              7
+            ],
+            [
+              "target",
+              2
+            ],
+            [
+              "technique",
+              2
+            ],
+            [
+              "total_dose",
+              2
+            ],
+            [
+              "applicability",
+              1
+            ],
+            [
+              "patient_findings",
+              1
+            ],
+            [
+              "specialty_details",
+              1
+            ],
+            [
+              "plans",
+              1
+            ],
+            [
+              "prior_irradiation",
+              1
+            ]
+          ],
+          "repeated_nonoverlapping_80char_blocks": 0,
+          "field_counts": {
+            "patient_findings": 6
+          },
+          "has_no_action_reason": false,
+          "specialty_field_counts": {
+            "plans": 2,
+            "prior_irradiation": 1
+          }
+        }
+      ]
+    }
+  }
+]

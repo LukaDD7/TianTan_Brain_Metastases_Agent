@@ -50,7 +50,9 @@ def reply(stage, context):
         if stage == 'primary_oncology':
             details['actual_medications'] = [CLOUDSAIL]
         if stage == 'oncology_pharmacy':
-            details['reconciled_medications'] = [dict(CLOUDSAIL, status='held', actual_use='同日日记载暂停。'), PAPERFOLD]
+            details['reconciled_medications'] = [
+                dict(CLOUDSAIL, status='held', actual_use='同日日记载暂停。', entry_kind='medication'),
+                dict(PAPERFOLD, entry_kind='medication')]
             details['checks'] = [{'target': t['id'], 'status': 'reviewed', 'assessment': '核对提交者自述。',
                                   'p_refs': t['p_refs']} for t in context['pharmacy_targets']]
         return {'applicability': 'applicable', 'assessment': [assessment], 'specialty_details': details}

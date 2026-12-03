@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
-from threading import Lock
+from threading import Lock, RLock
 from uuid import uuid4
 
 from pydantic import Field, model_validator
@@ -23,6 +23,7 @@ from .fields import WireModel
 
 LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
+RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
 
 @dataclass(frozen=True)
@@ -48,17 +49,39 @@ INITIAL_STAGES = (
     'prepare', 'imaging', 'primary_oncology', 'molecular_pathology', 'neurosurgery',
     'radiation', 'oncology_pharmacy', 'orchestrator', 'evidence_auditor',
 )
+CONDITIONAL_STAGES = ('pharmacy_delta', 'revise', 're_review')
+EXPECTED_INPUT = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 48_000) | {
+    'prepare': 7_500, 'imaging': 12_000, 'primary_oncology': 13_500, 'molecular_pathology': 14_000,
+    'neurosurgery': 36_000, 'radiation': 36_000, 'oncology_pharmacy': 70_000,
+    'orchestrator': 74_000, 'evidence_auditor': 92_000, 'pharmacy_delta': 69_000,
+    'revise': 81_000, 're_review': 96_000,
+}
+EXPECTED_OUTPUT = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 12_000) | {
+    'prepare': 19_500, 'imaging': 10_000, 'primary_oncology': 13_500, 'molecular_pathology': 8_500,
+    'neurosurgery': 14_500, 'radiation': 11_000, 'oncology_pharmacy': 21_000,
+    'orchestrator': 26_000, 'evidence_auditor': 25_000, 'pharmacy_delta': 12_000,
+    'revise': 20_000, 're_review': 14_000,
+}
+EXPECTED_SECONDS = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 120) | {
+    'prepare': 115, 'imaging': 60, 'primary_oncology': 85, 'molecular_pathology': 55,
+    'neurosurgery': 95, 'radiation': 85, 'oncology_pharmacy': 130,
+    'orchestrator': 150, 'evidence_auditor': 155, 'pharmacy_delta': 75,
+    'revise': 115, 're_review': 105,
+}
 
 
 class MultiConfig(RunConfig):
-    budget_mode: Literal['observe', 'bounded'] = 'observe'
-    max_model_requests: int = Field(default=22, ge=1, le=22)
+    budget_mode: Literal['observe', 'bounded', 'governed'] = 'observe'
+    max_model_requests: int = Field(default=22, ge=1, le=80)
+    max_physical_requests: int = Field(default=30, ge=1, le=80)
+    max_recovery_requests: int = Field(default=6, ge=0, le=22)
     max_tool_calls: int = Field(default=40, ge=0, le=40)
     max_http_calls: int = Field(default=16, ge=0, le=16)
-    max_input_tokens: int = Field(default=760_000, ge=1, le=760_000)
-    max_total_output_tokens: int = Field(default=128_000, ge=1, le=128_000)
+    max_input_tokens: int = Field(default=760_000, ge=1, le=1_500_000)
+    max_total_output_tokens: int = Field(default=128_000, ge=1, le=1_000_000)
+    max_total_tokens: int = Field(default=888_000, ge=1, le=2_500_000)
     max_output_tokens: int = Field(default=FLASH_OUTPUT_SETTING, ge=256, le=FLASH_OUTPUT_SETTING)
-    max_request_input_tokens: int = Field(default=48_000, ge=1, le=48_000)
+    max_request_input_tokens: int = Field(default=48_000, ge=1, le=131_072)
     tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
     request_timeout_seconds: float = Field(default=480, gt=0)
     wall_time_seconds: float = Field(default=3840, gt=0)
@@ -71,6 +94,10 @@ class MultiConfig(RunConfig):
     def bounded_defaults(cls, data):
         if isinstance(data, dict) and data.get('budget_mode') == 'bounded':
             return {'max_output_tokens': 12_000, 'request_timeout_seconds': 150, **data}
+        if isinstance(data, dict) and data.get('budget_mode') == 'governed':
+            return {'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
+                    'max_total_tokens': 1_700_000, 'max_request_input_tokens': 131_072,
+                    'wall_time_seconds': 3_600, **data}
         return data
 
     @model_validator(mode='after')
@@ -80,6 +107,9 @@ class MultiConfig(RunConfig):
                 raise ValueError('wall time must leave time before the finalization reserve')
             if self.max_output_tokens > 16_000:
                 raise ValueError('bounded output limit must be at most 16000')
+            if (self.max_model_requests > 22 or self.max_input_tokens > 760_000
+                    or self.max_total_output_tokens > 128_000):
+                raise ValueError('legacy bounded mode retains its original aggregate limits')
         elif self.max_output_tokens >= self.context_window_tokens:
             raise ValueError('output setting must leave space in the configured context window')
         return self
@@ -88,12 +118,64 @@ class MultiConfig(RunConfig):
     def bounded(self):
         return self.budget_mode == 'bounded'
 
+    @property
+    def governed(self):
+        return self.budget_mode == 'governed'
+
     def input_limit(self, stage, output_tokens=None):
         output_tokens = self.output_limit(stage) if output_tokens is None else output_tokens
+        if self.governed:
+            return min(self.max_request_input_tokens, self.context_window_tokens - output_tokens)
         return min(LIMITS[stage].input, self.max_request_input_tokens, self.context_window_tokens - output_tokens)
 
     def output_limit(self, stage):
         return min(LIMITS[stage].output, self.max_output_tokens) if self.bounded else self.max_output_tokens
+
+
+class CampaignBudget:
+    """Allocate non-overlapping worst-case run envelopes within one online campaign."""
+
+    def __init__(self, *, max_runs=2, max_physical_requests=80, max_input_tokens=1_500_000,
+                 max_total_output_tokens=1_000_000, wall_time_seconds=7_200):
+        self.limits = {'runs': max_runs, 'physical_requests': max_physical_requests,
+                       'input_tokens': max_input_tokens, 'output_tokens': max_total_output_tokens,
+                       'wall_time_seconds': wall_time_seconds}
+        self.allocations = {}
+        self.lock = Lock()
+
+    def register(self, run_id, config):
+        if not config.governed:
+            raise ValueError('campaign allocation requires governed mode')
+        requested = {'runs': 1, 'physical_requests': config.max_physical_requests,
+                     'input_tokens': config.max_input_tokens, 'output_tokens': config.max_total_output_tokens,
+                     'wall_time_seconds': config.wall_time_seconds}
+        with self.lock:
+            if run_id in self.allocations:
+                raise BudgetExhausted('campaign run identity was already allocated')
+            used = {key: sum(row[key] for row in self.allocations.values()) for key in requested}
+            shortfalls = {key: used[key] + value - self.limits[key] for key, value in requested.items()
+                          if used[key] + value > self.limits[key]}
+            if shortfalls:
+                raise BudgetExhausted('campaign allocation exceeded: ' + json.dumps(shortfalls, sort_keys=True))
+            self.allocations[run_id] = requested
+            allocated = {key: used[key] + requested[key] for key in requested}
+            return {'run_id': run_id, 'requested': requested, 'allocated': allocated,
+                    'limits': dict(self.limits)}
+
+
+@dataclass
+class Reservation:
+    logical_request_id: str
+    role: str
+    stage: str
+    request_type: str
+    input_tokens: int
+    output_tokens: int
+    recovery: bool
+    attempt_id: str | None = None
+    actual_input_tokens: int | None = None
+    actual_output_tokens: int | None = None
+    status: str = 'active'
 
 
 class StageBoyue(BoyueProvider):
@@ -152,6 +234,8 @@ class StageBoyue(BoyueProvider):
         if not issubclass(response_model, WireModel):
             raise TypeError('Boyue requires a request-local function contract')
         body = self._body(response_model, prompt)
+        if self.ledger.request_receipt is not None:
+            self.ledger.request_receipt(stage, self.execution_id, body)
         response = transport.send(self.ledger, body, self.url, self.api_key, self.execution_id, timeout_seconds,
                                   error_capture=getattr(self, 'synthetic_error_capture', None))
         attempt = self.ledger.pending.transport_attempts[-1]
@@ -206,6 +290,7 @@ class StageBoyue(BoyueProvider):
         attempt.finish_reason = finish_reason
         attempt.usage_received = input_tokens is not None or output_tokens is not None
         receipt = {'stage': stage, 'response': {'id': attempt.completion_id, 'usage': usage_data},
+                   'provider_envelope': envelope,
                    'expected_function': expected, 'returned_function': transport.safe_id(function.get('name'), self.api_key)
                    if isinstance(function, dict) else None,
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
@@ -244,9 +329,16 @@ def _token(mapping, key):
 
 
 class GlobalBudget(RequestBudget):
-    def __init__(self, config: MultiConfig, checkpoint):
+    def __init__(self, config: MultiConfig, checkpoint, *, campaign=None, run_id=None):
         super().__init__(config)
         self.checkpoint = checkpoint
+        self.campaign = campaign
+        self.campaign_allocation = campaign.register(run_id, config) if campaign else None
+        self._budget_lock = RLock()
+        self._accounted_reservations: list[Reservation] = []
+        self.reservations: dict[str, Reservation] = {}
+        self._settled_calls: set[str] = set()
+        self.budget_trace: list[dict] = []
         self.stage = 'prepare'
         self.schema_sha256 = ''
         self.draft_sha256 = None
@@ -256,6 +348,7 @@ class GlobalBudget(RequestBudget):
         self.tool_details: list[dict] = []
         self.warnings: list[dict] = []
         self.receipt = None
+        self.request_receipt = None
         self.role = 'prepare'
         self.operation = 'initial'
         self.next_request_id = None
@@ -270,6 +363,145 @@ class GlobalBudget(RequestBudget):
         self.reserve = reserve
         self.draft_sha256 = draft_sha256
 
+    def _usage_upper(self, reservation):
+        if reservation.status == 'released':
+            return 0, 0, 0
+        return (1,
+                reservation.actual_input_tokens if reservation.actual_input_tokens is not None else reservation.input_tokens,
+                reservation.actual_output_tokens if reservation.actual_output_tokens is not None else reservation.output_tokens)
+
+    def _recovery_used(self):
+        return tuple(sum(values) for values in zip(*(self._usage_upper(row) for row in self._accounted_reservations
+                                                    if row.recovery), (0, 0, 0)))
+
+    def _remaining_recovery(self):
+        used = self._recovery_used()
+        return (max(0, self.config.max_recovery_requests - used[0]),
+                max(0, self.config.max_recovery_requests * RECOVERY_INPUT_RESERVATION - used[1]),
+                max(0, self.config.max_recovery_requests * self.config.max_output_tokens - used[2]))
+
+    def context_input_estimate(self, byte_estimate):
+        return (byte_estimate + 3) // 4 + 1024 if self.config.governed else byte_estimate
+
+    def _downstream_need(self, stages=None):
+        stages = self.reserve if stages is None else stages
+        inputs = (self.config.input_limit(stage) for stage in stages)
+        return (len(stages), sum(inputs), sum(self.config.output_limit(stage) for stage in stages))
+
+    def _check_governed_capacity(self, additional=(0, 0, 0), stages=None, *, consume_recovery=False):
+        used = self.totals()
+        stages = self.reserve if stages is None else stages
+        conditional = tuple(stage for stage in stages if stage in CONDITIONAL_STAGES)
+        mandatory = tuple(stage for stage in stages if stage not in CONDITIONAL_STAGES)
+        downstream = self._downstream_need(mandatory)
+        conditional_need = self._downstream_need(conditional)
+        recovery = self._remaining_recovery()
+        current_recovery = additional if consume_recovery else (0, 0, 0)
+        if current_recovery[0] + conditional_need[0] > recovery[0]:
+            raise BudgetExhausted('governed recovery request budget exhausted')
+        recovery = tuple(max(0, remaining - requested) for remaining, requested in
+                         zip(recovery, tuple(sum(values) for values in zip(current_recovery, conditional_need))))
+        required = tuple(sum(values) for values in zip(used, additional, downstream, conditional_need, recovery))
+        caps = (self.config.max_physical_requests, self.config.max_input_tokens,
+                self.config.max_total_output_tokens)
+        shortfalls = {name: value - cap for name, value, cap in
+                      zip(('physical_requests', 'input_tokens', 'output_tokens'), required, caps) if value > cap}
+        total_required = required[1] + required[2]
+        if total_required > self.config.max_total_tokens:
+            shortfalls['total_tokens'] = total_required - self.config.max_total_tokens
+        if shortfalls:
+            raise BudgetExhausted('governed budget exhausted: ' + json.dumps(shortfalls, sort_keys=True))
+        return required
+
+    def _trace(self, event, reservation, *, decision='allowed', reason=None, budget_before=None):
+        before = self.totals() if budget_before is None else budget_before
+        count, inputs, outputs = self.totals()
+        self.budget_trace.append({
+            'event': event, 'role': reservation.role, 'stage': reservation.stage,
+            'request_type': reservation.request_type, 'logical_request_id': reservation.logical_request_id,
+            'attempt_id': reservation.attempt_id,
+            'requested_reservation': {'input_tokens': reservation.input_tokens,
+                                      'output_tokens': reservation.output_tokens},
+            'reserved_for_downstream': dict(zip(('physical_requests', 'input_tokens', 'output_tokens'),
+                                                self._downstream_need())),
+            'request_output_limit': reservation.output_tokens,
+            'provider_reported_usage': {'input_tokens': reservation.actual_input_tokens,
+                                        'output_tokens': reservation.actual_output_tokens},
+            'uncertain_usage': {'input_tokens': reservation.status != 'released' and reservation.actual_input_tokens is None,
+                                'output_tokens': reservation.status != 'released' and reservation.actual_output_tokens is None},
+            'settlement': reservation.status,
+            'budget_before': dict(zip(('physical_requests', 'input_tokens_upper', 'output_tokens_upper'), before)),
+            'budget_after': {'physical_requests': count, 'input_tokens_upper': inputs, 'output_tokens_upper': outputs},
+            'dispatch_decision': decision, 'rejection_reason': reason,
+        })
+
+    def preflight(self, downstream):
+        mandatory = ['prepare', *downstream]
+        reservation = self._downstream_need(mandatory)
+        recovery = (self.config.max_recovery_requests,
+                    self.config.max_recovery_requests * RECOVERY_INPUT_RESERVATION,
+                    self.config.max_recovery_requests * self.config.max_output_tokens)
+        required = tuple(sum(values) for values in zip(reservation, recovery))
+        expected = {'requests': len(mandatory), 'input_tokens': sum(EXPECTED_INPUT[s] for s in mandatory),
+                    'output_tokens': sum(EXPECTED_OUTPUT[s] for s in mandatory),
+                    'seconds': sum(EXPECTED_SECONDS[s] for s in mandatory)}
+        shortfalls = {name: value - cap for name, value, cap in
+                      zip(('physical_requests', 'input_tokens', 'output_tokens'), required,
+                          (self.config.max_physical_requests, self.config.max_input_tokens,
+                           self.config.max_total_output_tokens)) if value > cap}
+        if required[1] + required[2] > self.config.max_total_tokens:
+            shortfalls['total_tokens'] = required[1] + required[2] - self.config.max_total_tokens
+        if len(mandatory) > self.config.max_model_requests:
+            shortfalls['logical_requests'] = len(mandatory) - self.config.max_model_requests
+        if expected['seconds'] + self.config.finalize_reserve_seconds > self.config.wall_time_seconds:
+            shortfalls['wall_time_seconds'] = (expected['seconds'] + self.config.finalize_reserve_seconds
+                                               - self.config.wall_time_seconds)
+        return {
+            'mode': self.config.budget_mode, 'planned_mandatory_stages': mandatory,
+            'mandatory_stages': mandatory, 'conditional_stages': list(CONDITIONAL_STAGES),
+            'expected_request_count': len(mandatory), 'expected': expected,
+            'maximum_permitted_physical_requests': self.config.max_physical_requests,
+            'conservative_reservation_requirement': dict(zip(('physical_requests', 'input_tokens', 'output_tokens'), required)),
+            'recovery_reserve': dict(zip(('requests', 'input_tokens', 'output_tokens'), recovery)),
+            'configured_global_limits': {'logical_requests': self.config.max_model_requests,
+                'physical_requests': self.config.max_physical_requests, 'input_tokens': self.config.max_input_tokens,
+                'output_tokens': self.config.max_total_output_tokens, 'total_tokens': self.config.max_total_tokens,
+                'wall_time_seconds': self.config.wall_time_seconds},
+            'model_constraints': {'context_window_tokens': self.config.context_window_tokens,
+                                  'max_output_tokens_per_request': self.config.max_output_tokens,
+                                  'max_request_input_tokens': self.config.max_request_input_tokens,
+                                  'context_input_estimate': 'UTF-8 body bytes / 4 + 1024; calibrated against local history, not a tokenizer guarantee'},
+            'campaign_allocation': self.campaign_allocation,
+            'shortfalls': shortfalls, 'feasible': not shortfalls,
+            'input_estimate_method': 'actual UTF-8 body bytes plus 512 at dispatch; preflight uses historical expectations and configured maxima',
+            'output_hard_cap_scope': 'Provider max_tokens is the reservation authority; overrun or absent usage stops later dispatch and remains auditable',
+            'monetary_cost': 'UNKNOWN',
+        }
+
+    def accounting(self):
+        confirmed = {'physical_requests': 0, 'input_tokens': 0, 'output_tokens': 0}
+        uncertain = {'physical_requests': 0, 'input_tokens': 0, 'output_tokens': 0}
+        active = {'physical_requests': 0, 'input_tokens': 0, 'output_tokens': 0}
+        for row in self._accounted_reservations:
+            if row.status == 'released':
+                continue
+            count, inputs, outputs = self._usage_upper(row)
+            confirmed['physical_requests'] += int(row.actual_input_tokens is not None and row.actual_output_tokens is not None)
+            confirmed['input_tokens'] += row.actual_input_tokens or 0
+            confirmed['output_tokens'] += row.actual_output_tokens or 0
+            missing_input = row.actual_input_tokens is None
+            missing_output = row.actual_output_tokens is None
+            uncertain['physical_requests'] += int(missing_input or missing_output)
+            uncertain['input_tokens'] += inputs if missing_input else 0
+            uncertain['output_tokens'] += outputs if missing_output else 0
+            if row.status == 'active':
+                active.update(physical_requests=active['physical_requests'] + 1,
+                              input_tokens=active['input_tokens'] + inputs,
+                              output_tokens=active['output_tokens'] + outputs)
+        return {'confirmed': confirmed, 'uncertain': uncertain, 'active_reservations': active,
+                'estimated_upper_bound': {key: confirmed[key] + uncertain[key] for key in confirmed},
+                'actual_monetary_cost': 'UNKNOWN'}
+
     def counts(self, *, delta=False):
         calls = [call for call in self.calls if (call.stage == 'pharmacy_delta') == delta
                  and not (call.provider == 'boyue' and not call.transport_attempts
@@ -282,6 +514,10 @@ class GlobalBudget(RequestBudget):
                 + sum(call.max_output_tokens for call in retries))
 
     def totals(self):
+        if self.config.governed:
+            with self._budget_lock:
+                return tuple(sum(values) for values in zip(*(self._usage_upper(row) for row in self._accounted_reservations),
+                                                           (0, 0, 0)))
         return tuple(regular + delta for regular, delta in zip(self.counts(), self.counts(delta=True)))
 
     def observed_usage(self):
@@ -295,6 +531,10 @@ class GlobalBudget(RequestBudget):
             values = [getattr(call, key) for call in self.calls if getattr(call, key) is not None]
             usage[key] = sum(values) if values else None
             usage[f'{key}_reported_requests'] = len(values)
+        if self.config.governed:
+            usage['physical_posts'] = self.totals()[0]
+            usage['budget_accounting'] = self.accounting()
+            usage['budget_trace_events'] = len(self.budget_trace)
         return usage
 
     def warn(self, name, value, threshold):
@@ -338,18 +578,38 @@ class GlobalBudget(RequestBudget):
             return 'wall_deadline'
         if self.retry_seconds() <= 0:
             return 'downstream_time_reserve'
-        if call.estimated_input_tokens > self.config.input_limit(call.stage, call.max_output_tokens):
+        if self.context_input_estimate(call.estimated_input_tokens) > self.config.input_limit(call.stage, call.max_output_tokens):
             return 'model_or_token_budget'
+        if self.config.governed:
+            return None
         try:
             self.check_aggregate_budget(call.estimated_input_tokens, call.max_output_tokens)
         except BudgetExhausted:
             return 'model_or_token_budget'
         return None
 
+    def _expected_downstream_seconds(self):
+        conditional = sum(stage in CONDITIONAL_STAGES for stage in self.reserve)
+        recovery = max(0, self._remaining_recovery()[0] - conditional) if self.config.governed else 0
+        return sum(EXPECTED_SECONDS[stage] for stage in self.reserve) + recovery * 90
+
     def retry_seconds(self):
+        if self.config.governed:
+            return self.remaining_seconds() - self._expected_downstream_seconds()
         return self.remaining_seconds() - len(self.reserve) * self.config.request_timeout_seconds
 
     def can_reserve(self, stages):
+        if self.config.governed:
+            conditional = tuple(stage for stage in stages if stage in CONDITIONAL_STAGES)
+            remaining_recovery = self._remaining_recovery()
+            try:
+                self._check_governed_capacity(stages=stages)
+            except BudgetExhausted:
+                return False
+            recovery_seconds = (remaining_recovery[0] - len(conditional)) * 90
+            downstream_seconds = sum(EXPECTED_SECONDS[stage] for stage in self.reserve) + recovery_seconds
+            return (not self.tripped and self.remaining_seconds() >=
+                    sum(EXPECTED_SECONDS[stage] for stage in stages) + downstream_seconds)
         if not self.config.bounded:
             return True
         used = self.totals()
@@ -375,6 +635,99 @@ class GlobalBudget(RequestBudget):
             return max(base, limit)
         return base
 
+    def _new_governed_reservation(self, call, *, recovery):
+        reservation = Reservation(call.logical_request_id, call.role or call.stage, call.stage,
+                                  call.operation, call.estimated_input_tokens, call.max_output_tokens, recovery)
+        with self._budget_lock:
+            before = self.totals()
+            try:
+                self._check_governed_capacity((1, reservation.input_tokens, reservation.output_tokens),
+                                              consume_recovery=recovery)
+                if len(self.calls) + len(self.reserve) > self.config.max_model_requests:
+                    raise BudgetExhausted('logical request budget cannot cover mandatory downstream stages')
+                recovery_count = self._recovery_used()[0] + int(recovery)
+                if recovery_count > self.config.max_recovery_requests:
+                    raise BudgetExhausted('governed recovery request budget exhausted')
+            except BudgetExhausted as exc:
+                self._trace('rejected', reservation, decision='rejected', reason=str(exc), budget_before=before)
+                raise
+            self._accounted_reservations.append(reservation)
+            self.reservations[call.logical_request_id] = reservation
+            self._trace('reserved', reservation, budget_before=before)
+            return reservation
+
+    def reserve_physical(self, call, attempt):
+        if not self.config.governed:
+            return
+        with self._budget_lock:
+            before = self.totals()
+            existing = self.reservations.get(call.logical_request_id)
+            if existing is not None and existing.attempt_id is None and attempt.number == 1:
+                self.reservations.pop(call.logical_request_id)
+                existing.attempt_id = attempt.attempt_id
+                self.reservations[attempt.attempt_id] = existing
+                self._trace('dispatch_reserved', existing, budget_before=before)
+                return
+            reservation = Reservation(call.logical_request_id, call.role or call.stage, call.stage,
+                                      'transport_retry', call.estimated_input_tokens, call.max_output_tokens,
+                                      True, attempt_id=attempt.attempt_id)
+            try:
+                self._check_governed_capacity((1, reservation.input_tokens, reservation.output_tokens),
+                                              consume_recovery=True)
+                if self._recovery_used()[0] + 1 > self.config.max_recovery_requests:
+                    raise BudgetExhausted('governed recovery request budget exhausted')
+            except BudgetExhausted as exc:
+                self._trace('rejected', reservation, decision='rejected', reason=str(exc), budget_before=before)
+                raise
+            self._accounted_reservations.append(reservation)
+            self.reservations[attempt.attempt_id] = reservation
+            self._trace('reserved', reservation, budget_before=before)
+
+    def release_unsent(self, call, attempt_id=None):
+        if not self.config.governed:
+            return
+        with self._budget_lock:
+            keys = [key for key, row in self.reservations.items()
+                    if row.logical_request_id == call.logical_request_id
+                    and (attempt_id is None and row.attempt_id is None or row.attempt_id == attempt_id)]
+            for key in keys:
+                before = self.totals()
+                reservation = self.reservations.pop(key)
+                reservation.status = 'released'
+                self._trace('released_unsent', reservation, budget_before=before)
+
+    def settle(self, call):
+        if not self.config.governed:
+            return
+        with self._budget_lock:
+            identity = call.logical_request_id or f'legacy-{id(call)}'
+            if identity in self._settled_calls:
+                raise RuntimeError('logical request already settled')
+            self._settled_calls.add(identity)
+            rows = [row for row in self._accounted_reservations if row.logical_request_id == call.logical_request_id
+                    and row.status != 'released']
+            by_attempt = {attempt.attempt_id: attempt for attempt in call.transport_attempts}
+            responded = next((attempt for attempt in reversed(call.transport_attempts) if attempt.response_received), None)
+            for index, row in enumerate(rows):
+                attempt = by_attempt.get(row.attempt_id)
+                known_unsent = (attempt is not None and not attempt.outcome_unknown and not attempt.response_received
+                                and 'REQUEST_WRITING' not in attempt.phases)
+                before = self.totals()
+                if known_unsent:
+                    row.status = 'released'
+                    self.reservations.pop(row.attempt_id or row.logical_request_id, None)
+                    self._trace('released_unsent', row, budget_before=before)
+                    continue
+                is_response = (row.attempt_id == responded.attempt_id if responded is not None
+                               else not call.transport_attempts and index == 0)
+                if is_response:
+                    row.actual_input_tokens = call.input_tokens
+                    row.actual_output_tokens = call.output_tokens
+                row.status = 'settled'
+                self.reservations.pop(row.attempt_id or row.logical_request_id, None)
+                self._trace('settled', row, budget_before=before)
+            self._check_governed_capacity()
+
     def before_request(self, prompt, estimated):
         stage = self.stage
         if type(estimated) is not int or estimated <= 0:
@@ -385,7 +738,16 @@ class GlobalBudget(RequestBudget):
         attempts = [call for call in self.calls if call.stage == stage]
         if len(attempts) >= 2:
             raise BudgetExhausted('stage already used its two model requests')
-        if self.config.bounded:
+        if self.config.governed:
+            if self.tripped:
+                raise BudgetExhausted(self.tripped)
+            if len(self.calls) >= self.config.max_model_requests:
+                raise BudgetExhausted('logical request budget exhausted')
+            if self.context_input_estimate(estimated) > self.config.input_limit(stage, output_limit):
+                raise BudgetExhausted('stage input exceeds its configured context budget')
+            if len(prompt) > self.config.max_prompt_chars:
+                raise BudgetExhausted('prompt character limit exceeded')
+        elif self.config.bounded:
             self.check_request_budget(prompt, estimated, output_limit)
         elif self.transport_retries:
             self.check_aggregate_budget(estimated, output_limit)
@@ -397,21 +759,35 @@ class GlobalBudget(RequestBudget):
             status='failed', elapsed_seconds=0, transport_status='PENDING', transport_states=['PENDING'],
             logical_request_id=self.next_request_id or uuid4().hex,
             estimated_input_tokens=estimated, max_output_tokens=output_limit,
-            token_count_method='utf8_bytes_plus_overhead', started_at=datetime.now(timezone.utc).isoformat(),
+            context_input_estimate=self.context_input_estimate(estimated),
+            token_count_method='utf8_bytes_plus_overhead; context=utf8_bytes_div4_plus_1024',
+            started_at=datetime.now(timezone.utc).isoformat(),
             retry_reason=attempts[-1].error if attempts else None,
             prompt_sha256=hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
             schema_sha256=self.schema_sha256, draft_sha256=self.draft_sha256, error='dispatch outcome unavailable',
         )
         self.calls.append(self.pending)
         self.next_request_id = None
+        if self.config.governed:
+            try:
+                self._new_governed_reservation(
+                    self.pending, recovery=self.pending.attempt > 1 or self.pending.stage in CONDITIONAL_STAGES)
+            except BaseException:
+                self.calls.pop()
+                self.pending = None
+                raise
         try:
             self.checkpoint()
         except (OSError, KeyboardInterrupt):
+            if self.config.governed:
+                self.release_unsent(self.pending)
             self.calls.pop()
             self.pending = None
             raise
         timeout = self.dispatch_timeout(self.config.request_timeout_seconds)
         if timeout <= 0:
+            if self.config.governed:
+                self.release_unsent(self.pending)
             self.calls.pop()
             self.pending = None
             self.checkpoint()
@@ -436,6 +812,8 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('global request or token budget reserved or exhausted')
 
     def dispatch_timeout(self, timeout):
+        if self.config.governed:
+            return min(timeout, self.remaining_seconds() - self._expected_downstream_seconds())
         if not self.config.bounded:
             return timeout
         return min(timeout, self.remaining_seconds() - len(self.reserve) * self.config.request_timeout_seconds)
@@ -452,13 +830,21 @@ class GlobalBudget(RequestBudget):
                 setattr(call, key, getattr(usage, key))
         if self.receipt:
             self.receipt(call)
+        if self.config.governed:
+            try:
+                self.settle(call)
+            except BudgetExhausted as exc:
+                self.tripped = str(exc)
         if call.input_tokens is not None and call.input_tokens > estimated:
-            if self.config.bounded:
+            if self.config.bounded or self.config.governed:
                 self.tripped = 'provider usage exceeded the reserved tokens'
             else:
                 self.warn('input_tokens_above_byte_estimate', call.input_tokens, estimated)
+        if (self.config.governed and call.input_tokens is not None
+                and call.input_tokens > call.context_input_estimate):
+            self.tripped = 'provider usage exceeded the calibrated context estimate'
         if call.output_tokens is not None and call.output_tokens > call.max_output_tokens:
-            if self.config.bounded:
+            if self.config.bounded or self.config.governed:
                 self.tripped = 'provider usage exceeded the reserved tokens'
             else:
                 self.warn('output_tokens_above_requested_limit', call.output_tokens, call.max_output_tokens)
@@ -489,7 +875,7 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted(self.tripped)
 
     def tool(self, phase, operation, function, *, network=False):
-        if self.config.bounded:
+        if self.config.bounded or self.config.governed:
             limits = LIMITS[phase]
             phase_rows = [row for row in self.tool_details if row['phase'] == phase]
             if (len(self.tool_operations) >= self.config.max_tool_calls or len(phase_rows) >= limits.tools
