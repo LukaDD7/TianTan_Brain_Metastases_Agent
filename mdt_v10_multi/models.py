@@ -28,7 +28,7 @@ DatePrecision = Literal['day', 'month', 'year', 'unknown']
 CheckStatus = Literal['unreviewed', 'conditional', 'reviewed', 'unsafe']
 PharmacyStatus = Literal['not_applicable', 'unreviewed', 'conditional', 'reviewed', 'unsafe']
 ProcedureSafety = Literal['invasive', 'anesthesia', 'antithrombotic', 'antiangiogenic', 'contrast', 'other']
-NonEmpty = Annotated[str, Field(min_length=1)]
+NonEmpty = Annotated[str, Field(min_length=1, pattern=r'\S')]
 PRef = Annotated[str, Field(pattern=r'^P\d{4}$')]
 ERef = Annotated[str, Field(pattern=r'^E\d{4}$')]
 ActionID = Annotated[str, Field(pattern=r'^A[1-9][0-9]*$')]
@@ -422,6 +422,30 @@ class MDTDraft(StrictModel):
     unresolved_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
 
 
+class ChairStatus(AssessmentItem):
+    p_refs: list[PRef] = Field(min_length=1)
+
+
+class ChairStatusAdoption(StrictModel):
+    source_ref: NonEmpty = Field(description='S reference for an existing assessment or patient finding to adopt verbatim.')
+
+
+class ChairTimelineAdoption(StrictModel):
+    source_ref: NonEmpty = Field(description='S reference for an existing dated patient finding to adopt verbatim.')
+
+
+class ChairSequenceStep(SequenceStep):
+    action_ids: list[ActionID] = Field(min_length=1, description='Existing actions organized by this timing or trigger.')
+
+
+class ChairDraft(MDTDraft):
+    current_status: list[ChairStatus | ChairStatusAdoption] = Field(min_length=1)
+    timeline: list[PatientFinding | ChairTimelineAdoption] = Field(default_factory=list)
+    actions: list[MDTAction]
+    sequence: list[ChairSequenceStep] = Field(default_factory=list)
+    no_action_reason: NonEmpty | None
+
+
 EditValue = TypeVar('EditValue')
 
 
@@ -553,6 +577,20 @@ class ModelRequest(ModelCallRecord):
     transport_attempts: list[TransportAttempt] = Field(default_factory=list)
 
 
+class ReadinessBlocker(StrictModel):
+    role: Role
+    code: Literal['missing_record', 'duplicate_record', 'unavailable', 'unauthorized_not_applicable',
+                  'partial_handoff', 'inconsistent_record', 'pharmacy_coverage_missing']
+    detail: NonEmpty
+
+
+class ChairReadiness(StrictModel):
+    final_ready: StrictBool
+    blockers: list[ReadinessBlocker] = Field(default_factory=list)
+    pharmacy_target_count: Annotated[StrictInt, Field(ge=0)] = 0
+    authorized_not_applicable_roles: list[ClinicalRole] = Field(default_factory=list)
+
+
 class MDTReport(StrictModel):
     status: Literal['complete', 'restricted', 'incomplete']
     clinical_approval: Literal[False] = False
@@ -575,4 +613,6 @@ class MDTReport(StrictModel):
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     selected_review_stage: Literal['evidence_auditor', 're_review'] | None = None
     revision_edits: DraftRevision | None = None
+    chair_readiness: ChairReadiness | None = None
+    synthesis_mode: Literal['final', 'provisional', 'not_run'] | None = None
     limitations: list[str] = Field(default_factory=list)

@@ -6,8 +6,8 @@ from pydantic import ValidationError
 
 from mdt_v10.llm import OutputValidationError
 from mdt_v10_multi.interface import LocalReferences
-from mdt_v10_multi.models import (DraftRevision, ImagingAssessment, MDTDraft, MolecularAssessment, OncologyAssessment,
-                                  PharmacyAssessment, PharmacyDeltaOutput, Preparation, ReReviewOutput)
+from mdt_v10_multi.models import (ChairDraft, DraftRevision, ImagingAssessment, MDTDraft, MolecularAssessment,
+                                  OncologyAssessment, PharmacyAssessment, PharmacyDeltaOutput, Preparation, ReReviewOutput)
 from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.pharmacy import PharmacyTarget
@@ -247,8 +247,9 @@ def test_tool_specific_schema_and_empty_evidence_vocabulary():
 
 
 def test_new_action_identity_and_dangling_links_are_repaired_together():
-    rec = boundary('orchestrator', MDTDraft)
+    rec = boundary('orchestrator', ChairDraft)
     raw = dict(current_status=[dict(statement='Fixture', p_refs=['P0001'])], actions=[action('Retrieve')],
+               no_action_reason=None,
                sequence=[dict(statement='First', p_refs=['P0001'], action_refs=['retrieve'])])
     with pytest.raises(LocalError):
         rec.submit(raw)
@@ -314,7 +315,7 @@ def test_chair_collects_independent_field_and_mutual_exclusion_in_the_first_repa
     answer = dict(current_status=[dict(statement='Synthetic', p_refs=['P0001'])],
                   actions=[{**action('Test'), 'intent': 'mistyped', 'pharmacy_review_status': 'reviewed'}],
                   no_action_reason='No action')
-    rec = boundary('orchestrator', MDTDraft)
+    rec = boundary('orchestrator', ChairDraft)
     with pytest.raises(LocalError):
         rec.submit(answer)
     repair = rec.repair
@@ -359,7 +360,7 @@ def test_revision_dependency_repair_preserves_completed_sibling_and_rejects_reta
     from mdt_v10_multi.pipeline import run_mdt
 
     draft = ScriptedProvider().reply('orchestrator', {})
-    draft.pop('no_action_reason')
+    draft['no_action_reason'] = None
     draft['actions'] = [dict(action(key), action_key=key) for key in ('first', 'second')]
     draft['sequence'] = [dict(statement=key, action_refs=[key], p_refs=['P0001']) for key in ('first', 'second')]
 
@@ -403,18 +404,20 @@ def test_revision_dependency_repair_preserves_completed_sibling_and_rejects_reta
     assert read(result, 'drafts/revision_review.json')['execution']['draft_sha256'] == result.report.selected_draft_sha256
 
 
-def test_missing_decision_and_bad_date_use_one_complete_retry(tmp_path):
+def test_missing_decision_and_bad_date_use_one_targeted_repair(tmp_path):
     from mdt_v10_multi.pipeline import run_mdt
     from test_execution import PATIENT, ScriptedProvider, config, read
 
     complete = ScriptedProvider().reply('orchestrator', {})
     first = {**complete, 'timeline': [fact('Synthetic timeline')]}
     del first['no_action_reason']
+    patch = {'edit_1': complete['no_action_reason'],
+             'edit_2': {'observation_date': '2001-06', 'date_precision': 'month'}}
     result = run_mdt(PATIENT, config(), output_root=tmp_path,
-                     provider=ScriptedProvider({'orchestrator': [first, complete]}))
+                     provider=ScriptedProvider({'orchestrator': [first, patch]}))
     attempts = read(result, 'roles/orchestrator/candidates.json')
     assert [a['status'] for a in attempts] == ['rejected', 'accepted']
-    assert 'field_repair' not in [a['mode'] for a in attempts]
+    assert attempts[1]['mode'] == 'field_repair'
     assert read(result, 'drafts/initial.json')['no_action_reason'] == complete['no_action_reason']
     assert read(result, 'drafts/initial_review.json')['draft_sha256'] == result.report.selected_draft_sha256
 
@@ -425,7 +428,7 @@ def test_withdrawal_can_relink_an_original_step_to_an_initially_unnamed_addition
     from test_safety import RevisingProvider
 
     draft = ScriptedProvider().reply('orchestrator', {})
-    draft.pop('no_action_reason')
+    draft['no_action_reason'] = None
     draft.update(actions=[dict(action('First'), action_key='first')],
                  sequence=[dict(statement='First step', action_refs=['first'], p_refs=['P0001'])])
 

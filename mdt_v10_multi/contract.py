@@ -7,20 +7,48 @@ from operator import or_
 from types import UnionType
 from typing import Annotated, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 from typing_extensions import TypeAliasType
 
 from .fields import OUTPUT, STAGES, WireModel, fields_for, handoff_dump
 from .interface import finding_id
-from .models import (ActionProposal, AuditFinding, ClinicalRoles, DraftRevision, EvidenceTask,
-                     MDTAction, MolecularEvidenceQuery, PharmacyCheck, Procedure, SpecialistAssessment, SpecialistDifference,
-                     SpecialistDisposition, TOOL_ARGUMENTS)
+from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairStatus, ChairStatusAdoption,
+                     ChairTimelineAdoption, ClinicalRoles, DraftRevision, EvidenceTask, MDTAction, MDTDraft,
+                     MolecularEvidenceQuery, PatientFinding, PharmacyCheck, Procedure, SpecialistAssessment,
+                     SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
 from .validation import validate_refs
 
 
 # These aliases are local to one answer. A descriptive key can be used before a formal ID exists.
 ActionKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 TaskRole = TypeAliasType('TaskRole', EvidenceTask.model_fields['role'].annotation)
+
+
+def require_assessment_source(schema):
+    schema['anyOf'] = [
+        {'required': ['p_refs'], 'properties': {'p_refs': {'minItems': 1}}},
+        {'required': ['e_refs'], 'properties': {'e_refs': {'minItems': 1}}},
+    ]
+
+
+def require_episode_content(schema):
+    schema['anyOf'] = [
+        {'required': [field], 'properties': {field: {'type': 'string', 'pattern': r'\S'}}}
+        for field in ('treatment_line', 'stop_reason')
+    ] + [
+        {'required': [field], 'properties': {field: {'minItems': 1}}}
+        for field in ('components', 'responses', 'administration_dates_as_reported')
+    ]
+    schema['properties']['administration_dates_as_reported']['items'] = {'type': 'string', 'pattern': r'\S'}
+
+
+def specialist_object(run, path):
+    value = run.opinion
+    for part in path.split('/')[2:]:
+        if value is None:
+            return None
+        value = value[int(part)] if isinstance(value, list) else getattr(value, part, None)
+    return value
 
 
 def vocabulary(name, values):
@@ -33,8 +61,9 @@ def vocabulary(name, values):
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
     def __init__(self, stage, schema, refs, payload):
-        owner = next((base for base in schema.__mro__ if base in STAGES.values()), None)
-        if owner is None or STAGES.get(stage) is not owner:
+        legacy_chair = stage == 'orchestrator' and schema is MDTDraft
+        owner = schema if legacy_chair else next((base for base in schema.__mro__ if base in STAGES.values()), None)
+        if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
         self.paths = dict(refs.by_id)
@@ -53,6 +82,18 @@ class RequestContract:
         self.specialist = {key for key in visible_sources if key in self.paths
                            and self.paths[key].startswith('specialists/')
                            and self.paths[key].split('/')[1] in self.active_roles}
+        self.adoptions = {'current_status': {}, 'timeline': {}}
+        for run in refs.specialists:
+            if run.record.role not in self.active_roles:
+                continue
+            for path, label in refs.by_path.items():
+                if not path.startswith(f'specialists/{run.record.role}/'):
+                    continue
+                value = specialist_object(run, path)
+                if isinstance(value, PatientFinding) or isinstance(value, AssessmentItem) and value.p_refs:
+                    self.adoptions['current_status'][label] = value
+                if isinstance(value, PatientFinding):
+                    self.adoptions['timeline'][label] = value
         self.audit = {key for key, path in self.paths.items() if not key.startswith('RX')
                       and (not path.startswith('specialists/') or key in visible_sources)}
         # Canonical positions belong to the original snapshot, independent of display order.
@@ -73,7 +114,9 @@ class RequestContract:
             ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', self.findings),
             ('rx', 'PharmacyTargetId', self.rx), ('s', 'SpecialistItem', self.specialist),
             ('audit', 'AuditTarget', self.audit), ('existing_action', 'OriginalAction', self.actions),
-            ('confirmed_pharmacy_actions', 'ReviewedAction', [r['target_id'] for r in payload.get('draft', {}).get('actions', [])]))}
+            ('status_adoption', 'StatusAdoption', self.adoptions['current_status']),
+            ('timeline_adoption', 'TimelineAdoption', self.adoptions['timeline']),
+            ('confirmed_pharmacy_actions', 'ReviewedAction', payload.get('eligible_pharmacy_action_ids', [])))}
         self._models = {}
         self.schema = self._model(schema)
 
@@ -140,7 +183,12 @@ class RequestContract:
                 self._models[key] = self._task()
             else:
                 name = section.title().replace('_', '') + 'Edit' if section else model.__name__
-                self._models[key] = create_model(name, __base__=WireModel, **self._fields(model, section=section))
+                created = create_model(name, __base__=WireModel, **self._fields(model, section=section))
+                if issubclass(model, AssessmentItem) and not issubclass(model, ChairStatus):
+                    created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_assessment_source)
+                elif issubclass(model, TreatmentEpisode):
+                    created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_episode_content)
+                self._models[key] = created
         return self._models[key]
 
     def _fields(self, model, *, section=None, names=None):
@@ -180,6 +228,10 @@ class RequestContract:
                 definition.description = 'References to original actions or semantic keys from this answer.'
             elif issubclass(model, ActionProposal) and name == 'procedure':
                 annotation = self._model(Procedure) | None
+            elif name == 'source_ref' and issubclass(model, (ChairStatusAdoption, ChairTimelineAdoption)):
+                domain = 'status_adoption' if issubclass(model, ChairStatusAdoption) else 'timeline_adoption'
+                annotation = self.domains[domain]
+                definition.description = 'Exact S reference attached to a visible, type-compatible original item.'
             elif name == 'target' and issubclass(model, (AuditFinding, PharmacyCheck, SpecialistDisposition)):
                 domain = 'audit' if issubclass(model, AuditFinding) else 'rx' if issubclass(model, PharmacyCheck) else 's'
                 annotation = self.domains[domain]

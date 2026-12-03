@@ -101,7 +101,7 @@ class MedicationProvider(PlannedProvider):
             result['proposed_actions'] = [action(procedure='synthetic biopsy')]
         if stage == 'orchestrator':
             result['actions'] = [action(candidate(), candidate('carboplatin'))]
-            result.pop('no_action_reason', None)
+            result['no_action_reason'] = None
         return result
 
 

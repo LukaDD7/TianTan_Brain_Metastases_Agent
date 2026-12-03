@@ -92,7 +92,7 @@ class LocalReferences:
             rows.append({'id': self.by_path[target.id], **row})
         return rows
 
-    def checks_view(self, checks):
+    def checks_view(self, checks, *, compact=False):
         rows = []
         for check in checks:
             row = handoff_dump(check, exclude_defaults=True)
@@ -102,7 +102,43 @@ class LocalReferences:
                 row['binding'] = 'unbound'
                 row['recorded_status'] = check.status
                 row['status'] = 'unsafe' if check.status == 'unsafe' else 'unreviewed'
+            if compact and 'binding' not in row:
+                original = next((path for run in self.specialists if run.opinion
+                                 for path, original in self._check_sources(run) if original == check), None)
+                if original is not None:
+                    row = {'source_id': self.by_path[original], 'target': row['target'], 'status': row['status']}
             rows.append(row)
+        return rows
+
+    def _check_sources(self, run):
+        if run.record.role != 'oncology_pharmacy':
+            return
+        for index, check in enumerate(run.opinion.specialty_details.checks):
+            yield f'specialists/{run.record.role}/specialty_details/checks/{index}', check
+
+    def chair_pharmacy_view(self, targets, opinions):
+        source_medications = []
+        for record in opinions:
+            role = record['role']
+            opinion = record.get('opinion')
+            if role not in {'primary_oncology', 'oncology_pharmacy'} or not opinion:
+                continue
+            field = 'actual_medications' if role == 'primary_oncology' else 'reconciled_medications'
+            for medication in opinion.get('specialty_details', {}).get(field, []):
+                source_medications.append((role, {k: v for k, v in medication.items() if k != 'source_id'},
+                                           medication['source_id']))
+        rows = self.pharmacy_view(targets)
+        for row in rows:
+            reports = []
+            for report in row.get('medication_reports', []):
+                role = report['role']
+                medication = handoff_dump(report['medication'], exclude_defaults=True, exclude_none=True) \
+                    if hasattr(report['medication'], 'model_dump') else report['medication']
+                matches = [source for source_role, original, source in source_medications
+                           if source_role == role and original == medication]
+                reports.append({'role': role, 'source_ref': matches[0]} if len(matches) == 1 else report)
+            if reports:
+                row['medication_reports'] = reports
         return rows
 
     def draft_view(self, draft):

@@ -52,7 +52,7 @@ def test_runtime_mapping_in_a_specialist_list_cannot_reach_the_chair(tmp_path, m
     record = m.RoleExecutionRecord(role='imaging', stage='imaging', execution_status='completed', elapsed_seconds=0)
     run.specialists.append(m.SpecialistRun(record=record, opinion=opinion))
     with pytest.raises(TypeError, match='Unreviewed handoff value'):
-        run.chair(m.Preparation())
+        run.chair(m.Preparation(), synthesis_mode='provisional')
     assert not gateway.requests and not run.budget.calls
 
 

@@ -1,5 +1,7 @@
 # V10.1 Budget-aware Runtime 与真实 Provider 验收：中文综合报告
 
+> 本文记录上一轮两次完整合成工作流。后续 Chair 稳定性、Readiness 与 Flash/Pro 组件对照见 [本轮中文综合报告](CHAIR_STABILITY_REPORT_CN.md)；两轮实验均未达成完整 MDT 工程闭环。
+
 ## 执行摘要
 
 本轮从 `6565f069905c963ea3a7e05e2b74da86a3a9bd68` 开始，完成历史资源画像、预算调用链审计、governed Runtime、两次真实 Boyue 合成工作流、逐请求数据流审计和定点修复。**两次真实运行都未形成合格 Chair 稿，独审未执行，故不能宣称完整 MDT 工程闭环，更不能宣称临床有效。** 最终报告均安全保持 incomplete、无综合 decision、无临床批准。

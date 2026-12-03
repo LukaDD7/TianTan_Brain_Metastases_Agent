@@ -102,21 +102,60 @@ def compare_draft(view, stored, paths, *, actions_only=False):
     require(value == expected, 'draft projection differs from selected canonical artifact')
 
 
-def compare_rx(view, models, paths, draft):
+def source_at_path(opinions, path):
+    parts = path.split('/')
+    require(len(parts) >= 3 and parts[0] == 'specialists' and parts[1] in opinions, 'source reference owner')
+    value = SPECIALTY_MODELS[parts[1]].model_validate(opinions[parts[1]])
+    for part in parts[2:]:
+        value = value[int(part)] if isinstance(value, list) else getattr(value, part)
+    return value
+
+
+def compare_rx(view, models, paths, draft, opinions=None):
     require(len(view) == len(models), 'medication target count')
     for shown, target in zip(view, models, strict=True):
-        row = dict(shown)
+        row = deepcopy(shown)
         require(paths.get(row.pop('id', None)) == target.id, 'medication target identity')
         if target.action_path:
             formal = target.action_path.split('/')[-1]
             expected = next((f'actions/{i}' for i, a in enumerate(draft['actions']) if a['action_id'] == formal), None)
             require(expected and paths.get(row.pop('action_ref', None)) == expected, 'medication action identity')
+        expected_reports = handoff_dump(target, exclude_defaults=True, exclude_none=True).get('medication_reports', [])
+        require(len(row.get('medication_reports', [])) == len(expected_reports), 'medication report count')
+        for index, report in enumerate(row.get('medication_reports', [])):
+            if set(report) != {'role', 'source_ref'}:
+                continue
+            require(opinions is not None and report['role'] in opinions, 'compact medication report owner')
+            path = paths.get(report['source_ref'])
+            role = report['role']
+            field = 'actual_medications' if role == 'primary_oncology' else 'reconciled_medications'
+            require(path and path.startswith(f'specialists/{role}/specialty_details/{field}/'),
+                    'compact medication report path')
+            original = handoff_dump(source_at_path(opinions, path), exclude_defaults=True, exclude_none=True)
+            require(original == expected_reports[index]['medication'], 'compact medication report content')
+            row['medication_reports'][index] = expected_reports[index]
         require(row == handoff_dump(target, exclude_defaults=True, exclude_none=True), 'medication episode or scope')
 
 
-def compare_checks(view, stored, paths):
-    decoded = [{**row, 'target': paths.get(row['target'])} for row in view]
+def compare_checks(view, stored, paths, opinions=None):
     expected = [handoff_dump(PharmacyCheck.model_validate(row), exclude_defaults=True) for row in stored]
+    require(len(view) == len(expected), 'pharmacy check count')
+    decoded = []
+    for index, shown in enumerate(view):
+        row = dict(shown)
+        if 'source_id' not in row:
+            decoded.append({**row, 'target': paths.get(row['target'])})
+            continue
+        require(set(row) == {'source_id', 'target', 'status'}, 'compact pharmacy check fields')
+        path = paths.get(row['source_id'])
+        require(path == f'specialists/oncology_pharmacy/specialty_details/checks/{index}',
+                'compact pharmacy check path')
+        if opinions is not None:
+            original = handoff_dump(source_at_path(opinions, path), exclude_defaults=True)
+            require(original == expected[index], 'compact pharmacy check content')
+        require(paths.get(row['target']) == expected[index]['target'] and row['status'] == expected[index]['status'],
+                'compact pharmacy check target and status')
+        decoded.append(expected[index])
     require(decoded == expected, 'pharmacy checks and source scope')
 
 
@@ -281,17 +320,17 @@ def trace_run(result, gateway, events, delta):
         if stage == 'oncology_pharmacy':
             # In this fixture the original two reporters describe one episode.
             earlier = base_rx[0].model_copy(update={'medication_reports': base_rx[0].medication_reports[:2]})
-            compare_rx(ctx['pharmacy_targets'], [earlier], paths, raw_chair)
+            compare_rx(ctx['pharmacy_targets'], [earlier], paths, raw_chair, opinions)
         elif 'pharmacy_targets' in ctx:
             has_delta = delta and stage in ('revise', 'evidence_auditor', 're_review')
             targets = base_rx + delta_rx if has_delta else base_rx
             if stage == 'pharmacy_delta':
-                compare_rx(ctx['prior_pharmacy_targets'], base_rx, paths, raw_chair)
+                compare_rx(ctx['prior_pharmacy_targets'], base_rx, paths, raw_chair, opinions)
                 targets = delta_rx
-            compare_rx(ctx['pharmacy_targets'], targets, paths, raw_chair)
+            compare_rx(ctx['pharmacy_targets'], targets, paths, raw_chair, opinions)
             if 'pharmacy_checks' in ctx:
                 checked = recon['checks'] + delta_checks if has_delta else recon['checks']
-                compare_checks(ctx['pharmacy_checks'], checked, paths)
+                compare_checks(ctx['pharmacy_checks'], checked, paths, opinions)
             edge('oncology_pharmacy/reconciliation', stage, ctx.get('prior_pharmacy_targets', ctx['pharmacy_targets'])[:len(base_rx)],
                  recon, producer='oncology_pharmacy')
             if has_delta:

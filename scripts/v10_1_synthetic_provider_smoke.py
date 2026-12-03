@@ -87,7 +87,8 @@ def probes(run):
     yield probe('chair_action_sequence', 'orchestrator', chair, {'upstream_opinions':chair.specialist_view(specialists)},
                 'Report current_status with a patient reference. Propose one testing action to read the lilac card, '
                 'using action_key read_card. Link a one-step sequence to that key. Adopt the specific imaging '
-                'assessment in specialist_dispositions using its attached source_id. Cite the imaging card.',
+                'assessment in specialist_dispositions using its attached source_id. Cite the imaging card. '
+                'Set no_action_reason to null because an action is present.',
                 lambda d: bool(len(d.actions) == 1 and d.actions[0].action_id == 'A1'
                                and any(s.action_ids == ['A1'] for s in d.sequence)
                                and any(s.target == 'specialists/imaging/assessment/0' for s in d.specialist_dispositions)),

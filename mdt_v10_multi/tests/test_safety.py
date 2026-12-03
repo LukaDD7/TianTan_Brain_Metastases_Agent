@@ -83,7 +83,7 @@ class DeltaProvider(RevisingProvider):
         if stage == 'orchestrator':
             result['actions'] = [action(candidate('pemetrexed'))]
             result['actions'][0]['pharmacy_review_status'] = 'reviewed'
-            result.pop('no_action_reason', None)
+            result['no_action_reason'] = None
         if stage == 'revise':
             # Return edit that replaces the action with a different drug
             result = {'actions': [{'target_id': context['draft_to_revise']['actions'][0]['target_id'], 'replacement': action(candidate('carboplatin')), 'reason': 'Changed drug for fixture testing'}]}
@@ -221,7 +221,7 @@ def test_unstructured_action_in_gap_and_specialist_prose_stays_in_research(tmp_p
 def test_pharmacy_limit_applies_on_nonpreferred_or_repeated_actions(tmp_path, intent):
     statement = 'Order the synthetic intervention immediately.'
     draft = {'current_status': [{'statement': statement, 'p_refs': ['P0001']}],
-             'actions': [{**action(candidate()), 'intent': intent, 'action': statement}]}
+             'actions': [{**action(candidate()), 'intent': intent, 'action': statement}], 'no_action_reason': None}
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
     assert result.report.status == 'restricted' and result.report.decision is None
     assert statement not in (result.run_dir / 'report.md').read_text()

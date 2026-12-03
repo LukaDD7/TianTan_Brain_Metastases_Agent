@@ -74,15 +74,19 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
     ]
     source = {**MAJOR, 'target': 'S010', 'scope': 'source_opinion'}
     submitted = {'findings': [source] if flag_source else [], 'confirmed_pharmacy_actions': ['A1']}
-    provider = ScriptedProvider({'orchestrator': [draft], 'evidence_auditor': [submitted]})
+    provider = ScriptedProvider({'orchestrator': [draft], 'evidence_auditor': [submitted, {'edit_1': []}]})
     result = run_mdt(PATIENT, config(allow_revision=False), output_root=tmp_path, provider=provider)
-    request, = [ctx for stage, _, ctx, _ in provider.requests if stage == 'evidence_auditor']
-    assert request['source_opinion_targets'] == [] and request['eligible_pharmacy_action_ids'] == []
+    requests = [ctx for stage, _, ctx, _ in provider.requests if stage == 'evidence_auditor']
+    assert len(requests) == 2
+    assert requests[0]['source_opinion_targets'] == [] and requests[0]['eligible_pharmacy_action_ids'] == []
+    recovery = read(result, 'roles/evidence_auditor/recovery.json')
+    assert recovery['original_candidate'] == submitted
+    assert [row['status'] for row in recovery['validation_attempts']] == ['rejected', 'accepted']
+    assert recovery['validation_attempts'][-1]['applied_fields'] == [['confirmed_pharmacy_actions']]
     raw = read(result, 'roles/evidence_auditor/output.json')
-    assert raw['confirmed_pharmacy_actions'] == ['A1']
+    assert raw['confirmed_pharmacy_actions'] == []
     effective = read(result, 'drafts/initial_review.json')
     assert effective['confirmed_pharmacy_actions'] == []
-    assert effective['verification_notes'] and 'A1' in effective['verification_notes'][-1]
     research = read(result, 'drafts/research_review.json')
     assert [a['pharmacy_review_status'] for a in research['decision']['actions']] == ['unreviewed','not_applicable']
     assert result.report.status == 'restricted'
@@ -91,7 +95,8 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
         assert effective['findings'][0]['scope'] == 'decision' and result.report.decision is None
     else:
         assert [a.action_id for a in result.report.decision.actions] == ['A2']
-    assert '缺少可继承的核对记录' in (result.run_dir / 'drafts/research_review.md').read_text()
+    assert not any('缺少可继承的核对记录' in note for note in effective['verification_notes'])
+    assert recovery['validation_attempts'][0]['detected_problems'][0]['allowed_fields'] == [['confirmed_pharmacy_actions']]
 
 
 @pytest.mark.parametrize('location', ['actions/0', 'actions', 'report'])
@@ -193,7 +198,7 @@ def test_noop_revision_still_has_its_own_review(tmp_path):
 
 @pytest.mark.parametrize('name', ['   ', '—/()', '\u200b'])
 def test_component_identity_and_positive_source_require_a_name(name):
-    with pytest.raises(ValidationError, match='identifying letter or number'):
+    with pytest.raises(ValidationError, match=r'\\S|identifying letter or number'):
         DrugComponent(name=name)
     assert not _names_in('Synthetic source text —/() with whitespace.', [name.strip()])
     assert _names_in('Synthetic record for 5-FU.', ['5-fu'])

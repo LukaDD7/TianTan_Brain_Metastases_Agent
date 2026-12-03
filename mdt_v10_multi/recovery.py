@@ -15,11 +15,11 @@ from mdt_v10.models import StrictModel
 
 from .fields import TIMING, WireModel
 from .contract import RequestContract, ActionKey, vocabulary
-from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction,
-                     ObservationTiming, PatientFinding, TOOL_ARGUMENTS)
+from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
+                     ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
-from .validation import (LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems,
-                         location, pharmacy_check_problems, require_decision_content, task_problems)
+from .validation import (LocalError, Problem, action_reason_problem, decision_content_problem,
+                         dependent_edit_problem, disposition_problems, location, pharmacy_check_problems, task_problems)
 
 
 def at(value, path):
@@ -121,8 +121,15 @@ def model_type(annotation, raw=None):
     if len(choices) == 1:
         return choices[0]
     if choices and isinstance(raw, dict):
-        return next((m for m in choices if 'provider' in m.model_fields and
-                     raw.get('provider') in get_args(m.model_fields['provider'].annotation)), None)
+        selected = next((m for m in choices if 'provider' in m.model_fields and
+                         raw.get('provider') in get_args(m.model_fields['provider'].annotation)), None)
+        if selected is not None:
+            return selected
+        if 'source_ref' in raw:
+            return next((m for m in choices if 'source_ref' in m.model_fields), None)
+        remaining = [m for m in choices if 'source_ref' not in m.model_fields]
+        if len(remaining) == 1:
+            return remaining[0]
     return None
 
 
@@ -174,9 +181,11 @@ class Repair:
         marked = deepcopy(self.original)
         tasks = {}
         for i, issue in enumerate(self.issues, 1):
-            parent = issue.path if issue.members else issue.path[:-1]
+            whole_item = not issue.members and isinstance(issue.path[-1], int)
+            parent = issue.path if issue.members or whole_item else issue.path[:-1]
             key = f'edit_{i}'
-            at(marked, parent).setdefault('_repair', {})[key] = list(issue.members) or [issue.path[-1]]
+            marker = ['entire_item'] if whole_item else list(issue.members) or [issue.path[-1]]
+            at(marked, parent).setdefault('_repair', {})[key] = marker
             tasks[key] = {'section': issue.path[0], 'reason': issue.reason}
         request = {'previous_candidate': marked, 'allowed_fields': tasks}
         return (original_prompt + '\n\n仅提交所列修复项。请根据本次来源填写替换值，其余内容由程序保留。\n'
@@ -306,6 +315,26 @@ class CandidateRecovery:
                     check['target_note'] = (note + '\n' if note else '') + annotation
         return value
 
+    def _hydrate_adoptions(self, value, problems):
+        for section in ('current_status', 'timeline'):
+            seen = set()
+            for i, row in list_rows(value, section):
+                reference = row.get('source_ref') if isinstance(row, dict) else None
+                if not isinstance(reference, str):
+                    continue
+                original = self.contract.adoptions[section].get(reference)
+                if original is None:
+                    continue  # The request-local enum reports an invalid or stale reference.
+                if reference in seen:
+                    problems.append(Problem((section, i, 'source_ref'),
+                                            'adopt each original item at most once in this section', str))
+                seen.add(reference)
+                if section == 'current_status':
+                    value[section][i] = {'statement': original.statement, 'p_refs': list(original.p_refs),
+                                         'e_refs': list(getattr(original, 'e_refs', []))}
+                else:
+                    value[section][i] = {name: getattr(original, name) for name in PatientFinding.model_fields}
+
     def _action_bindings(self, value, problems):
         contract = self.contract
         revision = self.stage == 'revise'
@@ -386,6 +415,8 @@ class CandidateRecovery:
                 token = check.get('target') if isinstance(check, dict) else None
                 if isinstance(token, str) and token in contract.rx:
                     check['target'] = contract.paths[token]
+        if self.stage == 'orchestrator':
+            self._hydrate_adoptions(value, problems)
         if self.stage in ('orchestrator', 'revise'):
             self._action_bindings(value, problems)
         for key, allowed in [('specialist_dispositions', contract.specialist), ('findings', contract.audit)]:
@@ -468,6 +499,9 @@ class CandidateRecovery:
                 raise OutputValidationError(reason) from exc
             typ, raw = nodes[path]
             model = model_type(typ, raw)
+            if model and issubclass(model, TreatmentEpisode) and error['type'] == 'value_error':
+                issues.append(Problem(path, reason, typ))
+                continue
             if model and issubclass(model, PatientFinding) and error['type'] == 'value_error':
                 continue  # captured by the independent two-field date validator
             if isinstance(path[-1], int):
@@ -546,9 +580,9 @@ class CandidateRecovery:
         decoded, bindings = self._decode(semantic)
         issues.extend(bindings)
         if self.stage == 'orchestrator':
-            require_decision_content(decoded.get('actions'), decoded.get('no_action_reason'))
-            if issue := action_reason_problem(decoded.get('actions'), decoded.get('no_action_reason')):
-                issues.append(issue)
+            for rule in (decision_content_problem, action_reason_problem):
+                if issue := rule(decoded.get('actions'), decoded.get('no_action_reason')):
+                    issues.append(issue)
             allowed = {self.contract.paths[s] for s in self.contract.specialist}
             differences = [row for _, row in list_rows(decoded, 'specialist_differences')]
             dispositions = [row for _, row in list_rows(decoded, 'specialist_dispositions')]
@@ -583,7 +617,8 @@ class CandidateRecovery:
                                       TimingCorrection, self._observation_scope(candidate, path),
                                       TIMING, 'related_fields'))
         try:
-            typed = self.schema.model_validate(decoded)
+            canonical_schema = MDTDraft if self.stage == 'orchestrator' else self.schema
+            typed = canonical_schema.model_validate(decoded)
         except ValidationError as exc:
             if not issues:
                 issues.extend(self._field_errors(exc, nodes, wire=False))
@@ -681,7 +716,17 @@ class CandidateRecovery:
             except LocalError as exc:
                 self.detected = list(exc.problems)
                 if not last:
-                    self.repair = Repair(self._semantic_input(candidate), exc.problems)
+                    repair_input = self._semantic_input(candidate)
+                    for problem in exc.problems:
+                        if problem.members != TIMING or problem.path[:1] != ('timeline',) or len(problem.path) != 2:
+                            continue
+                        row = at(repair_input, problem.path)
+                        reference = row.get('source_ref') if isinstance(row, dict) else None
+                        original = self.contract.adoptions['timeline'].get(reference)
+                        if original is not None:
+                            at(repair_input, problem.path[:-1])[problem.path[-1]] = {
+                                name: getattr(original, name) for name in PatientFinding.model_fields}
+                    self.repair = Repair(repair_input, exc.problems)
                     record['allowed_scope'] = [p.record() for p in self.repair.issues]
                 if not last or not exc.problems or not all(p.isolate for p in exc.problems):
                     raise

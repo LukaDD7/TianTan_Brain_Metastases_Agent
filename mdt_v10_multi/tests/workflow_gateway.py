@@ -65,8 +65,8 @@ def reply(stage, context):
                     'disposition': 'conditional', 'statement': row['opinion']['assessment'][0]['statement'],
                     'p_refs': row['opinion']['assessment'][0]['p_refs']} for row in context['upstream_opinions']
                     if row['opinion'] and row['opinion'].get('assessment')],
-                'actions': [action], 'sequence': [{'statement': '先核对靶区资料。', 'action_refs': ['map'],
-                                                   'p_refs': ['P0004']}]}
+                'actions': [action], 'no_action_reason': None,
+                'sequence': [{'statement': '先核对靶区资料。', 'action_refs': ['map'], 'p_refs': ['P0004']}]}
     if stage == 'evidence_auditor':
         return {'findings': [{'severity': 'major', 'category': 'omission',
                     'target': context['draft']['current_status'][0]['target_id'], 'description': '未提及右手变化。',

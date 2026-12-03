@@ -431,7 +431,7 @@ def test_freeze_keeps_answered_roles_next_to_failed_requests(tmp_path, monkeypat
     run = fixture_run(tmp_path)
     Gateway(monkeypatch, lambda req, body, n: returned(body) if n == 1 else httpx.Response(401))
     assert imaging(run)[0]
-    assert run.chair(Preparation()) is None
+    assert run.chair(Preparation(), synthesis_mode='provisional') is None
     rows = list(entries(run.run_dir))
     assert len(rows) == 1 and rows[0]['stage'] == 'imaging'
     wire = {'response':{'id':'completion-synthetic'}}

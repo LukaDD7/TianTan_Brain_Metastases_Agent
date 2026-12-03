@@ -28,13 +28,13 @@ from .pharmacy import (action_statuses, action_targets, audited_actions, bind_de
                        supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
-    draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist, restrict_actions, source_observations,
-    validate_draft_structure,
+    assess_chair_readiness, draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist,
+    restrict_actions, source_observations, validate_draft_structure,
 )
 from .transport import TransportFailure
 from .models import (
-    AssessmentItem, AuditorOutput, DraftRevision, Foundation, Local, MDTDraft, MDTReport, PharmacyDeltaOutput, Preparation,
-    SpecialistSection, SpecialistStatus,
+    AssessmentItem, AuditorOutput, ChairDraft, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
+    PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
 )
 
@@ -186,6 +186,8 @@ class Run:
         self.revision_edits = None
         self.revision_original = None
         self.last_submission = None
+        self.chair_readiness = None
+        self.synthesis_mode = 'not_run'
 
     @staticmethod
     def checked_boundary(value):
@@ -490,17 +492,26 @@ class Run:
             checks = self.reconciliation_checks
         return [*self.pharmacy_targets, *self.delta_targets], [*checks, *self.delta_checks]
 
-    def chair(self, prepared, *, previous=None, findings=(), historical=False):
+    def chair(self, prepared, *, previous=None, findings=(), historical=False,
+              synthesis_mode=None, readiness=None):
+        synthesis_mode = synthesis_mode or self.synthesis_mode or 'final'
+        readiness = readiness if readiness is not None else self.chair_readiness
+        if synthesis_mode == 'final' and (readiness is None or not readiness.final_ready):
+            raise OutputValidationError('Final MDT Chair requires a passing Readiness Gate')
         stage = 'orchestrator' if previous is None else 'revise'
         targets, checks = self.pharmacy_coverage()
         original = revision_view(MDTDraft.model_validate(previous)) if previous is not None else None
         refs = LocalReferences(self.specialists, targets, original, revision=original is not None)
+        opinions = refs.specialist_view(self.specialists)
+        missing = [{'role': run.record.role, 'execution_status': run.record.execution_status}
+                   for run in self.specialists if run.record.execution_status != 'completed' or run.opinion is None]
         payload = {**self.context(), 'prepare_limitations': prepared.limitations,
-                   'upstream_opinions': refs.specialist_view(self.specialists),
-                   'pharmacy_checks': refs.checks_view(checks),
-                   'pharmacy_targets': refs.pharmacy_view(targets),
+                   'synthesis_mode': synthesis_mode, 'missing_opinions': missing,
+                   'upstream_opinions': opinions,
+                   'pharmacy_checks': refs.checks_view(checks, compact=previous is None),
+                   'pharmacy_targets': refs.chair_pharmacy_view(targets, opinions),
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(original)]}
-        schema, prompt = MDTDraft, 'orchestrator.md'
+        schema, prompt = ChairDraft, 'orchestrator.md'
         if previous is not None:
             historical = historical or isinstance(previous, dict)
             schema, prompt = DraftRevision, 'revise.md'
@@ -707,9 +718,15 @@ class Run:
 
     def finalize(self, prepared, draft, review):
         affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
-        preparation_failed = self.stages[0].execution_status != 'completed'
-        incomplete = bool(affected or preparation_failed or draft is None)
+        preparation_failed = not self.stages or self.stages[0].execution_status != 'completed'
+        final_ready = self.chair_readiness.final_ready if self.chair_readiness is not None else False
+        incomplete = bool(affected or preparation_failed or draft is None or not final_ready)
         limitations = []
+        if not final_ready:
+            limitations.append('Final MDT Readiness 未通过；本结果仅作 Provisional 工程与研究整理，不构成完整 MDT 决策。')
+            if self.chair_readiness:
+                limitations.extend(f'Readiness 阻断 {item.role}/{item.code}：{item.detail}'
+                                   for item in self.chair_readiness.blockers)
         if affected:
             names = '、'.join(ROLE_NAMES[role] for role in sorted(affected))
             limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
@@ -740,7 +757,7 @@ class Run:
                             and delta_targets(draft.actions, self.pharmacy_targets))
         if delta_failed:
             limitations.append('药学增量复核未完成，相关行动保留在科研稿中。')
-        safe = reviewed and not material and not incomplete and not isolated and not delta_failed
+        safe = final_ready and reviewed and not material and not incomplete and not isolated and not delta_failed
         patient = {span.id: span.text for span in self.spans}
         timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
@@ -786,6 +803,7 @@ class Run:
             specialist_dispositions=draft.specialist_dispositions if safe and not withheld else [],
             selected_draft_sha256=digest(draft) if draft else None,
             selected_review_stage=review.execution.stage if reviewed else None,
+            chair_readiness=self.chair_readiness, synthesis_mode=self.synthesis_mode,
         )
         if draft or self.specialists:
             full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
@@ -854,7 +872,20 @@ class Run:
                    'checks': self.pharmacy_coverage()[1], 'upstream_missing': missing_upstream})
         self.evidence = self.retrieval.freeze()
         self.write('sources/evidence.json', self.evidence)
-        initial = self.review_changes(self.chair(prepared))
+        targets, checks = self.pharmacy_coverage()
+        self.chair_readiness = assess_chair_readiness(
+            self.specialists, targets, checks,
+            authorized_not_applicable=self.config.authorized_not_applicable_roles,
+        )
+        self.synthesis_mode = 'final' if self.chair_readiness.final_ready else 'provisional'
+        self.write('chair_readiness.json', self.chair_readiness)
+        if not self.chair_readiness.final_ready and not self.config.allow_provisional_synthesis:
+            self.synthesis_mode = 'not_run'
+            self.skip('orchestrator', 'orchestrator', 'Final Readiness 未通过，且本次运行禁用 Provisional Synthesis。')
+            initial = None
+        else:
+            initial = self.review_changes(self.chair(prepared, synthesis_mode=self.synthesis_mode,
+                                                    readiness=self.chair_readiness))
         if initial:
             self.write('drafts/initial.json', initial)
         initial_review = self.audit(initial)

@@ -54,8 +54,9 @@ OUTPUT = {
     m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
     m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
+    m.ChairStatusAdoption: ('source_ref',), m.ChairTimelineAdoption: ('source_ref',),
     m.MDTAction: (*ACTION, 'action_id', 'pharmacy_change'), m.SequenceStep: (*ASSESSMENT, 'action_ids'),
-    m.MDTDecisionGap: (*GAP, 'action_ids'), m.MDTDraft: SECTIONS,
+    m.MDTDecisionGap: (*GAP, 'action_ids'), m.MDTDraft: SECTIONS, m.ChairDraft: SECTIONS,
     m.DraftEdit: ('index', 'replacement', 'reason', 'finding_indices'),
     m.DraftRevision: (*SECTIONS, 'no_action_reason_finding_indices'),
     m.AuditFinding: ('severity', 'category', 'target', 'description', 'p_refs', 'e_refs', 'required_change',
@@ -80,13 +81,13 @@ HANDOFF = {
 }
 
 STAGES = {'prepare': m.Preparation, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
-          'orchestrator': m.MDTDraft, 'revise': m.DraftRevision,
+          'orchestrator': m.ChairDraft, 'revise': m.DraftRevision,
           'evidence_auditor': m.AuditorOutput, 're_review': m.ReReviewOutput}
 
 SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
 OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
-CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'upstream_opinions', 'pharmacy_checks', 'pharmacy_targets',
-               'upstream_isolated_items')
+CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
+               'upstream_opinions', 'pharmacy_checks', 'pharmacy_targets', 'upstream_isolated_items')
 AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',
                'eligible_pharmacy_action_ids', 'corrected_assertions_repeated_in_decision', 'pharmacy_targets',
                'pharmacy_checks')

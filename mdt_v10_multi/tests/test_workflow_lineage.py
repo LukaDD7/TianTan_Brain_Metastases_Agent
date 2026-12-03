@@ -66,8 +66,12 @@ def test_pharmacist_new_and_conflicting_events_reach_chair_and_audit(complete_ru
             assert [(row['target'], row['status']) for row in ctx['pharmacy_checks']] == [
                 ('RX001', 'conditional'), ('RX002', 'unreviewed')]
             opinion = next(row['opinion'] for row in ctx['upstream_opinions'] if row['role'] == 'oncology_pharmacy')
-            assert [{k: v for k, v in check.items() if k != 'source_id'} for check in
-                    opinion['specialty_details']['checks']] == ctx['pharmacy_checks']
+            source_checks = opinion['specialty_details']['checks']
+            if stage == 'orchestrator':
+                assert all(set(row) == {'source_id', 'target', 'status'} for row in ctx['pharmacy_checks'])
+                assert [row['source_id'] for row in ctx['pharmacy_checks']] == [row['source_id'] for row in source_checks]
+            else:
+                assert [{k: v for k, v in check.items() if k != 'source_id'} for check in source_checks] == ctx['pharmacy_checks']
 
 
 def test_render_retains_imaging_statement_certainty_and_selected_review(complete_run):

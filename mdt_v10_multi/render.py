@@ -229,6 +229,12 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
              f'报告完整性 **{REPORT_STATES[report.status]}**']
     review_label = {'evidence_auditor': '初审', 're_review': '重审'}.get(report.selected_review_stage, '独审')
     lines.append(f'本稿{review_label} · {REVIEW_STATES[report.review_status]}')
+    if report.synthesis_mode:
+        mode = {'final': 'Final MDT Synthesis', 'provisional': 'Provisional Synthesis', 'not_run': 'Chair 未执行'}
+        lines.append(f'综合模式 **{mode[report.synthesis_mode]}**')
+    if report.chair_readiness and not report.chair_readiness.final_ready:
+        lines.append('Final Readiness 未通过：' + '；'.join(
+            f'{item.role}/{item.code}' for item in report.chair_readiness.blockers))
     if research:
         lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
         if report.selected_draft_sha256:

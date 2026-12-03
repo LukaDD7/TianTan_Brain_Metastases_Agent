@@ -112,7 +112,7 @@ def test_object_in_revision_finding_ids_never_enters_a_retry(tmp_path):
 
 def test_whole_sequence_edit_patch_uses_the_same_wire_finding_ids(tmp_path):
     initial = ScriptedProvider().reply('orchestrator', {})
-    initial.pop('no_action_reason')
+    initial['no_action_reason'] = None
     initial['actions'] = [
         {'action_key': aid.lower(), 'action': 'Check ' + aid, 'rationale': 'Fixture', 'kind': 'testing',
          'intent': 'consider', 'p_refs': ['P0001']} for aid in ('A1', 'A2')]

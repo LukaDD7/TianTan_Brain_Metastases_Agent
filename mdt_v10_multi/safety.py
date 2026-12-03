@@ -7,10 +7,10 @@ from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
 from .models import (
-    RadiationDetails, SpecialistSection, SpecialistStatus,
+    ChairReadiness, ClinicalRoles, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
 )
 from .pharmacy import missing_surgical_target, undefined_regimen
-from .validation import LocalError, Problem, action_reason_problem, require_decision_content
+from .validation import LocalError, Problem, action_reason_problem, decision_content_problem
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
@@ -73,6 +73,49 @@ def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
     return any(pair.search(normalized_text(evidence[ref].excerpt)) for ref in parameter.e_refs)
 
 
+def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, authorized_not_applicable=()):
+    blockers = []
+    authorized = set(authorized_not_applicable)
+    authorized_na = []
+    by_role = {role: [run for run in specialists if run.record.role == role] for role in ClinicalRoles}
+    target_ids = {target.id for target in pharmacy_targets}
+    covered_targets = {check.target for check in pharmacy_checks}
+
+    for role in ClinicalRoles:
+        matches = by_role[role]
+        if not matches:
+            blockers.append(ReadinessBlocker(role=role, code='missing_record', detail='必需专科没有本次运行记录。'))
+            continue
+        if len(matches) != 1:
+            blockers.append(ReadinessBlocker(role=role, code='duplicate_record', detail='同一专科存在多份本次运行记录。'))
+            continue
+        run = matches[0]
+        record, opinion = run.record, run.opinion
+        if opinion is not None and record.execution_status != opinion.execution_status:
+            blockers.append(ReadinessBlocker(role=role, code='inconsistent_record', detail='执行记录与专科意见的适用状态不一致。'))
+            continue
+        if record.execution_status in {'failed', 'not_attempted'} or opinion is None:
+            blockers.append(ReadinessBlocker(role=role, code='unavailable', detail='必需专科未完成合格交接；缺席不是阴性意见。'))
+            continue
+        if record.candidate_integrity != 'full' or record.isolated_items:
+            blockers.append(ReadinessBlocker(role=role, code='partial_handoff', detail='必需专科只有部分交接或仍有隔离条目。'))
+            continue
+        if record.execution_status == 'not_applicable':
+            allowed = role in authorized or (role == 'oncology_pharmacy' and not target_ids)
+            if not allowed:
+                blockers.append(ReadinessBlocker(role=role, code='unauthorized_not_applicable',
+                                                 detail='该专科不适用状态未获本次运行授权，或仍有药学核对目标。'))
+            elif role in authorized:
+                authorized_na.append(role)
+            continue
+
+    if target_ids - covered_targets:
+        blockers.append(ReadinessBlocker(role='oncology_pharmacy', code='pharmacy_coverage_missing',
+                                         detail='存在实际药学目标，但没有逐一对应的核对记录。'))
+    return ChairReadiness(final_ready=not blockers, blockers=blockers, pharmacy_target_count=len(target_ids),
+                          authorized_not_applicable_roles=authorized_na)
+
+
 def validate_draft_structure(draft):
     if not draft.current_status or any(not item.p_refs for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
@@ -82,10 +125,10 @@ def validate_draft_structure(draft):
     if not ids and any(step.action_ids for step in [*draft.sequence, *draft.decision_gaps]):
         raise OutputValidationError('actions is empty but sequence or gaps reference absent decisions. Supply the '
                                     'actual sourced actions and their local IDs, then link the sequence to them.')
-    require_decision_content(ids, draft.no_action_reason)
     problems = []
-    if issue := action_reason_problem(ids, draft.no_action_reason):
-        problems.append(issue)
+    for rule in (decision_content_problem, action_reason_problem):
+        if issue := rule(ids, draft.no_action_reason):
+            problems.append(issue)
     for field in ('sequence', 'decision_gaps'):
         for index, item in enumerate(getattr(draft, field)):
             if (field == 'sequence' and not item.action_ids or set(item.action_ids) - ids

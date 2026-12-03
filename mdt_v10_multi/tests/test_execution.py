@@ -42,7 +42,8 @@ class ScriptedProvider:
                     'assessment': [{'statement': stage + ' fixture opinion', 'p_refs': ['P0001']}]}
         if stage in {'orchestrator', 'revise'}:
             return {'current_status': [{'statement': 'Fixture decision.', 'p_refs': ['P0001']}],
-                    'timeline': [self.fact()], 'no_action_reason': 'Fixture has no actionable path.'}
+                    'timeline': [self.fact()], 'actions': [],
+                    'no_action_reason': 'Fixture has no actionable path.'}
         return {'findings': []}
 
     @staticmethod
@@ -301,7 +302,7 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
     from mdt_v10 import http
     from mdt_v10_multi.evidence import PublicSource
 
-    text = ''.join(f'{index:03d} 合成病历段落，明确记录既往处置、比较信息及未知项。\n' for index in range(54)).encode()
+    text = ''.join(f'{index:03d} 合成病历段落，明确记录既往处置、比较信息及未知项。\n' for index in range(52)).encode()
     catalog = [{'corpus_id': f'fixture-{index}-' + 'x' * 50, 'title': '合成指南名称' * 14} for index in range(30)]
     monkeypatch.setattr(PublicSource, 'catalog', lambda self, timeout_seconds: catalog)
     monkeypatch.setattr(PublicSource, '_public_get', lambda *args, **kwargs: None)

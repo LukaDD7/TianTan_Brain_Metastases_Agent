@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from mdt_v10.llm import OutputValidationError
-from .models import MolecularEvidenceQuery, PRef, SearchTerm
+from .models import MolecularEvidenceQuery, NonEmpty, PRef, SearchTerm
 
 
 @dataclass(frozen=True)
@@ -49,9 +49,15 @@ def action_reason_problem(actions, no_action_reason):
         return Problem(('no_action_reason',), 'Clear no_action_reason when an action is present.', type(None))
 
 
-def require_decision_content(actions, reason):
+def decision_content_problem(actions, reason):
     if not actions and (reason is None or isinstance(reason, str) and not reason.strip()):
-        raise OutputValidationError('Provide sourced actions, or provide no_action_reason when there is no justified action.')
+        return Problem(('no_action_reason',),
+                       'Provide sourced actions, or provide no_action_reason when there is no justified action.', NonEmpty)
+
+
+def require_decision_content(actions, reason):
+    if issue := decision_content_problem(actions, reason):
+        raise OutputValidationError(issue.reason)
 
 
 def dependent_edit_problem(section, original_rows):

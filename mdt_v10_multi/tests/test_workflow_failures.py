@@ -137,7 +137,8 @@ def test_unavailable_local_patch_preserves_independent_validated_content(tmp_pat
     assert gateway.counts['imaging'] == 2
     if patch_outcome == 'response_lost':
         assert repair['transport_attempts'][-1]['retry_decision'] == 'model_or_token_budget'
-    assert result.report.status == 'restricted' and result.report.decision is None
+    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert result.report.synthesis_mode == 'provisional'
     candidates = read(result, 'roles/imaging/candidates.json')
     assert candidates[0]['status'] == 'partial'
     if patch_outcome in ('truncated', 'malformed'):

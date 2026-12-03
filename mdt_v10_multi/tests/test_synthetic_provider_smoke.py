@@ -14,9 +14,9 @@ def valid_probe_result(body):
     observation = {'statement':'lilac','p_refs':['P0001'],'e_refs':['E0001']}
     action = {'action':'Read the lilac card.','rationale':'Check the colour.','kind':'testing','intent':'consider',
               'action_key':'read_card','p_refs':['P0001']}
-    if name == 'MDTDraft':
+    if name in {'MDTDraft', 'ChairDraft'}:
         target = ctx['upstream_opinions'][0]['opinion']['assessment'][0]['source_id']
-        return {'current_status':[observation], 'actions':[action],
+        return {'current_status':[observation], 'actions':[action], 'no_action_reason':None,
                 'sequence':[dict(observation,action_refs=['read_card'])],
                 'specialist_dispositions':[dict(observation,target=target,disposition='adopt')]}
     if name == 'DraftRevision':

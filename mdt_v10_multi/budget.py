@@ -17,7 +17,7 @@ from mdt_v10.boyue import BoyueProvider
 from mdt_v10.llm import BudgetExhausted, RequestBudget
 from mdt_v10.models import ProviderResponse, RunConfig, TokenUsage, ToolCallRecord
 
-from .models import ModelRequest
+from .models import ClinicalRole, ModelRequest
 from . import transport
 from .fields import WireModel
 
@@ -87,6 +87,8 @@ class MultiConfig(RunConfig):
     wall_time_seconds: float = Field(default=3840, gt=0)
     finalize_reserve_seconds: float = Field(default=60, ge=0)
     allow_pharmacy_delta: bool = True
+    authorized_not_applicable_roles: list[ClinicalRole] = Field(default_factory=list)
+    allow_provisional_synthesis: bool = True
     max_transport_retries: int = Field(default=4, ge=0, le=22)
 
     @model_validator(mode='before')

@@ -1,5 +1,7 @@
 # V10.1 真实运行接口与职责审计
 
+> 后续稳定性轮次已补修 Chair 状态采纳、episode 条目级恢复、Readiness NA 完整性和实验评分器；详见 [Chair Contract Audit](CHAIR_CONTRACT_AUDIT.md) 与 [中文综合报告](CHAIR_STABILITY_REPORT_CN.md)。下文仍是此前两次完整运行的历史发现，不应把后续组件结果倒写为完整 E2E 通过。
+
 ## 审计方法与边界
 
 审计对象为两次固定合成病例的真实 Boyue 请求与回复，以及当前最终工作树。逐请求路径为：

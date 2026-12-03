@@ -1,5 +1,7 @@
 # V10.1 实施与验证记录
 
+> 2026-12-03 后续稳定性轮次：Chair 契约/局部恢复、Readiness 和真实组件对照见 [Chair Contract Audit](CHAIR_CONTRACT_AUDIT.md)、[Readiness Matrix](CHAIR_READINESS_MATRIX.md) 与 [模型对照](CHAIR_MODEL_COMPARISON.md)。该轮只有 3 次 Flash 组件 POST；Pro 精确 ID 不可用，未启动完整 E2E，未形成临床批准。
+
 2026 年 12 月 1 日。M1–M4 的生产接线、独立对抗复核和回归已经完成。授权病例输入、原始模型回复、角色执行记录、研究稿和渲染报告存放在同次本地验证目录。提交只包含代码、合成测试及去标识运行汇总。
 
 | 阶段 | 提交 | 验证 |
