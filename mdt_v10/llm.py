@@ -36,6 +36,10 @@ class BudgetExhausted(LLMCallError):
     pass
 
 
+class ReceiptWriteError(OSError):
+    """A dispatch cannot proceed without its execution ledger."""
+
+
 class RequestBudget:
     def __init__(self, config: RunConfig):
         self.config = config
@@ -146,13 +150,14 @@ class StructuredLLM(Generic[T]):
         self.config = config
         self.candidates = []
 
-    def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None, recovery=None):
+    def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None, recovery=None,
+                 allow_structure_retry: bool = True):
         validator = getattr(self.provider, "validate_configuration", None)
         if validator:
             validator()
         prepare_request_prompt = getattr(self.provider, "prepare_request_prompt", None)
         validation_error = None
-        for attempt in range(2):
+        for attempt in range(2 if allow_structure_retry else 1):
             repair = recovery.repair if recovery is not None and attempt else None
             request_model = repair.schema if repair else response_model
             current_prompt = prompt
@@ -194,7 +199,7 @@ class StructuredLLM(Generic[T]):
                     if repair:
                         candidate_record["allowed_fields"] = [list(issue.path) for issue in repair.issues]
                 elapsed = time.monotonic() - started
-                if elapsed > timeout:
+                if elapsed > timeout and not getattr(self.provider, 'enforces_transport_deadline', False):
                     raise TimeoutError(
                         f"provider returned after {timeout:.3f}s request deadline"
                     )
@@ -209,7 +214,7 @@ class StructuredLLM(Generic[T]):
                     validated = recovery.submit(response.value, repair=repair, last=attempt == 1)
                     if recovery.isolated:
                         candidate_record["isolated_locations"] = [item.location for item in recovery.isolated]
-            except BudgetExhausted:
+            except (BudgetExhausted, ReceiptWriteError):
                 raise
             except (ValidationError, OutputValidationError) as exc:
                 if candidate_record is not None:
@@ -223,6 +228,8 @@ class StructuredLLM(Generic[T]):
                     model_name=response.model_name if response else None,
                     finish_reason=response.finish_reason if response else None,
                 )
+                if not allow_structure_retry:
+                    raise LLMCallError("structured output invalid on single submission") from exc
                 if attempt == 1:
                     raise LLMCallError(f"structured output invalid after one retry: {exc}") from exc
                 if isinstance(exc, ValidationError):

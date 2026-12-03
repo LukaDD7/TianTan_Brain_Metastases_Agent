@@ -25,6 +25,7 @@ from mdt_v10_multi.models import (ClinicalRoles, DraftRevision, Foundation, Loca
 from mdt_v10_multi.pharmacy import PharmacyTarget, collect_targets, delta_targets, supplement_reconciliation
 from mdt_v10_multi.pipeline import PROMPTS, Run, digest, stage_prompt
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError, at
+from scripts.v10_1_freeze_candidates import matches_completion
 
 
 def read(path):
@@ -85,7 +86,7 @@ def capture(run, invoke):
         refs = refs or LocalReferences()
         recovery = CandidateRecovery(stage, schema, refs, payload, validate=check)
         context.update(stage=stage, refs=refs, schema=schema, payload=payload, recovery=recovery,
-                       prompt=stage_prompt((PROMPTS / prompt_file).read_text(), payload))
+                       prompt=stage_prompt((PROMPTS / prompt_file).read_text(), payload, stage))
         raise Captured()
     with patch.object(run, 'generate', intercept):
         try:
@@ -323,8 +324,7 @@ def indexed_candidate(entry):
             or original['status'] != entry['original_status'] or original['error'] != entry['original_error']
             or hashlib.sha256(wire['wire_arguments'].encode()).hexdigest() != entry['wire_sha256']):
         raise ValueError('index differs from the archived candidate or provider receipt')
-    if 'call' in entry and (not entry['call']['provider_request_id'] or
-                           entry['call']['provider_request_id'] != wire['response']['id']):
+    if 'call' in entry and not matches_completion(entry['call'], wire):
         raise ValueError('indexed provider response does not belong to the dispatch')
     raw = original['value']
     submitted = json.loads(wire['wire_arguments'])
@@ -465,7 +465,7 @@ def replay_specialist(run, prepared, folder, stage, control=None):
             and call['prompt_sha256'] == hashlib.sha256(request['prompt'].encode()).hexdigest()
             and call['schema_sha256'] == hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest()
             and wire['returned_function'] and wire['returned_function'] == wire['expected_function']
-            and wire['finish_reason'] in ('tool_calls', 'stop') and call['provider_request_id'] == wire['response']['id']
+            and wire['finish_reason'] in ('tool_calls', 'stop') and matches_completion(call, wire)
             and digest(json.loads(wire['wire_arguments'])) == digest(original['value'])):
         raise ValueError('archived request, candidate and provider receipt must match')
     context = stage_context(run, prepared, folder, stage)
@@ -512,6 +512,7 @@ def single_repair(run, prep, folder, entries):
     body=provider._body(repair.schema,prompt)
     schema=body['tools'][0]['function']['parameters']
     run.budget.start_stage('prepare',schema,())
+    run.budget.operation = 'field_repair'
     run.write('request.private.json',dict(prompt=prompt,schema=schema))
     run._response_start=0
     estimated=provider.estimate_input_tokens(response_model=repair.schema,prompt=prompt)
@@ -585,7 +586,8 @@ def main():
             review=run.audit(draft)
             run.write('independent_review.private.json',review)
             run.write('result.private.json',dict(paired=run.audit_matches(draft,review),selected=digest(draft),
-                      findings=len(review.findings),material=len(review.material_findings)))
+                      findings=len(review.findings) if review.findings is not None else None,
+                      material=len(review.material_findings) if run.audit_matches(draft,review) else None))
     if live:
         run.checkpoint('component_finished')
     print(args.mode,run.run_dir.name,'model requests',len(run.budget.calls))

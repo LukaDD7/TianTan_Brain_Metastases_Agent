@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from mdt_v10.llm import OutputValidationError
 
+from .fields import handoff_dump
 from .pharmacy import needs_pharmacy_review
 from .validation import LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems
 
@@ -20,7 +21,7 @@ def specialist_targets(specialists):
         targets.append(prefix)
         if not run.opinion:
             continue
-        opinion = run.opinion.model_dump(exclude={'role', 'execution_status'})
+        opinion = handoff_dump(run.opinion, exclude={'role', 'execution_status'})
         details = opinion.pop('specialty_details')
         for fields, base in ((opinion, prefix), (details, f'{prefix}/specialty_details')):
             for field, items in fields.items():

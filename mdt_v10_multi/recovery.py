@@ -7,11 +7,13 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Annotated, get_args, get_origin
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model, model_validator
+from typing_extensions import TypeAliasType
 
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
+from .fields import TIMING, WireModel
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS)
@@ -108,6 +110,8 @@ def leaf_paths(value, prefix=()):
 
 
 def model_type(annotation, raw=None):
+    if isinstance(annotation, TypeAliasType):
+        return model_type(annotation.__value__, raw)
     if get_origin(annotation) is Annotated:
         return model_type(get_args(annotation)[0], raw)
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
@@ -124,7 +128,9 @@ def model_type(annotation, raw=None):
 def typed_locations(schema, value, path=(), *, check_shape=False):
     """Walk fields in the branch selected by the submitted discriminator."""
     yield path, schema, value
-    plain = get_args(schema)[0] if get_origin(schema) is Annotated else schema
+    plain = schema
+    while isinstance(plain, TypeAliasType) or get_origin(plain) is Annotated:
+        plain = plain.__value__ if isinstance(plain, TypeAliasType) else get_args(plain)[0]
     if isinstance(value, list) and get_origin(plain) is list:
         item_type, = get_args(plain)
         for i, row in enumerate(value):
@@ -161,7 +167,7 @@ class Repair:
         self.applied_fields = []
         fields = {f'edit_{i}': (p.annotation, Field(description=p.reason))
                   for i, p in enumerate(issues, 1)}
-        self.schema = create_model('FieldCorrections', __base__=StrictModel, **fields)
+        self.schema = create_model('FieldCorrections', __base__=WireModel, **fields)
 
     def prompt(self, original_prompt):
         marked = deepcopy(self.original)
@@ -226,10 +232,14 @@ class Repair:
         return self._merge(raw, partial=True)
 
 
-class TimingCorrection(ObservationTiming):
+class TimingCorrection(WireModel):
     # Both fields must be explicitly supplied, including null / unknown.
     observation_date: str | None
     date_precision: ObservationTiming.model_fields['date_precision'].annotation
+
+    @model_validator(mode='after')
+    def check_date(self):
+        return ObservationTiming.check_date(self)
 
 
 class CandidateRecovery:
@@ -567,12 +577,12 @@ class CandidateRecovery:
             if not issubclass(model, PatientFinding):
                 continue
             try:
-                ObservationTiming.model_validate({k: raw[k] for k in ObservationTiming.model_fields if k in raw})
+                ObservationTiming.model_validate({k: raw[k] for k in TIMING if k in raw})
             except ValidationError as timing:
                 check_error_shape(timing)
                 issues.append(Problem(path, 'Verify observation_date and date_precision together against the cited patient source.',
                                       TimingCorrection, self._observation_scope(candidate, path),
-                                      tuple(ObservationTiming.model_fields), 'related_fields'))
+                                      TIMING, 'related_fields'))
         try:
             typed = self.schema.model_validate(decoded)
         except ValidationError as exc:
@@ -606,8 +616,12 @@ class CandidateRecovery:
         for issue in issues:
             path = issue.path
             # Canonical draft validators use stored names. A repair always edits the semantic answer.
+            if path not in slots and path[-1] != 'action_ids':
+                raise RuntimeError('repair target outside the model-facing contract')
             if path[-1] == 'action_ids':
                 path = (*path[:-1], 'action_refs')
+                if path not in slots:
+                    raise RuntimeError('repair target outside the model-facing contract')
                 annotation = list[vocabulary('LinkedAction', self.action_mapping)]
                 issue = replace(issue, reason='Link distinct actions retained in this submission. Each sequence step needs an action.')
             elif issue.dependent_rows:
@@ -618,11 +632,13 @@ class CandidateRecovery:
             elif path[-1] in ('action_refs', 'action_key') and issue.annotation != str:
                 annotation = issue.annotation
             else:
-                annotation = slots.get(path, (issue.annotation, None))[0]
+                annotation = slots[path][0]
             result.append(replace(issue, path=path, annotation=annotation))
         return result
 
     def submit(self, raw, *, repair=None, last=False):
+        if repair is not None and repair is not self.repair:
+            raise OutputValidationError('field repair does not belong to this request and candidate')
         record = {'mode': 'repair' if repair else 'submission', 'status': 'rejected',
                   'detected_problems': [], 'attempted_fields': [], 'applied_fields': [],
                   'final_accepted_fields': [], 'isolated_items': []}

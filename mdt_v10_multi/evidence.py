@@ -583,14 +583,18 @@ class RunEvidence:
                              params=[*scope[:-1], 'US label', LABEL_SECTIONS, 450], p_refs=target.p_refs)
 
     def view(self, role, upstream=()):
+        # The handoff catalog also names pharmacy types, which depend on evidence retrieval.
+        from .fields import handoff_dump
+
         identifiers = {ref for row in self.records if row.role in {'shared', role} for ref in row.e_refs}
         for item in upstream:
             if item.opinion is not None:
-                identifiers.update(re.findall(r'(?<![A-Za-z0-9])E\d{4}(?![A-Za-z0-9])', item.opinion.model_dump_json()))
+                visible = handoff_dump(item.opinion, exclude_none=True, exclude_defaults=True)
+                identifiers.update(re.findall(r'(?<![A-Za-z0-9])E\d{4}(?![A-Za-z0-9])', json.dumps(visible, ensure_ascii=False)))
         return [item for item in self.registry.items if item.id in identifiers]
 
     def coverage(self, role=None):
-        return [row.model_dump(mode='json', exclude={'tool_indices', 'p_refs'}, exclude_none=True) for row in self.records
+        return [row.model_dump(mode='json', include={'role', 'provider', 'query', 'outcome', 'search_terms', 'detail', 'e_refs'}, exclude_none=True) for row in self.records
                 if role is None or row.role in {'shared', role}]
 
     def freeze(self):

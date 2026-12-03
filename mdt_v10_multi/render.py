@@ -281,15 +281,18 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         for review in report.review_history:
             label = '初审' if review.execution.stage == 'evidence_auditor' else '重审'
             lines.extend(['', f'## 独立{label}', '', f'{STATUS_NAMES[review.execution.execution_status]} · 稿名指纹 `{review.draft_sha256}`'])
-            _section(lines, '### 本轮发现', _findings(review.findings))
+            if review.execution.execution_status == 'completed' and review.findings is not None:
+                _section(lines, '### 本轮发现', _findings(review.findings))
+            else:
+                lines.extend(['', '本轮未取得独立审阅结果，问题数量未知。'])
             _section(lines, '### 稿件与核对记录的对应情况', (_entry(note) for note in review.verification_notes))
-            if review.execution.execution_status == 'completed' and not review.findings:
+            if review.execution.execution_status == 'completed' and review.findings == []:
                 lines.extend(['', '本轮未报告新增问题。'])
             if review.resolved_prior_findings:
                 indices = '、'.join(str(index + 1) for index in review.resolved_prior_findings)
                 lines.extend(['', f'审阅者申报已修复的初审问题编号 {indices}。'])
             _section(lines, '### 仍待解决的初审问题', _findings(review.unresolved_prior_findings))
-        if not report.review_history:
+        if not report.review_history and report.audit_findings is not None:
             _section(lines, '## 独立审核意见', _findings(report.audit_findings))
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:

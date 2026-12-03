@@ -10,6 +10,7 @@ from typing_extensions import TypeAliasType
 from mdt_v10.models import (
     EvidenceItem, ModelCallRecord, MolecularQuery, PublicTerm, SourceSpan, StrictModel,
 )
+from .transport import TransportAttempt
 
 ClinicalRole = Literal[
     'imaging', 'primary_oncology', 'molecular_pathology', 'neurosurgery',
@@ -467,6 +468,7 @@ class RoleExecutionRecord(StrictModel):
     e_refs: list[ERef] = Field(default_factory=list)
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     candidate_integrity: Literal['full', 'partial'] | None = None
+    transport_status: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def handoff(self):
         view = self.model_dump(include={'role', 'execution_status', 'detail', 'candidate_integrity'}, mode='json')
@@ -498,7 +500,7 @@ class ReviewRecord(StrictModel):
     run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     draft_sha256: str
     execution: RoleExecutionRecord
-    findings: list[AuditFinding] = Field(default_factory=list)
+    findings: list[AuditFinding] | None = None
     unresolved_prior_findings: list[AuditFinding] = Field(default_factory=list)
     verification_notes: list[str] = Field(default_factory=list)
     resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
@@ -506,6 +508,8 @@ class ReviewRecord(StrictModel):
 
     @property
     def material_findings(self):
+        if self.execution.execution_status != 'completed' or self.findings is None:
+            raise ValueError('independent review unavailable')
         return [finding for finding in [*self.findings, *self.unresolved_prior_findings]
                 if finding.scope == 'decision' and finding.severity in {'critical', 'major'}]
 
@@ -520,8 +524,19 @@ class ModelRequest(ModelCallRecord):
     retry_reason: str | None = None
     wire_output_chars: int | None = None
     provider_request_id: str | None = None
+    completion_id: str | None = None
     provider_cost: float | None = None
     provider_cost_currency: str | None = None
+    logical_request_id: str | None = None
+    operation: Literal['initial', 'field_repair', 'regenerate', 'semantic_revision'] = 'initial'
+    role: str | None = None
+    provider: str | None = None
+    requested_model: str | None = None
+    endpoint_hostname: str | None = None
+    request_fingerprint: str | None = None
+    transport_status: str | None = None
+    transport_states: list[str] = Field(default_factory=list)
+    transport_attempts: list[TransportAttempt] = Field(default_factory=list)
 
 
 class MDTReport(StrictModel):
@@ -541,7 +556,7 @@ class MDTReport(StrictModel):
     decision: MDTDraft | None = None
     specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
     pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
-    audit_findings: list[AuditFinding] = Field(default_factory=list)
+    audit_findings: list[AuditFinding] | None = None
     review_history: list[ReviewRecord] = Field(default_factory=list)
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     selected_review_stage: Literal['evidence_auditor', 're_review'] | None = None

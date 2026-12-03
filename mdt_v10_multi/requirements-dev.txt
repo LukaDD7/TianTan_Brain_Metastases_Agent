@@ -1,0 +1,2 @@
+-r ../mdt_v10/requirements-dev.txt
+jsonschema==4.25.0

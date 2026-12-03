@@ -24,6 +24,14 @@ Before adding retries, prompts, or schema fields to fix an Agent output error, a
 
 修改 Agent、工具、Schema、上下文、交接、身份、校验或失败恢复前 MUST 执行项目级 [agent-interface-audit](.agents/skills/agent-interface-audit/SKILL.md)。验证 MUST 覆盖实际请求、非法引用、同现多错、非目标字段保留、跨请求隔离和下游安全出口。历史原答、人工对照和医生验收分别计数。
 
+## V10.1 Provider 调用与恢复
+
+- 模型可见字段、嵌套对象、工具参数和交接视图须有明确的字段清单与规范对象映射。首答和定点修复使用同一来源快照。新增内部字段须测试实际发出的 Schema、提示与下游证据可见性。
+- Transport Retry、Structured Repair、Full Regeneration、Semantic Revision 分别计量。传输层仅重发冻结的同一逻辑请求，为每次发送分配独立尝试 ID。每次重发都要核对错误类别、Retry-After、阶段时间、物理请求和 Token 预算、下游预留及独立重试上限。
+- 传输记录保留指纹、已观察阶段、底层异常类型和 errno、状态码与经筛选的响应头。送达或处理不确定时标记 `outcome_unknown`。没有正式幂等保证时重发须标记 `duplicate_possible`。费用和用量只采信 Provider 实报。
+- 传输失败时保留已取得的材料，禁止把缺席答复写成空模型输出、零问题独审或虚构意见。主席稿须与当前运行、稿件和独审台账指纹配对，禁止跨运行复用旧审核。失去配对的有效科研稿留在授权目录，默认报告限制发布。
+- 验收分别记录禁网故障注入、Schema 本地检查、真实 Provider 合成组件与临床流程。真实病例与原始回复的使用范围遵从当轮授权。[传输审计](docs/v10.1/TRANSPORT_RELIABILITY_REPORT.md) · [Provider 验收](docs/v10.1/PROVIDER_SMOKE_TEST_REPORT.md)
+
 ## V10.0 单智能体参考基线
 
 > **基线分支** `v10-minimal-mdt`

@@ -1,0 +1,120 @@
+"""Reviewed canonical inputs to the wire adapters. Extending storage never grants visibility."""
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+from mdt_v10.models import EvidenceItem, StrictModel
+from . import models as m
+from .pharmacy import MedicationReport, PharmacyTarget
+
+
+class WireModel(StrictModel):
+    """A request-local output or patch, eligible for V10.1 function calling."""
+
+
+TIMING = ('observation_date', 'date_precision')
+FINDING = (*TIMING, 'statement', 'p_refs', 'anatomical_compartment', 'certainty', 'comparison_target')
+ASSESSMENT = ('statement', 'p_refs', 'e_refs')
+GAP = ('missing_information', 'why_it_matters', 'how_to_obtain', 'responsible_specialty', 'decision_branch')
+ACTION = ('action', 'rationale', 'kind', 'intent', 'priority', 'prerequisites', 'risks', 'alternatives',
+          'p_refs', 'e_refs', 'components', 'procedure', 'pharmacy_conditions', 'parameters')
+SPECIALTY = ('execution_status', 'assessment', 'patient_findings', 'evidence_uses', 'proposed_actions',
+             'decision_gaps', 'limitations', 'specialty_details')
+SECTIONS = ('current_status', 'timeline', 'actions', 'sequence', 'specialist_differences',
+            'specialist_dispositions', 'decision_gaps', 'uncertainties', 'no_action_reason')
+
+# Keys are model types, including the origin of parameterized DraftEdit models.
+# Names on the right are canonical destinations, before RequestContract assigns wire aliases.
+OUTPUT = {
+    m.PatientFinding: FINDING,
+    m.ImagingLesion: (*FINDING, 'location', 'size_as_reported', 'imaging_appearance'),
+    m.MolecularResult: (*FINDING, 'alteration', 'specimen', 'assay', 'result_status'),
+    m.AssessmentItem: ASSESSMENT,
+    m.EvidenceUse: ('claim', 'e_refs', 'population_match', 'disease_compartment', 'treatment_line', 'endpoint', 'limitations'),
+    m.DrugComponent: ('name', 'route', 'formulation'),
+    m.MedicationUse: ('component', 'status', 'actual_use', 'p_refs', 'event_date', 'historical_relevance'),
+    m.EvidenceParameter: ('name', 'value', 'unit', 'e_refs', 'conditions'),
+    m.ActionProposal: ACTION, m.Procedure: ('name', 'pharmacy_risk'), m.DecisionGap: GAP,
+    m.ImagingDetails: ('lesions',),
+    m.TreatmentEpisode: ('treatment_line', 'components', 'administration_dates_as_reported', 'responses', 'stop_reason', 'p_refs'),
+    m.OncologyDetails: ('cancer_type', 'episodes', 'actual_medications'), m.MolecularDetails: ('results',),
+    m.NeurosurgeryDetails: ('procedure_goals', 'urgency', 'operative_conditions_and_risks'),
+    m.RadiationPlan: ('technique', 'target', 'p_refs', 'e_refs', 'total_dose', 'dose_per_fraction', 'fractions'),
+    m.RadiationDetails: ('prior_irradiation', 'plans'),
+    m.PharmacyCheck: ('target', 'target_note', 'status', 'assessment', 'p_refs', 'e_refs', 'support_excerpt'),
+    m.PharmacyDetails: ('reconciled_medications', 'checks', 'interactions', 'perioperative_conditions', 'monitoring'),
+    **dict.fromkeys((m.ImagingAssessment, m.OncologyAssessment, m.MolecularAssessment,
+                     m.NeurosurgeryAssessment, m.RadiationAssessment, m.PharmacyAssessment), SPECIALTY),
+    m.EvidenceTask: ('role', 'query', 'provider', 'corpus_ids', 'external_terms', 'fallback_terms',
+                     'fallback_purpose', 'molecular', 'p_refs'),
+    m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
+    m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
+    m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
+    m.MDTAction: (*ACTION, 'action_id', 'pharmacy_change'), m.SequenceStep: (*ASSESSMENT, 'action_ids'),
+    m.MDTDecisionGap: (*GAP, 'action_ids'), m.MDTDraft: SECTIONS,
+    m.DraftEdit: ('index', 'replacement', 'reason', 'finding_indices'),
+    m.DraftRevision: (*SECTIONS, 'no_action_reason_finding_indices'),
+    m.AuditFinding: ('severity', 'category', 'target', 'description', 'p_refs', 'e_refs', 'required_change',
+                     'repairable_with_current_sources', 'scope'),
+    m.AuditorOutput: ('findings', 'confirmed_pharmacy_actions'),
+    m.ReReviewOutput: ('findings', 'confirmed_pharmacy_actions', 'resolved_prior_findings'),
+    m.PharmacyDeltaOutput: ('checks',),
+}
+
+# Context can include recorded clinical status and review conclusions. LocalReferences
+# replaces canonical link values with the handles on the objects in the current view.
+HANDOFF = {
+    **OUTPUT,
+    **{model: (*SPECIALTY, 'role') for model in m.SPECIALTY_MODELS.values()},
+    m.ActionProposal: (*ACTION, 'pharmacy_procedure', 'pharmacy_review_status'),
+    m.MDTAction: (*OUTPUT[m.MDTAction], 'pharmacy_procedure', 'pharmacy_review_status', 'pharmacy_match'),
+    m.PharmacyMatch: ('check_targets', 'status'),
+    PharmacyTarget: ('kind', 'context', 'components', 'procedure', 'procedure_safety', 'regimen', 'parameters',
+                     'pharmacy_conditions', 'prerequisites', 'p_refs', 'medication_reports'),
+    MedicationReport: ('role', 'medication'),
+    EvidenceItem: ('source_type', 'title', 'locator', 'excerpt', 'publication_date', 'id'),
+}
+
+STAGES = {'prepare': m.Preparation, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
+          'orchestrator': m.MDTDraft, 'revise': m.DraftRevision,
+          'evidence_auditor': m.AuditorOutput, 're_review': m.ReReviewOutput}
+
+SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
+OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
+CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'upstream_opinions', 'pharmacy_checks', 'pharmacy_targets',
+               'upstream_isolated_items')
+AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',
+               'eligible_pharmacy_action_ids', 'corrected_assertions_repeated_in_decision', 'pharmacy_targets',
+               'pharmacy_checks')
+PROMPT_FIELDS = {
+    'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
+    'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
+    'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'draft_actions', 'upstream_opinions'),
+    'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'historical_input'),
+    'evidence_auditor': AUDIT_INPUT, 're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits'),
+}
+
+
+def fields_for(model, catalog):
+    owner = next((base for base in model.__mro__ if base in catalog), None)
+    if owner is None:
+        raise TypeError(f'Unreviewed model-facing type: {model.__name__}')
+    names = catalog[owner]
+    missing = set(names) - model.model_fields.keys()
+    if missing:
+        raise TypeError(f'Missing runtime mapping in {model.__name__}: {sorted(missing)}')
+    return names
+
+
+def _include(value):
+    if isinstance(value, BaseModel):
+        return {name: _include(getattr(value, name)) for name in fields_for(type(value), HANDOFF)}
+    if isinstance(value, list):
+        return {i: _include(child) for i, child in enumerate(value)}
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return True
+    raise TypeError('Unreviewed handoff value type')
+
+
+def handoff_dump(value, **options):
+    return value.model_dump(mode='json', by_alias=False, include=_include(value), **options)

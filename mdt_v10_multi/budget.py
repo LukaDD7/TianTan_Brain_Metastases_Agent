@@ -4,19 +4,22 @@ import hashlib
 import json
 import logging
 import time
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
+from threading import Lock
 from uuid import uuid4
 
 from pydantic import Field, model_validator
 
-from mdt_v10 import http
 from mdt_v10.boyue import BoyueProvider
 from mdt_v10.llm import BudgetExhausted, RequestBudget
 from mdt_v10.models import ProviderResponse, RunConfig, TokenUsage, ToolCallRecord
 
 from .models import ModelRequest
+from . import transport
+from .fields import WireModel
 
 LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
@@ -61,6 +64,7 @@ class MultiConfig(RunConfig):
     wall_time_seconds: float = Field(default=3840, gt=0)
     finalize_reserve_seconds: float = Field(default=60, ge=0)
     allow_pharmacy_delta: bool = True
+    max_transport_retries: int = Field(default=4, ge=0, le=22)
 
     @model_validator(mode='before')
     @classmethod
@@ -96,11 +100,27 @@ class StageBoyue(BoyueProvider):
     """Use Boyue function calling with stage-specific limits and run-bound replies."""
 
     stage = 'prepare'
+    enforces_transport_deadline = True  # HTTP wait_for bounds the wire, excluding local validation and receipt I/O.
     execution_id = None
     ledger = None
+    _binding_lock = Lock()
+
+    def for_run(self, ledger):
+        # Direct callers may supply the same configured adapter to two runs.
+        # Only the immutable configuration/credential is reusable across those runs.
+        with self._binding_lock:
+            adapter = self if self.ledger is None else copy(self)
+            adapter.ledger = ledger
+            adapter.responses = []
+            adapter.stage = 'prepare'
+            adapter.execution_id = None
+            adapter.synthetic_error_capture = None
+            return adapter
 
     def prepare_request_prompt(self, prompt):
         self.execution_id = uuid4().hex
+        if self.ledger is not None:
+            self.ledger.next_request_id = self.execution_id
         return prompt
 
     def _parameters(self, response_model):
@@ -127,14 +147,20 @@ class StageBoyue(BoyueProvider):
 
     def complete(self, *, stage, response_model, prompt, timeout_seconds):
         self.validate_configuration()
+        if self.ledger is None or self.ledger.stage != stage or self.stage != stage:
+            raise RuntimeError('Boyue dispatch must belong to the active stage budget')
+        if not issubclass(response_model, WireModel):
+            raise TypeError('Boyue requires a request-local function contract')
         body = self._body(response_model, prompt)
-        response = http.request('POST', self.url, timeout_seconds=timeout_seconds,
-                                headers={'Authorization': f'Bearer {self.api_key}'},
-                                json=body)
+        response = transport.send(self.ledger, body, self.url, self.api_key, self.execution_id, timeout_seconds,
+                                  error_capture=getattr(self, 'synthetic_error_capture', None))
+        attempt = self.ledger.pending.transport_attempts[-1]
         try:
             envelope = response.json()
         except ValueError:
             envelope = None
+        else:
+            attempt.mark('RESPONSE_PARSED')
         if not isinstance(envelope, dict):
             envelope = {}
         usage_data = envelope.get('usage')
@@ -168,9 +194,14 @@ class StageBoyue(BoyueProvider):
             else:
                 invalid_reason = 'return valid JSON tool arguments'
         finish_reason = first.get('finish_reason')
-        finish_reason = finish_reason if isinstance(finish_reason, str) else None
-        receipt = {'stage': stage, 'response': {'id': envelope.get('id'), 'usage': usage_data},
-                   'expected_function': expected, 'returned_function': function.get('name') if isinstance(function, dict) else None,
+        if finish_reason is not None and finish_reason not in ('stop','tool_calls','length','content_filter','function_call'):
+            finish_reason = 'other'
+        attempt.completion_id = transport.safe_id(envelope.get('id'), self.api_key)
+        attempt.finish_reason = finish_reason
+        attempt.usage_received = input_tokens is not None or output_tokens is not None
+        receipt = {'stage': stage, 'response': {'id': attempt.completion_id, 'usage': usage_data},
+                   'expected_function': expected, 'returned_function': transport.safe_id(function.get('name'), self.api_key)
+                   if isinstance(function, dict) else None,
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
         if isinstance(message, dict) and isinstance(message.get('content'), str):
             receipt['assistant_text'] = message['content']
@@ -183,14 +214,15 @@ class StageBoyue(BoyueProvider):
                 f'provider stopped before a complete structured response ({finish_reason})')
         model = envelope.get('model')
         return ProviderResponse(value=value if usable and not invalid_reason else None, usage=usage,
-                                model_name=model if isinstance(model, str) else None, finish_reason=finish_reason,
+                                model_name=transport.safe_id(model, self.api_key), finish_reason=finish_reason,
                                 invalid_reason=invalid_reason)
 
 
 def _compact_schema(schema):
     for key in ('title', 'default'):
         schema.pop(key, None)
-    for item in [*schema.get('properties', {}).values(), *schema.get('$defs', {}).values(), *schema.get('anyOf', [])]:
+    for item in [*schema.get('properties', {}).values(), *schema.get('$defs', {}).values(),
+                 *schema.get('anyOf', []), *schema.get('oneOf', [])]:
         _compact_schema(item)
     if isinstance(schema.get('items'), dict):
         _compact_schema(schema['items'])
@@ -214,25 +246,41 @@ class GlobalBudget(RequestBudget):
         self.tool_details: list[dict] = []
         self.warnings: list[dict] = []
         self.receipt = None
+        self.role = 'prepare'
+        self.operation = 'initial'
+        self.next_request_id = None
+        self.stage_deadline = self.started + 2 * config.request_timeout_seconds
 
-    def start_stage(self, stage, schema, reserve, *, draft_sha256=None):
+    def start_stage(self, stage, schema, reserve, *, draft_sha256=None, role=None):
         self.stage = stage
+        self.role = role or stage
+        self.operation = 'semantic_revision' if stage == 'revise' else 'initial'
+        self.stage_deadline = time.monotonic() + 2 * self.config.request_timeout_seconds
         self.schema_sha256 = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
         self.reserve = reserve
         self.draft_sha256 = draft_sha256
 
     def counts(self, *, delta=False):
-        calls = [call for call in self.calls if (call.stage == 'pharmacy_delta') == delta]
-        return (len(calls),
-                sum(call.input_tokens if call.input_tokens is not None else call.estimated_input_tokens for call in calls),
-                sum(call.output_tokens if call.output_tokens is not None else call.max_output_tokens for call in calls))
+        calls = [call for call in self.calls if (call.stage == 'pharmacy_delta') == delta
+                 and not (call.provider == 'boyue' and not call.transport_attempts
+                          and call.transport_status == 'TRANSPORT_FAILED')]
+        retries = [call for call in calls for _ in call.transport_attempts[1:]]
+        return (len(calls) + len(retries),
+                sum(call.input_tokens if call.input_tokens is not None else call.estimated_input_tokens for call in calls)
+                + sum(call.estimated_input_tokens for call in retries),
+                sum(call.output_tokens if call.output_tokens is not None else call.max_output_tokens for call in calls)
+                + sum(call.max_output_tokens for call in retries))
 
     def totals(self):
         return tuple(regular + delta for regular, delta in zip(self.counts(), self.counts(delta=True)))
 
     def observed_usage(self):
-        usage = {'model_requests': len(self.calls), 'tool_calls': len(self.tool_details),
+        usage = {'model_requests': self.totals()[0], 'logical_requests': len(self.calls),
+                 'transport_http_attempts': sum(len(call.transport_attempts) for call in self.calls),
+                 'transport_retries': self.transport_retries, 'tool_calls': len(self.tool_details),
                  'http_calls': sum(row['http'] for row in self.tool_details)}
+        for operation in ('field_repair', 'regenerate', 'semantic_revision'):
+            usage[operation] = sum(call.operation == operation for call in self.calls)
         for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'text_tokens'):
             values = [getattr(call, key) for call in self.calls if getattr(call, key) is not None]
             usage[key] = sum(values) if values else None
@@ -266,6 +314,30 @@ class GlobalBudget(RequestBudget):
 
     def _caps(self):
         return self.config.max_model_requests, self.config.max_input_tokens, self.config.max_total_output_tokens
+
+    @property
+    def transport_retries(self):
+        return sum(max(0, len(call.transport_attempts) - 1) for call in self.calls)
+
+    def retry_block(self, call):
+        if self.tripped:
+            return 'model_or_token_budget'
+        if self.transport_retries >= self.config.max_transport_retries:
+            return 'transport_retry_budget'
+        if self.remaining_seconds() <= 0:
+            return 'wall_deadline'
+        if self.retry_seconds() <= 0:
+            return 'downstream_time_reserve'
+        if call.estimated_input_tokens > self.config.input_limit(call.stage, call.max_output_tokens):
+            return 'model_or_token_budget'
+        try:
+            self.check_aggregate_budget(call.estimated_input_tokens, call.max_output_tokens)
+        except BudgetExhausted:
+            return 'model_or_token_budget'
+        return None
+
+    def retry_seconds(self):
+        return self.remaining_seconds() - len(self.reserve) * self.config.request_timeout_seconds
 
     def can_reserve(self, stages):
         if not self.config.bounded:
@@ -305,11 +377,15 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('stage already used its two model requests')
         if self.config.bounded:
             self.check_request_budget(prompt, estimated, output_limit)
+        elif self.transport_retries:
+            self.check_aggregate_budget(estimated, output_limit)
         timeout = self.dispatch_timeout(self.config.request_timeout_seconds)
         if timeout <= 0:
             raise BudgetExhausted('wall time reserved for downstream stages or exhausted')
         self.pending = ModelRequest(
-            stage=stage, attempt=len(attempts) + 1, status='failed', elapsed_seconds=0,
+            stage=stage, role=self.role, operation=self.operation, attempt=len(attempts) + 1,
+            status='failed', elapsed_seconds=0, transport_status='PENDING', transport_states=['PENDING'],
+            logical_request_id=self.next_request_id or uuid4().hex,
             estimated_input_tokens=estimated, max_output_tokens=output_limit,
             token_count_method='utf8_bytes_plus_overhead', started_at=datetime.now(timezone.utc).isoformat(),
             retry_reason=attempts[-1].error if attempts else None,
@@ -317,6 +393,7 @@ class GlobalBudget(RequestBudget):
             schema_sha256=self.schema_sha256, draft_sha256=self.draft_sha256, error='dispatch outcome unavailable',
         )
         self.calls.append(self.pending)
+        self.next_request_id = None
         try:
             self.checkpoint()
         except (OSError, KeyboardInterrupt):
@@ -338,6 +415,9 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('stage input exceeds its configured context budget')
         if len(prompt) > self.config.max_prompt_chars:
             raise BudgetExhausted('prompt character limit exceeded')
+        self.check_aggregate_budget(estimated, output_limit)
+
+    def check_aggregate_budget(self, estimated, output_limit):
         count, inputs, outputs = self.totals()
         cap, input_cap, output_cap = self._caps()
         if (count + 1 + len(self.reserve) > cap
@@ -378,6 +458,18 @@ class GlobalBudget(RequestBudget):
                 self.warn('usage_above_configured_context_reference', context_tokens, self.config.context_window_tokens)
         call.error = self.tripped or error
         call.status = 'failed' if call.error else 'completed'
+        if call.transport_attempts:
+            last = call.transport_attempts[-1]
+            call.provider_request_id = last.provider_request_id
+            call.completion_id = last.completion_id
+            if call.status == 'completed':
+                last.mark('VALIDATED')
+            if call.transport_status in {'IN_PROGRESS','RETRYING'}:
+                transport.transition(call, 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in call.transport_attempts)
+                                     else 'TRANSPORT_FAILED')
+        elif call.transport_status == 'PENDING':
+            call.transport_status = None  # legacy/test providers do not report HTTP observations
+            call.transport_states.clear()
         self.observe_thresholds()
         LOGGER.info('stage %s request %s %s finish=%s input=%s output=%s reasoning=%s text=%s seconds=%.1f',
                     stage, call.attempt, call.status, call.finish_reason, call.input_tokens, call.output_tokens,

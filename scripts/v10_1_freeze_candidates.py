@@ -16,6 +16,13 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def matches_completion(call, wire):
+    # Older ledgers stored the envelope id under provider_request_id. Current
+    # ledgers reserve that field for the gateway's HTTP header.
+    identifier = call.get('completion_id', call.get('provider_request_id'))
+    return bool(identifier and identifier == wire['response']['id'])
+
+
 def content_ranges(value, prefix=()):
     if isinstance(value, dict):
         for name, child in value.items():
@@ -34,11 +41,20 @@ def entries(run, stages=None):
             continue
         folder = run / 'roles' / stage
         candidates, wires = (folder / name for name in ('candidates.json', 'provider_outputs.json'))
-        for call_number, candidate, wire in zip(role['call_indices'], read(candidates), read(wires), strict=True):
-            call = ledger['model_calls'][call_number - 1]
+        answered = []
+        for number in role['call_indices']:
+            call = ledger['model_calls'][number - 1]
+            if number < 1 or call['stage'] != stage:
+                raise ValueError('call does not belong to the indexed stage')
+            if call['status'] == 'failed' and call.get('transport_status') in {'TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'}:
+                continue  # The failure remains in the ledger and has no reply to freeze.
+            answered.append((number, call))
+        for (call_number, call), candidate, wire in zip(answered, read(candidates), read(wires), strict=True):
             if not (call['stage'] == candidate['stage'] == wire['stage'] == stage
                     and call['attempt'] == candidate['attempt']
-                    and call['provider_request_id'] == wire['response']['id'] and call['provider_request_id']):
+                    and (not call.get('logical_request_id') or
+                         wire['expected_function'].endswith('_' + call['logical_request_id']))
+                    and matches_completion(call, wire)):
                 raise ValueError('receipt does not match local dispatch')
             raw = wire['wire_arguments']
             arguments = json.loads(raw) if isinstance(raw, str) else raw

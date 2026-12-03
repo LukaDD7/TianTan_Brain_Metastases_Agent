@@ -1,0 +1,305 @@
+"""One frozen Boyue POST, with separately metered attempts and content-free diagnostics."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import math
+import random
+import re
+import socket
+import ssl
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from pydantic import Field
+
+from mdt_v10 import http
+from mdt_v10.llm import BudgetExhausted, LLMCallError, ReceiptWriteError
+from mdt_v10.models import StrictModel
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def safe_id(value, credential=None):
+    if not isinstance(value, str) or credential and credential in value:
+        return None
+    return value if re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', value) else None
+
+
+class TransportAttempt(StrictModel):
+    attempt_id: str = Field(default_factory=lambda: uuid4().hex)
+    number: int
+    started_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    elapsed_ms: float = 0
+    timeouts: dict[str, float]
+    phase: str = 'REQUEST_PREPARED'
+    phases: list[str] = Field(default_factory=lambda: ['REQUEST_PREPARED'])
+    exception_type: str | None = None
+    cause_chain: list[str] = Field(default_factory=list)
+    errnos: list[int] = Field(default_factory=list)
+    failure_kind: str | None = None
+    http_status: int | None = None
+    http_version: str | None = None
+    response_headers: dict[str, str] = Field(default_factory=dict)
+    provider_request_id: str | None = None
+    completion_id: str | None = None
+    response_received: bool = False  # complete body, even when the envelope is unusable
+    usage_received: bool = False
+    finish_reason: str | None = None
+    retry_decision: str = 'none'
+    retry_delay: float = 0
+    duplicate_possible: bool = False
+    outcome_unknown: bool = True  # conservative if the process disappears during I/O
+    status: str = 'IN_PROGRESS'
+
+    def mark(self, phase):
+        if phase != self.phase:
+            self.phases.append(phase)
+            self.phase = phase
+
+    async def trace(self, event, _info):
+        # Trace info includes sockets, raw headers and request objects. Never serialize it.
+        phase = TRACE_PHASES.get(event)
+        if phase:
+            self.mark(phase)
+
+    def headers(self, response, credential):
+        self.http_status = response.status_code
+        version = response.extensions.get('http_version')
+        if version in (b'HTTP/1.0', b'HTTP/1.1', b'HTTP/2'):
+            self.http_version = version.decode('ascii')
+        for key in ('x-request-id', 'request-id', 'x-b3-traceid', 'cf-ray'):
+            value = safe_id(response.headers.get(key), credential)
+            if value:
+                self.response_headers[key] = value
+        self.provider_request_id = self.response_headers.get('x-request-id') or self.response_headers.get('request-id')
+        raw = response.headers.get('retry-after')
+        if raw and not (credential and credential in raw) and retry_after(raw) is not None:
+            self.response_headers['retry-after'] = raw
+        self.mark('RESPONSE_HEADERS_RECEIVED')
+
+
+TRACE_PHASES = {
+    'connection.connect_tcp.started': 'CONNECTING',
+    'connection.connect_tcp.complete': 'CONNECTED',
+    'http11.send_request_headers.started': 'REQUEST_WRITING',
+    'http11.send_request_body.complete': 'REQUEST_SENT',
+    'http2.send_request_headers.started': 'REQUEST_WRITING',
+    'http2.send_request_body.complete': 'REQUEST_SENT',
+}
+
+
+@dataclass(frozen=True)
+class Failure:
+    kind: str
+    retries: int = 0
+    unknown: bool = False
+
+
+class TransportFailure(LLMCallError):
+    """Safe summary. Exception objects and their messages stay out of receipts."""
+
+
+def transition(call, state):
+    call.transport_status = state
+    if not call.transport_states or call.transport_states[-1] != state:
+        call.transport_states.append(state)
+
+
+def exception_chain(exc):
+    queue, result, seen = [exc], [], set()
+    while queue:
+        error = queue.pop(0)
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        result.append(error)
+        cause = error.__cause__ or error.__context__
+        if cause:
+            queue.append(cause)
+        if isinstance(error, BaseExceptionGroup):
+            queue.extend(error.exceptions)
+    return result
+
+
+def classify(exc, attempt):
+    chain = exception_chain(exc)
+    attempt.exception_type = type(exc).__name__
+    attempt.cause_chain = [type(item).__name__ for item in chain]
+    attempt.errnos = list(dict.fromkeys(e.errno for e in chain if isinstance(e, OSError) and e.errno is not None))
+    def has(types):
+        return any(isinstance(e, types) for e in chain)
+
+    code = attempt.http_status
+    if code is None:
+        code = next((e.status_code for e in chain if isinstance(e, http.HTTPRequestError) and e.status_code), None)
+        attempt.http_status = code
+    if code is not None and not 200 <= code < 300:
+        temporary = code in (408, 429, 500, 502, 503, 504)
+        return Failure(f'http_{code}', 2 if temporary else 0, code == 408 or 500 <= code < 600)
+    tls_error = has(ssl.SSLError) or any('certificate_verify_failed' in str(e).lower() for e in chain)
+    if has((httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError)):
+        fault = next(e for e in chain if isinstance(e, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError,
+                                                        httpx.WriteTimeout, httpx.RemoteProtocolError)))
+        return Failure(type(fault).__name__, 0 if tls_error else 1, True)
+    if tls_error:
+        return Failure('tls')
+    if has(socket.gaierror):
+        return Failure('dns', 2 if all(e.errno == socket.EAI_AGAIN for e in chain if isinstance(e, socket.gaierror)) else 0)
+    if has(httpx.ConnectTimeout):
+        return Failure('connect_timeout', 2)
+    if has(httpx.ProxyError):
+        return Failure('proxy_error')
+    if has(httpx.PoolTimeout):
+        return Failure('pool_timeout', 1)
+    if has(httpx.ConnectError) or has(ConnectionRefusedError):
+        if has(PermissionError):
+            return Failure('connection_denied')
+        return Failure('connection_refused' if errno.ECONNREFUSED in attempt.errnos else 'connect_error', 2)
+    if has((ConnectionResetError, BrokenPipeError)):
+        return Failure('connection_reset', 1, True)
+    if has(TimeoutError):
+        # An outer deadline does not identify a DNS, socket or TLS failure.
+        return Failure('total_timeout', 0, attempt.phase not in ('CONNECTING', 'CONNECTED'))
+    return Failure('transport_error', 0, attempt.phase not in ('CONNECTING', 'CONNECTED'))
+
+
+def retry_after(raw):
+    if not isinstance(raw, str) or len(raw) > 64:
+        return None
+    if re.fullmatch(r'[0-9]+', raw):
+        return float(raw)
+    # Only store the standard HTTP date, never arbitrary text accepted by a lenient parser.
+    if not re.fullmatch(r'[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT', raw):
+        return None
+    try:
+        return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def backoff(number, raw):
+    base = 0.25 * 2 ** (number - 1)
+    return max(retry_after(raw) or 0, base + random.uniform(0, base))
+
+
+def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_capture=None):
+    call = ledger.pending
+    if (call is None or call.stage != ledger.stage or call.logical_request_id != execution_id
+            or not execution_id or call.transport_attempts):
+        raise RuntimeError('transport requires a fresh reserved logical request')
+    call.endpoint_hostname = urlsplit(endpoint).hostname
+    call.provider = 'boyue'
+    call.requested_model = body['model']
+    call.request_fingerprint = fingerprint(body)
+    call.schema_sha256 = hashlib.sha256(json.dumps(body['tools'][0]['function']['parameters'], sort_keys=True).encode()).hexdigest()
+    deadline = min(time.monotonic() + timeout, ledger.stage_deadline)
+    attempts = call.transport_attempts
+
+    def dispatch_window(number):
+        remaining = min(deadline - time.monotonic(), ledger.dispatch_timeout(timeout))
+        return min(remaining, ledger.retry_seconds()) if number > 1 else remaining
+
+    def checkpoint():
+        try:
+            ledger.checkpoint()
+        except OSError as exc:
+            raise ReceiptWriteError('transport receipt could not be persisted') from exc
+
+    def stop(reason):
+        attempts[-1].retry_decision = reason
+        status = 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in attempts) else 'TRANSPORT_FAILED'
+        transition(call, status)
+        checkpoint()
+        raise TransportFailure(f'{attempts[-1].failure_kind}: {status} ({reason})') from None
+
+    for number in range(1, 4):
+        if attempts:
+            reason = ledger.retry_block(call)
+            if reason:
+                stop(reason)
+        remaining = dispatch_window(number)
+        if remaining <= 0:
+            if attempts:
+                stop('deadline')
+            transition(call, 'TRANSPORT_FAILED')
+            raise BudgetExhausted('stage deadline before first HTTP attempt')
+        attempt = TransportAttempt(number=number, timeouts=dict.fromkeys(('connect','read','write','pool','total'), remaining),
+                                   duplicate_possible=bool(attempts))
+        attempts.append(attempt)
+        transition(call, 'IN_PROGRESS')
+        try:
+            checkpoint()  # write-ahead, before the POST
+        except BaseException:
+            attempts.pop()  # no dispatch without a durable reservation
+            transition(call, 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in attempts) else 'TRANSPORT_FAILED')
+            raise
+        started = time.monotonic()
+        remaining = min(remaining, dispatch_window(number))
+        if remaining <= 0:
+            attempts.pop()  # positively unsent
+            if attempts:
+                stop('deadline')
+            transition(call, 'TRANSPORT_FAILED')
+            raise BudgetExhausted('stage deadline before HTTP dispatch')
+        attempt.timeouts = dict.fromkeys(attempt.timeouts, remaining)
+        token = http.observation.set((attempt, error_capture, api_key))
+        try:
+            response = http.request('POST', endpoint, timeout_seconds=remaining, headers={'Authorization': f'Bearer {api_key}'},
+                                    json=body)
+            if attempt.http_status is None:
+                attempt.headers(response, api_key)
+            attempt.response_received = True
+            attempt.mark('RESPONSE_BODY_RECEIVED')
+            if not 200 <= response.status_code < 300:
+                raise http.HTTPRequestError('HTTP status failure', status_code=response.status_code)
+        except (http.HTTPRequestError, httpx.RequestError, OSError) as exc:
+            if attempt.phase == 'REQUEST_PREPARED':
+                attempt.mark('UNKNOWN')
+            failure = classify(exc, attempt)
+            attempt.failure_kind, attempt.outcome_unknown = failure.kind, failure.unknown
+            attempt.status = 'OUTCOME_UNKNOWN' if failure.unknown else 'TRANSPORT_FAILED'
+        except BaseException:
+            attempt.status = 'OUTCOME_UNKNOWN'
+            transition(call, 'OUTCOME_UNKNOWN')
+            attempt.retry_decision = 'interrupted'
+            raise
+        else:
+            attempt.outcome_unknown = False
+            attempt.status = 'COMPLETED'
+            transition(call, 'COMPLETED')
+            return response
+        finally:
+            http.observation.reset(token)
+            attempt.elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+            checkpoint()
+
+        if not failure.retries:
+            stop('non_retryable')
+        if number >= 3 or number > failure.retries:
+            stop('attempt_limit')
+        reason = ledger.retry_block(call)
+        if reason:
+            stop(reason)
+        delay = backoff(number, attempt.response_headers.get('retry-after'))
+        if not math.isfinite(delay) or delay >= dispatch_window(number + 1):
+            stop('deadline')
+        attempt.retry_decision, attempt.retry_delay = 'retry', delay
+        transition(call, 'RETRYING')
+        checkpoint()
+        try:
+            time.sleep(delay)
+        except BaseException:
+            attempt.retry_decision = 'backoff_interrupted'
+            transition(call, 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in attempts) else 'TRANSPORT_FAILED')
+            checkpoint()
+            raise
+    raise AssertionError('bounded attempt loop')

@@ -28,3 +28,19 @@ description: Audit and implement agent-facing contracts when creating or changin
 - [ ] Targeted repair. The merge preserves other fields and reruns full validation.
 - [ ] Traceability. Retain the original, scope, actual edits, outcome and quarantine evidence.
 - [ ] Regression safety. Verify historical readers, downstream use and safety boundaries.
+
+## Provider Contract Audit
+
+Inspect the actual first-answer and repair POSTs through the production adapter. Check the forced function name, response envelope, argument JSON, canonical validation and request-local binding separately. Record gateway request ID and completion ID separately. Distinguish gateway acceptance, completed function calls and verified runtime outputs. Real-provider probes must respect the authorized dataset, request count including retries, and output limit.
+
+## Schema Drift Audit
+
+Compare each role's reviewed field list against canonical fields, nested types, aliases, prompt inputs, handoffs, dynamic tool branches and the provider's final parameters. Inject an optional and a required storage-only field, a rename and an unreviewed nested container. Verify explicit mappings, empty reference sets, request-local references, repair scopes and which upstream fields can grant access to evidence.
+
+## Transport Boundary Audit
+
+Trace scheduling, budget reservation, HTTP dispatch, response parsing, structural repair and independent review. Record observed phases, cause types, errno, status, safe response metadata and missing usage. Exercise response loss after sending, caller cancellation, ledger write failure, failed review, and two simultaneous runs. Keep the original dossier, current draft and matching review identifiable through the final publication decision.
+
+## Retry / Idempotency Audit
+
+Verify immutable request parameters and logical identity across distinct physical attempts. Count each send against request, time and token limits and reserve downstream capacity. Check terminal and transient errors, jitter, Retry-After, interrupted backoff and uncertainty after a lost response. Require documented provider support before depending on an idempotency mechanism. Demonstrate single candidate admission and downstream execution with offline faults. Track structural repair, regeneration and clinical revision independently.

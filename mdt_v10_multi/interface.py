@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from uuid import uuid4
 
+from .fields import handoff_dump
 from .decision import DRAFT_SECTIONS, specialist_targets
 
 
@@ -53,7 +54,7 @@ class LocalReferences:
             record['source_id'] = self.by_path[base]
             record['opinion'] = None
             if run.opinion:
-                opinion = run.opinion.model_dump(mode='json', exclude_none=True, exclude_defaults=True)
+                opinion = handoff_dump(run.opinion, exclude_none=True, exclude_defaults=True)
                 for fields, prefix in ((opinion, base), (opinion.get('specialty_details', {}), base + '/specialty_details')):
                     for field, value in list(fields.items()):
                         path = f'{prefix}/{field}'
@@ -75,7 +76,7 @@ class LocalReferences:
     def pharmacy_view(self, targets):
         rows = []
         for target in targets:
-            row = target.model_dump(mode='json', exclude={'id', 'action_path'}, exclude_defaults=True, exclude_none=True)
+            row = handoff_dump(target, exclude_defaults=True, exclude_none=True)
             if target.action_path:
                 owner, _, position = target.action_path.split('/')
                 path = f'specialists/{owner}/proposed_actions/{position}'
@@ -89,7 +90,7 @@ class LocalReferences:
     def checks_view(self, checks):
         rows = []
         for check in checks:
-            row = check.model_dump(mode='json', exclude_defaults=True)
+            row = handoff_dump(check, exclude_defaults=True)
             row['target'] = self.by_path.get(check.target)
             if row['target'] is None:
                 # Historical source checks can concern objects outside the current pharmacy scope.
@@ -100,7 +101,7 @@ class LocalReferences:
         return rows
 
     def draft_view(self, draft):
-        result = draft.model_dump(mode='json')
+        result = handoff_dump(draft)
         if draft.unresolved_items:
             result['unresolved_items'] = [item.notice() for item in draft.unresolved_items]
         for field in DRAFT_SECTIONS:
@@ -122,11 +123,11 @@ class LocalReferences:
         return result
 
     def findings_view(self, findings):
-        return [{**finding.model_dump(mode='json'), 'target': self.by_path.get(finding.target, 'unbound'),
+        return [{**handoff_dump(finding), 'target': self.by_path.get(finding.target, 'unbound'),
                  'finding_id': finding_id(i)} for i, finding in enumerate(findings)]
 
     def edits_view(self, edits, current):
-        value = deepcopy(edits.model_dump(mode='json', exclude_defaults=True))
+        value = deepcopy(handoff_dump(edits, exclude_defaults=True))
         for field in DRAFT_SECTIONS:
             for edit in value.get(field, []):
                 index = edit.pop('index')

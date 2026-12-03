@@ -19,6 +19,7 @@ from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, 
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repeated_source_assertions,
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences
+from .fields import PROMPT_FIELDS, handoff_dump
 from .recovery import CandidateRecovery
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
@@ -46,7 +47,7 @@ def _json_value(value):
 
 
 def compact(value):
-    return value.model_dump(mode='json', exclude_defaults=True, exclude_none=True)
+    return handoff_dump(value, exclude_defaults=True, exclude_none=True)
 
 
 def digest(value):
@@ -70,9 +71,22 @@ def _write_json(path, value):
     atomic_write_text(path, data + '\n')
 
 
-def stage_prompt(instruction, payload):
-    visible = {key: value for key, value in payload.items() if key not in ('draft_sha256', 'prior_draft_sha256')}
+def stage_prompt(instruction, payload, stage):
+    visible = {key: value for key, value in payload.items() if key in PROMPT_FIELDS[stage]}
     return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
+
+
+def specialist_validator(role, targets, evidence):
+    def check(output):
+        output.proposed_actions = action_statuses(output.proposed_actions, (), ())
+        if role == 'oncology_pharmacy' and targets and output.execution_status == 'not_applicable':
+            raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
+        if role == 'oncology_pharmacy' and output.execution_status == 'completed':
+            details = output.specialty_details
+            details.checks = complete_checks(details.checks, targets, {item.id: item for item in evidence},
+                                             field=('specialty_details', 'checks'))
+        return output
+    return check
 
 
 class RunResult(StrictModel):
@@ -98,13 +112,11 @@ class Run:
         self.stages = []
         self.active_stage = 'prepare'
         self.specialists = []
-        self.provider = provider
-        self.llm = StructuredLLM(provider, config)
         self.budget = GlobalBudget(config, self.checkpoint)
+        self.provider = provider.for_run(self.budget) if isinstance(provider, StageBoyue) else provider
+        self.llm = StructuredLLM(self.provider, config)
         self.llm.budget = self.budget
         self.budget.receipt = self.record_provider_receipt
-        if isinstance(self.provider, StageBoyue):
-            self.provider.ledger = self.budget
         self.evidence = []
         self.source_hash = _source_hash()
         self.git_commit = _current_commit()
@@ -119,6 +131,10 @@ class Run:
         self.delta_attempted = False
         self.reconciliation_checks = None
         self.review_digests = {}
+        self.review_history = []
+        self.revision_edits = None
+        self.revision_original = None
+        self.last_submission = None
 
     @staticmethod
     def checked_boundary(value):
@@ -133,6 +149,8 @@ class Run:
         raw = getattr(self.provider, 'responses', [])
         if not raw or raw[-1].get('stage') != call.stage or len(raw) == self._response_start:
             return
+        if call.logical_request_id and not raw[-1]['expected_function'].endswith('_' + call.logical_request_id):
+            raise RuntimeError('provider receipt does not belong to the reserved request')
         self._response_start = len(raw)
         response = raw[-1].get('response') or {}
         arguments = raw[-1].get('wire_arguments')
@@ -140,8 +158,6 @@ class Run:
             arguments = raw[-1].get('assistant_text')
         if arguments is not None:
             call.wire_output_chars = len(arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False))
-        if isinstance(response.get('id'), str):
-            call.provider_request_id = response['id']
         usage = response.get('usage')
         usage = usage if isinstance(usage, dict) else {}
         if call.input_tokens is None:
@@ -157,7 +173,7 @@ class Run:
         if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < float('inf'):
             call.provider_cost = cost
             currency = usage.get('currency')
-            if isinstance(currency, str):
+            if isinstance(currency, str) and len(currency) == 3 and currency.isascii() and currency.isalpha():
                 call.provider_cost_currency = currency
 
     def checkpoint(self, status='running', **final):
@@ -183,21 +199,23 @@ class Run:
         return {
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'patient_spans': [{'id': span.id, 'text': span.text} for span in self.spans],
-            'evidence': [item.model_dump(mode='json', exclude={'retrieved_at', 'content_sha256'}, exclude_none=True)
+            'evidence': [handoff_dump(item, exclude_none=True)
                          for item in view],
         }
 
     def reserve_after(self, stage):
-        if not self.config.bounded:
-            return ()
         if stage == 'revise':
-            return ('re_review', 're_review')
+            return ('re_review', 're_review') if self.config.bounded else ('re_review',)
         if stage == 'pharmacy_delta':
             reviewer = 're_review' if any(record.stage == 'revise' for record in self.stages) else 'evidence_auditor'
-            return (reviewer, reviewer)
+            return (reviewer, reviewer) if self.config.bounded else (reviewer,)
         if stage not in INITIAL_STAGES:
             return ()
         remaining = INITIAL_STAGES[INITIAL_STAGES.index(stage) + 1:]
+        if not self.config.bounded:
+            # Observe-mode baseline requests are unchanged. Extra transport sends must
+            # leave capacity for the mandatory downstream roles even in this mode.
+            return remaining
         extra = tuple(task for task in ('orchestrator', 'evidence_auditor') if task in remaining)
         if extra and self.budget.can_reserve((stage, *remaining, *extra)):
             return (*remaining, *extra)
@@ -212,6 +230,7 @@ class Run:
         return record
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
+        self.last_submission = None
         first_call = len(self.budget.calls)
         wire_start = self._response_start = len(getattr(self.provider, 'responses', []))
         first_candidate = len(self.llm.candidates)
@@ -236,6 +255,8 @@ class Run:
                 wire_schema = self.provider._body(request_model, current_prompt)['tools'][0]['function']['parameters']
             self.budget.schema_sha256 = hashlib.sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
             attempt = 1 + len(self.budget.calls) - first_call
+            if attempt > 1:
+                self.budget.operation = 'field_repair' if recovery.repair else 'regenerate'
             self.write(f'roles/{stage}/request_{attempt}.json', {'prompt': current_prompt, 'schema': wire_schema})
 
         def make_recovery():
@@ -248,7 +269,7 @@ class Run:
             if isinstance(self.provider, StageBoyue):
                 self.provider.stage = stage
 
-            prompt = stage_prompt(instruction, payload)
+            prompt = stage_prompt(instruction, payload, stage)
             if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
@@ -256,13 +277,14 @@ class Run:
                 while catalog and self.provider.estimate_input_tokens(response_model=recovery.contract.schema, prompt=prompt) > retry_input_limit - 512:
                     catalog.pop()
                     recovery = make_recovery()
-                    prompt = stage_prompt(instruction, payload)
+                    prompt = stage_prompt(instruction, payload, stage)
             prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
             request_model = recovery.contract.schema
             wire_schema = request_model.model_json_schema()
             if isinstance(self.provider, StageBoyue):
                 wire_schema = self.provider._body(request_model, prompt)['tools'][0]['function']['parameters']
-            self.budget.start_stage(stage, wire_schema, self.reserve_after(stage), draft_sha256=payload.get('draft_sha256'))
+            self.budget.start_stage(stage, wire_schema, self.reserve_after(stage),
+                                    draft_sha256=payload.get('draft_sha256'), role=role)
             if refs.by_id:
                 self.write(f'roles/{stage}/references.json', {
                     'run_id': self.run_dir.name, 'input_sha256': self.input_sha256, 'stage': stage,
@@ -275,7 +297,9 @@ class Run:
                 output = output.model_copy(update={'unresolved_items': [*output.unresolved_items, *recovery.isolated]})
             status = getattr(output, 'execution_status', 'completed')
         except BudgetExhausted as exc:
-            status = 'not_attempted' if first_call == len(self.budget.calls) else 'failed'
+            dispatched = self.budget.calls[first_call:]
+            unsent = all(call.provider == 'boyue' and not call.transport_attempts for call in dispatched)
+            status = 'not_attempted' if unsent else 'failed'
             detail = str(exc) if self.budget.pending is None else 'provider dispatch did not return a usable result'
             error_detail = str(exc)
         except (LLMCallError, UnicodeError) as exc:
@@ -290,6 +314,10 @@ class Run:
                 self.budget.record(stage=stage, estimated=self.budget.pending.estimated_input_tokens,
                                    started=start, error='operator cancelled' if interrupted else
                                    'dispatch did not return a usable result')
+        calls = self.budget.calls[first_call:]
+        transport_status = calls[-1].transport_status if calls else None
+        if transport_status in ('TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'):
+            detail = '未获得本次调用的完整模型结果。'
         record = RoleExecutionRecord(
             role=role, stage=stage, execution_status=status, detail=detail,
             elapsed_seconds=time.monotonic() - start,
@@ -299,6 +327,7 @@ class Run:
             call_indices=list(range(first_call + 1, len(self.budget.calls) + 1)), p_refs=p_refs, e_refs=e_refs,
             isolated_items=recovery.isolated if output is not None else [],
             candidate_integrity=('partial' if recovery.isolated else 'full') if output is not None else None,
+            transport_status=transport_status,
         )
         self.stages.append(record)
         role_dir = f'roles/{stage}'
@@ -348,16 +377,7 @@ class Run:
                    'prepared': compact(prepared.model_copy(update={'evidence_tasks': []})),
                    'upstream_opinions': refs.specialist_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
 
-        def check(output):
-            output.proposed_actions = action_statuses(output.proposed_actions, (), ())
-            if role == 'oncology_pharmacy' and self.pharmacy_targets and output.execution_status == 'not_applicable':
-                raise OutputValidationError('pharmacy must assess the supplied medications or procedure targets')
-            if role == 'oncology_pharmacy' and output.execution_status == 'completed':
-                details = output.specialty_details
-                details.checks = complete_checks(details.checks, self.pharmacy_targets, {item.id: item for item in evidence},
-                                                 field=('specialty_details', 'checks'))
-            return output
-
+        check = specialist_validator(role, self.pharmacy_targets, evidence)
         if role == 'oncology_pharmacy':
             payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
         output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload, check=check, refs=refs)
@@ -389,6 +409,15 @@ class Run:
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
 
+        check = self.chair_validator(self.specialists, targets, checks, original=original, findings=findings)
+        draft, _ = self.generate(stage, 'orchestrator', schema, prompt, payload, check=check, refs=refs)
+        if draft and previous is not None:
+            self.revision_edits = self.last_submission.model_copy(deep=True)
+            self.revision_original = MDTDraft.model_validate(previous).model_copy(deep=True)
+            self.write('drafts/revision_edits.json', self.revision_edits)
+        return draft
+
+    def chair_validator(self, specialists, targets, checks, *, original=None, findings=()):
         def check(value):
             if original is not None:
                 indices = [i for field in DRAFT_SECTIONS for edit in getattr(value, field) for i in edit.finding_indices]
@@ -398,23 +427,20 @@ class Run:
                     raise OutputValidationError('link findings to the actual replacement no_action_reason')
             draft = apply_revision(original, value) if original is not None else value
             problems = []
-            for validator in (lambda d: validate_dispositions(d, self.specialists), validate_draft_structure):
+            for validator in (lambda d: validate_dispositions(d, specialists), validate_draft_structure):
                 try:
                     validator(draft)
                 except LocalError as exc:
                     problems.extend(exc.problems)
             if problems:
                 raise LocalError(*(revision_problems(original, value, problems) if original is not None else problems))
-            validate_refs(draft, {span.id for span in self.spans}, {item.id for item in self.evidence})
+            validate_refs(handoff_dump(draft), {span.id for span in self.spans}, {item.id for item in self.evidence})
             fresh_ids = {edit.replacement.action_id for edit in value.actions
                          if edit.replacement and edit.replacement.pharmacy_change} if original is not None else set()
             draft.actions = action_statuses(draft.actions, targets, checks, fresh_ids=fresh_ids)
             return draft
 
-        draft, _ = self.generate(stage, 'orchestrator', schema, prompt, payload, check=check, refs=refs)
-        if draft and previous is not None:
-            self.write('drafts/revision_edits.json', self.last_submission)
-        return draft
+        return check
 
     def non_specialist_isolations(self):
         return [item.notice() for record in self.stages
@@ -523,13 +549,14 @@ class Run:
         unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
                                          repeated=repeated) if prior else []
         review = ReviewRecord(run_id=self.run_dir.name, draft_sha256=payload['draft_sha256'],
-                            execution=record, findings=result.findings if result else [],
+                            execution=record, findings=result.findings if result else None,
                             verification_notes=notes,
                             unresolved_prior_findings=unresolved,
                             confirmed_pharmacy_actions=result.confirmed_pharmacy_actions if result else [],
                             resolved_prior_findings=result.resolved_prior_findings if isinstance(result, ReReviewOutput) else [])
         if result is not None:
             self.review_digests[stage] = digest(review)
+        self.review_history.append(review.model_copy(deep=True))
         return review
 
     def revise_once(self, prepared, initial, review):
@@ -546,10 +573,9 @@ class Run:
         initial_delta = self.delta_targets, self.delta_checks
         revision = self.review_changes(revision)
         self.write('drafts/revision.json', revision)
-        edits = DraftRevision.model_validate_json((self.run_dir / 'drafts/revision_edits.json').read_text(encoding='utf-8'))
-        reassessment = self.audit(revision, initial=initial, prior=review, edits=edits)
+        reassessment = self.audit(revision, initial=initial, prior=review, edits=self.revision_edits)
         self.write('drafts/revision_review.json', reassessment)
-        if reassessment.execution.execution_status == 'completed':
+        if self.audit_matches(revision, reassessment):
             return revision, reassessment
         self.delta_targets, self.delta_checks = initial_delta
         return initial, review
@@ -560,7 +586,7 @@ class Run:
         identifier = digest(draft)
         record = review.execution
         if (record.role != 'evidence_auditor' or record.stage not in {'evidence_auditor', 're_review'}
-                or record.execution_status != 'completed' or record.draft_sha256 != identifier
+                or record.execution_status != 'completed' or review.findings is None or record.draft_sha256 != identifier
                 or review.draft_sha256 != identifier or review.run_id != self.run_dir.name
                 or self.review_digests.get(record.stage) != digest(review)):
             return False
@@ -598,7 +624,11 @@ class Run:
             isolated.extend(draft.unresolved_items)
         if isolated:
             limitations.append(f'有 {len(isolated)} 个未核实的隔离条目，独审及各科需结合原件核查。')
-        safe = reviewed and not material and not incomplete and not isolated
+        delta_failed = any(r.stage == 'pharmacy_delta' and r.execution_status in {'failed', 'not_attempted'}
+                           for r in self.stages)
+        if delta_failed:
+            limitations.append('药学增量复核未完成，相关行动保留在科研稿中。')
+        safe = reviewed and not material and not incomplete and not isolated and not delta_failed
         patient = {span.id: span.text for span in self.spans}
         timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
@@ -647,31 +677,25 @@ class Run:
         if draft or self.specialists:
             full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
                                 execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
-            folder = self.run_dir / 'drafts'
-            history = [ReviewRecord.model_validate_json(path.read_bytes())
-                       for filename in ('initial_review.json', 'revision_review.json')
-                       if (path := folder / filename).is_file()]
-            edits = (DraftRevision.model_validate_json((folder / 'revision_edits.json').read_bytes())
-                     if (folder / 'revision_edits.json').is_file() else None)
-            original = MDTDraft.model_validate_json((folder / 'initial.json').read_bytes()) if edits else None
             research = report.model_copy(update={
                 'decision': reviewed_draft, 'specialists': full_specialists,
                 'limitations': [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)],
                 'specialist_dispositions': draft.specialist_dispositions if draft else [],
                 'isolated_items': isolated,
                 'pharmacy_delta_checks': self.delta_checks,
-                'audit_findings': [*review.findings, *review.unresolved_prior_findings] if reviewed else [],
-                'review_history': history, 'revision_edits': edits,
+                'audit_findings': [*review.findings, *review.unresolved_prior_findings] if reviewed else None,
+                'review_history': self.review_history, 'revision_edits': self.revision_edits,
                 'selected_review_stage': review.execution.stage if reviewed else None,
             })
             self.write('drafts/research_review.json', research)
             atomic_write_text(self.run_dir / 'drafts/research_review.md',
-                              render_markdown(research, research=True, initial=original, revision_edits=edits))
+                              render_markdown(research, research=True, initial=self.revision_original,
+                                              revision_edits=self.revision_edits))
         self.write('report.json', report)
         atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report),
                         selected_draft_sha256=report.selected_draft_sha256, review_status=review_status)
-        return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=len(self.budget.calls),
+        return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=self.budget.totals()[0],
                          tool_calls=len(self.budget.tool_operations))
 
     def execute(self):

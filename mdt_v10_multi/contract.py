@@ -10,10 +10,10 @@ from typing import Annotated, Literal, Union, get_args, get_origin
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypeAliasType
 
-from mdt_v10.models import StrictModel
+from .fields import OUTPUT, STAGES, WireModel, fields_for, handoff_dump
 from .interface import finding_id
 from .models import (ActionProposal, AuditFinding, ClinicalRoles, DraftRevision, EvidenceTask,
-                     MDTAction, MolecularEvidenceQuery, PharmacyCheck, Procedure, SpecialistDifference,
+                     MDTAction, MolecularEvidenceQuery, PharmacyCheck, Procedure, SpecialistAssessment, SpecialistDifference,
                      SpecialistDisposition, TOOL_ARGUMENTS)
 from .validation import validate_refs
 
@@ -33,6 +33,9 @@ def vocabulary(name, values):
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
     def __init__(self, stage, schema, refs, payload):
+        owner = next((base for base in schema.__mro__ if base in STAGES.values()), None)
+        if owner is None or STAGES.get(stage) is not owner:
+            raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
         self.paths = dict(refs.by_id)
         self.patient = frozenset(row['id'] for row in payload['patient_spans'])
@@ -43,15 +46,20 @@ class RequestContract:
         if {row['finding_id'] for row in findings} != self.findings.keys():
             raise ValueError('findings view does not match its original snapshot')
         self.rx = frozenset(row['id'] for row in payload.get('pharmacy_targets', []) if row['id'] in self.paths)
-        self.active_roles = {r.record.role for r in refs.specialists if r.opinion and r.record.execution_status == 'completed'}
-        self.specialist = {key for key, path in self.paths.items()
-                           if path.startswith('specialists/') and path.split('/')[1] in self.active_roles}
-        self.audit = {key for key, path in self.paths.items() if not key.startswith('RX')}
+        shown = payload.get('upstream_opinions', [])
+        visible_sources = set(attached_sources(shown))
+        self.active_roles = {r.record.role for r in refs.specialists if r.opinion and r.record.execution_status == 'completed'
+                             and refs.by_path[f'specialists/{r.record.role}'] in visible_sources}
+        self.specialist = {key for key in visible_sources if key in self.paths
+                           and self.paths[key].startswith('specialists/')
+                           and self.paths[key].split('/')[1] in self.active_roles}
+        self.audit = {key for key, path in self.paths.items() if not key.startswith('RX')
+                      and (not path.startswith('specialists/') or key in visible_sources)}
         # Canonical positions belong to the original snapshot, independent of display order.
         self.originals = {}
         self.actions = {}
         for section, rows in payload.get('draft_to_revise', {}).items():
-            if section not in DraftRevision.model_fields or not isinstance(rows, list):
+            if section not in OUTPUT[DraftRevision] or not isinstance(rows, list):
                 continue
             labels = [row['target_id'] for row in rows]
             indices = refs.originals.get(section, {})
@@ -70,7 +78,8 @@ class RequestContract:
         self.schema = self._model(schema)
 
     def validate_sources(self, value):
-        validate_refs(value, self.patient, self.evidence)
+        visible = handoff_dump(value) if isinstance(value, BaseModel) else value
+        validate_refs(visible, self.patient, self.evidence)
 
     def dependent_edits(self, section, indices, action_keys, *, pending_keys):
         """Only missing edits to these original dependents may be appended to the first answer."""
@@ -88,15 +97,22 @@ class RequestContract:
         return Annotated[list[constrained], Field(min_length=len(targets), max_length=len(targets))]
 
     def _type(self, annotation):
+        if isinstance(annotation, TypeAliasType):
+            projected = self._type(annotation.__value__)
+            return annotation if projected == annotation.__value__ else projected
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             return self._model(annotation)
         args = get_args(annotation)
         origin = get_origin(annotation)
+        if origin is Annotated:
+            return Annotated[self._type(args[0]), *args[1:]]
         if origin is list:
             return list[self._type(args[0])]
         if origin in (Union, UnionType):
             return reduce(or_, (self._type(member) for member in args))
-        return annotation
+        if origin is Literal or annotation in (str, int, bool, float, type(None)):
+            return annotation
+        raise TypeError('Unreviewed model-facing field type')
 
     def _task(self):
         branches = []
@@ -110,35 +126,38 @@ class RequestContract:
             elif provider == 'oncokb':
                 fields['molecular'] = (self._model(MolecularEvidenceQuery), ...)
                 fields['p_refs'] = (list[self.domains['p_refs']], Field(min_length=1))
-            branches.append(create_model(provider.title() + 'Task', __base__=StrictModel, **fields))
+            branches.append(create_model(provider.title() + 'Task', __base__=WireModel, **fields))
         return Annotated[Union[tuple(branches)], Field(discriminator='provider')]
 
     def _model(self, model, section=None):
         key = (model, section)
         if key not in self._models:
-            if model is EvidenceTask:
+            allowed = fields_for(model, OUTPUT)
+            bound = {'role'} if issubclass(model, SpecialistAssessment) else set()
+            if any(f.is_required() and k not in allowed and k not in bound for k, f in model.model_fields.items()):
+                raise TypeError(f'Missing runtime binding for a required internal field on {model.__name__}')
+            if issubclass(model, EvidenceTask):
                 self._models[key] = self._task()
             else:
                 name = section.title().replace('_', '') + 'Edit' if section else model.__name__
-                self._models[key] = create_model(name, __base__=StrictModel, **self._fields(model, section=section))
+                self._models[key] = create_model(name, __base__=WireModel, **self._fields(model, section=section))
         return self._models[key]
 
     def _fields(self, model, *, section=None, names=None):
         fields = {}
-        for name, field in model.model_fields.items():
+        for name in fields_for(model, OUTPUT):
             if names is not None and name not in names:
                 continue
-            if name in ('pharmacy_match', 'pharmacy_review_status', 'pharmacy_procedure', 'unresolved_items'):
-                continue
-            if name == 'role' and self.stage in ClinicalRoles and 'specialty_details' in model.model_fields:
-                continue
+            field = model.model_fields[name]
+            if field.alias or field.validation_alias or field.serialization_alias:
+                raise TypeError(f'Unreviewed field alias on {model.__name__}.{name}')
             definition = copy(field)
             if name == 'execution_status' and self.stage in ClinicalRoles:
                 name, annotation = 'applicability', Literal['applicable', 'not_applicable']
                 definition = Field(default='applicable', description='Clinical applicability of this specialty.')
             elif name in ('p_refs', 'e_refs', 'corpus_ids', 'confirmed_pharmacy_actions'):
                 annotation = list[self.domains[name]]
-            elif model is DraftRevision and get_origin(field.annotation) is list and 'finding_indices' not in name:
+            elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]
                 annotation = list[self._model(item, section=name)]
             elif section and name == 'index':
@@ -149,10 +168,10 @@ class RequestContract:
                 name = {'resolved_prior_findings':'resolved_finding_ids'}.get(name, name.replace('indices', 'ids'))
                 annotation = list[self.domains['findings']]
                 definition.description = 'Distinct references attached to the original findings.'
-            elif model is MDTAction and name == 'action_id':
+            elif issubclass(model, MDTAction) and name == 'action_id':
                 name, annotation = 'action_key', ActionKey | None
                 definition = Field(default=None, description='Optional short semantic key for links in this submission.')
-            elif model is SpecialistDifference and name == 'roles':
+            elif issubclass(model, SpecialistDifference) and name == 'roles':
                 annotation = list[vocabulary('CompletedSpecialty', self.active_roles)]
             elif name == 'action_ids':
                 name = 'action_refs'
@@ -160,11 +179,23 @@ class RequestContract:
                 annotation = list[element]
                 definition.description = 'References to original actions or semantic keys from this answer.'
             elif issubclass(model, ActionProposal) and name == 'procedure':
-                annotation = Procedure | None
-            elif name == 'target' and model in (AuditFinding, PharmacyCheck, SpecialistDisposition):
-                annotation = self.domains[{AuditFinding:'audit', PharmacyCheck:'rx', SpecialistDisposition:'s'}[model]]
+                annotation = self._model(Procedure) | None
+            elif name == 'target' and issubclass(model, (AuditFinding, PharmacyCheck, SpecialistDisposition)):
+                domain = 'audit' if issubclass(model, AuditFinding) else 'rx' if issubclass(model, PharmacyCheck) else 's'
+                annotation = self.domains[domain]
                 definition.description = 'Exact reference supplied alongside the corresponding item.'
             else:
                 annotation = self._type(field.annotation)
             fields[name] = (annotation, definition)
         return fields
+
+
+def attached_sources(value):
+    if isinstance(value, dict):
+        if 'source_id' in value:
+            yield value['source_id']
+        for child in value.values():
+            yield from attached_sources(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from attached_sources(child)
