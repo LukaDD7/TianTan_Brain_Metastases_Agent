@@ -242,7 +242,8 @@ def test_two_runs_keep_evidence_opinions_and_audits_separate(tmp_path, monkeypat
         (folder / 'manifest.json').write_text(json.dumps(manifest))
 
     settings = MultiConfig(api_base='https://workflow.invalid/v1', reasoning_effort='low',
-                           external_tools=[], guideline_manifest=str(folder / 'manifest.json'))
+                           external_tools=[], guideline_manifest=str(folder / 'manifest.json'),
+                           chair_interface='legacy')
     adapter = StageBoyue(settings, api_key='offline-placeholder')
     runs = []
     final = Run.finalize

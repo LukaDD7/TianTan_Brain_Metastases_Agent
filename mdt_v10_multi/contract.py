@@ -10,9 +10,11 @@ from typing import Annotated, Literal, Union, get_args, get_origin
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from typing_extensions import TypeAliasType
 
+from .chair_schema import (ChairAction, ChairDisposition, ChairParameter, ChairSynthesis, OverallAssessment,
+                           SemanticKey, UnresolvedIssue)
 from .fields import OUTPUT, STAGES, WireModel, fields_for, handoff_dump
 from .interface import finding_id
-from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairStatus, ChairStatusAdoption,
+from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
                      ChairTimelineAdoption, ClinicalRoles, DraftRevision, EvidenceTask, MDTAction, MDTDraft,
                      MolecularEvidenceQuery, PatientFinding, PharmacyCheck, Procedure, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
@@ -61,7 +63,7 @@ def vocabulary(name, values):
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
     def __init__(self, stage, schema, refs, payload):
-        legacy_chair = stage == 'orchestrator' and schema is MDTDraft
+        legacy_chair = stage == 'orchestrator' and issubclass(schema, MDTDraft)
         owner = schema if legacy_chair else next((base for base in schema.__mro__ if base in STAGES.values()), None)
         if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
@@ -77,6 +79,21 @@ class RequestContract:
         self.rx = frozenset(row['id'] for row in payload.get('pharmacy_targets', []) if row['id'] in self.paths)
         shown = payload.get('upstream_opinions', [])
         visible_sources = set(attached_sources(shown))
+        completed_view = [row for row in shown if isinstance(row, dict) and row.get('opinion') is not None
+                          and row.get('execution_status') == 'completed']
+        self.chair_basis = frozenset(ref for ref in attached_sources(completed_view)
+                                     if isinstance(ref, str) and len(ref) >= 4
+                                     and ref.startswith('S') and ref[1:].isdigit())
+        shared_basis = getattr(refs, 'chair_basis_refs', None)
+        if issubclass(schema, ChairSynthesis) and shared_basis is not None:
+            self.chair_basis &= frozenset(shared_basis)
+        judgment_rows = payload.get('independent_judgments', [])
+        judgment_keys = [row.get('judgment_key') for row in judgment_rows if isinstance(row, dict)]
+        if len(judgment_keys) != len(judgment_rows) or any(not isinstance(key, str) for key in judgment_keys):
+            raise ValueError('independent_judgments view requires string judgment keys')
+        if len(judgment_keys) != len(set(judgment_keys)):
+            raise ValueError('independent_judgments view contains duplicate judgment keys')
+        self.judgments = frozenset(judgment_keys)
         self.active_roles = {r.record.role for r in refs.specialists if r.opinion and r.record.execution_status == 'completed'
                              and refs.by_path[f'specialists/{r.record.role}'] in visible_sources}
         self.specialist = {key for key in visible_sources if key in self.paths
@@ -114,6 +131,7 @@ class RequestContract:
             ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', self.findings),
             ('rx', 'PharmacyTargetId', self.rx), ('s', 'SpecialistItem', self.specialist),
             ('audit', 'AuditTarget', self.audit), ('existing_action', 'OriginalAction', self.actions),
+            ('chair_basis', 'ChairBasisRef', self.chair_basis), ('judgment', 'IndependentJudgment', self.judgments),
             ('status_adoption', 'StatusAdoption', self.adoptions['current_status']),
             ('timeline_adoption', 'TimelineAdoption', self.adoptions['timeline']),
             ('confirmed_pharmacy_actions', 'ReviewedAction', payload.get('eligible_pharmacy_action_ids', [])))}
@@ -205,6 +223,17 @@ class RequestContract:
                 definition = Field(default='applicable', description='Clinical applicability of this specialty.')
             elif name in ('p_refs', 'e_refs', 'corpus_ids', 'confirmed_pharmacy_actions'):
                 annotation = list[self.domains[name]]
+            elif name == 'basis_refs' and issubclass(model, (OverallAssessment, ChairDisposition, ChairParameter, ChairAction)):
+                annotation = list[self.domains['chair_basis']]
+                definition.description = 'Exact S references attached to visible completed-specialist items in this request.'
+            elif name == 'judgment_key' and issubclass(model, ChairDisposition):
+                annotation = self.domains['judgment']
+                definition = Field(description='Exact judgment key from independent_judgments in this request.')
+            elif name == 'related_judgment_keys' and issubclass(model, ChairDisposition):
+                annotation = list[self.domains['judgment']]
+                definition.description = 'Judgment keys from the same independent_judgments snapshot.'
+            elif name == 'depends_on' and issubclass(model, ChairAction) or name == 'action_keys' and issubclass(model, UnresolvedIssue):
+                annotation = list[SemanticKey]
             elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]
                 annotation = list[self._model(item, section=name)]

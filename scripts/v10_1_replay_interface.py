@@ -85,7 +85,10 @@ def capture(run, invoke):
     context = {}
     def intercept(stage, role, schema, prompt_file, payload, *, check, refs=None):
         refs = refs or LocalReferences()
-        recovery = CandidateRecovery(stage, schema, refs, payload, validate=check)
+        from mdt_v10_multi.chair_schema import ChairSynthesis
+        from mdt_v10_multi.recovery import SemanticChairRecovery
+        recovery_type = SemanticChairRecovery if stage == 'orchestrator' and schema is ChairSynthesis else CandidateRecovery
+        recovery = recovery_type(stage, schema, refs, payload, validate=check)
         context.update(stage=stage, refs=refs, schema=schema, payload=payload, recovery=recovery,
                        prompt=stage_prompt((PROMPTS / prompt_file).read_text(), payload, stage))
         raise Captured()

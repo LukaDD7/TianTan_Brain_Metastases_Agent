@@ -1,6 +1,6 @@
 # TianTan Brain Metastases MDT Agent · V10.1 协作协议
 
-> **当前分支** `v10-multi-specialist-mdt`
+> **当前分支** `v10.1-chair-cognitive-redesign`（基线分支 `v10-multi-specialist-mdt`）
 > **实施契约** [`TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md`](TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md)
 
 医院交付需要独立运行 Imaging、Primary Oncology、Molecular Pathology、Neurosurgery、Radiation、Oncology Pharmacy、Evidence Auditor 和 MDT Orchestrator。V10.1 简化各角色的工程执行、专科交接和审核。先按 [迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) 做设计和合成验证。实施改动后做一次独立对抗式复核，核对角色隔离、来源、失败路径、预算与最终报告所对应的审阅。真实病例及运行材料留在授权本地环境。
@@ -26,6 +26,7 @@ Before adding retries, prompts, or schema fields to fix an Agent output error, a
 
 ## V10.1 Provider 调用与恢复
 
+- Chair 默认使用 `ChairSynthesis` 临床语义接口：模型只提交整体判断、独立专科判断处置、MDT 行动和未决问题；`judgment_key`、请求局部 `action_key/depends_on` 与 S `basis_refs` 是最小语义指针。P/E 管理、正式 Action ID、时间线、对象装配和药学执行状态由 Runtime 负责。`chair_assembly.py` 生成 canonical `MDTDraft`，后续药学增量、修订、独立审核和 Readiness Gate 不变。跨专科新综合的来源保持 unresolved，禁止程序猜测临床证据关系。`chair_interface=legacy` 与 `chair_projection=False` 仅用于受控对照和历史回归，默认生产路径为语义接口加保留矩阵验证后的输入投影。
 - 模型可见字段、嵌套对象、工具参数和交接视图须有明确的字段清单与规范对象映射。首答和定点修复使用同一来源快照。新增内部字段须测试实际发出的 Schema、提示与下游证据可见性。
 - Transport Retry、Structured Repair、Full Regeneration、Semantic Revision 分别计量。传输层仅重发冻结的同一逻辑请求，为每次发送分配独立尝试 ID。每次重发都要核对错误类别、Retry-After、阶段时间、物理请求和 Token 预算、下游预留及独立重试上限。
 - 传输记录保留指纹、已观察阶段、底层异常类型和 errno、状态码与经筛选的响应头。送达或处理不确定时标记 `outcome_unknown`。没有正式幂等保证时重发须标记 `duplicate_possible`。费用和用量只采信 Provider 实报。

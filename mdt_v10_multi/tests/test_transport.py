@@ -19,7 +19,8 @@ from mdt_v10_multi.models import ImagingAssessment, Preparation
 
 def fixture_run(tmp_path, **changes):
     settings = MultiConfig(**{'api_base': 'https://synthetic.invalid/v1', 'budget_mode': 'bounded',
-                              'max_output_tokens': 512, 'request_timeout_seconds': 4, **changes})
+                              'max_output_tokens': 512, 'request_timeout_seconds': 4,
+                              'chair_interface': 'legacy', **changes})
     return Run(settings, tmp_path, StageBoyue(settings, api_key='synthetic-key'),
                input_bytes=b'SYNTHETIC_TEST_ONLY Synthetic Patient A.', clinical_as_of=None, knowledge_cutoff=None)
 

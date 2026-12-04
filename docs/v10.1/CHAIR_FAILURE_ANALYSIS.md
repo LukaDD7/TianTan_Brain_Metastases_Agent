@@ -113,3 +113,147 @@
 4. 每一层独立计量；前一层成功不自动给后一层加分。
 5. 定点修复只能要求模型补缺失临床字段，不能让 Runtime 根据 reasoning 或相似文本补写 arguments。
 6. 原始 Provider 响应必须完整保留，即使候选被拒；修复失败不得静默接受退化原文。
+
+## 7. 原始回执精确复核补充（2026-12-04）
+
+本节不改变上述历史结论，只补充可直接重算的原始证据。本次复核分支为 `v10.1-chair-cognitive-redesign`，基线 `ccb339a60c3ba6fb37f36ca7d12b2a15f2d76b57`；未联网、未运行 Provider、未修改任何回执。
+
+### 7.1 实际文件位置与校验权威
+
+实验根目录以下记为 `<EXP>`：
+
+`workspace/traces/v10_1_chair_semantic_reliability_20261204/frozen_9cf6cd0/controlled_experiment/`
+
+每次调用的实际文件布局是：
+
+- 请求：`<EXP>/invocations/<invocation>/roles/orchestrator/provider_requests.json`；
+- 原始响应：`<EXP>/invocations/<invocation>/provider_outputs.json`，不在 `roles/orchestrator/` 内；
+- 冻结 Schema：`<EXP>/revised_schema.json`。本轮未发现任务描述所示的 `revised_context/schema/` 子目录，实际输入文件为 `revised_context.json` 与 `revised_schema.json`。
+
+四个请求文件和四个响应文件均为含一条记录的 JSON array。逐次取请求的 `body.tools[0].function.parameters` 作为实际发送 Schema，取响应的 `wire_arguments` 解析后直接校验；四次请求内 Schema 均与 `revised_schema.json` 完全相等，因此没有用另一个本地模型 Schema 替代历史请求 Schema。校验器为 Python `jsonschema 4.19.2`，由 `validators.validator_for(schema)` 选择。
+
+### 7.2 Function 外层、strict 与 Schema 是三个独立结果
+
+| 调用 | 请求 body 递归搜索 `strict` key | function 名匹配 | arguments JSON object | finish reason | 实际 Schema 错误 |
+|---|---|---:|---:|---|---:|
+| B1 | 无 | 是 | 是 | `tool_calls` | 53 |
+| D1 | 无 | 是 | 是 | `tool_calls` | 5 |
+| D2 | 无 | 是 | 是 | `tool_calls` | 13 |
+| B2 | 无 | 是 | 是 | `tool_calls` | 38 |
+
+四次的 `body.tools[0].function` 均只有 `name`、`description`、`parameters`，没有显式 `strict: true`，也没有 `strict: false`；递归搜索整个请求 body 同样没有 `strict` key。因此准确结论是“**四次请求均未显式传递 strict 参数**”，不能进一步断言 Provider 服务端没有任何内部约束，也不能据此认定补加 strict 就会修复正文退化或重复。
+
+所有 Schema 错误均为 required 属性缺失，精确路径如下：
+
+| 调用 | `sequence` | `specialist_differences` | `specialist_dispositions` |
+|---|---|---|---|
+| B1 | `[0..3]` 各缺 `statement/action_refs`，共 8 | `[0..2]` 各缺 `statement/roles`，共 6 | `[0..12]` 各缺 `statement/target/disposition`，共 39 |
+| D1 | `[0]` 缺 `statement/action_refs`，共 2 | 0 | `[0]` 缺 `statement/target/disposition`，共 3 |
+| D2 | `[0..3]` 各缺 `statement/action_refs`，共 8 | `[0]` 缺 `statement/roles`，共 2 | `[0]` 缺 `statement/target/disposition`，共 3 |
+| B2 | `[0..5]` 各缺 `statement/action_refs`，共 12 | `[0]` 缺 `statement/roles`，共 2 | `[0..7]` 各缺 `statement/target/disposition`，共 24 |
+
+所以四次均可记为 function-call 外层完成，但 Schema 通过为 **0/4**；不能把 `finish_reason=tool_calls` 或函数名匹配记作任务成功。
+
+### 7.3 D1/D2 单字与重复的精确原始值
+
+单字判定使用解析后的字符串长度恰好为 1，不是人工概括：
+
+| 调用 | 原始路径 | 按数组顺序的值 | 单字字段数 |
+|---|---|---|---:|
+| D1 | `actions[0..5].action` | `由、调、获、由、安、在` | 6/6 |
+| D1 | `actions[0..5].rationale` | `两、缺、当、间、当、当` | 6/6 |
+| D2 | `actions[0..3].action` | `调、药、正、重` | 4/4 |
+| D2 | `actions[0..3].rationale` | `左、云、患、左` | 4/4 |
+
+D1 两处引用数组按精确字符串去重，结果和全部频次如下：
+
+| 原始路径 | 总项数 | unique | 精确频次 |
+|---|---:|---:|---|
+| `sequence[0].p_refs` | 297 | 7 | `P0008=291`；`P0002/P0003/P0004/P0005/P0006/P0007` 各 1 |
+| `specialist_dispositions[0].p_refs` | 264 | 7 | `P0005=247`、`P0004=5`、`P0008=3`、`P0006=3`、`P0002=2`、`P0007=2`、`P0003=2` |
+
+D2 的 `actions[3].risks` 共 **3,358** 项，精确字符串仅 **15** 种。除 `活=1` 外，其余 **14 种全部是冻结 Schema 的 `$defs.MDTAction.properties` 字段名**：
+
+| 值 | 次数 | 值 | 次数 |
+|---|---:|---|---:|
+| `risks` | 422 | `rationale` | 421 |
+| `prerequisites` | 212 | `pharmacy_conditions` | 211 |
+| `p_refs` | 211 | `priority` | 210 |
+| `intent` | 210 | `kind` | 210 |
+| `action_key` | 209 | `parameters` | 209 |
+| `alternatives` | 208 | `action` | 208 |
+| `components` | 208 | `procedure` | 208 |
+| `活` | 1 |  |  |
+
+`MDTAction` 共 16 个属性；没有出现在该 risks 唯一值集合中的两个属性是 `e_refs` 和 `pharmacy_change`。字段名进入 risks 是原始输出的直接词法证据，但仍不能单凭这一事实区分模型解码、Provider 工具层序列化或 constrained decoding 的内部贡献。
+
+### 7.4 为什么低 Schema 错误数仍不是“接近成功”
+
+冻结 Schema 对 `MDTAction.action` 和 `rationale` 只要求 `type=string`、`minLength=1`、`pattern=\S`；单字均合法。`MDTAction.risks` 只要求字符串数组，未设 `uniqueItems` 或 `maxItems`；上述 `p_refs` 数组也未设唯一性或上限。因此：
+
+- D1 的 12 个单字字段、两处数百项重复引用均不增加 Schema 错误数；
+- D2 的 8 个单字字段和 3,358 项 risks 也不增加 Schema 错误数；
+- D1 的 5 个 Schema 错误只说明 required 缺失较少，绝不代表语义完成度高；
+- Schema、内容充分性、重复防护和临床安全必须分别验收，不能以一个总分或 function 成功代替。
+
+字符数均按 Python `len(wire_arguments)` 的 Unicode 字符计数，不是 UTF-8 字节数或 Provider token 数。unique 和频次均按解析后数组元素的精确字符串相等计算，不作语义去重。
+
+### 7.5 可复现离线方法
+
+在仓库根目录执行以下只读命令即可重建本节的核心计数；它不写入文件、不访问网络：
+
+```bash
+python3 - <<'PY'
+import json
+from collections import Counter
+from pathlib import Path
+from jsonschema import validators
+
+root = Path("workspace/traces/v10_1_chair_semantic_reliability_20261204/frozen_9cf6cd0/controlled_experiment")
+calls = [
+    ("B1", "20261203T201954_8364f6b53a1e"),
+    ("D1", "20261203T202039_29019e6fffcb"),
+    ("D2", "20261203T202339_0166d5cfda1a"),
+    ("B2", "20261203T202916_1b4b39de347b"),
+]
+frozen = json.loads((root / "revised_schema.json").read_text())
+
+def has_strict(value):
+    if isinstance(value, dict):
+        return "strict" in value or any(has_strict(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_strict(v) for v in value)
+    return False
+
+for label, invocation in calls:
+    directory = root / "invocations" / invocation
+    request = json.loads((directory / "roles/orchestrator/provider_requests.json").read_text())[0]
+    output = json.loads((directory / "provider_outputs.json").read_text())[0]
+    body = request["body"]
+    schema = body["tools"][0]["function"]["parameters"]
+    arguments = json.loads(output["wire_arguments"])
+    validator = validators.validator_for(schema)(schema)
+    errors = sorted(validator.iter_errors(arguments), key=lambda e: list(e.absolute_path))
+    groups = Counter(e.absolute_path[0] for e in errors)
+    print(label, "strict=", has_strict(body), "schema_eq=", schema == frozen,
+          "chars=", len(output["wire_arguments"]), "errors=", len(errors),
+          "groups=", dict(groups), "finish=", output["finish_reason"],
+          "function_match=", output["expected_function"] == output["returned_function"])
+    for error in errors:
+        print("ERROR", list(error.absolute_path), error.message)
+    if label in {"D1", "D2"}:
+        print("action=", [a["action"] for a in arguments["actions"]])
+        print("rationale=", [a["rationale"] for a in arguments["actions"]])
+    if label == "D1":
+        print("sequence[0].p_refs=", Counter(arguments["sequence"][0]["p_refs"]))
+        print("dispositions[0].p_refs=",
+              Counter(arguments["specialist_dispositions"][0]["p_refs"]))
+    if label == "D2":
+        risks = arguments["actions"][3]["risks"]
+        counts = Counter(risks)
+        print("risks total/unique=", len(risks), len(counts), "counts=", counts)
+        print("schema field names=", sorted(set(counts) & set(schema["$defs"]["MDTAction"]["properties"])))
+PY
+```
+
+该 replay 只验证历史响应的结构和描述性内容，不产生新的 Provider 样本，不验证 Runtime 后续 binding、临床正确性或新接口效果。

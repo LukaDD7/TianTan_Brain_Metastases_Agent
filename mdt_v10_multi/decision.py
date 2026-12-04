@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pydantic import BaseModel
+
 from mdt_v10.llm import OutputValidationError
 
 from .fields import handoff_dump
+from .models import EvidenceParameter
 from .pharmacy import needs_pharmacy_review
 from .validation import LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems
 
@@ -29,6 +32,19 @@ def specialist_targets(specialists):
                     targets.extend(f'{base}/{field}/{index}' for index in range(len(items)))
                 elif items is not None:
                     targets.append(f'{base}/{field}')
+
+        def parameter_targets(value, path):
+            if isinstance(value, EvidenceParameter):
+                targets.append(path)
+                return
+            if isinstance(value, list):
+                for index, item in enumerate(value):
+                    parameter_targets(item, f'{path}/{index}')
+            elif isinstance(value, BaseModel):
+                for field in type(value).model_fields:
+                    parameter_targets(getattr(value, field), f'{path}/{field}')
+
+        parameter_targets(run.opinion, prefix)
     return targets
 
 

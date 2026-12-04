@@ -44,7 +44,7 @@ def valid_probe_result(body):
 def test_boyue_campaign_has_one_shared_nonresetting_cap(tmp_path, monkeypatch, retry):
     settings = MultiConfig(api_base='https://' + smoke.HOST + '/v1', budget_mode='bounded', reasoning_effort='low',
                  max_model_requests=8,max_transport_retries=1,max_output_tokens=512,max_total_output_tokens=4096,
-                 max_tool_calls=0,max_http_calls=0)
+                 max_tool_calls=0,max_http_calls=0,chair_interface='legacy')
     def handle(req, body, n):
         assert body['max_tokens'] == 512 and smoke.MARKER in body['messages'][0]['content']
         if retry and n == 1:
@@ -55,7 +55,8 @@ def test_boyue_campaign_has_one_shared_nonresetting_cap(tmp_path, monkeypatch, r
     result = smoke.campaign(directory, settings, StageBoyue(settings, api_key='never-print-secret'))
     assert len(gateway.requests) == result['requests'] == 8
     assert result['observed_usage']['transport_retries'] == int(retry) and result['observed_usage']['tool_calls'] == 0
-    assert all(r['status'] == 'VERIFIED' for r in result['probes'][:7]), result['probes']
+    assert all(r['status'] == 'VERIFIED' for r in result['probes'][:7]), [
+        (r['probe'], r['status'], r.get('error_type')) for r in result['probes']]
     assert result['probes'][7]['status'] == ('NOT RUN' if retry else 'VERIFIED')
     assert 'never-print-secret' not in (directory / 'receipt.json').read_text()
     with pytest.raises(FileExistsError):

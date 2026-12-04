@@ -175,7 +175,8 @@ def test_campaign_allocations_are_isolated_and_cannot_exceed_outer_cap(tmp_path)
 def test_governed_complete_workflow_covers_conditional_recovery_and_review(tmp_path, monkeypatch):
     from workflow_gateway import FIXTURES, WorkflowGateway, add_chair_target, run_fixture
     settings = MultiConfig(api_base='https://workflow.invalid/v1', budget_mode='governed', reasoning_effort='low',
-                           external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'))
+                           external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'),
+                           chair_interface='legacy')
     gateway = WorkflowGateway(monkeypatch, add_chair_target)
     result = run_fixture(tmp_path, settings=settings)
     assert result.report.status == 'restricted'

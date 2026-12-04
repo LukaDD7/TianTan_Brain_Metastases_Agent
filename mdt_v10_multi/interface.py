@@ -65,9 +65,23 @@ class LocalReferences:
                                              for i, item in enumerate(value)]
                         elif path in self.by_path:
                             fields[field] = self._label(path, value, 'source_id')
+                self._label_parameters(opinion, base)
                 record['opinion'] = opinion
             result.append(record)
         return result
+
+    def _label_parameters(self, value, path):
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                self._label_parameters(item, f'{path}/{index}')
+            return
+        if not isinstance(value, dict):
+            return
+        if path in self.by_path and {'name', 'value', 'conditions', 'e_refs'} <= set(value):
+            value.update(self._label(path, value, 'source_id'))
+            return
+        for field, item in value.items():
+            self._label_parameters(item, f'{path}/{field}')
 
     def _label(self, path, value, key):
         row = dict(value) if isinstance(value, dict) else {'value': value}

@@ -14,6 +14,9 @@ from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
 from .fields import TIMING, WireModel
+from .chair_assembly import _index_sources, assemble_chair_draft, dependency_isolation_closure
+from .chair_schema import ChairSynthesis
+from .semantic import validate_semantics
 from .content import chair_content_problems, specialist_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
@@ -254,6 +257,11 @@ class TimingCorrection(WireModel):
 
 
 class CandidateRecovery:
+    def __new__(cls, stage, schema, refs, payload, **kwargs):
+        if cls is CandidateRecovery and stage == 'orchestrator' and schema is ChairSynthesis:
+            return super().__new__(SemanticChairRecovery)
+        return super().__new__(cls)
+
     def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
@@ -878,3 +886,286 @@ class CandidateRecovery:
                 original_json=original_item(path))
                 for path, reasons in sorted(removed.items())]
             return result
+
+
+class SemanticChairRecovery(CandidateRecovery):
+    """Recover request-local clinical semantics, then assemble the canonical Chair draft."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.semantic_report = {'status': 'PASS', 'findings': []}
+        self.assembly_result = None
+        self.provenance = {}
+
+    def _semantic_input(self, candidate):
+        return deepcopy(candidate)
+
+    @staticmethod
+    def _find_value(value, target, path=()):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                found = SemanticChairRecovery._find_value(child, target, (*path, key))
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                found = SemanticChairRecovery._find_value(child, target, (*path, index))
+                if found is not None:
+                    return found
+        elif value == target:
+            return path
+        return None
+
+    def _assembly_problem(self, error, semantic, slots):
+        reason = str(error)
+        path = None
+        annotation = str
+        category = 'assembly'
+        dependent_rows = ()
+        if reason.startswith('missing dispositions for independent judgments:'):
+            expected = {row['judgment_key'] for row in self.payload.get('independent_judgments', [])}
+            submitted = {row.get('judgment_key') for row in semantic.get('specialist_dispositions', [])
+                         if isinstance(row, dict)}
+            path = ('specialist_dispositions',)
+            annotation = slots[path][0]
+            dependent_rows = tuple(range(len(expected - submitted)))
+            category = 'append_items'
+            reason = 'Append exactly one disposition for each missing independent judgment; preserve existing dispositions.'
+        else:
+            token = reason.rsplit(': ', 1)[-1]
+            for prefix in ('unknown S reference: ', 'whole specialist opinion cannot be used as an atomic basis: ',
+                           'unknown judgment_key: ', 'unknown related judgment_key: ',
+                           'duplicate disposition for judgment_key: '):
+                if reason.startswith(prefix):
+                    reference = reason[len(prefix):]
+                    path = self._find_value(semantic, reference)
+                    break
+            if path is None and reason == 'exact adoption requires an S object with a statement':
+                path = ('overall_assessment', 'basis_refs')
+            elif path is None and reason.startswith(('unknown action_key dependency: ',
+                                                     'unknown action_key in unresolved issue: ')):
+                found = self._find_value(semantic, token)
+                path = found[:-1] if found else None
+            elif path is None and reason.startswith(('duplicate dependency on ', 'self dependency on ',
+                                                     'action dependency cycle includes ')):
+                found = self._find_value(semantic, token)
+                path = (*found[:-1], 'depends_on') if found else None
+            elif path is None and reason == 'duplicate action_key in unresolved issue':
+                path = ('unresolved_issues', 0, 'action_keys')
+                for i, issue in enumerate(semantic.get('unresolved_issues', [])):
+                    keys = issue.get('action_keys', [])
+                    if len(keys) != len(set(keys)):
+                        path = ('unresolved_issues', i, 'action_keys')
+                        break
+            elif path is None and reason == 'duplicate action_key':
+                seen = set()
+                for i, action in enumerate(semantic.get('actions', [])):
+                    key = action.get('action_key')
+                    if key in seen:
+                        path = ('actions', i, 'action_key')
+                        break
+                    seen.add(key)
+            elif path is None and reason.startswith('overall assessment requires'):
+                path = ('overall_assessment', 'basis_refs')
+            elif path is None and reason.startswith('action ') and 'requires at least one P reference' in reason:
+                key = reason.split()[1]
+                path = self._find_value(semantic, key)
+                path = (*path[:-1], 'basis_refs') if path else ('actions',)
+            elif path is None and reason.startswith('parameter '):
+                name = reason.split()[1]
+                for i, action in enumerate(semantic.get('actions', [])):
+                    for j, parameter in enumerate(action.get('parameters', [])):
+                        if parameter.get('name') == name:
+                            path = ('actions', i, 'parameters', j, 'basis_refs')
+                            break
+                    if path:
+                        break
+            elif path is None and reason.startswith('difference requires'):
+                path = self._find_value(semantic, token) or ('specialist_dispositions',)
+            if path and path in slots:
+                annotation = slots[path][0]
+            elif path and path[:-1] in slots:
+                annotation = slots[path[:-1]][0]
+            else:
+                raise OutputValidationError(f'unmapped Chair assembly rejection: {reason}') from error
+        isolate = path[:2] if len(path) >= 2 and path[0] == 'actions' and isinstance(path[1], int) else None
+        return Problem(path, reason, annotation, isolate, category=category, dependent_rows=dependent_rows)
+
+    @staticmethod
+    def _canonical_path(path):
+        if not path:
+            return path
+        section = path[0]
+        mapping = {
+            'current_status': ('overall_assessment', 'statement'),
+            'decision_gaps': 'unresolved_issues',
+        }
+        if section == 'current_status':
+            return mapping[section]
+        if section in mapping:
+            return (mapping[section], *path[1:])
+        if section == 'specialist_differences':
+            return ('specialist_dispositions', *path[1:])
+        if section == 'sequence':
+            return ('actions', *path[1:])
+        if section == 'actions' and path[-1] in {'p_refs', 'e_refs'}:
+            return (*path[:-1], 'basis_refs')
+        return path
+
+    def _schema_rule_problem(self, error, slots):
+        loc = tuple(error.get('loc', ()))
+        message = error.get('msg', '')
+        targets = (
+            ('exact adoption requires exactly one S basis reference', ('overall_assessment', 'basis_refs')),
+            ('new overall synthesis requires an S basis reference', ('overall_assessment', 'basis_refs')),
+            ('correct requires an explicit S basis reference', (*loc, 'basis_refs')),
+            ('difference requires related_judgment_keys', (*loc, 'related_judgment_keys')),
+            ('related_judgment_keys requires difference', (*loc, 'difference')),
+            ('depends_on requires coordination', (*loc, 'coordination')),
+            ('no_action_reason must be null when actions are present', ('no_action_reason',)),
+            ('empty actions requires an explicit no_action_reason', ('no_action_reason',)),
+        )
+        target = next((path for text, path in targets if text in message), None)
+        if target is None or target not in slots:
+            raise OutputValidationError(f'unmapped semantic Chair rule rejection: {message}')
+        isolate = target[:2] if len(target) >= 2 and target[0] == 'actions' and isinstance(target[1], int) else None
+        return Problem(target, message, slots[target][0], isolate, category='business_rule')
+
+    def _validated(self, candidate):
+        semantic = deepcopy(candidate)
+        wire = self.contract.schema
+        slots = {p: (t, v) for p, t, v in typed_locations(wire, semantic, check_shape=True)}
+        issues = []
+        self.assembly_result = None
+        self.action_mapping = {}
+        self.provenance = {}
+        self.semantic_report = validate_semantics(semantic, schema=wire.model_json_schema())
+        try:
+            wire.model_validate(semantic)
+        except ValidationError as exc:
+            remaining = []
+            for error in exc.errors(include_input=False, include_url=False):
+                if error['type'] == 'value_error':
+                    issues.append(self._schema_rule_problem(error, slots))
+                else:
+                    remaining.append(error)
+            if remaining:
+                issues.extend(self._field_errors(
+                    ValidationError.from_exception_data(wire.__name__, remaining), slots, wire=True))
+        for finding in self.semantic_report['findings']:
+            if finding['status'] != 'REJECT':
+                continue
+            path = tuple(int(part) if part.isdigit() else part for part in finding['path'].split('/')) if finding['path'] else ()
+            if path[:1] == ('sequence',):
+                path = ('actions',)
+            if path not in slots:
+                path = path[:-1]
+            if not path or path not in slots:
+                raise OutputValidationError('semantic rejection has no model-visible repair target: ' + finding['path'])
+            isolate = path[:2] if len(path) >= 2 and path[0] == 'actions' and isinstance(path[1], int) else None
+            issues.append(Problem(path, finding['reason'], slots[path][0], isolate, category=finding['code']))
+
+        expected_judgments = {row['judgment_key'] for row in self.payload.get('independent_judgments', [])}
+        submitted_judgments = {row.get('judgment_key') for row in semantic.get('specialist_dispositions', [])
+                               if isinstance(row, dict)}
+        missing_judgments = expected_judgments - submitted_judgments
+        if missing_judgments:
+            issues.append(self._assembly_problem(
+                ValueError(f'missing dispositions for independent judgments: {sorted(missing_judgments)}'),
+                semantic, slots))
+
+        overall = semantic.get('overall_assessment')
+        basis = overall.get('basis_refs') if isinstance(overall, dict) else None
+        if (isinstance(overall, dict) and overall.get('statement') is None
+                and isinstance(basis, list) and len(basis) == 1 and isinstance(basis[0], str)):
+            objects, _, _ = _index_sources(self.payload)
+            source = objects.get(basis[0])
+            if isinstance(source, dict) and not isinstance(source.get('statement'), str):
+                issues.append(Problem(('overall_assessment', 'basis_refs'),
+                                      'exact adoption requires an S object with a statement',
+                                      slots[('overall_assessment', 'basis_refs')][0]))
+            elif isinstance(source, dict) and not source['statement'].strip():
+                issues.append(Problem(('overall_assessment', 'basis_refs'),
+                                      'exact adoption requires an S object with a statement',
+                                      slots[('overall_assessment', 'basis_refs')][0]))
+
+        typed = None
+        try:
+            typed = self.schema.model_validate(semantic)
+        except ValidationError as exc:
+            for error in exc.errors(include_input=False, include_url=False):
+                if error['type'] == 'value_error':
+                    issues.append(self._schema_rule_problem(error, slots))
+        if typed is not None:
+            try:
+                assembled = assemble_chair_draft(typed, self.payload)
+            except ValueError as exc:
+                issues.append(self._assembly_problem(exc, semantic, slots))
+            else:
+                self.assembly_result = assembled
+                self.action_mapping = dict(assembled.action_mapping)
+                self.provenance = dict(assembled.provenance)
+                if not issues:
+                    try:
+                        final = self.validate(assembled.draft.model_copy(deep=True)) if self.validate else assembled.draft
+                    except LocalError as exc:
+                        for problem in exc.problems:
+                            path = self._canonical_path(problem.path)
+                            if path not in slots:
+                                raise RuntimeError(f'canonical repair target outside semantic Chair contract: {problem.path}')
+                            issues.append(replace(problem, path=path, annotation=slots[path][0]))
+                    else:
+                        self.accepted_input = typed
+                        return final
+        raise LocalError(*ordered_problems(issues))
+
+    def _isolate(self, candidate, problems):
+        removed = {}
+        while True:
+            actions = candidate.get('actions', [])
+            available = [i for i in range(len(actions)) if ('actions', i) not in removed]
+            roots = set()
+            for problem in problems:
+                if problem.isolate is None or problem.isolate[:1] != ('actions',):
+                    raise LocalError(*problems)
+                current = problem.isolate[1]
+                if current >= len(available):
+                    raise LocalError(*problems)
+                original = available[current]
+                row = actions[original]
+                if isinstance(row, dict) and isinstance(row.get('action_key'), str):
+                    roots.add(row['action_key'])
+                removed.setdefault(('actions', original), []).append(problem.reason)
+            graph = {row.get('action_key'): row.get('depends_on', []) for row in actions
+                     if isinstance(row, dict) and isinstance(row.get('action_key'), str)}
+            closure = dependency_isolation_closure(graph, roots)
+            for index, row in enumerate(actions):
+                if isinstance(row, dict) and row.get('action_key') in closure:
+                    removed.setdefault(('actions', index), []).append('A prerequisite action was isolated.')
+            remaining = deepcopy(candidate)
+            for path in sorted(removed, reverse=True):
+                at(remaining, path[:-1]).pop(path[-1])
+            for issue in remaining.get('unresolved_issues', []):
+                if isinstance(issue, dict) and isinstance(issue.get('action_keys'), list):
+                    issue['action_keys'] = [key for key in issue['action_keys'] if key not in closure]
+            try:
+                result = self._validated(remaining)
+            except LocalError as exc:
+                if not exc.problems or all(p.isolate is None for p in exc.problems):
+                    raise
+                problems = exc.problems
+                continue
+            self.final_fields = [p for p in leaf_paths(candidate)
+                                 if not any(tuple(p[:len(row)]) == row for row in removed)]
+            self.isolated = [IsolatedItem(stage=self.stage, location=location(path),
+                reason=' | '.join(dict.fromkeys(reasons)),
+                submitted_json=json.dumps(at(candidate, path), ensure_ascii=False), original_json=None)
+                for path, reasons in sorted(removed.items())]
+            return result
+
+    def submit(self, *args, **kwargs):
+        try:
+            return super().submit(*args, **kwargs)
+        finally:
+            if self.attempts:
+                self.attempts[-1]['semantic_validation'] = deepcopy(self.semantic_report)

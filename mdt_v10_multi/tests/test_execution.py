@@ -86,6 +86,7 @@ class ScriptedProvider:
 def config(**kwargs):
     kwargs.setdefault('guideline_manifest', '/nonexistent/synthetic-test-manifest.json')
     kwargs.setdefault('budget_mode', 'bounded')
+    kwargs.setdefault('chair_interface', 'legacy')
     return MultiConfig(provider='fake', model_name='synthetic', request_timeout_seconds=0.5, **kwargs)
 
 

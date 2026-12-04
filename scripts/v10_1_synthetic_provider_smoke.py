@@ -18,7 +18,7 @@ from mdt_v10_multi.budget import MultiConfig, StageBoyue
 from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.fields import STAGES
 from mdt_v10_multi.interface import LocalReferences
-from mdt_v10_multi.models import (AuditFinding, DrugComponent, ImagingAssessment, MDTDraft, ReviewRecord,
+from mdt_v10_multi.models import (AuditFinding, ChairDraft, DrugComponent, ImagingAssessment, MDTDraft, ReviewRecord,
                                   RoleExecutionRecord, SpecialistRun)
 from mdt_v10_multi.pharmacy import PharmacyTarget, complete_checks
 from mdt_v10_multi.pipeline import Run, digest, specialist_validator, stage_prompt
@@ -65,7 +65,8 @@ def probes(run):
 
     def probe(name, stage, refs, extra, task, binding, *, validate=None):
         payload = {**ctx, **extra}
-        recovery = CandidateRecovery(stage, STAGES[stage], refs, payload, validate=validate)
+        schema = ChairDraft if stage == 'orchestrator' and run.config.chair_interface == 'legacy' else STAGES[stage]
+        recovery = CandidateRecovery(stage, schema, refs, payload, validate=validate)
         return Probe(name, recovery, stage_prompt(INSTRUCTION + task, payload, stage), binding)
 
     yield probe('specialist', 'imaging', LocalReferences(), {},

@@ -8,6 +8,8 @@ from pydantic import BaseModel
 
 from mdt_v10.models import EvidenceItem, StrictModel
 from . import models as m
+from .chair_schema import (ChairAction, ChairDisposition, ChairParameter, ChairSynthesis,
+                           OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
 
 
@@ -54,6 +56,15 @@ OUTPUT = {
     m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
     m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
+    OverallAssessment: ('statement', 'basis_refs'),
+    ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'basis_refs', 'difference', 'related_judgment_keys'),
+    ChairParameter: ('name', 'value', 'unit', 'conditions', 'basis_refs'),
+    ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority', 'basis_refs',
+                  'prerequisites', 'risks', 'alternatives', 'depends_on', 'coordination', 'components',
+                  'procedure', 'pharmacy_conditions', 'parameters', 'pharmacy_change'),
+    UnresolvedIssue: ('missing_information', 'why_it_matters', 'how_to_obtain', 'responsible_specialty',
+                      'decision_branch', 'action_keys'),
+    ChairSynthesis: ('overall_assessment', 'specialist_dispositions', 'actions', 'unresolved_issues', 'no_action_reason'),
     m.ChairStatusAdoption: ('source_ref',), m.ChairTimelineAdoption: ('source_ref',),
     m.MDTAction: (*ACTION, 'action_id', 'pharmacy_change'), m.SequenceStep: (*ASSESSMENT, 'action_ids'),
     m.MDTDecisionGap: (*GAP, 'action_ids'), m.MDTDraft: SECTIONS, m.ChairDraft: SECTIONS,
@@ -81,13 +92,14 @@ HANDOFF = {
 }
 
 STAGES = {'prepare': m.Preparation, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
-          'orchestrator': m.ChairDraft, 'revise': m.DraftRevision,
+          'orchestrator': ChairSynthesis, 'revise': m.DraftRevision,
           'evidence_auditor': m.AuditorOutput, 're_review': m.ReReviewOutput}
 
 SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
 OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
 CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
-               'upstream_opinions', 'pharmacy_checks', 'pharmacy_targets', 'upstream_isolated_items')
+               'upstream_opinions', 'independent_judgments', 'pharmacy_checks', 'pharmacy_targets',
+               'upstream_isolated_items')
 AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',
                'eligible_pharmacy_action_ids', 'corrected_assertions_repeated_in_decision', 'pharmacy_targets',
                'pharmacy_checks')

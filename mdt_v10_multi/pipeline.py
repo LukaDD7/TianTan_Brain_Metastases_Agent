@@ -20,7 +20,10 @@ from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repea
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences
 from .fields import PROMPT_FIELDS, evidence_handoff, handoff_dump
-from .recovery import CandidateRecovery
+from .recovery import CandidateRecovery, SemanticChairRecovery
+from .chair_schema import ChairSynthesis
+from .contract import attached_sources
+from .projection import project_chair_context
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
 from .pharmacy import (action_statuses, action_targets, audited_actions, bind_delta_isolations, collect_targets,
@@ -321,7 +324,8 @@ class Run:
             self.write(f'roles/{stage}/request_{attempt}.json', {'prompt': current_prompt, 'schema': wire_schema})
 
         def make_recovery():
-            return CandidateRecovery(stage, schema, refs, payload, validate=check, before_request=before_request)
+            recovery_type = SemanticChairRecovery if stage == 'orchestrator' and schema is ChairSynthesis else CandidateRecovery
+            return recovery_type(stage, schema, refs, payload, validate=check, before_request=before_request)
 
         recovery = make_recovery()
 
@@ -419,7 +423,8 @@ class Run:
             self.write(f'{role_dir}/candidates.json', candidates)
             self.write(f'{role_dir}/recovery.json', {'original_candidate': candidates[0]['value'] if candidates else None,
                        'validation_attempts': recovery.attempts, 'final_status': status,
-                       'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {}})
+                       'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {},
+                       'provenance': getattr(recovery, 'provenance', {}) if output is not None else {}})
             if isinstance(self.provider, StageBoyue):
                 replies = self.provider.responses[wire_start:]
                 self.write(f'{role_dir}/provider_outputs.json', replies)
@@ -511,7 +516,25 @@ class Run:
                    'pharmacy_checks': refs.checks_view(checks, compact=previous is None),
                    'pharmacy_targets': refs.chair_pharmacy_view(targets, opinions),
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(original)]}
-        schema, prompt = ChairDraft, 'orchestrator.md'
+        semantic = previous is None and self.config.chair_interface == 'semantic'
+        schema = ChairSynthesis if semantic else ChairDraft
+        prompt = 'orchestrator.md' if semantic else 'orchestrator_legacy.md'
+        if semantic:
+            projection = project_chair_context(payload)
+            projected_completed = [row for row in projection['context'].get('upstream_opinions', [])
+                                   if isinstance(row, dict) and row.get('opinion') is not None
+                                   and row.get('execution_status') == 'completed']
+            refs.chair_basis_refs = frozenset(attached_sources(projected_completed))
+            if self.config.chair_projection:
+                payload = projection['context']
+            else:
+                payload['independent_judgments'] = projection['context']['independent_judgments']
+            self.write('chair_handoff_audit.json', {
+                'projection_enabled': self.config.chair_projection,
+                'judgment_registry': projection['judgment_registry'],
+                'retention_ledger': projection['retention_ledger'],
+                'retention_invariants': projection['retention_invariants'],
+            })
         if previous is not None:
             historical = historical or isinstance(previous, dict)
             schema, prompt = DraftRevision, 'revise.md'

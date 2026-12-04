@@ -89,6 +89,8 @@ class MultiConfig(RunConfig):
     allow_pharmacy_delta: bool = True
     authorized_not_applicable_roles: list[ClinicalRole] = Field(default_factory=list)
     allow_provisional_synthesis: bool = True
+    chair_interface: Literal['semantic', 'legacy'] = 'semantic'
+    chair_projection: bool = True
     max_transport_retries: int = Field(default=4, ge=0, le=22)
 
     @model_validator(mode='before')

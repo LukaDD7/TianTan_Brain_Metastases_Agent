@@ -178,3 +178,31 @@
 - **已确认模型原始输出问题：** B1/B2 尾部结构字段缺失；D1/D2 行动正文单字化；D2 重复循环。
 - **未确认的深层机制：** 模型、Provider 工具层和 constrained decoding 各自贡献多少。
 - **不应改变的安全条件：** 六专科与 Pharmacy 保留；缺席不等于阴性；Provisional 不冒充 Final；Runtime/Auditor 不得创造临床内容。
+
+## 8. 原始请求/响应补充审计（2026-12-04）
+
+本次在 `v10.1-chair-cognitive-redesign`、基线 `ccb339a60c3ba6fb37f36ca7d12b2a15f2d76b57` 上只读复核历史材料，不改变第 1 节所记录的原始实测分支与 HEAD，也不把当前代码行为倒推到冻结实验。实际原始响应位于各 invocation 根目录的 `provider_outputs.json`；请求位于 `roles/orchestrator/provider_requests.json`。四次请求内的 `body.tools[0].function.parameters` 均与 `controlled_experiment/revised_schema.json` 完全相等。
+
+### 8.1 strict 缺失是请求事实，不是完整根因
+
+递归检查四次完整请求 body，均不存在 `strict` key；每个 function 对象均只有 `name`、`description`、`parameters`。因此四次都没有显式请求 `strict: true`。这一事实应进入 Provider 请求契约审计，但有三个边界：
+
+1. 无显式参数不等于 Provider 服务端没有任何内部 constrained decoding；
+2. 即使 strict 能提高 required/类型遵从，原 Schema 仍允许单字 action/rationale 和无上限、无唯一性的重复数组；
+3. 本轮没有新增 strict 对照调用，故“补 strict 即可解决”为 **UNKNOWN / NOT RUN**。
+
+四次 function 名均匹配、arguments 均为 JSON object、finish reason 均为 `tool_calls`，但对各自实际请求 Schema 的错误分别为 **53、5、13、38**，即 Schema 通过 **0/4**。Function Calling 外层成功、Schema 完成、内容充分性和最终任务接纳必须分别计数。
+
+### 8.2 Schema 盲区和原始重复证据
+
+- D1 的 6 个 action 和 6 个 rationale 全为单字；D2 的 4 个 action 和 4 个 rationale 也全为单字。原 Schema 对二者仅要求非空非空白字符串，故这些退化不反映在上述 Schema 错误数中。
+- D1 `sequence[0].p_refs` 为 **297 项/7 unique**，其中 `P0008=291`；`specialist_dispositions[0].p_refs` 为 **264 项/7 unique**，其中 `P0005=247`。完整频次见 `CHAIR_FAILURE_ANALYSIS.md` 第 7.3 节。
+- D2 `actions[3].risks` 为 **3,358 项/15 unique**；其中 14 个唯一值直接等于 `$defs.MDTAction.properties` 的字段名，另一个值为 `活`。这证明原始 arguments 已发生 Schema 词汇混入风险正文的重复循环，但仍不能把内部机制唯一归因于模型、网关或 constrained decoding。
+
+这些现象与 R1/R4/R5 一致，并进一步说明“减少 Schema 错误”不能替代内容充分性与循环检测。冻结 Schema 对 `MDTAction.action/rationale` 仅设 `minLength=1` 和 `pattern=\S`，对 `MDTAction.risks` 仅设字符串数组且没有 `uniqueItems/maxItems`；相关 `p_refs` 数组也没有唯一性或数量上限。因此 D1 仅 5 个 Schema 错误不是“接近任务成功”，D2 的 13 个错误也没有计量其 3,358 项重复。
+
+### 8.3 复核方法与不可外推范围
+
+逐调用错误路径、全部单字值、重复频次及可直接执行的只读 Python 命令见 `CHAIR_FAILURE_ANALYSIS.md` 第 7 节。该方法使用原始 `wire_arguments` 和当次请求内 Schema，离线运行 `jsonschema 4.19.2`，不使用 `results.json` 汇总值代替原答。
+
+本次材料仍不能证明：显式 strict 的实际疗效、新接口在真实 Provider 上的表现、四种模型/网关内部机制的相对贡献、或跨病例的模型排名。历史 replay 不是新 Provider 实验；function 调用完成也不是 Runtime、临床内容或发布安全通过。

@@ -11,7 +11,8 @@ from mdt_v10_multi.pipeline import PROMPTS, run_mdt
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'workflow'
 ROLES = {**{r: f'roles/{r}.md' for r in ClinicalRoles}, **{r: f'{r}.md' for r in
-         ('prepare', 'pharmacy_delta', 'orchestrator', 'revise', 'evidence_auditor')}}
+         ('prepare', 'pharmacy_delta', 'orchestrator', 'revise', 'evidence_auditor')},
+         'orchestrator': 'orchestrator_legacy.md'}
 CLOUDSAIL = {'component': {'name': 'Cloudsail', 'route': 'oral', 'formulation': 'tablet'},
              'status': 'current', 'event_date': '2031-04-02', 'actual_use': '自述仍在服用。', 'p_refs': ['P0003']}
 PAPERFOLD = {'component': {'name': 'Paperfold', 'route': 'oral', 'formulation': 'capsule'},
@@ -131,7 +132,8 @@ class WorkflowGateway:
 
 def run_fixture(root, *, source=None, provider=None, settings=None):
     settings = settings or MultiConfig(api_base='https://workflow.invalid/v1', reasoning_effort='low',
-                                       external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'))
+                                       external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'),
+                                       chair_interface='legacy')
     provider = provider or StageBoyue(settings, api_key='offline-placeholder')
     return run_mdt(source or (FIXTURES / 'patient.txt').read_bytes(), settings, provider=provider,
                    output_root=root, clinical_as_of='2031-04-04', knowledge_cutoff='2031-04-04')
