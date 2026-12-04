@@ -13,7 +13,7 @@ from typing_extensions import TypeAliasType
 
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
                            SemanticKey, UnresolvedIssue)
-from .fields import OUTPUT, STAGES, WireModel, fields_for, handoff_dump
+from .fields import NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES, WireModel, fields_for, handoff_dump
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
                      ChairTimelineAdoption, ClinicalRoles, DraftRevision, EvidenceTask, MDTAction, MDTDraft,
@@ -69,6 +69,7 @@ class RequestContract:
         if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
+        self.legacy_chair = legacy_chair
         self.paths = dict(refs.by_id)
         self.patient = frozenset(row['id'] for row in payload['patient_spans'])
         self.evidence = frozenset(row['id'] for row in payload['evidence'])
@@ -105,7 +106,7 @@ class RequestContract:
             if run.record.role not in self.active_roles:
                 continue
             for path, label in refs.by_path.items():
-                if not path.startswith(f'specialists/{run.record.role}/'):
+                if label not in self.specialist or not path.startswith(f'specialists/{run.record.role}/'):
                     continue
                 value = specialist_object(run, path)
                 if isinstance(value, PatientFinding) or isinstance(value, AssessmentItem) and value.p_refs:
@@ -213,6 +214,9 @@ class RequestContract:
 
     def _fields(self, model, *, section=None, names=None):
         fields = {}
+        narratives = {name for base in model.__mro__ for name in NARRATIVE_OUTPUT.get(base, ())}
+        if section == 'uncertainties':
+            narratives.add('replacement')
         for name in fields_for(model, OUTPUT):
             if names is not None and name not in names:
                 continue
@@ -278,6 +282,8 @@ class RequestContract:
                 definition.description = 'Exact reference supplied alongside the corresponding item.'
             else:
                 annotation = self._type(field.annotation)
+            if not self.legacy_chair and name in narratives:
+                definition.metadata = [*definition.metadata, NARRATIVE_SCHEMA]
             fields[name] = (annotation, definition)
         return fields
 

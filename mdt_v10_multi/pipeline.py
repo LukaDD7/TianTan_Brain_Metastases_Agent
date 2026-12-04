@@ -19,6 +19,7 @@ from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, 
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repeated_source_assertions,
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences
+from .contract import attached_sources
 from .fields import PROMPT_FIELDS, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery, SemanticChairRecovery
 from .chair_schema import ChairSynthesis
@@ -85,7 +86,7 @@ def unavailable_patch_reason(exc, call, replies):
     """Only the first, complete submission may be salvaged when its patch is unavailable."""
     if isinstance(exc, TransportFailure):
         # A denied resend after a physical failure costs no tokens to revalidate
-        # locally. A pre-dispatch budget error never supplies a failed attempt.
+        # locally. Pre-dispatch rejections are handled separately.
         return 'unavailable_patch' if call.transport_attempts else None
     if not isinstance(exc.__cause__, OutputValidationError):
         return None
@@ -311,6 +312,7 @@ class Run:
         output = None
         detail = None
         error_detail = None
+        suppressed_patch = None
         status = 'failed'
         interrupted = False
         self.active_stage = stage
@@ -366,10 +368,18 @@ class Run:
                 output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery)
             except LLMCallError as exc:
                 calls = self.budget.calls[first_call:]
-                if len(calls) != 2 or calls[-1].operation != 'field_repair' or self.budget.tripped:
+                if self.budget.tripped:
                     raise
                 replies = getattr(self.provider, 'responses', [])[wire_start:]
-                reason = unavailable_patch_reason(exc, calls[-1], replies)
+                if isinstance(exc, BudgetExhausted):
+                    if (len(calls) != 1 or self.budget.pending is not None
+                            or self.budget.operation != 'field_repair' or recovery.repair is None):
+                        raise
+                    reason = 'undispatched_patch'
+                elif len(calls) == 2 and calls[-1].operation == 'field_repair':
+                    reason = unavailable_patch_reason(exc, calls[-1], replies)
+                else:
+                    raise
                 if reason is None:
                     raise
                 if reason in {'truncated_patch', 'malformed_patch'} and replies:
@@ -380,6 +390,9 @@ class Run:
                 output = recovery.retain_original_after_failed_patch(reason)
                 if output is None:
                     raise
+                if reason == 'undispatched_patch':
+                    suppressed_patch = str(exc)
+                    detail = '定点补丁未派发，已重验首答并保留独立有效条目。'
                 self.llm.candidates[first_candidate].update(status='partial', accepted_after=reason,
                     isolated_locations=[item.location for item in recovery.isolated])
             self.last_submission = recovery.accepted_input
@@ -432,6 +445,7 @@ class Run:
                        'validation_attempts': recovery.attempts, 'final_status': status,
                        'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {},
                        'provenance': getattr(recovery, 'provenance', {}) if output is not None else {},
+                       **({'patch_admission_denial': suppressed_patch} if suppressed_patch else {}),
                        **({'adopted_from': assembly.adopted_from} if assembly else {})})
             if isinstance(self.provider, StageBoyue):
                 replies = self.provider.responses[wire_start:]
@@ -529,18 +543,20 @@ class Run:
         prompt = 'orchestrator.md' if semantic else 'orchestrator_legacy.md'
         if semantic:
             projection = project_chair_context(payload)
+            visible = projection['context'] if self.config.chair_projection else payload
+            visible_sources = set(attached_sources(visible['upstream_opinions']))
             refs.chair_binding = {
                 'upstream_opinions': opinions,
                 'independent_judgments': projection['context']['independent_judgments'],
-                'source_paths': {ref: path for ref, path in refs.by_id.items() if path.startswith('specialists/')},
+                'source_paths': {ref: path for ref, path in refs.by_id.items() if ref in visible_sources},
             }
-            visible = projection['context'] if self.config.chair_projection else payload
             payload = label_chair_judgments(visible, projection['judgment_registry'])
             self.write('chair_handoff_audit.json', {
                 'projection_enabled': self.config.chair_projection,
                 'judgment_registry': projection['judgment_registry'],
                 'retention_ledger': projection['retention_ledger'],
                 'retention_invariants': projection['retention_invariants'],
+                'visible_source_paths': refs.chair_binding['source_paths'],
             })
         if previous is not None:
             historical = historical or isinstance(previous, dict)
@@ -749,7 +765,8 @@ class Run:
 
     def finalize(self, prepared, draft, review):
         affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
-        preparation_failed = not self.stages or self.stages[0].execution_status != 'completed'
+        preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
+                                     for record in self.stages)
         final_ready = self.chair_readiness.final_ready if self.chair_readiness is not None else False
         incomplete = bool(affected or preparation_failed or draft is None or not final_ready)
         limitations = []

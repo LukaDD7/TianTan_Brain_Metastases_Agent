@@ -13,6 +13,26 @@ SHORT_REVIEW = {'观察', '禁食', '停药', '转诊', '左侧'}
 WORD = re.compile(r'[a-z0-9\u3400-\u9fff]', re.IGNORECASE)
 ENGLISH_TOKEN = re.compile(r'[a-z]+(?:[-_][a-z]+)?', re.IGNORECASE)
 TRAILING_FRAGMENT = re.compile(r'(?:[,，:：;；]|\b(?:and|or|with|because|for|to)|[的和与及在为将需并])$', re.IGNORECASE)
+OUTPUT_CLOSURE_CLAUSE = re.compile(
+    r'完|完成|完毕|终|止|停止|结束|eof|已足|到此为止|留空|无附注|留白保持|字数已够'
+    r'|确认结束|不再(?:展开|赘述|追加|重复)|(?:本行|本条|此处|此段)(?:完|完成|结束|终止)',
+    re.IGNORECASE,
+)
+
+
+def _repeated_output_closure(text):
+    """Detect a terminal run of detached output markers, including varied wording."""
+    count = 0
+    for clause in reversed(re.split(r'[。.!！？?；;\n]+', text)):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if not OUTPUT_CLOSURE_CLAUSE.fullmatch(clause):
+            return False
+        count += 1
+        if count >= 3:
+            return True
+    return False
 
 
 def _repetition(text):
@@ -47,7 +67,7 @@ def assess_content(value, *, review_short_chinese=True, review_single_english=Tr
         normalized)
     if normalized in PLACEHOLDERS or wrapped_placeholder or chinese_placeholder or labeled_placeholder:
         return 'degenerate', 'placeholder does not complete the field semantics'
-    if _repetition(text):
+    if _repetition(text) or _repeated_output_closure(text):
         return 'degenerate', 'content contains a repetition loop'
     if TRAILING_FRAGMENT.search(semantic):
         return 'degenerate', 'content ends as an incomplete fragment'
@@ -140,88 +160,156 @@ def chair_content_problems(value):
     return problems
 
 
+# These paths identify generated prose and clinical labels. Source references, dates,
+# measurements and evidence excerpts have their own validation boundaries.
+_FACT_FIELDS = ('statement', 'anatomical_compartment', 'comparison_target')
+_GAP_FIELDS = ('missing_information', 'why_it_matters', 'how_to_obtain',
+               'decision_branch', 'responsible_specialty')
+_ACTION_LISTS = ('prerequisites', 'risks', 'alternatives', 'pharmacy_conditions')
+_CHECK_FIELDS = ('assessment', 'target_note')
+_MEDICATION_FIELDS = (('actual_use',), ('historical_relevance',), ('component', 'name'),
+                      ('component', 'route'), ('component', 'formulation'))
+_COMPONENT_FIELDS = ('name', 'route', 'formulation')
+
+
+def _fields_at(prefix, fields):
+    return [(*prefix, field) for field in fields]
+
+
+def _content_leaves(node, pattern, path=()):
+    if not pattern:
+        if isinstance(node, str):
+            yield path, node
+        return
+    head, *tail = pattern
+    if head == '*' and isinstance(node, list):
+        for index, item in enumerate(node):
+            yield from _content_leaves(item, tail, (*path, index))
+    elif isinstance(node, dict) and head in node:
+        yield from _content_leaves(node[head], tail, (*path, head))
+
+
+def _content_at(value, patterns, *, allow_short=False, isolate=False):
+    for pattern in patterns:
+        for path, text in _content_leaves(value, pattern):
+            row = None
+            if isolate:
+                for end, part in enumerate(path, start=1):
+                    if isinstance(part, int):
+                        row = path[:end]
+                        break
+            normalized = unicodedata.normalize('NFKC', text).strip().casefold().rstrip('。.!！?？').strip()
+            if normalized == path[-1] or re.fullmatch(r'[a-z]', normalized):
+                yield Problem(path, 'DEGENERATE: supply complete clinical content for this field.',
+                              str, row, category='content_degenerate')
+            elif problem := content_problem(path, text, isolate=row, review_short_chinese=not allow_short,
+                                            review_single_english=not allow_short):
+                yield problem
+
+
+def _action_patterns(prefix):
+    return [
+        *_fields_at(prefix, ('action', 'rationale')),
+        *((*prefix, field, '*') for field in _ACTION_LISTS),
+        (*prefix, 'parameters', '*', 'conditions', '*'),
+    ]
+
+
+def _action_label_patterns(prefix):
+    return [
+        (*prefix, 'procedure'),
+        (*prefix, 'procedure', 'name'),
+        *_fields_at((*prefix, 'components', '*'), _COMPONENT_FIELDS),
+    ]
+
+
 def specialist_content_problems(value, role):
     if hasattr(value, 'model_dump'):
         value = value.model_dump(mode='json')
-    if not isinstance(value, dict) or value.get('applicability') == 'not_applicable':
+    if not isinstance(value, dict):
         return []
     problems = []
-
-    def check(path, text, parent):
-        problem = content_problem(path, text, isolate=parent)
-        if problem is not None:
-            problems.append(problem)
-
-    def check_action(section, index, row):
-        parent = (section, index)
-        for field in ('action', 'rationale'):
-            check((*parent, field), row.get(field), parent)
-        for field in ('prerequisites', 'risks', 'alternatives', 'pharmacy_conditions'):
-            items = row.get(field) or []
-            if isinstance(items, list):
-                for offset, item in enumerate(items):
-                    check((*parent, field, offset), item, parent)
-        parameters = row.get('parameters') or []
-        if isinstance(parameters, list):
-            for offset, parameter in enumerate(parameters):
-                conditions = parameter.get('conditions') if isinstance(parameter, dict) else None
-                if isinstance(conditions, list):
-                    for condition_index, item in enumerate(conditions):
-                        check((*parent, 'parameters', offset, 'conditions', condition_index), item, parent)
-
-    for section in ('assessment', 'proposed_actions', 'decision_gaps'):
-        rows = value.get(section) or []
-        if not isinstance(rows, list):
-            continue
-        for index, row in enumerate(rows):
-            if not isinstance(row, dict):
-                continue
-            if section == 'assessment':
-                check((section, index, 'statement'), row.get('statement'), (section, index))
-            elif section == 'proposed_actions':
-                check_action(section, index, row)
-            else:
-                for field in ('missing_information', 'why_it_matters', 'how_to_obtain', 'decision_branch'):
-                    check((section, index, field), row.get(field), (section, index))
-
-    details = value.get('specialty_details') or {}
-    if not isinstance(details, dict):
-        return problems
-    assessment_fields = {
-        'neurosurgery': ('procedure_goals', 'urgency', 'operative_conditions_and_risks'),
-        'oncology_pharmacy': ('interactions', 'perioperative_conditions', 'monitoring'),
-    }.get(role, ())
-    for field in assessment_fields:
-        rows = details.get(field)
-        if isinstance(rows, dict):
-            check(('specialty_details', field, 'statement'), rows.get('statement'), None)
-            continue
-        rows = rows if isinstance(rows, list) else []
-        for index, row in enumerate(rows):
-            if isinstance(row, dict):
-                check(('specialty_details', field, index, 'statement'), row.get('statement'),
-                      ('specialty_details', field, index))
-    if role == 'oncology_pharmacy':
-        checks = details.get('checks') or []
-        if isinstance(checks, list):
-            for index, row in enumerate(checks):
-                if isinstance(row, dict):
-                    check(('specialty_details', 'checks', index, 'assessment'), row.get('assessment'),
-                          ('specialty_details', 'checks', index))
-    if role == 'radiation':
-        plans = details.get('plans') or []
-        if isinstance(plans, list):
-            for index, plan in enumerate(plans):
-                if not isinstance(plan, dict):
-                    continue
-                for field in ('total_dose', 'dose_per_fraction', 'fractions'):
-                    parameter = plan.get(field)
-                    conditions = parameter.get('conditions') if isinstance(parameter, dict) else None
-                    if isinstance(conditions, list):
-                        for offset, item in enumerate(conditions):
-                            check(('specialty_details', 'plans', index, field, 'conditions', offset), item,
-                                  ('specialty_details', 'plans', index))
+    common = [
+        ('assessment', '*', 'statement'),
+        *_action_patterns(('proposed_actions', '*')),
+        *_fields_at(('decision_gaps', '*'), _GAP_FIELDS[:-1]),
+    ]
+    labels_and_facts = [
+        *_fields_at(('patient_findings', '*'), _FACT_FIELDS),
+        *_fields_at(('evidence_uses', '*'), ('claim', 'population_match', 'disease_compartment',
+                                           'treatment_line', 'endpoint')),
+        ('evidence_uses', '*', 'limitations', '*'),
+        ('decision_gaps', '*', 'responsible_specialty'),
+        ('limitations', '*'),
+        *_action_label_patterns(('proposed_actions', '*')),
+    ]
+    detail_content = {
+        'imaging': _fields_at(('lesions', '*'), (*_FACT_FIELDS, 'location', 'imaging_appearance')),
+        'primary_oncology': [
+            *_fields_at(('cancer_type',), _FACT_FIELDS),
+            *_fields_at(('episodes', '*'), ('treatment_line', 'stop_reason')),
+            *_fields_at(('episodes', '*', 'components', '*'), _COMPONENT_FIELDS),
+            *_fields_at(('episodes', '*', 'responses', '*'), _FACT_FIELDS),
+            *(('actual_medications', '*', *path) for path in _MEDICATION_FIELDS),
+        ],
+        'molecular_pathology': _fields_at(('results', '*'), _FACT_FIELDS),
+        'radiation': [
+            *_fields_at(('prior_irradiation', '*'), _FACT_FIELDS),
+            *_fields_at(('plans', '*'), ('technique', 'target')),
+        ],
+        'oncology_pharmacy': [
+            *(('reconciled_medications', '*', *path) for path in _MEDICATION_FIELDS),
+            ('checks', '*', 'target_note'),
+        ],
+    }
+    detail_decisions = {
+        'neurosurgery': [('procedure_goals', '*', 'statement'), ('urgency', 'statement'),
+                        ('operative_conditions_and_risks', '*', 'statement')],
+        'radiation': [('plans', '*', field, 'conditions', '*')
+                      for field in ('total_dose', 'dose_per_fraction', 'fractions')],
+        'oncology_pharmacy': [('checks', '*', 'assessment'),
+                             *((field, '*', 'statement')
+                               for field in ('interactions', 'perioperative_conditions', 'monitoring'))],
+    }
+    problems.extend(_content_at(value, common, isolate=True))
+    labels_and_facts.extend(('specialty_details', *path) for path in detail_content.get(role, []))
+    problems.extend(_content_at(value, labels_and_facts, allow_short=True, isolate=True))
+    problems.extend(_content_at(value, [('specialty_details', *path) for path in detail_decisions.get(role, [])],
+                                isolate=True))
     return problems
+
+
+def stage_content_problems(value, stage):
+    if stage == 'prepare':
+        patterns = [
+            *_fields_at(('patient_findings', '*'), _FACT_FIELDS),
+            *(('actual_medications', '*', *path) for path in _MEDICATION_FIELDS),
+            *_fields_at(('decision_gaps', '*'), _GAP_FIELDS),
+            ('limitations', '*'),
+        ]
+        return list(_content_at(value, patterns, allow_short=True, isolate=True))
+    if stage == 'pharmacy_delta':
+        return list(_content_at(value, _fields_at(('checks', '*'), _CHECK_FIELDS), allow_short=True))
+    if stage in {'evidence_auditor', 're_review'}:
+        return list(_content_at(value, _fields_at(('findings', '*'), ('description', 'required_change')),
+                                allow_short=True))
+    if stage == 'revise':
+        statement_sections = ('sequence', 'specialist_differences', 'specialist_dispositions')
+        edited_sections = (*statement_sections, 'timeline', 'actions', 'decision_gaps', 'uncertainties')
+        patterns = [
+            *((section, '*', 'reason') for section in edited_sections),
+            *((section, '*', 'replacement', 'statement') for section in statement_sections),
+            *_fields_at(('timeline', '*', 'replacement'), _FACT_FIELDS),
+            *_action_patterns(('actions', '*', 'replacement')),
+            *_action_label_patterns(('actions', '*', 'replacement')),
+            *_fields_at(('decision_gaps', '*', 'replacement'), _GAP_FIELDS),
+            ('uncertainties', '*', 'replacement'),
+        ]
+        critical = [('current_status', '*', 'reason'), ('current_status', '*', 'replacement', 'statement'),
+                    ('no_action_reason',)]
+        return [*_content_at(value, critical, allow_short=True),
+                *_content_at(value, patterns, allow_short=True, isolate=True)]
+    return []
 
 
 def chair_task_adequacy(draft, specialists):

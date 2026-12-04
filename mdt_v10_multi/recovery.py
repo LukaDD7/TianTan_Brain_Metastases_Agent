@@ -13,12 +13,12 @@ from typing_extensions import TypeAliasType
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
-from .fields import TIMING, WireModel
+from .fields import NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairSynthesis
 from .semantic import action_identity_findings, documented_medication_names, validate_semantics
-from .content import chair_content_problems, specialist_content_problems
+from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
@@ -194,7 +194,11 @@ class Repair:
             parent = issue.path if issue.members or whole_item else issue.path[:-1]
             key = f'edit_{i}'
             marker = ['entire_item'] if whole_item else list(issue.members) or [issue.path[-1]]
-            at(marked, parent).setdefault('_repair', {})[key] = marker
+            node = at(marked, parent)
+            if whole_item and not isinstance(node, dict):
+                node = {'value': node}
+                at(marked, parent[:-1])[parent[-1]] = node
+            node.setdefault('_repair', {})[key] = marker
             tasks[key] = {'section': issue.path[0], 'reason': issue.reason}
             if issue.append_only:
                 tasks[key]['operation'] = 'append'
@@ -532,6 +536,11 @@ class CandidateRecovery:
                 raise OutputValidationError('required source is missing from submitted content') from exc
             if wire and path[-1] in ('target','target_id'):
                 reason = 'use the exact reference attached to the applicable item in this request'
+            if (NARRATIVE_SCHEMA in get_args(nodes[path][0])
+                    or issubclass(self.schema, ChairSynthesis)) and (
+                    error['type'] == 'string_pattern_mismatch' and error.get('ctx', {}).get('pattern') == r'\S'
+                    or error['type'] == 'string_too_short' and error.get('ctx', {}).get('min_length') == 1):
+                reason = 'Supply complete, nonblank clinical text.'
             issues.append(Problem(path, reason, nodes[path][0], self._scope(path)))
         return issues
 
@@ -554,7 +563,7 @@ class CandidateRecovery:
         original = self.payload['draft_to_revise']
         if not has_actions and not (semantic.get('no_action_reason') or original.get('no_action_reason')):
             yield Problem(('no_action_reason',), 'Explain the clinical reason for withdrawing the remaining actions.',
-                          Annotated[str, Field(min_length=1)])
+                          WireNarrative)
         needs_links = False
         for section in ('sequence', 'decision_gaps'):
             edits = [row for _, row in list_rows(semantic, section)]
@@ -608,6 +617,7 @@ class CandidateRecovery:
             issues.extend(specialist_content_problems(semantic, self.stage))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
+        issues.extend(stage_content_problems(semantic, self.stage))
         for i, task in list_rows(semantic, 'evidence_tasks'):
             if isinstance(task, dict):
                 issues.extend(task_problems(task, ('evidence_tasks', i), self.contract.corpora))
@@ -689,6 +699,8 @@ class CandidateRecovery:
             elif issue.dependent_rows:
                 annotation = self.contract.dependent_edits(path[0], issue.dependent_rows, self.action_mapping,
                                                             pending_keys=pending_keys)
+            elif self.stage == 'revise' and path == ('no_action_reason',) and issue.annotation not in (str, type(None)):
+                annotation = WireNarrative
             elif issue.members or path == ('no_action_reason',) and issue.annotation != str:
                 annotation = issue.annotation
             elif path[-1] in ('action_refs', 'action_key') and issue.annotation != str:

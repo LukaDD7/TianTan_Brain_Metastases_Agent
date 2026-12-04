@@ -151,6 +151,51 @@ def test_unavailable_local_patch_preserves_independent_validated_content(tmp_pat
         assert candidates[0]['accepted_after'] == 'unavailable_patch'
 
 
+@pytest.mark.parametrize('defect', ['optional_action', 'core_observation', 'foreign_source', 'unfinished'])
+def test_budget_rejected_patch_preserves_only_independent_items(tmp_path, monkeypatch, defect):
+    def interrupt(stage, number, body, ctx, value):
+        if stage != 'imaging':
+            return
+        assert number == 1
+        if defect == 'unfinished':
+            return envelope(body, value, number, finish='length', raw='{"assessment":[')
+        value['proposed_actions'] = [{'action': 'Isolated synthetic procedure',
+            'rationale': 'Synthetic correction.', 'kind': 'testing', 'intent': 'consider',
+            'procedure': {'name': 'Sim', 'pharmacy_risk': 'BAD'}, 'p_refs': ['P0005']}]
+        if defect == 'core_observation':
+            value['specialty_details']['lesions'][0]['certainty'] = 'BAD'
+        if defect == 'foreign_source':
+            value['proposed_actions'][0]['p_refs'] = ['P9999']
+        return value
+
+    settings = MultiConfig(budget_mode='governed', api_base='https://workflow.invalid/v1', reasoning_effort='low',
+                           external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'),
+                           chair_interface='legacy', max_recovery_requests=0, max_transport_retries=0)
+    gateway = WorkflowGateway(monkeypatch, interrupt)
+    result = run_fixture(tmp_path, settings=settings)
+    record = read(result, 'roles/imaging/record.json')
+    assert gateway.counts['imaging'] == len(record['call_indices']) == 1
+    assert result.report.status == 'incomplete' and result.report.decision is None
+    opinion = chair_opinion(gateway, 'imaging')['opinion']
+    if defect != 'optional_action':
+        assert record['execution_status'] == 'failed' and opinion is None
+        assert not (result.run_dir / 'roles/imaging/output.json').exists()
+        return
+
+    assert record['execution_status'] == 'completed' and record['candidate_integrity'] == 'partial'
+    assert [item['location'] for item in record['isolated_items']] == ['proposed_actions/0']
+    assert opinion['assessment'][0]['statement'] == OPINIONS['imaging'][0]
+    assert opinion['specialty_details']['lesions'] and 'proposed_actions' not in opinion
+    assert all('Isolated synthetic procedure' not in json.dumps(ctx) for stage, _, ctx in gateway.bodies
+               if stage != 'imaging')
+    first, = read(result, 'roles/imaging/candidates.json')
+    assert first['status'] == 'partial' and first['accepted_after'] == 'undispatched_patch'
+    assert first['value']['proposed_actions'][0]['action'] == 'Isolated synthetic procedure'
+    recovery = read(result, 'roles/imaging/recovery.json')
+    assert recovery['validation_attempts'][-1]['mode'] == 'local_revalidation_after_undispatched_patch'
+    assert 'recovery request budget exhausted' in recovery['patch_admission_denial']
+
+
 @pytest.mark.parametrize('defect', ['wrong_repair_identity', 'truncated_wrong_identity', 'truncated_multiple_calls',
                                     'legacy_foreign_function', 'extra_choice', 'foreign_run', 'foreign_source',
                                     'partial_foreign_run', 'partial_foreign_source', 'partial_extra_field',

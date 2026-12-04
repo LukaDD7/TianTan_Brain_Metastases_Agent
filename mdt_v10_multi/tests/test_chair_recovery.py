@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from mdt_v10.llm import OutputValidationError
-from mdt_v10_multi.chair_assembly import AssemblyResult
+from mdt_v10_multi.chair_assembly import AssemblyResult, assemble_chair_draft, chair_binding
 from mdt_v10_multi.chair_schema import ChairSynthesis
 from mdt_v10_multi.fields import CHAIR_INPUT, STAGES
 from mdt_v10_multi.interface import LocalReferences
@@ -116,6 +116,29 @@ def recovery(validate=None, *, proposal_key='radiation_proposal'):
 
 def paths(error):
     return {problem.path for problem in error.value.problems}
+
+
+def test_canonical_inheritance_uses_visible_accepted_sources_with_original_paths():
+    binding = payload()
+    findings = [
+        {'source_id': 'S007', 'statement': '右额叶新强化点性质待定。', 'p_refs': ['P0001']},
+        {'source_id': 'S008', 'statement': '报告提示水肿，原始图像仍待调取。', 'p_refs': ['P0002']},
+    ]
+    binding['upstream_opinions'][1]['opinion']['patient_findings'] = findings
+    _, paths_by_judgment = chair_binding(binding)
+    binding['source_paths'] = {
+        'S008': 'specialists/radiation/patient_findings/1',
+        'S006': 'specialists/radiation/proposed_actions/0/parameters/0',
+        **{row['source_ref']: row['path'] for row in paths_by_judgment.values()},
+    }
+    assembled = assemble_chair_draft(synthesis(), binding)
+    assert [row.statement for row in assembled.draft.timeline] == [findings[1]['statement']]
+    assert assembled.draft.timeline[0].p_refs == ['P0002']
+    assert [row.action_id for row in assembled.draft.actions] == ['A1', 'A2']
+    assert 'S007' not in chair_binding(binding)[0]
+    binding['source_paths']['S008'] = 'specialists/radiation/patient_findings/0'
+    with pytest.raises(ValueError, match='conflicting canonical path'):
+        assemble_chair_draft(synthesis(), binding)
 
 
 def test_dynamic_schema_limits_only_judgment_keys_and_preserves_local_action_keys():

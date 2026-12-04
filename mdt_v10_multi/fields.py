@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath, PureWindowsPath
 import re
+from typing import Annotated
 
 from pydantic import BaseModel
 
@@ -15,6 +16,28 @@ from .pharmacy import MedicationReport, PharmacyTarget
 
 class WireModel(StrictModel):
     """A request-local output or patch, eligible for V10.1 function calling."""
+
+
+def _omit_nonblank_keywords(schema):
+    if schema.get('type') == 'string' and schema.get('minLength') == 1 and schema.get('pattern') == r'\S':
+        del schema['minLength'], schema['pattern']
+    for branch in schema.get('anyOf', ()):
+        _omit_nonblank_keywords(branch)
+    if isinstance(schema.get('items'), dict):
+        _omit_nonblank_keywords(schema['items'])
+
+
+class NarrativeSchema:
+    """Render reviewed prose on the wire while retaining the runtime annotation."""
+
+    def __get_pydantic_json_schema__(self, core_schema, handler):
+        schema = handler(core_schema)
+        _omit_nonblank_keywords(schema)
+        return schema
+
+
+NARRATIVE_SCHEMA = NarrativeSchema()
+WireNarrative = Annotated[m.NonEmpty, NARRATIVE_SCHEMA]
 
 
 TIMING = ('observation_date', 'date_precision')
@@ -76,6 +99,28 @@ OUTPUT = {
     m.AuditorOutput: ('findings', 'confirmed_pharmacy_actions'),
     m.ReReviewOutput: ('findings', 'confirmed_pharmacy_actions', 'resolved_prior_findings'),
     m.PharmacyDeltaOutput: ('checks',),
+}
+
+# Reviewed prose fields with local nonblank validation. Keep exact identities, quoted passages,
+# search terms and clinical parameter values on their existing wire contracts.
+NARRATIVE_OUTPUT = {
+    m.PatientFinding: ('statement',),
+    m.ImagingLesion: ('location', 'imaging_appearance'),
+    m.AssessmentItem: ('statement',),
+    m.EvidenceUse: ('claim', 'population_match'),
+    m.DrugComponent: ('name',),
+    m.MedicationUse: ('actual_use', 'historical_relevance'),
+    m.EvidenceParameter: ('conditions',),
+    m.ActionProposal: ('action', 'rationale', 'pharmacy_conditions'),
+    m.Procedure: ('name',),
+    m.DecisionGap: GAP,
+    m.PharmacyCheck: ('assessment', 'target_note'),
+    m.EvidenceTask: ('fallback_purpose',),
+    m.MDTAction: ('pharmacy_change',),
+    m.MDTDraft: ('no_action_reason',),
+    m.DraftRevision: ('no_action_reason',),
+    m.DraftEdit: ('reason',),
+    m.AuditFinding: ('description', 'required_change'),
 }
 
 # Context can include recorded clinical status and review conclusions. LocalReferences

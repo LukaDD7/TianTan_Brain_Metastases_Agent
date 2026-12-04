@@ -75,12 +75,13 @@ def _index_sources(payload):
             completed_roles.add(role)
         walk(opinion, base)
 
-    source_paths = dict(derived_paths)
-    for ref, path in payload.get('source_paths', {}).items():
-        if ref in source_paths and source_paths[ref] != path:
+    # Runtime supplies the references present in its exact visible projection.
+    # Read their full accepted values without using the projected text for inheritance.
+    source_paths = payload.get('source_paths', derived_paths)
+    for ref, path in source_paths.items():
+        if derived_paths.get(ref) != path:
             raise ValueError(f'conflicting canonical path for S reference: {ref}')
-        source_paths[ref] = path
-    return objects, source_paths, completed_roles
+    return {ref: objects[ref] for ref in source_paths}, source_paths, completed_roles
 
 
 def _judgments(payload, objects, source_paths, completed_roles):
@@ -237,7 +238,7 @@ def isolate_actions(actions: Iterable[CoordinatedAction], isolated_keys):
     return retained
 
 
-def _inherited_timeline(payload):
+def _inherited_timeline(payload, visible_sources):
     findings = []
     positions = {}
     for record in payload.get('upstream_opinions', []):
@@ -249,6 +250,8 @@ def _inherited_timeline(payload):
         for raw in opinion.get('patient_findings', []):
             if not isinstance(raw, dict):
                 raise ValueError('upstream patient finding must be an object')
+            if 'source_paths' in payload and raw.get('source_id') not in visible_sources:
+                continue
             values = {key: value for key, value in raw.items() if key != 'source_id'}
             finding = PatientFinding.model_validate(values)
             signature = json.dumps(finding.model_dump(mode='json', exclude={'p_refs'}),
@@ -345,7 +348,7 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
         ))
         provenance[f'decision_gaps/{len(decision_gaps) - 1}'] = 'unresolved'
 
-    timeline = _inherited_timeline(payload)
+    timeline = _inherited_timeline(payload, objects)
     for index in range(len(timeline)):
         provenance[f'timeline/{index}'] = 'inherited'
 
