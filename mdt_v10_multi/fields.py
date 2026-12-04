@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from mdt_v10.models import EvidenceItem, StrictModel
 from . import models as m
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
-                           OverallAssessment, UnresolvedIssue)
+                           ChairMedicationIntent, OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
 
 
@@ -58,6 +58,7 @@ OUTPUT = {
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
     OverallAssessment: ('statement',),
     ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys'),
+    ChairMedicationIntent: ('name',),
     ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority',
                   'prerequisites', 'risks', 'alternatives', 'depends_on', 'coordination', 'components',
                   'procedure'),

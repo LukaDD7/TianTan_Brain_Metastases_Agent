@@ -169,7 +169,7 @@ def test_new_chair_drug_intent_with_new_conditions_enters_pharmacy_delta(tmp_pat
                 }]
             elif stage == 'orchestrator':
                 result['actions'][0].update(
-                    kind='systemic', components=ingredient,
+                    kind='systemic', components=[{'name': 'SyntheticIngredient'}],
                     prerequisites=['Confirm the fixture laboratory result before review'],
                 )
             elif stage == 'pharmacy_delta':
@@ -188,9 +188,10 @@ def test_new_chair_drug_intent_with_new_conditions_enters_pharmacy_delta(tmp_pat
     assert len(delta['pharmacy_targets']) == 1
     target = delta['pharmacy_targets'][0]
     assert target['action_ref'] == 'A1'
-    assert target['components'] == [{'name': 'SyntheticIngredient', 'route': 'oral'}]
+    assert target['components'] == [{'name': 'SyntheticIngredient'}]
     assert target['prerequisites'] == ['Confirm the fixture laboratory result before review']
     assert delta['prior_pharmacy_targets'][0]['prerequisites'] == ['Confirm the prior exposure']
+    assert delta['prior_pharmacy_targets'][0]['components'] == [{'name': 'SyntheticIngredient', 'route': 'oral'}]
     check = read(result, 'roles/pharmacy_delta/output.json')['checks'][0]
     assert check['target'] == 'chair_delta/actions/A1/components/0'
     assert check['p_refs'] == ['P0002']

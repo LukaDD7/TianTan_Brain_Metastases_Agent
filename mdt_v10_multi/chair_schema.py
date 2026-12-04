@@ -3,23 +3,25 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, WithJsonSchema, model_validator
 
-from .models import DrugComponent, NonEmpty, StrictModel
+from .models import NonEmpty, StrictModel
 
 SemanticKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 JudgmentKey = Annotated[str, Field(pattern=r'^(?:J[0-9]{3,}|[a-z][a-z0-9_\-]{0,47})$')]
+# Keep local nonblank validation. The gateway receives the semantic description without a regex.
+ChairNarrative = Annotated[NonEmpty, WithJsonSchema({'type': 'string'})]
 
 
 class OverallAssessment(StrictModel):
-    statement: NonEmpty
+    statement: ChairNarrative = Field(description='综合当前病例状态和影响决策的主要依据。')
 
 
 class ChairDisposition(StrictModel):
     judgment_key: JudgmentKey
     disposition: Literal['adopt', 'conditional', 'correct', 'decline', 'no_effect']
-    rationale: NonEmpty
-    difference: NonEmpty | None = None
+    rationale: ChairNarrative = Field(description='说明接受、修正或暂缓该专科判断的病例理由。')
+    difference: ChairNarrative | None = Field(default=None, description='有实质跨科分歧时说明差异。存在关联判断键时填写。')
     related_judgment_keys: list[JudgmentKey] = Field(default_factory=list)
 
     @model_validator(mode='after')
@@ -34,7 +36,7 @@ class ChairDisposition(StrictModel):
 class CoordinatedAction(StrictModel):
     action_key: SemanticKey
     depends_on: list[SemanticKey] = Field(default_factory=list)
-    coordination: NonEmpty | None = None
+    coordination: ChairNarrative | None = Field(default=None, description='存在前置行动时说明临床顺序或触发条件。')
 
     @model_validator(mode='after')
     def dependency_has_coordination(self):
@@ -43,17 +45,21 @@ class CoordinatedAction(StrictModel):
         return self
 
 
+class ChairMedicationIntent(StrictModel):
+    name: ChairNarrative = Field(description='拟议成分的完整通用名或病历中的完整名称，供药学核对。')
+
+
 class ChairAction(CoordinatedAction):
-    action: NonEmpty
-    rationale: NonEmpty
+    action: ChairNarrative = Field(description='写清拟采取的行动、对象和适用条件。')
+    rationale: ChairNarrative = Field(description='说明本病例为何考虑这项行动。')
     kind: Literal['testing', 'followup', 'surgery', 'radiation', 'systemic', 'supportive', 'perioperative', 'urgent']
     intent: Literal['consider', 'conditional', 'defer', 'avoid']
     priority: Literal['preferred', 'alternative', 'supporting'] = 'supporting'
     prerequisites: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
     alternatives: list[str] = Field(default_factory=list)
-    components: list[DrugComponent] = Field(default_factory=list)
-    procedure: NonEmpty | None = None
+    components: list[ChairMedicationIntent] = Field(default_factory=list)
+    procedure: ChairNarrative | None = Field(default=None, description='填写会影响该决策的完整操作名称。')
 
 
 class ChairAdoptedAction(CoordinatedAction):
@@ -61,11 +67,11 @@ class ChairAdoptedAction(CoordinatedAction):
 
 
 class UnresolvedIssue(StrictModel):
-    missing_information: NonEmpty
-    why_it_matters: NonEmpty
-    how_to_obtain: NonEmpty
-    responsible_specialty: NonEmpty
-    decision_branch: NonEmpty
+    missing_information: ChairNarrative = Field(description='写明影响决策的具体缺失资料。')
+    why_it_matters: ChairNarrative = Field(description='说明资料缺失影响的临床判断。')
+    how_to_obtain: ChairNarrative = Field(description='明确调取资料或补充检查的方式。')
+    responsible_specialty: ChairNarrative = Field(description='写明能取得资料的专科或团队。')
+    decision_branch: ChairNarrative = Field(description='说明取得资料后如何改变拟议处置。')
     action_keys: list[SemanticKey] = Field(default_factory=list)
 
 
@@ -74,7 +80,7 @@ class ChairSynthesis(StrictModel):
     specialist_dispositions: list[ChairDisposition]
     actions: list[ChairAction | ChairAdoptedAction]
     unresolved_issues: list[UnresolvedIssue]
-    no_action_reason: NonEmpty | None
+    no_action_reason: ChairNarrative | None = Field(default=None, description='仅在行动集合为空时填写，说明无法提出行动的病例理由。')
 
     @model_validator(mode='after')
     def decision_has_action_or_explicit_reason(self):

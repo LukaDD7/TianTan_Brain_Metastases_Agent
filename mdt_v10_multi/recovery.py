@@ -17,7 +17,7 @@ from .fields import TIMING, WireModel
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairSynthesis
-from .semantic import validate_semantics
+from .semantic import action_identity_findings, documented_medication_names, validate_semantics
 from .content import chair_content_problems, specialist_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
@@ -904,6 +904,7 @@ class SemanticChairRecovery(CandidateRecovery):
         self.assembly_result = None
         self.provenance = {}
         self.binding = deepcopy(getattr(self.refs, 'chair_binding', self.payload))
+        self.documented_medications = documented_medication_names(self.payload)
         visible_keys = {row['judgment_key'] for row in self.payload.get('independent_judgments', [])}
         if visible_keys != {row['judgment_key'] for row in self.binding.get('independent_judgments', [])}:
             raise ValueError('visible judgments and Chair binding snapshot differ')
@@ -998,7 +999,9 @@ class SemanticChairRecovery(CandidateRecovery):
         self.assembly_result = None
         self.action_mapping = {}
         self.provenance = {}
-        self.semantic_report = validate_semantics(semantic, schema=wire.model_json_schema())
+        self.semantic_report = validate_semantics(
+            semantic, schema=wire.model_json_schema(), documented_medications=self.documented_medications,
+        )
         try:
             wire.model_validate(semantic)
         except ValidationError as exc:
@@ -1025,11 +1028,23 @@ class SemanticChairRecovery(CandidateRecovery):
             isolate = path[:2] if len(path) >= 2 and path[0] == 'actions' and isinstance(path[1], int) else None
             issues.append(Problem(path, finding['reason'], slots[path][0], isolate, category=finding['code']))
         try:
-            _, judgments = chair_binding(self.binding)
+            sources, judgments = chair_binding(self.binding)
         except (ValueError, TypeError, KeyError) as exc:
             raise OutputValidationError(f'invalid Chair binding snapshot: {exc}') from exc
         issues.extend(replace(issue, annotation=slots[issue.path][0])
                       for issue in chair_binding_problems(semantic, judgments))
+        for path, (annotation, key) in slots.items():
+            if len(path) != 3 or path[0] != 'actions' or path[2] != 'adopt_judgment_key' or not isinstance(key, str):
+                continue
+            judgment = judgments.get(key)
+            if judgment is None or judgment['path'].split('/')[2:3] != ['proposed_actions']:
+                continue
+            for finding in action_identity_findings(sources[judgment['source_ref']]):
+                issues.append(Problem(
+                    path, f"Adopted source {judgment['source_ref']} has invalid {finding['path']}. "
+                          'Choose a complete independent proposal or omit this adoption.',
+                    annotation, path[:2], category=finding['code'],
+                ))
         if coverage := self._disposition_coverage(semantic, slots, issues, judgments):
             issues.append(coverage)
 
@@ -1055,6 +1070,10 @@ class SemanticChairRecovery(CandidateRecovery):
                 for problem in exc.problems:
                     path = self._canonical_path(problem.path, semantic)
                     if path not in slots:
+                        if problem.path[:1] == ('timeline',):
+                            raise OutputValidationError(
+                                f'inherited Chair timeline rejected at {location(problem.path)}: {problem.reason}'
+                            ) from exc
                         raise RuntimeError(f'canonical repair target outside semantic Chair contract: {problem.path}')
                     isolate = path[:2] if problem.isolate and path[0] == 'actions' else None
                     issues.append(replace(problem, path=path, annotation=slots[path][0], isolate=isolate))

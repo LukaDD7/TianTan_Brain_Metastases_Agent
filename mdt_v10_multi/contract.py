@@ -240,9 +240,11 @@ class RequestContract:
                 definition = Field(description='Exact judgment key from independent_judgments in this request.')
             elif name == 'related_judgment_keys' and issubclass(model, ChairDisposition):
                 annotation = list[self.domains['judgment']]
-                definition.description = 'Judgment keys from the same independent_judgments snapshot.'
+                definition.description = '仅在 difference 有正文时填写其他涉事专科的判断键，否则留空。'
             elif name == 'depends_on' and issubclass(model, (ChairAction, ChairAdoptedAction)) or name == 'action_keys' and issubclass(model, UnresolvedIssue):
                 annotation = list[SemanticKey]
+                if name == 'depends_on':
+                    definition.description = '只有明确的前置行动才填写本答复的行动键，同时在 coordination 写明顺序或触发条件。'
             elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]
                 annotation = list[self._model(item, section=name)]

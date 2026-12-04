@@ -5,11 +5,11 @@
 `judgment_key` 直接标在上游独立判断旁。`missing_opinions` 和失败交接表示专业意见缺席。若 `synthesis_mode=provisional`，只向团队提交受限的待讨论综合，明确需要哪些专科再评估。
 
 - 用 `overall_assessment.statement` 综合当前颅内病情、近期变化、全身病情、治疗暴露和患者状况。保留会改变选择的阴性发现、时点、偏好和证据适用限制。
-- 用 `specialist_dispositions` 处置会影响决策的上游判断。按适用性选择 adopt、conditional、correct、decline 或 no_effect，每个有独立判断的已完成专科至少处置一项重要判断，无需逐条复述。实质分歧通过 `difference` 和另一专科的 `related_judgment_keys` 表达，并在理由中交代如何处理。
+- 用 `specialist_dispositions` 处置会影响决策的上游判断。按适用性选择 adopt、conditional、correct、decline 或 no_effect，每个有独立判断的已完成专科至少处置一项重要判断。遇到实质跨科分歧时，同时填写 `difference` 和另一专科的 `related_judgment_keys`，并在理由中交代处理方式。无分歧时省略两项。
 - 用 `actions` 给出优先路径、条件性备选、暂缓或避免的行动，以及必要的复评和随访。每个行动使用简短且唯一的 `action_key`。自行形成的行动写明做什么、为何、执行前提、风险和有意义的备选。若本次工具允许 `adopt_judgment_key`，可直接采纳一项完整的上游拟议行动，原有内容和参数由程序保留。需要改动临床条件时使用自行形成的行动。
-- 仅给真正存在依赖的行动填写 `depends_on`。使用本答复中的 `action_key`，并用 `coordination` 说明临床时序或触发条件。可并行行动保持独立。
-- 在 `unresolved_issues` 记录会改变决策的缺失信息、取得方式、负责专科及影响的分支。涉及具体行动时用 `action_keys` 关联。若没有可成立的行动，用空 `actions` 和完整 `no_action_reason` 说明。有行动时 `no_action_reason` 为 null。
+- 有明确的前置行动时，同时在 `depends_on` 填写本答复中的 `action_key`，并在 `coordination` 说明临床时序或触发条件。可并行行动保持独立。
+- 在 `unresolved_issues` 记录会改变决策的缺失信息、取得方式、负责专科及影响的分支。涉及具体行动时用 `action_keys` 关联。若没有可成立的行动，用空 `actions` 和完整 `no_action_reason` 说明。有行动时省略 `no_action_reason`。
 
-涉及药物或操作时说明拟议通用成分、已知的给药途径与制剂、操作名称及会改变临床选择的前提。既往实际用药以记录为准。新增拟议药物或操作进入药学核对。自行形成的行动保留治疗意图和条件，具体剂量、分割与启停参数交给相应专科复核。
+说明治疗意图、条件及会改变临床选择的操作名称。新拟议用药只列完整的成分名供药学核对。核对患者实际用药、给药途径、制剂和用药安全由药学负责。剂量、分割与启停参数交给相应专科复核。
 
 每条叙述表达完整的临床判断。避免单字、占位符、截断片段、重复填充及在正文拼写 P/E/S 编号。

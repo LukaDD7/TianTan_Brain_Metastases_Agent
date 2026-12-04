@@ -9,6 +9,7 @@ import unicodedata
 from pydantic import BaseModel
 
 from .content import assess_content
+from .pharmacy import identified_name
 
 
 SCALAR_NARRATIVE_FIELDS = {
@@ -28,6 +29,11 @@ DUPLICATE_ACTION_IGNORED = {
     'action_key', 'action_id', 'p_refs', 'e_refs', 'pharmacy_change', 'pharmacy_match',
     'pharmacy_review_status', 'prerequisites', 'risks', 'alternatives', 'pharmacy_conditions',
 }
+INCOMPLETE_PROCEDURE = re.compile(
+    r'(?:立体定向|(?:左|右|双)(?:侧|[额顶颞枕]叶)(?:病灶)?|'
+    r'(?:开颅)?(?:手术|肿瘤|病灶)?切|(?:a )?series of)'
+)
+PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
 
 
 def _path(path):
@@ -62,10 +68,18 @@ def _content_code(status, reason):
     return 'non_string_content'
 
 
-def _check_content(findings, path, value, *, review_short=True, review_english=True):
+def _check_content(findings, path, value, *, review_short=True, review_english=True, schema_fields=()):
     status, reason = assess_content(
         value, review_short_chinese=review_short, review_single_english=review_english,
     )
+    if isinstance(value, str) and _normalized(value) in schema_fields:
+        _issue(findings, 'REJECT', path, 'schema_field_name_content',
+               'Supply clinical content in place of the Schema field name.')
+        return
+    if isinstance(value, str) and re.fullmatch(r'[a-z]', _normalized(value)):
+        _issue(findings, 'REJECT', path, 'single_character_content',
+               'One isolated letter does not complete this field.')
+        return
     if status == 'adequate':
         return
     outcome = 'REJECT' if status == 'degenerate' else 'WARNING'
@@ -78,10 +92,64 @@ def _short_fact(path, field):
     }
 
 
-def _content_walk(node, path, findings):
+def documented_medication_names(payload):
+    """Use only names that can be located in the original spans cited by actual-use targets."""
+    texts = {span['id']: _normalized(span['text']) for span in payload.get('patient_spans', [])
+             if isinstance(span.get('text'), str)}
+    names = set()
+    for target in payload.get('pharmacy_targets', []):
+        if target.get('kind') != 'actual_medication':
+            continue
+        excerpts = [texts[ref] for ref in target.get('p_refs', []) if ref in texts]
+        for component in target.get('components', []):
+            name = component.get('name')
+            if not isinstance(name, str):
+                continue
+            for label in [_normalized(name), *re.split(r'[()]', _normalized(name))]:
+                label = label.strip()
+                if label and any(re.search(r'(?<![a-z0-9])' + re.escape(label) + r'(?![a-z0-9])', text)
+                                 for text in excerpts):
+                    names.add(label)
+    return names
+
+
+def _check_identity(findings, path, value, schema_fields, medications, *, procedure):
+    _check_content(findings, path, value, review_short=False, review_english=False, schema_fields=schema_fields)
+    if not isinstance(value, str) or any(row['path'] == _path(path) for row in findings):
+        return
+    name = _normalized(value).rstrip('。.!！?？').strip()
+    if not identified_name(name) or name in {'未知药物', '未知操作'} or PENDING_IDENTITY.search(name):
+        _issue(findings, 'REJECT', path, 'placeholder_content', 'Supply the full identity for this field.')
+    elif any(name.count(left) != name.count(right) for left, right in ('()', '[]', '{}')):
+        _issue(findings, 'REJECT', path, 'incomplete_fragment', 'The name has an unmatched delimiter.')
+    elif procedure and INCOMPLETE_PROCEDURE.fullmatch(name):
+        _issue(findings, 'REJECT', path, 'incomplete_procedure_name',
+               'Supply the operation name in addition to its technique or anatomical qualifier.')
+    elif not procedure and name not in medications and any(
+        label.startswith(name) or label.endswith(name) for label in medications
+    ):
+        _issue(findings, 'REJECT', path, 'truncated_medication_name',
+               'The name is only a fragment of a medication identity in the cited original record.')
+
+
+def action_identity_findings(action, *, schema_fields=('procedure', 'components', 'name'), medications=(), path=()):
+    findings = []
+    if action.get('procedure') is not None:
+        _check_identity(findings, (*path, 'procedure'), action['procedure'], schema_fields, medications, procedure=True)
+    if isinstance(action.get('components'), list):
+        for index, component in enumerate(action['components']):
+            if isinstance(component, dict) and 'name' in component:
+                _check_identity(findings, (*path, 'components', index, 'name'), component['name'],
+                                schema_fields, medications, procedure=False)
+    return findings
+
+
+def _content_walk(node, path, findings, schema_fields, medications):
     if isinstance(node, BaseModel):
         node = node.model_dump(mode='json')
     if isinstance(node, dict):
+        if len(path) == 2 and path[0] == 'actions' and isinstance(path[1], int):
+            findings.extend(action_identity_findings(node, schema_fields=schema_fields, medications=medications, path=path))
         for field, value in node.items():
             item_path = (*path, field)
             if field in SCALAR_NARRATIVE_FIELDS and value is not None:
@@ -91,6 +159,7 @@ def _content_walk(node, path, findings):
                     findings, item_path, value,
                     review_short=not short_fact and not specialty,
                     review_english=not short_fact and not specialty,
+                    schema_fields=schema_fields,
                 )
             elif field in LIST_NARRATIVE_FIELDS and isinstance(value, list):
                 seen = set()
@@ -99,11 +168,11 @@ def _content_walk(node, path, findings):
                     if marker in seen or len(seen) >= 64:
                         continue
                     seen.add(marker)
-                    _check_content(findings, (*item_path, index), item)
-            _content_walk(value, item_path, findings)
+                    _check_content(findings, (*item_path, index), item, schema_fields=schema_fields)
+            _content_walk(value, item_path, findings, schema_fields, medications)
     elif isinstance(node, list):
         for index, value in enumerate(node):
-            _content_walk(value, (*path, index), findings)
+            _content_walk(value, (*path, index), findings, schema_fields, medications)
 
 
 def _schema_vocabulary(schema):
@@ -319,7 +388,7 @@ def _dependency_checks(value, findings):
                 stack.append((dependency, iter(graph[dependency].items())))
 
 
-def validate_semantics(value, *, schema=None):
+def validate_semantics(value, *, schema=None, documented_medications=()):
     """Return PASS, WARNING, or REJECT without inferring clinical correctness."""
     if isinstance(value, BaseModel):
         value = value.model_dump(mode='json')
@@ -327,8 +396,10 @@ def validate_semantics(value, *, schema=None):
     if not isinstance(value, dict):
         _issue(findings, 'REJECT', (), 'invalid_candidate_type', 'Semantic validation requires a JSON object.')
     else:
-        _content_walk(value, (), findings)
-        _array_checks(value, (), findings, _schema_vocabulary(schema))
+        vocabulary = _schema_vocabulary(schema)
+        _content_walk(value, (), findings, {_normalized(field) for field in vocabulary},
+                      {_normalized(name) for name in documented_medications})
+        _array_checks(value, (), findings, vocabulary)
         _duplicate_actions(value, findings)
         _dependency_checks(value, findings)
     if any(row['status'] == 'REJECT' for row in findings):

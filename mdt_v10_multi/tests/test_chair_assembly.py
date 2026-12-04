@@ -384,14 +384,15 @@ def test_authored_action_preserves_clinical_intent_and_runtime_marks_pharmacy_de
     raw = synthesis()
     raw["actions"][0].update(
         kind="surgery",
-        components=[{"name": "SyntheticIngredient", "route": "oral"}],
+        components=[{"name": "SyntheticIngredient"}],
         procedure="Synthetic procedure",
         prerequisites=["Confirm the synthetic prerequisite"],
     )
     result = assemble_chair_draft(raw, payload())
     action = result.draft.actions[0]
     assert action.components[0].name == "SyntheticIngredient"
-    assert action.components[0].route == "oral"
+    assert action.components[0].route is None
+    assert action.components[0].formulation is None
     assert action.procedure == "Synthetic procedure"
     assert action.prerequisites == raw["actions"][0]["prerequisites"]
     assert action.pharmacy_procedure == "invasive"
