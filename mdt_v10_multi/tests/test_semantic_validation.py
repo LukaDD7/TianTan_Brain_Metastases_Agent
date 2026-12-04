@@ -18,17 +18,19 @@ CALLS = {
 
 def draft(action='复查脑部增强MRI', rationale='明确病灶变化后再决定局部治疗'):
     return {
-        'current_status': [{'statement': '右额叶病灶性质待定', 'p_refs': ['P0005']}],
+        'overall_assessment': {'statement': '右额叶强化病灶的性质尚待明确。'},
+        'specialist_dispositions': [{
+            'judgment_key': 'J001', 'disposition': 'adopt', 'rationale': '采纳影像科对病灶变化的判断。',
+        }],
         'actions': [{
             'action_key': 'review',
             'action': action,
             'rationale': rationale,
             'kind': 'testing',
             'intent': 'consider',
-            'p_refs': ['P0005'],
         }],
         'no_action_reason': None,
-        'sequence': [{'statement': '先复核影像', 'action_refs': ['review']}],
+        'unresolved_issues': [],
     }
 
 
@@ -64,7 +66,7 @@ def test_normal_narrative_and_uncertain_short_finding_are_not_false_positive():
         '再由多学科团队讨论局部治疗与短期随访的条件。'
     )
     candidate = draft(rationale=long_text)
-    candidate['current_status'][0]['statement'] = long_text
+    candidate['overall_assessment']['statement'] = long_text
     assert validate_semantics(candidate)['status'] == 'PASS'
 
 
@@ -87,12 +89,12 @@ def test_blank_and_placeholder_content_is_rejected(value):
 
 def test_reference_repetition_repeated_strings_and_array_expansion_are_distinct():
     candidate = draft()
-    candidate['sequence'][0]['p_refs'] = ['P0005'] * 100
+    candidate['actions'][0]['depends_on'] = ['review'] * 100
     report = validate_semantics(candidate)
     assert 'extreme_reference_repetition' in codes(report)
 
     candidate = draft()
-    candidate['actions'][0]['basis_refs'] = ['S002'] * 40
+    candidate['specialist_dispositions'][0]['related_judgment_keys'] = ['J002'] * 40
     assert 'extreme_reference_repetition' in codes(validate_semantics(candidate))
 
     candidate = draft()
@@ -122,31 +124,29 @@ def test_duplicate_actions_and_dependency_problems_have_precise_paths():
     candidate = draft()
     second = dict(candidate['actions'][0], action_key='review-again')
     candidate['actions'].append(second)
-    candidate['sequence'].append({'statement': '再次复核相同影像', 'action_refs': ['review-again']})
     report = validate_semantics(candidate)
     assert 'duplicate_action' in codes(report)
     assert 'actions/1' in {row['path'] for row in report['findings']}
 
     candidate = draft()
-    candidate['sequence'][0]['action_refs'] = ['missing']
-    candidate['decision_gaps'] = [{
+    candidate['actions'][0]['depends_on'] = ['missing']
+    candidate['unresolved_issues'] = [{
         'missing_information': '缺少既往照射野图',
         'why_it_matters': '影响局部治疗选择',
         'how_to_obtain': '调取原始放疗记录',
         'responsible_specialty': '放疗科',
         'decision_branch': '取得记录后再决定',
-        'action_refs': ['also-missing'],
+        'action_keys': ['also-missing'],
     }]
     report = validate_semantics(candidate)
     assert report['status'] == 'REJECT'
     assert {row['path'] for row in report['findings'] if row['code'] == 'unknown_action_reference'} == {
-        'sequence/0/action_refs', 'decision_gaps/0/action_refs'}
+        'actions/0/depends_on', 'unresolved_issues/0/action_keys'}
 
 
 def test_empty_decision_and_conflicting_no_action_reason_are_rejected():
     candidate = draft()
     candidate['actions'] = []
-    candidate['sequence'] = []
     candidate['no_action_reason'] = None
     assert validate_semantics(candidate)['status'] == 'REJECT'
 
@@ -159,36 +159,38 @@ def test_empty_decision_and_conflicting_no_action_reason_are_rejected():
 
 def test_non_string_dependency_is_a_located_rejection_not_a_validator_crash():
     candidate = draft()
-    candidate['sequence'][0]['action_refs'] = [{'unexpected': 'review'}]
+    candidate['actions'][0]['depends_on'] = [{'unexpected': 'review'}]
     report = validate_semantics(candidate)
     assert report['status'] == 'REJECT'
     assert report['findings'] == [{
         'status': 'REJECT',
-        'path': 'sequence/0/action_refs',
+        'path': 'actions/0/depends_on',
         'code': 'invalid_action_reference',
         'reason': 'Every action dependency must be a request-local string reference.',
     }]
 
 
 def test_new_chair_adoption_and_all_local_dependency_references():
-    candidate = {
-        'overall_assessment': {'statement': None, 'basis_refs': ['S002']},
-        'specialist_dispositions': [],
-        'actions': [{
-            'action_key': 'review', 'action': '复查原始影像', 'rationale': '明确变化后再决策',
-            'depends_on': ['missing', 'missing'], 'coordination': '调',
-        }],
-        'unresolved_issues': [{
-            'missing_information': '原始图像', 'why_it_matters': '影响复核', 'how_to_obtain': '调取影像',
-            'responsible_specialty': '影像', 'decision_branch': '取得后复核', 'action_keys': ['also-missing'],
-        }],
-        'no_action_reason': None,
-    }
+    candidate = draft()
+    candidate['actions'].append({
+        'action_key': 'assess', 'adopt_judgment_key': 'J002',
+        'depends_on': ['review'], 'coordination': '在影像复核后再评估治疗条件。',
+    })
+    candidate['unresolved_issues'] = [{
+        'missing_information': '缺少既往原始影像', 'why_it_matters': '原始图像影响复核',
+        'how_to_obtain': '调取原始影像', 'responsible_specialty': '影像科',
+        'decision_branch': '取得影像后复核', 'action_keys': ['assess'],
+    }]
+    assert validate_semantics(candidate)['status'] == 'PASS'
+
+    adopted = candidate['actions'][1]
+    adopted.update(depends_on=['missing', 'missing'], coordination='调')
+    candidate['unresolved_issues'][0]['action_keys'] = ['also-missing']
     report = validate_semantics(candidate)
     assert report['status'] == 'REJECT'
     assert codes(report) >= {'unknown_action_reference', 'duplicate_action_reference', 'single_character_content'}
     assert not any(row['path'] == 'overall_assessment/statement' for row in report['findings'])
 
-    candidate['actions'][0]['depends_on'] = ['review']
+    adopted['depends_on'] = ['assess']
     candidate['unresolved_issues'][0]['action_keys'] = []
     assert 'self_dependency' in codes(validate_semantics(candidate))

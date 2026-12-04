@@ -1,22 +1,32 @@
-import json
+import pytest
 
+from mdt_v10_multi.budget import MultiConfig
 from mdt_v10_multi.chair_schema import ChairSynthesis
-from mdt_v10_multi.pipeline import run_mdt
+from mdt_v10_multi.pipeline import digest, run_mdt
 from test_execution import PATIENT, ScriptedProvider, config, read
+
+
+IMAGING_OBSERVATION = (
+    'The synthetic interval image shows opposing changes between the two markers. '
+    'The first marker increased on the most recent image. The other marker decreased in the same interval. '
+    'The records identify the date of the comparison but do not describe the intervening synthetic regimen. '
+    '完成。结束。以上。'
+)
 
 
 class SemanticChairProvider(ScriptedProvider):
     def reply(self, stage, context):
         if stage == 'imaging':
             result = super().reply(stage, context)
-            result['patient_findings'] = [self.fact()]
+            result['patient_findings'] = [{**self.fact(), 'statement': IMAGING_OBSERVATION}]
             return result
         if stage != 'orchestrator':
             return super().reply(stage, context)
         judgments = context['independent_judgments']
-        basis = judgments[0]['source_ref']
         return {
-            'overall_assessment': {'statement': None, 'basis_refs': [basis]},
+            'overall_assessment': {
+                'statement': 'The synthetic record shows mixed interval changes and uncertain subsequent treatment.',
+            },
             'specialist_dispositions': [
                 {'judgment_key': row['judgment_key'], 'disposition': 'adopt',
                  'rationale': f"Adopt the completed {row['role']} synthetic judgment."}
@@ -27,7 +37,6 @@ class SemanticChairProvider(ScriptedProvider):
                 'action': 'Review the synthetic source record',
                 'rationale': 'The completed synthetic judgment supports source review',
                 'kind': 'testing', 'intent': 'consider', 'priority': 'preferred',
-                'basis_refs': [basis],
             }],
             'unresolved_issues': [],
             'no_action_reason': None,
@@ -35,6 +44,7 @@ class SemanticChairProvider(ScriptedProvider):
 
 
 def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
+    assert MultiConfig.model_fields['chair_interface'].default == 'semantic'
     provider = SemanticChairProvider()
     result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path, provider=provider)
 
@@ -42,17 +52,89 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert schema is not ChairSynthesis
     assert set(schema.model_fields) == set(ChairSynthesis.model_fields)
     assert context['independent_judgments']
-    assert 'p_refs' not in instruction and 'e_refs' not in instruction and 'current_status' not in instruction
+    definitions = schema.model_json_schema()['$defs']
+    fields = definitions['ChairAction']['properties']
+    assert {'p_refs', 'e_refs', 'basis_refs', 'parameters', 'pharmacy_change'}.isdisjoint(fields)
+    assert 'ChairAdoptedAction' not in definitions
+    upstream = context['upstream_opinions'][0]['opinion']['assessment'][0]
+    assert upstream['judgment_key'] == context['independent_judgments'][0]['judgment_key']
+    assert set(context['independent_judgments'][0]) == {'judgment_key', 'role'}
     timeline = read(result, 'roles/orchestrator/output.json')['timeline']
     assert timeline[0]['observation_date'] == '2026-01-03'
     assert timeline[0]['date_precision'] == 'day'
-    assert result.report.last_observation_date == '2026-01-03'
     recovery = read(result, 'roles/orchestrator/recovery.json')
     assert recovery['action_bindings'] == {'review': 'A1'}
     assert recovery['provenance']['actions/0'] == 'unresolved'
     assert read(result, 'chair_handoff_audit.json')['retention_invariants']['passed']
-    assert read(result, 'drafts/initial_review.json')['draft_sha256'] == result.report.selected_draft_sha256
-    assert result.report.decision is not None and not result.report.clinical_approval
+    auditor = next(row for row in provider.requests if row[0] == 'evidence_auditor')[2]
+    for section in ('current_status', 'actions', 'specialist_dispositions'):
+        assert auditor['draft'][section][0]['source_status'] == 'unresolved'
+        assert auditor['draft'][section][0]['p_refs'] == auditor['draft'][section][0]['e_refs'] == []
+    review = read(result, 'drafts/initial_review.json')
+    draft = read(result, 'drafts/initial.json')
+    assert review['draft_sha256'] == review['execution']['draft_sha256'] == digest(draft)
+    audit_record = read(result, 'roles/evidence_auditor/record.json')
+    assert audit_record['draft_sha256'] == result.report.selected_draft_sha256 == digest(draft)
+    assert review['run_id'] == result.run_dir.name
+    assert result.report.chair_readiness.final_ready
+    assert result.report.review_status == 'reviewed'
+    assert result.report.status == 'restricted'
+    assert result.report.decision is None
+    research = read(result, 'drafts/research_review.json')['decision']
+    assert research['actions'][0]['action_id'] == 'A1'
+    assert research['timeline'][0]['observation_date'] == '2026-01-03'
+    assert not result.report.clinical_approval
+
+
+@pytest.mark.parametrize('provisional', [False, True])
+def test_failed_specialty_preserves_absence_and_blocks_final_decision(tmp_path, provisional):
+    provider = SemanticChairProvider({'radiation': [None, None]})
+    result = run_mdt(
+        PATIENT, config(chair_interface='semantic', allow_provisional_synthesis=provisional),
+        output_root=tmp_path, provider=provider,
+    )
+
+    chair_requests = [row for row in provider.requests if row[0] == 'orchestrator']
+    assert not result.report.chair_readiness.final_ready
+    assert result.report.status == 'incomplete'
+    assert result.report.decision is None
+    assert any(row.role == 'radiation' and row.code == 'unavailable'
+               for row in result.report.chair_readiness.blockers)
+    if provisional:
+        _, _, context, _ = chair_requests[0]
+        assert context['synthesis_mode'] == result.report.synthesis_mode == 'provisional'
+        assert context['missing_opinions'] == [{'role': 'radiation', 'execution_status': 'failed'}]
+        assert all(row['role'] != 'radiation' for row in context['independent_judgments'])
+        absent = next(row for row in context['upstream_opinions'] if row['role'] == 'radiation')
+        assert absent['opinion'] is None
+        assert result.report.review_status == 'reviewed'
+    else:
+        assert chair_requests == []
+        assert result.report.synthesis_mode == 'not_run'
+        assert result.report.review_status == 'not_generated'
+
+
+def test_missing_specialty_judgment_and_unknown_dependency_are_reported_together(tmp_path):
+    class MissingDispositionProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            result = super().reply(stage, context)
+            if stage == 'orchestrator':
+                result['specialist_dispositions'].pop()
+                result['actions'][0].update(
+                    depends_on=['missing'],
+                    coordination='Review after retrieving the specified synthetic source.',
+                )
+            return result
+
+    provider = MissingDispositionProvider()
+    result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path, provider=provider)
+
+    receipt = read(result, 'roles/orchestrator/recovery.json')
+    first = receipt['validation_attempts'][0]
+    assert first['status'] == 'rejected'
+    assert {tuple(row['path']) for row in first['detected_problems']} == {
+        ('specialist_dispositions',), ('actions', 0, 'depends_on'),
+    }
 
 
 def test_unprojected_and_projected_semantic_conditions_share_prompt_and_schema(tmp_path):
@@ -68,6 +150,51 @@ def test_unprojected_and_projected_semantic_conditions_share_prompt_and_schema(t
     assert first[3].model_json_schema() == second[3].model_json_schema()
     assert first_output == second_output
     assert first[2]['independent_judgments'] == second[2]['independent_judgments']
+    original = first[2]['upstream_opinions'][0]['opinion']['patient_findings'][0]['statement']
+    projected = second[2]['upstream_opinions'][0]['opinion']['patient_findings'][0]['statement']
+    assert original == first_output['timeline'][0]['statement'] == IMAGING_OBSERVATION
+    assert projected == IMAGING_OBSERVATION.removesuffix(' 完成。结束。以上。')
+
+
+def test_new_chair_drug_intent_with_new_conditions_enters_pharmacy_delta(tmp_path):
+    class PharmacyIntentProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            result = super().reply(stage, context)
+            ingredient = [{'name': 'SyntheticIngredient', 'route': 'oral'}]
+            if stage == 'primary_oncology':
+                result['proposed_actions'] = [{
+                    'action': 'Review the synthetic regimen', 'rationale': 'The fixture documents a prior regimen.',
+                    'kind': 'systemic', 'intent': 'consider', 'p_refs': ['P0002'],
+                    'components': ingredient, 'prerequisites': ['Confirm the prior exposure'],
+                }]
+            elif stage == 'orchestrator':
+                result['actions'][0].update(
+                    kind='systemic', components=ingredient,
+                    prerequisites=['Confirm the fixture laboratory result before review'],
+                )
+            elif stage == 'pharmacy_delta':
+                result = {'checks': [{
+                    'target': context['pharmacy_targets'][0]['id'],
+                    'status': 'unreviewed',
+                    'assessment': 'The fixture documents prior use but no current laboratory values.',
+                    'p_refs': ['P0002'],
+                }]}
+            return result
+
+    provider = PharmacyIntentProvider()
+    result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path, provider=provider)
+
+    _, _, delta, _ = next(row for row in provider.requests if row[0] == 'pharmacy_delta')
+    assert len(delta['pharmacy_targets']) == 1
+    target = delta['pharmacy_targets'][0]
+    assert target['action_ref'] == 'A1'
+    assert target['components'] == [{'name': 'SyntheticIngredient', 'route': 'oral'}]
+    assert target['prerequisites'] == ['Confirm the fixture laboratory result before review']
+    assert delta['prior_pharmacy_targets'][0]['prerequisites'] == ['Confirm the prior exposure']
+    check = read(result, 'roles/pharmacy_delta/output.json')['checks'][0]
+    assert check['target'] == 'chair_delta/actions/A1/components/0'
+    assert check['p_refs'] == ['P0002']
+    assert check['status'] == 'unreviewed'
 
 
 def test_legacy_condition_keeps_original_prompt_and_schema(tmp_path):

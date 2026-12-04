@@ -21,7 +21,7 @@ def request(method: str, url: str, *, timeout_seconds: float, **kwargs) -> httpx
     async def send():
         observed = observation.get()
         if observed:
-            observer, error_capture, credential = observed
+            observer, error_capture, credential, response_capture = observed
             kwargs["extensions"] = {**kwargs.get("extensions", {}), "trace": observer.trace}
         transport = httpx.AsyncHTTPTransport(retries=0)
         async with httpx.AsyncClient(
@@ -51,6 +51,10 @@ def request(method: str, url: str, *, timeout_seconds: float, **kwargs) -> httpx
                     body.extend(chunk)
                     if len(body) > 8 * 1024 * 1024:
                         raise HTTPRequestError("HTTP response exceeds 8 MiB")
+                if observed and response_capture is not None:
+                    observer.response_received = True
+                    observer.mark("RESPONSE_BODY_RECEIVED")
+                    response_capture(response.status_code, bytes(body), truncated=False)
                 # aiter_bytes() already decoded Content-Encoding. Preserve only headers
                 # that still describe these bytes, preventing a second gzip decode.
                 headers = {k: v for k, v in response.headers.items() if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}}

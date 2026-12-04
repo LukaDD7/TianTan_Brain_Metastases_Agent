@@ -305,6 +305,21 @@ def project_chair_context(revised_context, *, verify=True):
     }
 
 
+def label_chair_judgments(payload, registry):
+    """Attach decision pointers to their clinical objects in either visible input view."""
+    result = {**payload, 'upstream_opinions': deepcopy(payload['upstream_opinions'])}
+    result['independent_judgments'] = []
+    for row in registry:
+        target = result
+        for step in row['path']:
+            target = target[step]
+        if target.get('source_id') != row['source_id'] or 'judgment_key' in target:
+            raise ValueError('Chair judgment does not match its original specialist item')
+        target['judgment_key'] = row['id']
+        result['independent_judgments'].append({'judgment_key': row['id'], 'role': row['role']})
+    return result
+
+
 def _problem(path, code, reason):
     return {'path': _location(path), 'code': code, 'reason': reason}
 

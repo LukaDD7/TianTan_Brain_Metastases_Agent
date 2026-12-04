@@ -201,6 +201,7 @@ class StageBoyue(BoyueProvider):
             adapter.stage = 'prepare'
             adapter.execution_id = None
             adapter.synthetic_error_capture = None
+            adapter.synthetic_response_capture = None
             return adapter
 
     def prepare_request_prompt(self, prompt):
@@ -241,15 +242,17 @@ class StageBoyue(BoyueProvider):
         if self.ledger.request_receipt is not None:
             self.ledger.request_receipt(stage, self.execution_id, body)
         response = transport.send(self.ledger, body, self.url, self.api_key, self.execution_id, timeout_seconds,
-                                  error_capture=getattr(self, 'synthetic_error_capture', None))
+                                  error_capture=getattr(self, 'synthetic_error_capture', None),
+                                  response_capture=getattr(self, 'synthetic_response_capture', None))
         attempt = self.ledger.pending.transport_attempts[-1]
         try:
-            envelope = response.json()
-        except ValueError:
+            envelope = transport.decode_json(response.content)
+        except (ValueError, RecursionError):
             envelope = None
-        else:
+        invalid_envelope = not isinstance(envelope, dict)
+        if not invalid_envelope:
             attempt.mark('RESPONSE_PARSED')
-        if not isinstance(envelope, dict):
+        else:
             envelope = {}
         usage_data = envelope.get('usage')
         usage_data = usage_data if isinstance(usage_data, dict) else {}
@@ -278,8 +281,8 @@ class StageBoyue(BoyueProvider):
         value = arguments
         if usable:
             try:
-                output = json.loads(arguments) if isinstance(arguments, str) else arguments
-            except ValueError:
+                output = transport.decode_json(arguments) if isinstance(arguments, str) else arguments
+            except (ValueError, RecursionError):
                 output = None
             usable = isinstance(output, dict)
             if usable:
@@ -293,13 +296,16 @@ class StageBoyue(BoyueProvider):
         attempt.completion_id = transport.safe_id(envelope.get('id'), self.api_key)
         attempt.finish_reason = finish_reason
         attempt.usage_received = input_tokens is not None or output_tokens is not None
-        receipt = {'stage': stage, 'response': {'id': attempt.completion_id, 'usage': usage_data},
+        receipt = {'stage': stage, 'logical_request_id': self.execution_id,
+                   'response': {'id': attempt.completion_id, 'usage': usage_data},
                    'provider_envelope': envelope,
                    'expected_function': expected, 'returned_function': transport.safe_id(function.get('name'), self.api_key)
                    if isinstance(function, dict) else None,
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
         if invalid_arguments:
             receipt['invalid_arguments'] = True
+        if invalid_envelope:
+            receipt['invalid_envelope'] = True
         if ambiguous or not matched and tool_calls not in (None, []):
             receipt['unexpected_tool_call'] = True
         if isinstance(message, dict) and isinstance(message.get('content'), str):

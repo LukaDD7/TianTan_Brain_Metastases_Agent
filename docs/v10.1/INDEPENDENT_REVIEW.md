@@ -1,5 +1,78 @@
 # Chair 重设计与真实实验独立审查
 
+## 2026-12-04 B/C 合成病例复核
+
+独立审查依据 `agent-interface-audit` 核对 `5483ac4` 基线后的实现、冻结实验回执和生产发布出口。审查在授权本地环境读取本轮合成实验产物，并用禁网合成回放检查失败路径与审核配对。
+
+### Provider 原始回执与用量
+
+逐一核对 8 个槽位的冻结发送体、实际发送体、逻辑请求 ID、尝试 ID、原始响应字节指纹、评分文件与结算记录。7 次 HTTP 200 均带独立的 completion ID，模型 ID 一致，函数参数为键唯一的 JSON 字符串。每槽位记录一次逻辑请求、一次物理尝试和一次可能的 POST。Flash B 第二次收到 HTTP 408，回执记录 `outcome_unknown=true`，completion ID 与实际用量均缺失。
+
+| 槽位 | HTTP | Provider 实报输入 / 输出 token | L1 | L2 | L3 | L4 | L5–L9 | L10 |
+|---|---:|---:|---|---|---|---|---|---|
+| `flash-b1` | 200 | 8,218 / 1,908 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `comparator-c1` | 200 | 7,653 / 6,974 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `flash-c1` | 200 | 7,669 / 1,328 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `comparator-b1` | 200 | 8,202 / 3,790 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `comparator-b2` | 200 | 8,202 / 7,588 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `flash-c2` | 200 | 7,669 / 1,727 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `comparator-c2` | 200 | 7,653 / 5,646 | PASS | PASS | FAIL | FAIL | NOT RUN | PASS |
+| `flash-b2` | 408 | UNKNOWN | FAIL | NOT RUN | NOT RUN | NOT RUN | NOT RUN | PASS |
+
+实报用量合计 84,227 token。Flash B 第二次按发送计划预留 32,604 输入和 8,192 输出 token。全局上限 250,000 token，结算后剩余 124,977 token，活动预留为 0。8 个计划槽位均已结算。原始证据位于授权目录 `workspace/traces/v10_1_chair_real_validation_20261204/campaign/` 的 `campaign_ledger.json` 和 `invocations/`。 [逐项验收](CHAIR_OUTPUT_ACCEPTANCE_MATRIX.md)
+
+7 次内容退化均由生产绑定拒绝，8 次运行均未形成可审核的规范稿。Readiness 回执明确记录分子病理和神经外科缺席，所有 finalizer 输出均为 `incomplete`，决策字段为空。真实实验为 Chair 单阶段组件调用，Evidence Auditor、报告修订和完整 MDT 链路均为 **NOT RUN**。临床结论标记 **REQUIRES CLINICAL REVIEW**。
+
+### 独立故障复现
+
+| 级别 | 复现及影响 | 本轮冻结回执 |
+|---|---|---|
+| P2 | Provider 用对象形式返回函数参数，原始 JSON 有两个 `overall_assessment` 键。宽松解析覆盖前值，L2 仍通过并装配。相同重复键出现在字符串参数中时，L2 拒绝，生产装配仍接受。 | 7 份有效 HTTP 200 回执均为键唯一的字符串参数。 |
+| P2 | 原始响应保存后、结果结算前中断。恢复正确保留用量且未重发，但未登记 completion ID。后来槽位返回同一 ID 时，重复检测未触发。 | 8 个槽位各有一次结算，7 个 completion ID 逐一核对为唯一。 |
+| P2 | 定点修复用文本搜索来定位部分装配错误。未知依赖同名于整体判断正文时多开放一个合法字段。依赖错误、同科分歧及重复处置同时出现时，部分独立错误丢失。存在循环时开放整组行动。 | 每个槽位的结构修复和自动重发额度均为零。 |
+| P2 | 发布限制作业直接读取 `source_status`，传入既有 `ActionProposal` 会触发 `AttributeError`。离线既有用例复现该兼容回归。 | 真实槽位均无规范稿，发布未访问该路径。 |
+
+复现覆盖生产读取和评分、台账恢复、修复目标和发布校验。 [Provider 适配](../../mdt_v10_multi/budget.py) · [试验台账](../../scripts/v10_1_chair_real_validation.py) · [Chair 修复](../../mdt_v10_multi/recovery.py) · [发布限制](../../mdt_v10_multi/safety.py)
+
+### 首轮整改复验
+
+运行禁网定向回归，采用 `tiantan_mac` 和本轮本地 `jsonschema` 依赖。137 项通过，4 条警告来自冻结合成上游药学对象的序列化。测试回执为 `pytest-independent-targeted.txt`。
+
+| 整改项 | 复验结果 |
+|---|---|
+| Provider JSON | 原始响应对象、对象型工具参数和字符串型工具参数中的重复键均在生产装配前拒绝。试验适配器留存原始响应字节。 |
+| 台账恢复 | 原始响应先落盘再中断时，恢复登记 completion ID 和已报告用量。后续复用该 ID 的槽位在结算中失败，其他独立槽位继续。 |
+| 定点修复 | 同名正文保留。一次定位同科分歧、重复处置、无效依赖和字段类型错误。依赖循环仅开放所涉及的依赖字段。修复后整稿复验，损坏的来源登记阻止接纳。 |
+| 发布兼容性 | 既有 `ActionProposal` 可进入来源限制校验，新稿待核实来源继续触发限制。 |
+
+首轮复验另复现两个 P2 边界。重复 completion ID 时，结算文件中的 L1 为 `FAIL`，运行目录的早期评分仍为 `PASS`。候选同时缺少放疗处置且影像处置理由仅有一个字时，首轮修复只开放影像理由，合并后才提示补交放疗处置，整稿仍被拒绝。冻结实验的 completion ID 均唯一，结构修复额度均为零。
+
+### 最终整改复验
+
+- 调度器完成身份核验后，将同一评分写入运行目录和结算结果。禁网 HTTP 回放中，重复 completion ID 在两处均判为 L1 `FAIL`，该槽位的组件接纳被阻断，其他 Flash 槽位继续。结果先落盘后中断时，恢复补齐评分，复跑验证发送次数和台账用量保持一致。篡改已结算评分触发回执完整性停止。回执为 `independent-duplicate-artifact-probe.txt`。
+- 候选同时存在单字处置理由和缺席专科处置时，修复请求开放现有理由及只追加的缺席专科字段。禁网回放中一次修复即通过整稿复验，原答和所有非目标字段保持一致。处置身份有误时只开放对应身份字段。回执为 `independent-repair-coverage-probe.txt`。
+
+最终禁网定向回归 138 项通过，4 条历史药学对象序列化警告。冻结版本的 45 个源文件和 10 个实验工件通过 SHA-256 核对。六项 P2 在离线复验中关闭。整改后的真实 Provider 行为标记为 **IMPLEMENTED BUT NOT FULLY VERIFIED**。最终回执为 `pytest-independent-final.txt`。
+
+### 同稿独审与发布复核
+
+禁网合成回放从 `run_mdt` 进入。4 次运行的专科 Readiness 均通过，Chair 初稿均有 11 个来源待核实条目。
+
+| 场景 | 配对的独审 | 来源待核实 | 默认决策段落 |
+|---|---|---:|---|
+| 定点修订补齐 11 项来源，重审通过 | 修订稿重审 | 0 | 呈现 |
+| 初审返回空发现 | 初稿审阅 | 11 | 暂缓 |
+| 修订漏一项，重审报告该项已解决 | 修订稿重审 | 1 | 暂缓 |
+| 修订补齐来源，重审使用本轮词表外的发现编号 | 初稿审阅 | 11 | 暂缓 |
+
+完整修订保留 `A1/A2`、时序关联、原观察日期与精度。跨运行审核 ID 和用于修订稿的旧初审均未通过配对校验。4 份默认报告均为 `restricted`，完整修订场景仍缺外部证据。 [同稿指纹校验与发布出口](../../mdt_v10_multi/pipeline.py)
+
+---
+
+## 前轮冻结实验的历史记录
+
+以下记录对应前轮冻结实验及其整改。
+
 ## 审查方式与独立性
 
 独立 Runtime Safety Reviewer（agent-24）直接检查代码 diff、原始 Provider/Runtime/预算回执、Strict verdict 和测试日志，不参与本轮主实现，不调用 Provider。审查要求先假设实现或报告有误，重点寻找放行、重发、预算、身份、缺席专科和结论外推问题。

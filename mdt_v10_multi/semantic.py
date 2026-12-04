@@ -221,7 +221,7 @@ def _dependency_checks(value, findings):
         _issue(findings, 'REJECT', ('no_action_reason',), 'conflicting_no_action_reason',
                'no_action_reason must be null when actions are present.')
 
-    graph = {key: set() for key in keys}
+    graph = {key: {} for key in keys}
 
     def refs(row, path, *, required=False):
         present = [field for field in ('action_refs', 'action_ids', 'action_keys') if field in row]
@@ -266,8 +266,9 @@ def _dependency_checks(value, findings):
                            'Unknown action dependencies: ' + ', '.join(unknown))
                 for target in targets:
                     if target in graph:
-                        graph[target].update(key for key in dependencies
-                                             if isinstance(key, str) and key in keys)
+                        for key in dependencies:
+                            if isinstance(key, str) and key in keys:
+                                graph[target][key] = (*path, 'depends_on')
 
     for index, action in enumerate(actions):
         if not isinstance(action, dict) or not isinstance(action.get('depends_on'), list):
@@ -288,27 +289,34 @@ def _dependency_checks(value, findings):
         if unknown:
             _issue(findings, 'REJECT', path, 'unknown_action_reference',
                    'Unknown action dependencies: ' + ', '.join(unknown))
-        if key in graph:
-            graph[key].update(row for row in valid if row in keys)
+        if isinstance(key, str) and key in graph:
+            for dependency in valid:
+                if dependency in keys and dependency != key:
+                    graph[key][dependency] = path
 
-    visiting = set()
+    # DFS back edges identify dependency fields that can break each detected cycle.
+    # The explicit stack keeps the diagnostics bounded by the graph size.
     visited = set()
-
-    def cyclic(key):
-        if key in visiting:
-            return True
-        if key in visited:
-            return False
-        visiting.add(key)
-        if any(cyclic(other) for other in graph.get(key, ())):
-            return True
-        visiting.remove(key)
-        visited.add(key)
-        return False
-
-    if any(cyclic(key) for key in graph):
-        _issue(findings, 'REJECT', ('sequence',), 'dependency_cycle',
-               'Explicit action dependencies contain a cycle.')
+    for root in graph:
+        if root in visited:
+            continue
+        active = {root}
+        stack = [(root, iter(graph[root].items()))]
+        while stack:
+            key, edges = stack[-1]
+            edge = next(edges, None)
+            if edge is None:
+                stack.pop()
+                active.remove(key)
+                visited.add(key)
+                continue
+            dependency, path = edge
+            if dependency in active:
+                _issue(findings, 'REJECT', path, 'dependency_cycle',
+                       f'Depending on {dependency!r} closes an action dependency cycle.')
+            elif dependency not in visited:
+                active.add(dependency)
+                stack.append((dependency, iter(graph[dependency].items())))
 
 
 def validate_semantics(value, *, schema=None):

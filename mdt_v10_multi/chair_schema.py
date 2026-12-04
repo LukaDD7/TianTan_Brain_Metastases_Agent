@@ -5,38 +5,25 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from .models import DrugComponent, NonEmpty, Procedure, StrictModel
+from .models import DrugComponent, NonEmpty, StrictModel
 
 SemanticKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 JudgmentKey = Annotated[str, Field(pattern=r'^(?:J[0-9]{3,}|[a-z][a-z0-9_\-]{0,47})$')]
-SpecialistRef = Annotated[str, Field(pattern=r'^S[0-9]{3,}$')]
 
 
 class OverallAssessment(StrictModel):
-    statement: NonEmpty | None
-    basis_refs: list[SpecialistRef]
-
-    @model_validator(mode='after')
-    def adoption_has_one_exact_source(self):
-        if self.statement is None and len(self.basis_refs) != 1:
-            raise ValueError('exact adoption requires exactly one S basis reference')
-        if self.statement is not None and not self.basis_refs:
-            raise ValueError('new overall synthesis requires an S basis reference')
-        return self
+    statement: NonEmpty
 
 
 class ChairDisposition(StrictModel):
     judgment_key: JudgmentKey
     disposition: Literal['adopt', 'conditional', 'correct', 'decline', 'no_effect']
     rationale: NonEmpty
-    basis_refs: list[SpecialistRef] = Field(default_factory=list)
     difference: NonEmpty | None = None
     related_judgment_keys: list[JudgmentKey] = Field(default_factory=list)
 
     @model_validator(mode='after')
-    def correction_and_difference_have_support(self):
-        if self.disposition == 'correct' and not self.basis_refs:
-            raise ValueError('correct requires an explicit S basis reference')
+    def difference_has_participants(self):
         if self.difference is not None and not self.related_judgment_keys:
             raise ValueError('difference requires related_judgment_keys')
         if self.difference is None and self.related_judgment_keys:
@@ -44,38 +31,33 @@ class ChairDisposition(StrictModel):
         return self
 
 
-class ChairParameter(StrictModel):
-    name: NonEmpty
-    value: NonEmpty
-    unit: str | None = None
-    conditions: list[NonEmpty] = Field(min_length=1)
-    basis_refs: list[SpecialistRef] = Field(min_length=1)
-
-
-class ChairAction(StrictModel):
+class CoordinatedAction(StrictModel):
     action_key: SemanticKey
-    action: NonEmpty
-    rationale: NonEmpty
-    kind: Literal['testing', 'followup', 'surgery', 'radiation', 'systemic', 'supportive', 'perioperative', 'urgent']
-    intent: Literal['consider', 'conditional', 'defer', 'avoid']
-    priority: Literal['preferred', 'alternative', 'supporting'] = 'supporting'
-    basis_refs: list[SpecialistRef]
-    prerequisites: list[str] = Field(default_factory=list)
-    risks: list[str] = Field(default_factory=list)
-    alternatives: list[str] = Field(default_factory=list)
     depends_on: list[SemanticKey] = Field(default_factory=list)
     coordination: NonEmpty | None = None
-    components: list[DrugComponent] = Field(default_factory=list)
-    procedure: Procedure | None = None
-    pharmacy_conditions: list[NonEmpty] = Field(default_factory=list)
-    parameters: list[ChairParameter] = Field(default_factory=list)
-    pharmacy_change: NonEmpty | None = None
 
     @model_validator(mode='after')
     def dependency_has_coordination(self):
         if self.depends_on and self.coordination is None:
             raise ValueError('depends_on requires coordination')
         return self
+
+
+class ChairAction(CoordinatedAction):
+    action: NonEmpty
+    rationale: NonEmpty
+    kind: Literal['testing', 'followup', 'surgery', 'radiation', 'systemic', 'supportive', 'perioperative', 'urgent']
+    intent: Literal['consider', 'conditional', 'defer', 'avoid']
+    priority: Literal['preferred', 'alternative', 'supporting'] = 'supporting'
+    prerequisites: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    alternatives: list[str] = Field(default_factory=list)
+    components: list[DrugComponent] = Field(default_factory=list)
+    procedure: NonEmpty | None = None
+
+
+class ChairAdoptedAction(CoordinatedAction):
+    adopt_judgment_key: JudgmentKey
 
 
 class UnresolvedIssue(StrictModel):
@@ -90,7 +72,7 @@ class UnresolvedIssue(StrictModel):
 class ChairSynthesis(StrictModel):
     overall_assessment: OverallAssessment
     specialist_dispositions: list[ChairDisposition]
-    actions: list[ChairAction]
+    actions: list[ChairAction | ChairAdoptedAction]
     unresolved_issues: list[UnresolvedIssue]
     no_action_reason: NonEmpty | None
 
@@ -103,7 +85,6 @@ class ChairSynthesis(StrictModel):
         return self
 
 
-ActionParameter = ChairParameter
 Action = ChairAction
 Disposition = ChairDisposition
 SpecialistDisposition = ChairDisposition

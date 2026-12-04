@@ -22,8 +22,7 @@ from .interface import LocalReferences
 from .fields import PROMPT_FIELDS, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery, SemanticChairRecovery
 from .chair_schema import ChairSynthesis
-from .contract import attached_sources
-from .projection import project_chair_context
+from .projection import label_chair_judgments, project_chair_context
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
 from .pharmacy import (action_statuses, action_targets, audited_actions, bind_delta_isolations, collect_targets,
@@ -32,6 +31,7 @@ from .pharmacy import (action_statuses, action_targets, audited_actions, bind_de
 from .render import ROLE_NAMES, render_markdown
 from .safety import (
     assess_chair_readiness, draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist,
+    unresolved_draft_sources,
     restrict_actions, source_observations, validate_draft_structure,
 )
 from .transport import TransportFailure
@@ -212,8 +212,14 @@ class Run:
         raw = getattr(self.provider, 'responses', [])
         if not raw or raw[-1].get('stage') != call.stage or len(raw) == self._response_start:
             return
-        if call.logical_request_id and not raw[-1]['expected_function'].endswith('_' + call.logical_request_id):
-            raise RuntimeError('provider receipt does not belong to the reserved request')
+        if call.logical_request_id:
+            receipt = raw[-1]
+            request = next((row for row in self.provider_requests.get(call.stage, ())
+                            if row['logical_request_id'] == call.logical_request_id), None)
+            if (request is None or receipt.get('logical_request_id') != call.logical_request_id
+                    or receipt['expected_function'] != request['body']['tool_choice']['function']['name']
+                    or request['request_sha256'] != digest(request['body'])):
+                raise RuntimeError('provider receipt does not belong to the reserved request')
         self._response_start = len(raw)
         response = raw[-1].get('response') or {}
         arguments = raw[-1].get('wire_arguments')
@@ -421,10 +427,12 @@ class Run:
                 self.write(f'{role_dir}/error.json', {'error': error_detail})
             candidates = self.llm.candidates[first_candidate:]
             self.write(f'{role_dir}/candidates.json', candidates)
+            assembly = getattr(recovery, 'assembly_result', None) if output is not None else None
             self.write(f'{role_dir}/recovery.json', {'original_candidate': candidates[0]['value'] if candidates else None,
                        'validation_attempts': recovery.attempts, 'final_status': status,
                        'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {},
-                       'provenance': getattr(recovery, 'provenance', {}) if output is not None else {}})
+                       'provenance': getattr(recovery, 'provenance', {}) if output is not None else {},
+                       **({'adopted_from': assembly.adopted_from} if assembly else {})})
             if isinstance(self.provider, StageBoyue):
                 replies = self.provider.responses[wire_start:]
                 self.write(f'{role_dir}/provider_outputs.json', replies)
@@ -521,14 +529,13 @@ class Run:
         prompt = 'orchestrator.md' if semantic else 'orchestrator_legacy.md'
         if semantic:
             projection = project_chair_context(payload)
-            projected_completed = [row for row in projection['context'].get('upstream_opinions', [])
-                                   if isinstance(row, dict) and row.get('opinion') is not None
-                                   and row.get('execution_status') == 'completed']
-            refs.chair_basis_refs = frozenset(attached_sources(projected_completed))
-            if self.config.chair_projection:
-                payload = projection['context']
-            else:
-                payload['independent_judgments'] = projection['context']['independent_judgments']
+            refs.chair_binding = {
+                'upstream_opinions': opinions,
+                'independent_judgments': projection['context']['independent_judgments'],
+                'source_paths': {ref: path for ref, path in refs.by_id.items() if path.startswith('specialists/')},
+            }
+            visible = projection['context'] if self.config.chair_projection else payload
+            payload = label_chair_judgments(visible, projection['judgment_registry'])
             self.write('chair_handoff_audit.json', {
                 'projection_enabled': self.config.chair_projection,
                 'judgment_registry': projection['judgment_registry'],
@@ -622,7 +629,8 @@ class Run:
     def audit_inputs(self, draft, *, initial=None, prior=None, edits=None):
         """Build the visible review snapshot and its validator without dispatching or certifying a review."""
         repeated = repeated_source_assertions(draft, self.specialists)
-        corrected = corrective_targets(draft) - repeated
+        corrected = (corrective_targets(draft) - repeated
+                     - {row.target for row in draft.specialist_dispositions if row.source_status == 'unresolved'})
         action_ids = {action.action_id for action in draft.actions}
         eligible = [action.action_id for action in draft.actions if action.pharmacy_match
                     and action.pharmacy_match.status in {'conditional', 'reviewed'}]
@@ -780,7 +788,11 @@ class Run:
                             and delta_targets(draft.actions, self.pharmacy_targets))
         if delta_failed:
             limitations.append('药学增量复核未完成，相关行动保留在科研稿中。')
-        safe = final_ready and reviewed and not material and not incomplete and not isolated and not delta_failed
+        source_gaps = unresolved_draft_sources(draft) if draft else []
+        if source_gaps:
+            limitations.append(f'主席稿有 {len(source_gaps)} 条判断或行动的来源关系待核实，见授权科研稿。')
+        safe = (final_ready and reviewed and not material and not incomplete and not isolated
+                and not delta_failed and not source_gaps)
         patient = {span.id: span.text for span in self.spans}
         timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None

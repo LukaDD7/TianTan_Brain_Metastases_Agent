@@ -28,6 +28,20 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
+def decode_json(value):
+    """Reject ambiguous JSON before object-form tool arguments can lose duplicate keys."""
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('duplicate key in Provider JSON')
+        return result
+
+    def invalid_constant(_value):
+        raise ValueError('non-finite number in Provider JSON')
+
+    return json.loads(value, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
 def safe_id(value, credential=None):
     if not isinstance(value, str) or credential and credential in value:
         return None
@@ -161,9 +175,10 @@ def classify(exc, attempt):
     if has(httpx.PoolTimeout):
         return Failure('pool_timeout', 1)
     if has(httpx.ConnectError) or has(ConnectionRefusedError):
+        writing = 'REQUEST_WRITING' in attempt.phases or 'REQUEST_SENT' in attempt.phases
         if has(PermissionError):
-            return Failure('connection_denied')
-        return Failure('connection_refused' if errno.ECONNREFUSED in attempt.errnos else 'connect_error', 2)
+            return Failure('connection_denied', unknown=writing)
+        return Failure('connection_refused' if errno.ECONNREFUSED in attempt.errnos else 'connect_error', 2, writing)
     if has((ConnectionResetError, BrokenPipeError)):
         return Failure('connection_reset', 1, True)
     if has(TimeoutError):
@@ -191,7 +206,7 @@ def backoff(number, raw):
     return max(retry_after(raw) or 0, base + random.uniform(0, base))
 
 
-def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_capture=None):
+def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_capture=None, response_capture=None):
     call = ledger.pending
     if (call is None or call.stage != ledger.stage or call.logical_request_id != execution_id
             or not execution_id or call.transport_attempts):
@@ -261,7 +276,7 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
             transition(call, 'TRANSPORT_FAILED')
             raise BudgetExhausted('stage deadline before HTTP dispatch')
         attempt.timeouts = dict.fromkeys(attempt.timeouts, remaining)
-        token = http.observation.set((attempt, error_capture, api_key))
+        token = http.observation.set((attempt, error_capture, api_key, response_capture))
         try:
             response = http.request('POST', endpoint, timeout_seconds=remaining, headers={'Authorization': f'Bearer {api_key}'},
                                     json=body)
@@ -271,6 +286,15 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
             attempt.mark('RESPONSE_BODY_RECEIVED')
             if not 200 <= response.status_code < 300:
                 raise http.HTTPRequestError('HTTP status failure', status_code=response.status_code)
+        except ReceiptWriteError as exc:
+            attempt.exception_type = type(exc).__name__
+            attempt.cause_chain = [type(error).__name__ for error in exception_chain(exc)]
+            attempt.failure_kind = 'receipt_integrity'
+            attempt.outcome_unknown = not attempt.response_received
+            attempt.status = 'OUTCOME_UNKNOWN' if attempt.outcome_unknown else 'TRANSPORT_FAILED'
+            attempt.retry_decision = 'non_retryable'
+            transition(call, attempt.status)
+            raise
         except (http.HTTPRequestError, httpx.RequestError, OSError) as exc:
             if attempt.phase == 'REQUEST_PREPARED':
                 attempt.mark('UNKNOWN')

@@ -5,9 +5,9 @@ from collections.abc import Iterable, Mapping
 import json
 from typing import Literal
 
-from .chair_schema import ChairAction, ChairSynthesis
+from .chair_schema import ChairAction, ChairAdoptedAction, ChairSynthesis, CoordinatedAction
 from .models import (
-    AssessmentItem,
+    DraftAssessment,
     MDTAction,
     MDTDecisionGap,
     MDTDraft,
@@ -17,56 +17,26 @@ from .models import (
     SpecialistDisposition,
     StrictModel,
 )
+from .validation import Problem
 
 
 class AssemblyResult(StrictModel):
     draft: MDTDraft
     action_mapping: dict[str, str]
     provenance: dict[str, Literal['inherited', 'unresolved']]
+    adopted_from: dict[str, str]
 
 
 def _ordered_unique(values):
     return list(dict.fromkeys(values))
 
 
-def _source_union(objects, refs):
-    patient, evidence = [], []
-
-    def collect(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if key == 'p_refs':
-                    if not isinstance(child, list):
-                        raise ValueError('S object p_refs must be a list')
-                    patient.extend(child)
-                elif key == 'e_refs':
-                    if not isinstance(child, list):
-                        raise ValueError('S object e_refs must be a list')
-                    evidence.extend(child)
-                else:
-                    collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
-
-    for ref in refs:
-        if ref not in objects:
-            raise ValueError(f'unknown S reference: {ref}')
-        if 'opinion' in objects[ref] and 'role' in objects[ref]:
-            raise ValueError(f'whole specialist opinion cannot be used as an atomic basis: {ref}')
-        collect(objects[ref])
-    if any(not isinstance(ref, str) for ref in [*patient, *evidence]):
-        raise ValueError('S object source references must be strings')
-    return _ordered_unique(patient), _ordered_unique(evidence)
-
-
-def _combined_sources(objects, refs):
-    patient, evidence = [], []
-    for ref in refs:
-        p_refs, e_refs = _source_union(objects, [ref])
-        patient.extend(p_refs)
-        evidence.extend(e_refs)
-    return _ordered_unique(patient), _ordered_unique(evidence)
+def _original_values(value):
+    if isinstance(value, dict):
+        return {key: _original_values(child) for key, child in value.items() if key != 'source_id'}
+    if isinstance(value, list):
+        return [_original_values(child) for child in value]
+    return value
 
 
 def _index_sources(payload):
@@ -113,8 +83,9 @@ def _index_sources(payload):
     return objects, source_paths, completed_roles
 
 
-def _judgments(payload, objects, source_paths):
+def _judgments(payload, objects, source_paths, completed_roles):
     result = {}
+    sources = set()
     for row in payload.get('independent_judgments', []):
         key = row['judgment_key']
         if key in result:
@@ -124,8 +95,65 @@ def _judgments(payload, objects, source_paths):
             raise ValueError(f'unknown S reference: {ref}')
         if ref not in source_paths:
             raise ValueError(f'missing canonical path for S reference: {ref}')
-        result[key] = {'source_ref': ref, 'role': row['role'], 'path': source_paths[ref]}
+        role, path = row['role'], source_paths[ref]
+        if ref in sources or role not in completed_roles or not path.startswith(f'specialists/{role}/'):
+            raise ValueError('invalid independent judgment registry binding')
+        sources.add(ref)
+        result[key] = {'source_ref': ref, 'role': role, 'path': path}
     return result
+
+
+def chair_binding(payload):
+    objects, source_paths, completed_roles = _index_sources(payload)
+    return objects, _judgments(payload, objects, source_paths, completed_roles)
+
+
+def chair_binding_problems(candidate, judgments):
+    """Check independently readable submitted relationships against the frozen registry."""
+    dispositions = candidate.get('specialist_dispositions')
+    seen_judgments = set()
+    for index, row in enumerate(dispositions if isinstance(dispositions, list) else ()):
+        if not isinstance(row, dict):
+            continue
+        path = ('specialist_dispositions', index)
+        key = row.get('judgment_key')
+        judgment = judgments.get(key) if isinstance(key, str) else None
+        if isinstance(key, str) and judgment is None:
+            yield Problem((*path, 'judgment_key'), f'unknown judgment_key: {key}', category='assembly')
+        elif judgment is not None:
+            if key in seen_judgments:
+                yield Problem((*path, 'judgment_key'), f'duplicate disposition for judgment_key: {key}',
+                              category='assembly')
+            seen_judgments.add(key)
+
+        related = row.get('related_judgment_keys')
+        if not isinstance(related, list) or not related or any(not isinstance(item, str) for item in related):
+            continue
+        unknown = dict.fromkeys(item for item in related if item not in judgments)
+        if unknown:
+            yield Problem((*path, 'related_judgment_keys'), 'unknown related judgment_key: ' + ', '.join(unknown),
+                          category='assembly')
+        elif judgment is not None and row.get('difference') is not None:
+            if all(judgments[item]['role'] == judgment['role'] for item in related):
+                yield Problem((*path, 'related_judgment_keys'),
+                              f'difference requires distinct completed roles: {key}', category='assembly')
+
+    actions = candidate.get('actions')
+    seen_proposals = set()
+    for index, row in enumerate(actions if isinstance(actions, list) else ()):
+        if not isinstance(row, dict) or not isinstance(row.get('adopt_judgment_key'), str):
+            continue
+        key = row['adopt_judgment_key']
+        path = ('actions', index)
+        judgment = judgments.get(key)
+        if judgment is None or judgment['path'].split('/')[2:3] != ['proposed_actions']:
+            yield Problem((*path, 'adopt_judgment_key'), f'unknown adoptable judgment_key: {key}',
+                          isolate=path, category='assembly')
+        elif judgment['path'] in seen_proposals:
+            yield Problem((*path, 'adopt_judgment_key'), f'duplicate adopted judgment_key: {key}',
+                          isolate=path, category='assembly')
+        else:
+            seen_proposals.add(judgment['path'])
 
 
 def _action_graph(actions):
@@ -167,15 +195,17 @@ def _coerce_actions(actions):
     if isinstance(actions, Mapping):
         rows = []
         for key, dependencies in actions.items():
-            rows.append(ChairAction.model_construct(action_key=key, depends_on=list(dependencies)))
+            rows.append(CoordinatedAction.model_construct(action_key=key, depends_on=list(dependencies)))
         return rows
-    return [action if isinstance(action, ChairAction) else ChairAction.model_validate(action) for action in actions]
+    return [action if isinstance(action, CoordinatedAction) else
+            (ChairAdoptedAction if isinstance(action, dict) and 'adopt_judgment_key' in action else
+             ChairAction).model_validate(action) for action in actions]
 
 
-def dependency_isolation_closure(actions: Iterable[ChairAction] | Mapping[str, Iterable[str]], isolated_keys):
+def dependency_isolation_closure(actions: Iterable[CoordinatedAction] | Mapping[str, Iterable[str]], isolated_keys):
     """Return rejected actions and every transitive dependent, never independent siblings."""
-    rows = _coerce_actions(actions)
-    dependencies = _action_graph(rows)
+    # A mapping describes rejected rows. Follow readable edges even when an endpoint or cycle was invalid.
+    dependencies = actions if isinstance(actions, Mapping) else _action_graph(_coerce_actions(actions))
     known = set(dependencies)
     roots = set(isolated_keys)
     unknown = roots - known
@@ -184,6 +214,8 @@ def dependency_isolation_closure(actions: Iterable[ChairAction] | Mapping[str, I
     children = {key: [] for key in known}
     for child, parents in dependencies.items():
         for parent in parents:
+            if parent not in known:
+                continue
             children[parent].append(child)
     closure = set(roots)
     pending = list(roots)
@@ -195,7 +227,7 @@ def dependency_isolation_closure(actions: Iterable[ChairAction] | Mapping[str, I
     return closure
 
 
-def isolate_actions(actions: Iterable[ChairAction], isolated_keys):
+def isolate_actions(actions: Iterable[CoordinatedAction], isolated_keys):
     """Preserve independent siblings; an empty result needs a fresh Chair decision."""
     rows = _coerce_actions(actions)
     closure = dependency_isolation_closure(rows, isolated_keys)
@@ -234,133 +266,67 @@ def _inherited_timeline(payload):
 
 def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
     synthesis = synthesis if isinstance(synthesis, ChairSynthesis) else ChairSynthesis.model_validate(synthesis)
-    objects, source_paths, completed_roles = _index_sources(payload)
-    judgments = _judgments(payload, objects, source_paths)
+    objects, judgments = chair_binding(payload)
+    if problem := next(chair_binding_problems(synthesis.model_dump(mode='python'), judgments), None):
+        raise ValueError(problem.reason)
     dependencies = _action_graph(synthesis.actions)
     action_mapping = {action.action_key: f'A{index}' for index, action in enumerate(synthesis.actions, 1)}
-    provenance = {}
-
-    overall = synthesis.overall_assessment
-    p_refs, e_refs = _combined_sources(objects, overall.basis_refs)
-    if not p_refs:
-        raise ValueError('overall assessment requires at least one P reference')
-    statement = overall.statement
-    if statement is None:
-        source = objects[overall.basis_refs[0]]
-        statement = source.get('statement')
-        if not isinstance(statement, str) or not statement.strip():
-            raise ValueError('exact adoption requires an S object with a statement')
-        provenance['current_status/0'] = 'inherited'
-    else:
-        provenance['current_status/0'] = 'unresolved'
-    current_status = [AssessmentItem(statement=statement, p_refs=p_refs, e_refs=e_refs)]
+    provenance = {'current_status/0': 'unresolved'}
+    adopted_from = {}
+    current_status = [DraftAssessment(statement=synthesis.overall_assessment.statement, source_status='unresolved')]
 
     actions = []
-    action_sources = {}
     for index, action in enumerate(synthesis.actions):
-        p_refs, e_refs = _combined_sources(objects, action.basis_refs)
-        if not p_refs:
-            raise ValueError(f'action {action.action_key} requires at least one P reference')
-        parameters = []
-        for parameter in action.parameters:
-            for ref in parameter.basis_refs:
-                source = objects.get(ref)
-                if not isinstance(source, dict) or not {'name', 'value', 'conditions', 'e_refs'} <= set(source):
-                    raise ValueError(f'parameter {parameter.name} requires a parameter-level S basis')
-            _, parameter_e_refs = _combined_sources(objects, parameter.basis_refs)
-            if not parameter_e_refs:
-                raise ValueError(f'parameter {parameter.name} requires an explicit E-supporting S basis')
-            values = parameter.model_dump(exclude={'basis_refs'})
-            parameters.append({**values, 'e_refs': parameter_e_refs})
-        action_sources[action.action_key] = (p_refs, e_refs)
-        row = {
-            'action_id': action_mapping[action.action_key],
-            'action': action.action,
-            'rationale': action.rationale,
-            'kind': action.kind,
-            'intent': action.intent,
-            'priority': action.priority,
-            'prerequisites': list(action.prerequisites),
-            'risks': list(action.risks),
-            'alternatives': list(action.alternatives),
-            'p_refs': p_refs,
-            'e_refs': e_refs,
-            'components': [component.model_dump() for component in action.components],
-            'procedure': action.procedure.model_dump() if action.procedure is not None else None,
-            'pharmacy_conditions': list(action.pharmacy_conditions),
-            'parameters': parameters,
-            'pharmacy_change': action.pharmacy_change,
-        }
-        actions.append(MDTAction.model_validate(row))
-        provenance[f'actions/{index}'] = 'unresolved'
+        formal_id = action_mapping[action.action_key]
+        if isinstance(action, ChairAdoptedAction):
+            source = judgments[action.adopt_judgment_key]
+            row = _original_values(objects[source['source_ref']])
+            adopted_from[formal_id] = source['path']
+            provenance[f'actions/{index}'] = 'inherited'
+        else:
+            row = action.model_dump(exclude={'action_key', 'depends_on', 'coordination'})
+            row.update(p_refs=[], source_status='unresolved')
+            if action.procedure:
+                row['pharmacy_procedure'] = 'invasive' if action.kind == 'surgery' else 'other'
+            if action.components or action.procedure:
+                row['pharmacy_change'] = '主席新增药物或操作意图，需核对当前适用范围。'
+            provenance[f'actions/{index}'] = 'unresolved'
+        actions.append(MDTAction.model_validate({**row, 'action_id': formal_id}))
 
     sequence = []
     for action in synthesis.actions:
         if action.coordination is None:
             continue
-        p_refs, e_refs = [], []
-        for key in [action.action_key, *dependencies[action.action_key]]:
-            own_p, own_e = action_sources[key]
-            p_refs.extend(own_p)
-            e_refs.extend(own_e)
         step = SequenceStep(
             statement=action.coordination,
-            p_refs=_ordered_unique(p_refs),
-            e_refs=_ordered_unique(e_refs),
+            source_status='unresolved',
             action_ids=[action_mapping[key] for key in [action.action_key, *dependencies[action.action_key]]],
         )
         provenance[f'sequence/{len(sequence)}'] = 'unresolved'
         sequence.append(step)
 
     dispositions, differences = [], []
-    seen_judgments = set()
     for index, disposition in enumerate(synthesis.specialist_dispositions):
-        key = disposition.judgment_key
-        if key not in judgments:
-            raise ValueError(f'unknown judgment_key: {key}')
-        if key in seen_judgments:
-            raise ValueError(f'duplicate disposition for judgment_key: {key}')
-        seen_judgments.add(key)
-        judgment = judgments[key]
-        refs = list(disposition.basis_refs) if disposition.disposition == 'correct' else [
-            judgment['source_ref'], *disposition.basis_refs,
-        ]
-        p_refs, e_refs = _combined_sources(objects, refs)
+        judgment = judgments[disposition.judgment_key]
         dispositions.append(SpecialistDisposition(
             target=judgment['path'],
             disposition=disposition.disposition,
             statement=disposition.rationale,
-            p_refs=p_refs,
-            e_refs=e_refs,
+            source_status='unresolved',
         ))
         provenance[f'specialist_dispositions/{index}'] = 'unresolved'
 
         if disposition.difference is None:
             continue
-        related = []
-        for related_key in disposition.related_judgment_keys:
-            if related_key not in judgments:
-                raise ValueError(f'unknown related judgment_key: {related_key}')
-            related.append(judgments[related_key])
+        related = [judgments[key] for key in disposition.related_judgment_keys]
         involved = [judgment, *related]
         roles = _ordered_unique(row['role'] for row in involved)
-        if len(roles) < 2 or any(role not in completed_roles for role in roles):
-            raise ValueError('difference requires distinct completed roles')
-        difference_refs = ([] if disposition.disposition == 'correct' else [judgment['source_ref']])
-        difference_refs.extend(row['source_ref'] for row in related)
-        difference_refs.extend(disposition.basis_refs)
-        diff_p, diff_e = _combined_sources(objects, difference_refs)
         differences.append(SpecialistDifference(
             statement=disposition.difference,
             roles=roles,
-            p_refs=diff_p,
-            e_refs=diff_e,
+            source_status='unresolved',
         ))
         provenance[f'specialist_differences/{len(differences) - 1}'] = 'unresolved'
-
-    missing_judgments = set(judgments) - seen_judgments
-    if missing_judgments:
-        raise ValueError(f'missing dispositions for independent judgments: {sorted(missing_judgments)}')
 
     decision_gaps = []
     for issue in synthesis.unresolved_issues:
@@ -394,7 +360,7 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
         uncertainties=[],
         no_action_reason=synthesis.no_action_reason,
     )
-    return AssemblyResult(draft=draft, action_mapping=action_mapping, provenance=provenance)
+    return AssemblyResult(draft=draft, action_mapping=action_mapping, provenance=provenance, adopted_from=adopted_from)
 
 
 assemble = assemble_chair_draft

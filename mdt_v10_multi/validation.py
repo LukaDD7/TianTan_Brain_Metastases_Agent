@@ -21,6 +21,7 @@ class Problem:
     members: tuple[str, ...] = ()
     category: str = 'field'
     dependent_rows: tuple[int, ...] = ()
+    append_only: bool = False
 
     @property
     def fields(self):
@@ -31,6 +32,8 @@ class Problem:
                   'allowed_fields': [list(path) for path in self.fields]}
         if self.dependent_rows:
             record['append_edits_for_original_rows'] = list(self.dependent_rows)
+        if self.append_only:
+            record['append_only'] = True
         return record
 
 
@@ -140,6 +143,7 @@ def pharmacy_check_problems(checks, targets, field):
         if target is None or counts[check['target']] > 1:
             yield Problem((*row, 'target'), 'the check must refer to a distinct supplied pharmacy target', str, row)
         sources = check.get('p_refs')
-        if target and isinstance(sources, list) and all(isinstance(ref, str) for ref in sources):
+        if (target and not target.patient_source_unbound
+                and isinstance(sources, list) and all(isinstance(ref, str) for ref in sources)):
             if not set(sources).intersection(target.p_refs):
                 yield Problem((*row, 'p_refs'), 'pharmacy check must cite a patient source from the target', list[PRef], row)

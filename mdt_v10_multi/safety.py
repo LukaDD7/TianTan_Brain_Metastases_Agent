@@ -117,8 +117,15 @@ def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, au
                           authorized_not_applicable_roles=authorized_na)
 
 
+def unresolved_draft_sources(draft):
+    return [(section, index)
+            for section in ('current_status', 'actions', 'sequence', 'specialist_differences', 'specialist_dispositions')
+            for index, item in enumerate(getattr(draft, section)) if getattr(item, 'source_status', None) == 'unresolved']
+
+
 def validate_draft_structure(draft):
-    if not draft.current_status or any(not item.p_refs for item in draft.current_status):
+    if not draft.current_status or any(not item.p_refs and getattr(item, 'source_status', None) != 'unresolved'
+                                       for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
     ids = {action.action_id for action in draft.actions}
     if None in ids or len(ids) != len(draft.actions):
@@ -141,6 +148,8 @@ def validate_draft_structure(draft):
 
 
 def action_needs_limitation(action, evidence, clinical_as_of):
+    if getattr(action, 'source_status', None) == 'unresolved':
+        return True
     if missing_surgical_target(action) or undefined_regimen(action):
         return True
     if action.pharmacy_review_status in {'unreviewed', 'conditional', 'unsafe'}:

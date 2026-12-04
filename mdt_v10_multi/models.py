@@ -369,11 +369,26 @@ class Preparation(StrictModel):
     limitations: list[str] = Field(default_factory=list)
 
 
-class SpecialistDifference(AssessmentItem):
+SourceStatus = Literal['unresolved']
+
+
+class DraftAssessment(AssessmentItem):
+    source_status: SourceStatus | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode='after')
+    def require_source(self):
+        if self.source_status == 'unresolved':
+            if self.p_refs or self.e_refs:
+                raise ValueError('unresolved assessments cannot carry unverified references')
+            return self
+        return super().require_source()
+
+
+class SpecialistDifference(DraftAssessment):
     roles: list[ClinicalRole] = Field(min_length=2)
 
 
-class SpecialistDisposition(AssessmentItem):
+class SpecialistDisposition(DraftAssessment):
     target: NonEmpty = Field(description='S identifier attached to the original specialist item.')
     disposition: Literal['adopt', 'conditional', 'correct', 'decline', 'no_effect']
 
@@ -384,12 +399,23 @@ class PharmacyMatch(StrictModel):
 
 
 class MDTAction(ActionProposal):
+    p_refs: list[PRef]
+    source_status: SourceStatus | None = Field(default=None, exclude_if=lambda value: value is None)
     action_id: ActionID | None = Field(default=None, description='Unique report-local identifier such as A1. Preserve it when replacing an action.')
     pharmacy_change: NonEmpty | None = Field(default=None, description='A substantive new pharmacy safety condition that needs fresh review. Leave null for wording, ordering or source changes.')
     pharmacy_match: PharmacyMatch | None = Field(default=None, description='Filled by runtime. Omit from model submissions.')
 
+    @model_validator(mode='after')
+    def require_source(self):
+        if self.source_status == 'unresolved':
+            if self.p_refs or self.e_refs:
+                raise ValueError('unresolved actions cannot carry unverified references')
+        elif not self.p_refs:
+            raise ValueError('an action requires at least one P reference')
+        return self
 
-class SequenceStep(AssessmentItem):
+
+class SequenceStep(DraftAssessment):
     action_ids: list[ActionID] = Field(default_factory=list, description='Existing actions organized by this timing, dependency, parallelism or trigger.')
 
 
@@ -410,7 +436,7 @@ class IsolatedItem(StrictModel):
 
 
 class MDTDraft(StrictModel):
-    current_status: list[AssessmentItem] = Field(min_length=1)
+    current_status: list[AssessmentItem | DraftAssessment] = Field(min_length=1)
     timeline: list[PatientFinding] = Field(default_factory=list)
     actions: list[MDTAction] = Field(default_factory=list)
     sequence: list[SequenceStep] = Field(default_factory=list)

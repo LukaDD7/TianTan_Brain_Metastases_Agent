@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from mdt_v10.models import EvidenceItem, StrictModel
 from . import models as m
-from .chair_schema import (ChairAction, ChairDisposition, ChairParameter, ChairSynthesis,
+from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
                            OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
 
@@ -56,12 +56,12 @@ OUTPUT = {
     m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
     m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
-    OverallAssessment: ('statement', 'basis_refs'),
-    ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'basis_refs', 'difference', 'related_judgment_keys'),
-    ChairParameter: ('name', 'value', 'unit', 'conditions', 'basis_refs'),
-    ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority', 'basis_refs',
+    OverallAssessment: ('statement',),
+    ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys'),
+    ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority',
                   'prerequisites', 'risks', 'alternatives', 'depends_on', 'coordination', 'components',
-                  'procedure', 'pharmacy_conditions', 'parameters', 'pharmacy_change'),
+                  'procedure'),
+    ChairAdoptedAction: ('action_key', 'adopt_judgment_key', 'depends_on', 'coordination'),
     UnresolvedIssue: ('missing_information', 'why_it_matters', 'how_to_obtain', 'responsible_specialty',
                       'decision_branch', 'action_keys'),
     ChairSynthesis: ('overall_assessment', 'specialist_dispositions', 'actions', 'unresolved_issues', 'no_action_reason'),
@@ -83,7 +83,11 @@ HANDOFF = {
     **OUTPUT,
     **{model: (*SPECIALTY, 'role') for model in m.SPECIALTY_MODELS.values()},
     m.ActionProposal: (*ACTION, 'pharmacy_procedure', 'pharmacy_review_status'),
-    m.MDTAction: (*OUTPUT[m.MDTAction], 'pharmacy_procedure', 'pharmacy_review_status', 'pharmacy_match'),
+    m.DraftAssessment: (*ASSESSMENT, 'source_status'),
+    **{model: (*OUTPUT[model], 'source_status')
+       for model in (m.SpecialistDifference, m.SpecialistDisposition, m.SequenceStep)},
+    m.MDTAction: (*OUTPUT[m.MDTAction], 'pharmacy_procedure', 'pharmacy_review_status', 'pharmacy_match',
+                  'source_status'),
     m.PharmacyMatch: ('check_targets', 'status'),
     PharmacyTarget: ('kind', 'context', 'components', 'procedure', 'procedure_safety', 'regimen', 'parameters',
                      'pharmacy_conditions', 'prerequisites', 'p_refs', 'medication_reports'),

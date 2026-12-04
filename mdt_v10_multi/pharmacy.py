@@ -32,6 +32,7 @@ class PharmacyTarget(StrictModel):
     pharmacy_conditions: list[str] = Field(default_factory=list)
     prerequisites: list[str] = Field(default_factory=list)
     p_refs: list[PRef]
+    patient_source_unbound: bool = Field(default=False, exclude_if=lambda value: not value)
     medication_reports: list[MedicationReport] = Field(default_factory=list)
 
 
@@ -117,7 +118,8 @@ def action_targets(actions, owner):
         procedure_safety = action.pharmacy_procedure
         scope = dict(action_path=prefix, context=action.action, regimen=action.components, parameters=action.parameters,
                      procedure=action.procedure if procedure_safety else None, procedure_safety=procedure_safety,
-                     pharmacy_conditions=action.pharmacy_conditions, prerequisites=action.prerequisites, p_refs=action.p_refs)
+                     pharmacy_conditions=action.pharmacy_conditions, prerequisites=action.prerequisites, p_refs=action.p_refs,
+                     patient_source_unbound=isinstance(action, MDTAction) and action.source_status == 'unresolved')
         for component_index, component in enumerate(action.components):
             targets.append(PharmacyTarget(id=f'{prefix}/components/{component_index}', kind='component',
                                           components=[component], **scope))
@@ -240,7 +242,8 @@ def complete_checks(checks, targets, evidence, *, field=('checks',)):
         # A negative safety assessment is retained for independent verification even if it relies on P alone.
         assigned[check.target] = check
     return [assigned.get(target.id) or PharmacyCheck(target=target.id, status='unreviewed',
-            assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs) for target in targets]
+            assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs) for target in targets
+            if target.id in assigned or not target.patient_source_unbound]
 
 
 def _matching_groups(required, targets):
