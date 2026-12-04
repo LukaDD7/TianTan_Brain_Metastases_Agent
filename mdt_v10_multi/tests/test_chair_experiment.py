@@ -400,6 +400,57 @@ def test_live_preflight_blocks_near_cap_and_cross_script_post_overrun(tmp_path, 
     assert any('18-physical-POST' in reason for reason in preflight['global_reasons'])
 
 
+@pytest.mark.parametrize(('transport_status', 'expected_reason'), [
+    ('TRANSPORT_FAILED', 'single transport attempt failed'),
+    ('OUTCOME_UNKNOWN', 'single transport attempt has unknown outcome'),
+    ('COMPLETED', 'completed response lacked a Provider response ID'),
+])
+def test_transport_failure_is_not_misreported_as_missing_completed_response_id(
+        tmp_path, monkeypatch, transport_status, expected_reason):
+    plan, contexts = offline_live_plan()
+    monkeypatch.setattr(controlled, 'require_run2', lambda run2: run2)
+    monkeypatch.setattr(controlled, 'verify_freeze', lambda out: {})
+    for condition in controlled.CONDITIONS:
+        for slot in controlled.MODEL_SLOTS:
+            (tmp_path / condition / slot).mkdir(parents=True)
+    sent = []
+
+    def executed(invocation, row, *args, **kwargs):
+        sent.append(invocation)
+        return {
+            'experiment_invocation_id': invocation, 'condition': row['condition'],
+            'model_slot': row['model_slot'], 'repeat': row['repeat'], 'model': row['model'],
+            'status': 'EXECUTED', 'physical_posts': 1, 'input_tokens': 10, 'output_tokens': 10,
+            'response_id': None, 'budget_tripped': False,
+            'model_identity_matched': True, 'transport_status': transport_status,
+            'controlled_valid': False, 'component_pass': False,
+            'evaluation': {**{f'L{i}': {'pass': False} for i in range(1, 9)}, 'component_pass': False},
+        }
+
+    monkeypatch.setattr(controlled, 'execute_one', executed)
+    models = {'status': 'VERIFIED', 'available_ids': [controlled.FLASH, controlled.PRO]}
+    results = controlled.run_live(plan, contexts, tmp_path, tmp_path, models)
+    assert sent == ['A_flash_1']
+    assert results[1]['status'] == 'NOT_RUN' and expected_reason in results[1]['reason']
+    assert results[1]['physical_posts'] == 0
+
+
+@pytest.mark.parametrize(('transport_status', 'expected_reason'), [
+    ('TRANSPORT_FAILED', 'single transport attempt failed'),
+    ('OUTCOME_UNKNOWN', 'single transport attempt has unknown outcome'),
+    ('COMPLETED', 'completed response lacked a Provider response ID'),
+])
+def test_strict_probe_stop_reason_distinguishes_transport_from_missing_response_id(
+        transport_status, expected_reason):
+    result = {
+        'physical_posts': 1, 'input_tokens': 10, 'output_tokens': 10,
+        'response_id': None, 'budget_tripped': False,
+        'model_identity_matched': True, 'transport_status': transport_status,
+    }
+    reason = strict_probe.post_dispatch_stop_reason(result, [])
+    assert expected_reason in reason
+
+
 def test_repeated_response_id_invalidates_sample_and_stops_later_dispatch(tmp_path, monkeypatch):
     plan, contexts = offline_live_plan()
     monkeypatch.setattr(controlled, 'require_run2', lambda run2: run2)

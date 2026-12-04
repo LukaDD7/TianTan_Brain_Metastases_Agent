@@ -1,0 +1,77 @@
+{
+  "schema_version": "v10.1-chair-final-acceptance-1",
+  "branch": "v10.1-chair-cognitive-redesign",
+  "baseline_commit": "ccb339a60c3ba6fb37f36ca7d12b2a15f2d76b57",
+  "real_experiment_freeze_commit": "2e83b680f9c53ac61f84250c1f9bbdc1ccca6ccf",
+  "implementation": {
+    "status": "VERIFIED",
+    "scope": "Chair semantic interface, handoff projection, runtime binding, semantic validator, recovery and experiment controls",
+    "real_component_acceptance_implied": false
+  },
+  "offline_regression": {
+    "status": "VERIFIED",
+    "chair_experiment_targeted_passed": 25,
+    "v10_1_passed": 542,
+    "v10_0_passed": 82,
+    "git_diff_check": "PASS"
+  },
+  "strict_function_calling": {
+    "parameter_acceptance": "VERIFIED_FOR_TWO_SYNTHETIC_PROBES",
+    "enforcement": "UNVERIFIED",
+    "physical_posts": 2,
+    "confirmed_tokens": 1154,
+    "strict_chair_condition_D": "NOT_RUN"
+  },
+  "controlled_chair": {
+    "overall": "FAIL_INCOMPLETE",
+    "A": {
+      "status": "PARTIAL_FAILED",
+      "A_flash_1": {
+        "provider_response": "COMPLETED",
+        "component_pass": false,
+        "original_degeneration": "repetition_loop",
+        "runtime": "rejected",
+        "canonical_output": null
+      },
+      "A_pro_1": {
+        "provider_response": "HTTP_400_TRANSPORT_FAILED",
+        "component_pass": false,
+        "candidate": null,
+        "usage": "UNKNOWN",
+        "canonical_output": null
+      },
+      "remaining_calls": "NOT_RUN"
+    },
+    "B": "NOT_RUN",
+    "C": "NOT_RUN",
+    "D": "NOT_RUN",
+    "new_vs_legacy_effect": "UNKNOWN",
+    "projection_incremental_effect": "UNKNOWN",
+    "flash_vs_pro_stability": "UNKNOWN"
+  },
+  "full_synthetic_mdt_e2e": "NOT_RUN",
+  "real_evidence_auditor": "NOT_RUN",
+  "final_readiness": "NOT_RUN",
+  "clinical_approval": false,
+  "publication": false,
+  "clinical_validity": "REQUIRES CLINICAL REVIEW",
+  "budget": {
+    "physical_posts_upper_bound": 4,
+    "physical_post_limit": 18,
+    "confirmed_provider_tokens": 18001,
+    "confirmed_token_limit": 250000,
+    "missing_usage_requests": ["A_pro_1"],
+    "conservative_usage_including_A_pro_reservation": 88808,
+    "actual_total_provider_tokens": null,
+    "actual_total_usage_status": "UNKNOWN",
+    "monetary_cost": "UNKNOWN",
+    "automatic_retries": 0,
+    "repair_requests": 0
+  },
+  "historical_receipt_integrity": {
+    "raw_receipts_modified": false,
+    "historical_stop_reason_text_error": "PRESERVED_AND_DISCLOSED",
+    "future_stop_reason_priority_fix": "IMPLEMENTED_AND_OFFLINE_TESTED",
+    "new_provider_calls_after_freeze": 0
+  }
+}

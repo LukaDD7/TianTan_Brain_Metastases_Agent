@@ -1,5 +1,7 @@
 # Chair 模型可见 Schema 与请求契约
 
+> **最终状态补充：** 新接口 B/C 的实际冻结请求 body、动态 Schema 与指纹均已保存并独立核验，二者 Schema 完全相同；但没有向 Provider 发送，故“实际接收/遵从/Runtime 接纳”仍 **NOT RUN**。D 的冻结 body 仅比 C 多 `function.strict=true`，因 enforcement 未验证而未执行。最终 V10.1 全量回归 542 项通过。
+
 ## 1. 文档边界
 
 本文区分三种对象：
@@ -102,7 +104,7 @@ required：`missing_information`、`why_it_matters`、`how_to_obtain`、`respons
 
 **VERIFIED：** `fields.py` 已将 `ChairSynthesis` 登记到 `OUTPUT` 和 `STAGES['orchestrator']`，`CHAIR_INPUT` 已包含 `independent_judgments`；`contract.py::_fields` 将 S/J 引用绑定为当前请求快照的允许值。因此 Prompt 所需 J 已具备模型请求视图入口，基础语义模型也有生产 RequestContract 映射。
 
-**IMPLEMENTED BUT NOT FULLY VERIFIED：** projection on/off 共享 Prompt/Schema 的生产测试本次已通过，但这只是无 Provider 的接口不变量验证。实际 Provider 收到的 Prompt、动态枚举和完整 wire Schema 尚未保存和核验，不能由代码登记、离线基础 Schema 或 Fake 测试推断真实请求已成功。
+**IMPLEMENTED BUT NOT FULLY VERIFIED：** projection on/off 共享 Prompt/Schema 的生产测试已通过；B/C 冻结待发送 body、动态 Schema 与指纹已保存并核验。由于 B/C 未发送，Provider 实际接收、模型遵从和真实 Runtime 接纳仍为 **NOT RUN**，不能由代码登记、冻结 Schema 或 Fake 测试推断真实请求已成功。
 
 ## 6. 离线 Schema 回执的正确读法
 

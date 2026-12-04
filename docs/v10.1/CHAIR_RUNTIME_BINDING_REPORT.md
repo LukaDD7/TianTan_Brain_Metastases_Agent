@@ -1,5 +1,7 @@
 # Chair Runtime 确定性绑定报告
 
+> **最终状态补充：** `SemanticChairRecovery` 已定义并接入；V10.1 542 项、V10.0 82 项回归通过。真实新接口 Binding/Auditor 链因 B/C 未发送而 **NOT RUN**。A_flash_1 的旧接口候选在 fresh replay 中被拒绝，A_pro_1 无候选；二者均未形成 canonical output、未发布。
+
 ## 1. 结论
 
 `mdt_v10_multi/chair_assembly.py` 将请求内 `ChairSynthesis` 装配为规范 `MDTDraft`，把模型语义与正式身份、来源展开、对象路径和下游结构分离。程序可以绑定和拒绝，不能补写临床判断。
@@ -75,7 +77,7 @@
 - 未知隔离 key 失败；
 - 若所有 actions 都被隔离，抛出“需要新的 Chair 决策”，不能自动转成 no-action。
 
-**IMPLEMENTED BUT NOT FULLY VERIFIED：** 这些规则有合成测试和 R4 单节点闭包证据，但生产 SemanticChairRecovery 当前未定义，真实多错误修复、隔离回执和跨请求隔离仍 **NOT RUN**。
+**IMPLEMENTED BUT NOT FULLY VERIFIED：** 这些规则有合成测试和 R4 单节点闭包证据，`SemanticChairRecovery` 已定义并接入；真实新接口多错误修复、隔离回执和跨请求隔离仍 **NOT RUN**。
 
 ## 6. R4 逐项复核
 

@@ -1,5 +1,7 @@
 # V10.1 Chair 认知接口重设计报告
 
+> **最终状态补充：** 实现与离线验证完成为 **VERIFIED**（V10.1 542 项、V10.0 82 项回归通过）；真实 Chair Component **未通过**。本轮只执行旧接口 A 的 Flash/Pro 各一次：Flash 原始重复循环并被拒绝，Pro 为 HTTP 400、无候选；B/C 全部 **NOT RUN**，Strict enforcement **UNVERIFIED**，D 与完整 E2E **NOT RUN**。不得据此排名模型或宣称新接口有效。详见 `REAL_PROVIDER_CONTROLLED_EXPERIMENT.md`、`CHAIR_COMPONENT_ACCEPTANCE_REPORT.md`。
+
 ## 1. 结论与证据边界
 
 **VERIFIED：** 当前工作树包含新的 Chair 语义 Schema、输入投影、确定性装配、保守语义校验和新 Prompt；四次历史真实调用的原始退化数据仍完整保留。`offline_r0_r4.json` 是一次 **OFFLINE_REPLAY_NOT_PROVIDER**，不是新 Provider 实验。

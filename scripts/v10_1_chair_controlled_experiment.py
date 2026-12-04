@@ -1011,14 +1011,16 @@ def run_live(plan, contexts, run2, out, models, *, strict_enabled=False, prior_r
                     stop = f'campaign stopped after receipt by freeze verification: {type(exc).__name__}'
                 if result.get('post_dispatch_freeze_error') or result.get('duplicate_response_id'):
                     pass
+                elif result['transport_status'] == 'TRANSPORT_FAILED':
+                    stop = 'single transport attempt failed; automatic resampling is forbidden'
+                elif result['transport_status'] == 'OUTCOME_UNKNOWN':
+                    stop = 'single transport attempt has unknown outcome; automatic resampling is forbidden'
                 elif result['physical_posts'] and not result.get('response_id'):
                     stop = 'campaign stopped because a completed response lacked a Provider response ID'
                 elif result['physical_posts'] and result['budget_tripped']:
                     stop = 'campaign stopped by budget accounting protection'
                 elif result['physical_posts'] and not result['model_identity_matched']:
                     stop = 'campaign stopped because returned model identity differed'
-                elif result['transport_status'] in {'TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'}:
-                    stop = 'single transport attempt failed; automatic resampling is forbidden'
                 else:
                     stop = usage_stop_reason([*prior_results, *results, result])
         results.append(result)

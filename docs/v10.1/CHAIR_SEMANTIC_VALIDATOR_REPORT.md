@@ -1,5 +1,7 @@
 # Chair 语义校验器报告
 
+> **最终状态补充：** A_flash_1 的 Provider 原始 arguments 已含重复循环，当前校验器在 fresh replay 中给出 `repetition_loop` REJECT，证明它不是 Runtime 裁切产生；这只是一例旧接口真实检测，不是新接口或跨病例准确率。A_pro_1 无响应候选，语义为 **NOT_EVALUABLE**。B/C/D 真实校验均 **NOT RUN**。最终 V10.1 全量回归 542 项通过。
+
 ## 1. 定位与结论
 
 `mdt_v10_multi/semantic.py::validate_semantics` 是结构校验之上的保守规则层，输出 `PASS/WARNING/REJECT` 和可定位 findings。它检查正文可理解性、重复/扩张、重复行动和行动引用图，不推断临床正确性。

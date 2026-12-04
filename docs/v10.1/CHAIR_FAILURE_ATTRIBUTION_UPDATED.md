@@ -1,5 +1,7 @@
 # Chair 四次历史调用失败归因（更新版）
 
+> **最终状态补充：** 第 2–8 节是四次历史调用的离线归因。后续新实验只执行 A_flash_1/A_pro_1，未产生新接口 B/C 输出；因此“新接口是否改善历史失败”仍为 **UNKNOWN**。A_flash_1 的重复循环在 Provider 原始 arguments 中已存在；A_pro_1 的 HTTP 400 不能归因于模型能力。详见 `REAL_PROVIDER_CONTROLLED_EXPERIMENT.md`。
+
 ## 1. 范围与结论
 
 本文保留四次历史真实 Provider 调用的原始退化数据，并用 R0–R4 离线回执更新归因。除这四次历史调用外，本次文档核查 **未调用 Provider**。

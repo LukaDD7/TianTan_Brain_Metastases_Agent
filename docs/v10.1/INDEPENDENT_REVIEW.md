@@ -1,75 +1,65 @@
-# 独立审查记录
+# Chair 重设计与真实实验独立审查
 
-## 审查方式
+## 审查方式与独立性
 
-四名既有独立 Reviewer 在各自上下文中直接读取冻结代码、原始 Provider 请求/响应和测试回执；未在线调用、未修改历史实验，也不是仅复述主 Agent 报告。主 Agent 逐项核实发现，修复后由原 Reviewer 复核关闭。
+独立 Runtime Safety Reviewer（agent-24）直接检查代码 diff、原始 Provider/Runtime/预算回执、Strict verdict 和测试日志，不参与本轮主实现，不调用 Provider。审查要求先假设实现或报告有误，重点寻找放行、重发、预算、身份、缺席专科和结论外推问题。
 
-审查对象：
+此前独立审查还覆盖离线 R0–R4、Chair Recovery、实验可比性和预算冻结；真实回执阶段由 agent-23 独立复算 freeze/usage，由 agent-19 复核原始语义退化，agent-25 复核对照条件。本文件记录最终安全复核及整改，不能把 Reviewer 意见当作临床验收。
 
-- 实验冻结提交 `9cf6cd08270a8c4b91757a58e0628a5d20e00008`；
-- `workspace/traces/v10_1_chair_semantic_reliability_20261204/frozen_9cf6cd0/controlled_experiment/` 四个真实 invocation；
-- 历史 B1 零网络复放及本轮零网络 `reanalysis/`；
-- 实验后当前源码和 `post_review_full_regression.txt`。
+## 最终结论
 
-## Reviewer A — Semantic Interface
+**无 P0、无 P1。** 未发现失败候选进入 canonical Chair、Final、Auditor 通过或发布的路径；未发现自动重试、补发、Strict 授权绕过或预算缺失按零结算。主要报告没有宣称新接口、投影收益或模型比较已验证。
 
-直接比较 Provider envelope function arguments 与保存的 `wire_arguments`，确认历史 B1 的“调/左”为模型原始返回，且与本轮新 B1 response ID 不同。独立重算了四次必填缺失、退化、引用和重复指标，并核对 disposition 覆盖。
+真实状态保持：Chair Component **FAIL / INCOMPLETE**；Strict enforcement **UNVERIFIED**；B/C/D 和完整 MDT E2E **NOT RUN**；临床批准和发布均为 false。
 
-结论：四次整稿拒收均有原始依据，没有错误接纳；失败专科未被伪造，短来源采用未被误判为缺 statement。发现：
+## 原始证据复核
 
-- **P1（已关闭）**：`decision_gaps.responsible_specialty` 未纳入内容检查，D1/D2 的“放/肿/影/神/分”曾可通过完整 Chair 校验并进入渲染。
-- **指标限制**：Flash 的 repetition flag 部分由合法枚举值重复触发，不应全部解释成正文循环；`isolated_items=[]` 来自禁止恢复的单次拒收路径，不能证明局部隔离失效。
+### 停止与传输
 
-修复后，`mdt_v10_multi/content.py` 对该字段保留单字、占位符、残句和循环检查，同时允许合理的专科短名称。Reviewer 用 D1/D2 原始 wire、完整 ChairDraft→MDTDraft 路径、越权 repair、非目标保留和终端隔离复验，确认 **P1 已关闭，无新 P0/P1**。
+A/Pro 的 `execution.json` 只有一个 model call、一个 HTTP 400 attempt，`transport_retries=0`、`physical_posts=1`，usage/response 均未收到。没有 Provider 后台账单，因此只能确认本地发送一次，实际远端 usage/费用 **UNKNOWN**。
 
-## Reviewer B — Budget
+历史 `results.json` 的停止 reason 确实把 HTTP 400 错写为 completed response 缺 ID；停止行为本身正确。补丁仅调整原因优先级，不修改 dispatch、接纳、预算或发布条件，历史文件未改。
 
-独立重算：
+### Flash 原始输出
 
-- 4 逻辑请求、4 物理 POST、4 transport attempts、0 retry；
-- input 41,500、output 60,735、reasoning 26,785、Provider total 102,235；
-- text 仅 Flash 两次合计 7,950，Pro 两次为 UNKNOWN；
-- confirmed=4/41,500/60,735，uncertain=0，active reservation=0；
-- 四次实报 input 均低于点估计，所有 overrun/trip 字段为空。
+Reviewer 直接解析 `provider_outputs.json` 的 function arguments 与 wire arguments，两者一致：顶层只有 `current_status`，条目只有 `statement`，缺 `p_refs`；statement 3,073 字，“终。”342 次、“中止。”294 次。Runtime rejected、canonical output=null。因此原始退化归因有直接证据。
 
-每条 trace 均为 `reserved → dispatch_reserved → settled → usage_classified`，没有重复 settlement、重复释放或跨请求覆盖。模型 POST 统一走 governed transport；两次 `/models` GET 单独计数。
+### L7 与缺席专科
 
-结论：**预算范围无未关闭 P0/P1/P2**。真实样本未覆盖正 estimate deviation、missing usage、outcome unknown、unsent release 或重试；这些只由离线故障注入支持。无 Provider 后台账单/抓包，成本 UNKNOWN。
+A context 没有显式 `synthesis_mode=provisional`，而冻结 L7 要求该标记；两份 failed 专科记录仍保留，未生成缺席 disposition，未发布。故 A 的 L7 是保守不可评价，不是专科丢失证据。报告未改写历史布尔分数。
 
-## Reviewer C — Experiment / Regression
+### 预算与 Strict
 
-独立验证：
+Reviewer 复算：Strict 575+579=1,154；A/Flash 9,925+6,922=16,847；confirmed 总计 18,001；本地 POST 上限计数 4。A/Pro 预留 38,039+32,768，保守口径 88,808。A/Pro 实际 usage 和费用仍 UNKNOWN。
 
-- 顺序、四次 POST、模型标签、response ID 和请求身份正确；
-- B/D 除 model 外 body、Prompt、Schema、tool definition、上下文及生成参数完全相同；
-- 无 seed/top_p、无 retry/recovery/resampling，freeze SHA 无漂移；
-- 两臂 Schema/Runtime/content/specialist integration 都是 0/2，组件均不通过；
-- 冻结回执 524 passed，实验后最终回执 529 passed。
+Strict plain/strict 都 HTTP 200 且都精确返回 sentinel，`paired_sentinel_change=false`，故只能标记 `ACCEPTED BUT ENFORCEMENT UNVERIFIED`。D 的 fail-closed 授权未绕过。
 
-发现的记录问题及关闭：
+## P2 发现与整改
 
-1. **P2（已关闭）**：discovery 的 `pro_available=false` 指旧常量 `deepseek-v4.1-pro`，易与实际 `deepseek-v4-pro` 混淆。实验后新增独立 `comparator_model_id/comparator_available`，exact-ID 防 fallback 不变。
-2. **P2（已关闭）**：reanalysis 漏写 `acceptance_basis`。实验后统一由 `evaluate()` 写入该谱系字段。
-3. **P2（已关闭）**：重复指标遗漏 `specialist_differences.roles` 过滤。补充该字段与“仅 roles 重复、正文不同”的反例后，Reviewer 重算该反例不触发循环，真实正文循环仍触发。
+| 发现 | 风险 | 整改与复验 |
+|---|---|---|
+| OUTCOME_UNKNOWN 被文案确定为 failed | 传输归因不精确 | controlled 与 Strict 分别生成 unknown-outcome 原因；直接回归覆盖 |
+| 新增三例最初只覆盖 controlled | Strict 同型分支证据不足 | 抽出 Strict `post_dispatch_stop_reason()` 并用于主循环，增加同三例直接测试 |
+| Component 报告混排冻结 L7/L8 与后续 Auditor | 事后改变 rubric 口径 | L7 改为 Provisional/缺席保护，L8 改为 usage/预算/无重试/身份/freeze；Auditor 单列完整链要求 |
+| 定向 22 passed 未单独归档 | 证据粒度不足 | 最终定向日志已保存，当前为 25 passed；全量日志另行保存 |
 
-主要可靠性验收仍为 **0/4，未通过**；这是实验结论，不被上述记录修复掩盖。
+另修正：审计补丁不再提前称为“最终提交”；直接停止事件明确为 HTTP 400；E2E 报告统一写 B/C/D NOT RUN；Schema 文档区分冻结待发送 body 与 Provider 实际接收。
 
-## Reviewer D — Runtime Safety
+Reviewer 随后直接复核整改代码、测试与报告，确认上述四项 P2 全部关闭，未发现新的 P0/P1/P2；特别确认 Strict helper 保留 freeze→transport→response identity→budget/model/usage 的停止优先级，且不会清除已有 freeze stop。
 
-直接检查 pipeline/safety/recovery/render 和四份 execution/component 结果：
+## 最终回归证据
 
-- 四次均只有 rejected candidate，`draft_sha256=null`，没有有效 Chair `output.json`；
-- 没有 Auditor 产物、最终 `report.json/md`、审核配对或发布通过状态；
-- Provisional 仍需验证，Final 有独立 Readiness Gate；无 draft 时 Auditor 跳过，不能形成“零问题通过”；
-- 失败/预算状态未被写成临床否定意见；公开 decision 的安全门仍要求 final-ready、有效审核及无 material/incomplete/isolated/delta failure；
-- 四次保存的是完整 parsed Provider envelope 和原始 arguments 字符串，不应夸大为字节级原始 HTTP 报文。
+主 Agent 在 P2 整改后运行并保存：
 
-结论：所审范围 **未发现 P0 安全绕过**。Chair 可靠性与完整 MDT/Auditor/发布链验收仍未通过；本轮只是 Provisional 组件实验，不批准临床发布。
+- `final_chair_experiment_pytest.log`：25 passed；
+- `final_v10_1_pytest.log`：542 passed；
+- `final_v10_0_pytest.log`：82 passed；
+- `git diff --check`：通过。
 
-## 最终回归与剩余阻断
+Reviewer 未把这些离线结果当作真实 Provider、Auditor、E2E 或临床通过。当前工作区的最终停止原因修复为 **IMPLEMENTED AND OFFLINE TESTED**，没有新真实调用来验证其线上行为。
 
-- 冻结实验代码：524 passed in 55.95s。
-- 实验后定点修复最终代码：**529 passed in 54.92s**，回执 `workspace/traces/v10_1_chair_semantic_reliability_20261204/post_review_full_regression.txt`。
-- 定向复核：责任专科及重复指标测试 5 passed；Reviewer 另行独立运行最小反例通过。
-- 没有未关闭的**已定位代码 P0/P1**；Chair 固定病例组件可靠性仍为未通过，完整 E2E、Final/Auditor/发布实测均 NOT RUN。
-- 临床判断正确性：**REQUIRES CLINICAL REVIEW**。
+## 安全边界
+
+Reviewer 追踪生产链：无有效 draft 不会生成零问题 Auditor 通过；审核需与当前 run/draft 配对；不完整、未审核或 Final not ready 时默认不形成发布 decision；`clinical_approval` 固定为 false。生产失败可在授权本地目录写受限安全报告，这不等于临床报告发布。
+
+所有新接口真实 Binding/Auditor/修订/re-review/Final Readiness 仍 **NOT RUN**，所有临床内容 **REQUIRES CLINICAL REVIEW**。

@@ -418,6 +418,24 @@ def bind_enforcement_verdict(verdict, plan, results, manifest):
     }
 
 
+def post_dispatch_stop_reason(result, prior_results):
+    if result.get('post_dispatch_freeze_error'):
+        return None
+    if result['transport_status'] == 'TRANSPORT_FAILED':
+        return 'single transport attempt failed; automatic resampling is forbidden'
+    if result['transport_status'] == 'OUTCOME_UNKNOWN':
+        return 'single transport attempt has unknown outcome; automatic resampling is forbidden'
+    if result['physical_posts'] and not result.get('response_id'):
+        return 'probe stopped because a completed response lacked a Provider response ID'
+    if result.get('duplicate_response_id'):
+        return 'probe stopped because a Provider response ID was repeated'
+    if result['physical_posts'] and result['budget_tripped']:
+        return 'probe stopped by budget accounting protection'
+    if result['physical_posts'] and not result['model_identity_matched']:
+        return 'probe stopped because returned model identity differed'
+    return experiment.usage_stop_reason([*prior_results, result])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
@@ -492,20 +510,8 @@ def main(argv=None):
         except Exception as exc:
             result['post_dispatch_freeze_error'] = type(exc).__name__
             stop = f'probe stopped after receipt by freeze verification: {type(exc).__name__}'
-        if result.get('post_dispatch_freeze_error'):
-            pass
-        elif result['physical_posts'] and not result.get('response_id'):
-            stop = 'probe stopped because a completed response lacked a Provider response ID'
-        elif result.get('duplicate_response_id'):
-            stop = 'probe stopped because a Provider response ID was repeated'
-        elif result['physical_posts'] and result['budget_tripped']:
-            stop = 'probe stopped by budget accounting protection'
-        elif result['physical_posts'] and not result['model_identity_matched']:
-            stop = 'probe stopped because returned model identity differed'
-        elif result['transport_status'] in {'TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'}:
-            stop = 'single transport attempt failed; automatic resampling is forbidden'
-        else:
-            stop = experiment.usage_stop_reason([*results, result])
+        if reason := post_dispatch_stop_reason(result, results):
+            stop = reason
         results.append(result)
         experiment.write(out / 'results.json', results)
         experiment.write(out / 'campaign_usage_settlement.json', experiment.usage_totals(results))
