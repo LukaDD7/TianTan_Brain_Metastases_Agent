@@ -99,6 +99,8 @@ def validate_refs(value, patient_ids, evidence_ids):
                     allowed = patient_ids if field == 'p_refs' else evidence_ids
                     if not isinstance(child, list) or any(not isinstance(ref, str) or ref not in allowed for ref in child):
                         raise OutputValidationError(f'{field} contains a reference outside the visible source view')
+                    if len(child) != len(set(child)):
+                        raise OutputValidationError(f'{field} contains a duplicate source reference')
                 visit(child)
         elif isinstance(node, list):
             for child in node:

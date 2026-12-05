@@ -18,9 +18,9 @@ from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_sp
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repeated_source_assertions,
                        revision_problems, revision_view, unresolved_findings, validate_dispositions)
-from .interface import LocalReferences
+from .interface import LocalReferences, finding_id
 from .contract import attached_sources
-from .fields import PROMPT_FIELDS, evidence_handoff, handoff_dump
+from .fields import PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery, SemanticChairRecovery
 from .chair_schema import ChairSynthesis
 from .projection import label_chair_judgments, project_chair_context
@@ -77,8 +77,13 @@ def _write_json(path, value):
     atomic_write_text(path, data + '\n')
 
 
-def stage_prompt(instruction, payload, stage):
-    visible = {key: value for key, value in payload.items() if key in PROMPT_FIELDS[stage]}
+def stage_prompt(instruction, payload, stage, *, refs=None):
+    fields = PROMPT_FIELDS[stage]
+    if stage == 'revise' and refs is not None and refs.action_revision is not None:
+        fields = SCOPED_REVISION_INPUT
+    if stage == 're_review' and refs is not None and refs.resolvable_findings is not None:
+        fields = SCOPED_RE_REVIEW_INPUT
+    visible = {key: value for key, value in payload.items() if key in fields}
     return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
 
 
@@ -342,7 +347,7 @@ class Run:
             if isinstance(self.provider, StageBoyue):
                 self.provider.stage = stage
 
-            prompt = stage_prompt(instruction, payload, stage)
+            prompt = stage_prompt(instruction, payload, stage, refs=refs)
             if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
@@ -694,6 +699,13 @@ class Run:
         schema = AuditorOutput if initial is None else ReReviewOutput
         payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits)
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check, refs=refs)
+        return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits)
+
+    def _record_review(self, draft, payload, refs, result, record, *, initial=None, prior=None, edits=None):
+        stage = record.stage
+        if (digest(draft) != payload['draft_sha256'] or record.draft_sha256 != payload['draft_sha256']
+                or result is not None and digest(result) != record.output_sha256):
+            raise ValueError('review receipt does not match its draft and submitted output')
         # Retain the submitted opinion in roles/. Apply only verifiable bindings to the effective review.
         corrected = {refs.by_id[key] for key in payload['source_opinion_targets']}
         repeated = {refs.by_id[key] for key in payload['corrected_assertions_repeated_in_decision']}
@@ -713,8 +725,14 @@ class Run:
                 notes.append('药学确认缺少可继承的核对记录，相关行动仍按原核对状态展示。涉及 ' + '、'.join(unsupported))
             result = result.model_copy(update={'findings': findings, 'confirmed_pharmacy_actions': [
                 aid for aid in result.confirmed_pharmacy_actions if aid in eligible]})
-        unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
-                                         repeated=repeated) if prior else []
+        if refs.resolvable_findings is not None:
+            resolved = set(result.resolved_prior_findings) if result is not None else set()
+            if any(finding_id(i) not in refs.resolvable_findings for i in resolved):
+                raise ValueError('scoped re-review attempted to close a finding outside the accepted revision')
+            unresolved = [finding for i, finding in enumerate(prior_findings) if i not in resolved]
+        else:
+            unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
+                                             repeated=repeated) if prior else []
         review = ReviewRecord(run_id=self.run_dir.name, draft_sha256=payload['draft_sha256'],
                             execution=record, findings=result.findings if result else None,
                             verification_notes=notes,

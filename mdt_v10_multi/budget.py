@@ -135,6 +135,10 @@ class MultiConfig(RunConfig):
     def output_limit(self, stage):
         return min(LIMITS[stage].output, self.max_output_tokens) if self.bounded else self.max_output_tokens
 
+    def recovery_reservation(self):
+        return (self.max_recovery_requests, self.max_recovery_requests * RECOVERY_INPUT_RESERVATION,
+                self.max_recovery_requests * self.max_output_tokens)
+
 
 class CampaignBudget:
     """Allocate non-overlapping worst-case run envelopes within one online campaign."""
@@ -385,10 +389,8 @@ class GlobalBudget(RequestBudget):
                                                     if row.recovery), (0, 0, 0)))
 
     def _remaining_recovery(self):
-        used = self._recovery_used()
-        return (max(0, self.config.max_recovery_requests - used[0]),
-                max(0, self.config.max_recovery_requests * RECOVERY_INPUT_RESERVATION - used[1]),
-                max(0, self.config.max_recovery_requests * self.config.max_output_tokens - used[2]))
+        return tuple(max(0, limit - used) for limit, used in
+                     zip(self.config.recovery_reservation(), self._recovery_used()))
 
     def context_input_estimate(self, byte_estimate):
         return (byte_estimate + 3) // 4 + 1024 if self.config.governed else byte_estimate
@@ -481,9 +483,7 @@ class GlobalBudget(RequestBudget):
     def preflight(self, downstream):
         mandatory = ['prepare', *downstream]
         reservation = self._downstream_need(mandatory)
-        recovery = (self.config.max_recovery_requests,
-                    self.config.max_recovery_requests * RECOVERY_INPUT_RESERVATION,
-                    self.config.max_recovery_requests * self.config.max_output_tokens)
+        recovery = self.config.recovery_reservation()
         required = tuple(sum(values) for values in zip(reservation, recovery))
         expected = {'requests': len(mandatory), 'input_tokens': sum(EXPECTED_INPUT[s] for s in mandatory),
                     'output_tokens': sum(EXPECTED_OUTPUT[s] for s in mandatory),

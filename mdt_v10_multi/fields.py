@@ -65,7 +65,7 @@ OUTPUT = {
     m.EvidenceParameter: ('name', 'value', 'unit', 'e_refs', 'conditions'),
     m.ActionProposal: ACTION, m.Procedure: ('name', 'pharmacy_risk'), m.DecisionGap: GAP,
     m.ImagingDetails: ('lesions',),
-    m.TreatmentEpisode: ('treatment_line', 'components', 'administration_dates_as_reported', 'responses', 'stop_reason', 'p_refs'),
+    m.TreatmentEpisode: ('p_refs', 'components', 'responses', 'treatment_line', 'administration_dates_as_reported', 'stop_reason'),
     m.OncologyDetails: ('cancer_type', 'episodes', 'actual_medications'), m.MolecularDetails: ('results',),
     m.NeurosurgeryDetails: ('procedure_goals', 'urgency', 'operative_conditions_and_risks'),
     m.RadiationPlan: ('technique', 'target', 'p_refs', 'e_refs', 'total_dose', 'dose_per_fraction', 'fractions'),
@@ -153,6 +153,9 @@ CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'synthesis_mode', 'missing_opini
 AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',
                'eligible_pharmacy_action_ids', 'corrected_assertions_repeated_in_decision', 'pharmacy_targets',
                'pharmacy_checks')
+SCOPED_REVISION_INPUT = (*SOURCES, 'draft_to_revise', 'findings', 'pharmacy_checks')
+SCOPED_RE_REVIEW_INPUT = (*AUDIT_INPUT, 'prior_findings', 'revision_edits', 'draft_sha256', 'prior_draft_sha256',
+                          'prior_review', 'draft_defaults')
 PROMPT_FIELDS = {
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),

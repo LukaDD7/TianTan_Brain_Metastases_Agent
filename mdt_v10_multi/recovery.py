@@ -17,7 +17,7 @@ from .fields import NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairSynthesis
-from .semantic import action_identity_findings, documented_medication_names, validate_semantics
+from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
@@ -587,6 +587,13 @@ class CandidateRecovery:
                                   ActionKey | None)
 
     def _validated(self, candidate):
+        if self.contract.action_revision is not None:
+            # Atomic replacement of specified actions through the canonical revision boundary.
+            wire = self.contract.schema.model_validate(candidate)
+            typed = self.contract.action_revision.decode(wire)
+            final = self.validate(typed.model_copy(deep=True)) if self.validate else typed
+            self.accepted_input = typed
+            return final
         semantic = self._semantic_input(candidate)
         wire = self.contract.schema
         slots = {p:(t,v) for p,t,v in typed_locations(wire, semantic, check_shape=True)}
@@ -615,6 +622,8 @@ class CandidateRecovery:
             issues.extend(disposition_problems(differences, dispositions, self.contract.active_roles, allowed))
         elif self.stage in ClinicalRoles:
             issues.extend(specialist_content_problems(semantic, self.stage))
+            if self.stage == 'primary_oncology':
+                issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans']))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         issues.extend(stage_content_problems(semantic, self.stage))

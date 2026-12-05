@@ -8,7 +8,7 @@ import re
 from types import UnionType
 from typing import Annotated, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchema, create_model
 from typing_extensions import TypeAliasType
 
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
@@ -16,7 +16,7 @@ from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, Ch
 from .fields import NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES, WireModel, fields_for, handoff_dump
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
-                     ChairTimelineAdoption, ClinicalRoles, DraftRevision, EvidenceTask, MDTAction, MDTDraft,
+                     ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceTask, MDTAction, MDTDraft,
                      MolecularEvidenceQuery, PatientFinding, PharmacyCheck, Procedure, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
 from .validation import validate_refs
@@ -26,23 +26,23 @@ from .validation import validate_refs
 ActionKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 TaskRole = TypeAliasType('TaskRole', EvidenceTask.model_fields['role'].annotation)
 
+class DistinctItemsSchema:
+    def __get_pydantic_json_schema__(self, core_schema, handler):
+        return handler(core_schema) | {'uniqueItems': True}
+
+
+DISTINCT_ITEMS = DistinctItemsSchema()
+
+
+def distinct_list(item):
+    return Annotated[list[item], DISTINCT_ITEMS]
+
 
 def require_assessment_source(schema):
     schema['anyOf'] = [
         {'required': ['p_refs'], 'properties': {'p_refs': {'minItems': 1}}},
         {'required': ['e_refs'], 'properties': {'e_refs': {'minItems': 1}}},
     ]
-
-
-def require_episode_content(schema):
-    schema['anyOf'] = [
-        {'required': [field], 'properties': {field: {'type': 'string', 'pattern': r'\S'}}}
-        for field in ('treatment_line', 'stop_reason')
-    ] + [
-        {'required': [field], 'properties': {field: {'minItems': 1}}}
-        for field in ('components', 'responses', 'administration_dates_as_reported')
-    ]
-    schema['properties']['administration_dates_as_reported']['items'] = {'type': 'string', 'pattern': r'\S'}
 
 
 def specialist_object(run, path):
@@ -54,10 +54,15 @@ def specialist_object(run, path):
     return value
 
 
+def reject_empty_vocabulary(value):
+    raise ValueError('no reference is available from this source view')
+
+
 def vocabulary(name, values):
     values = tuple(sorted(set(values)))
-    # A required reference with an empty domain has no valid scalar value. Lists can still be empty.
-    scalar = Literal[values] if values else Annotated[str, Field(min_length=1, max_length=0)]
+    # Unsatisfiable item vocabulary, while a collection may still be empty if the field permits it.
+    scalar = (Literal[values] if values else
+              Annotated[str, AfterValidator(reject_empty_vocabulary), WithJsonSchema({'not': {}})])
     return TypeAliasType(name, scalar)
 
 
@@ -75,9 +80,17 @@ class RequestContract:
         self.evidence = frozenset(row['id'] for row in payload['evidence'])
         self.corpora = frozenset(row['corpus_id'] for row in payload.get('available_guidelines', []))
         findings = payload.get('prior_findings', payload.get('findings', []))
-        self.findings = {finding_id(i): i for i in range(len(findings))}
+        self.action_revision = refs.action_revision
+        if self.action_revision is not None and (stage != 'revise' or schema is not DraftRevision):
+            raise ValueError('action replacement scope belongs to a revision request')
+        self.findings = ({binding.finding_id: binding.finding_index for binding in self.action_revision.bindings}
+                         if self.action_revision else {finding_id(i): i for i in range(len(findings))})
         if {row['finding_id'] for row in findings} != self.findings.keys():
             raise ValueError('findings view does not match its original snapshot')
+        self.resolvable_findings = refs.resolvable_findings
+        if self.resolvable_findings is not None and (stage != 're_review' or not self.resolvable_findings
+                                                    or not self.resolvable_findings <= self.findings.keys()):
+            raise ValueError('resolvable findings must belong to this re-review request')
         self.rx = frozenset(row['id'] for row in payload.get('pharmacy_targets', []) if row['id'] in self.paths)
         shown = payload.get('upstream_opinions', [])
         visible_sources = set(attached_sources(shown))
@@ -139,7 +152,7 @@ class RequestContract:
             ('timeline_adoption', 'TimelineAdoption', self.adoptions['timeline']),
             ('confirmed_pharmacy_actions', 'ReviewedAction', payload.get('eligible_pharmacy_action_ids', [])))}
         self._models = {}
-        self.schema = self._model(schema)
+        self.schema = self.action_revision.wire_model(self) if self.action_revision else self._model(schema)
 
     def validate_sources(self, value):
         visible = handoff_dump(value) if isinstance(value, BaseModel) else value
@@ -189,7 +202,7 @@ class RequestContract:
                 fields['external_terms'] = (fields['external_terms'][0], Field(min_length=1, max_length=6))
             elif provider == 'oncokb':
                 fields['molecular'] = (self._model(MolecularEvidenceQuery), ...)
-                fields['p_refs'] = (list[self.domains['p_refs']], Field(min_length=1))
+                fields['p_refs'] = (distinct_list(self.domains['p_refs']), Field(min_length=1))
             branches.append(create_model(provider.title() + 'Task', __base__=WireModel, **fields))
         return Annotated[Union[tuple(branches)], Field(discriminator='provider')]
 
@@ -207,8 +220,6 @@ class RequestContract:
                 created = create_model(name, __base__=WireModel, **self._fields(model, section=section))
                 if issubclass(model, AssessmentItem) and not issubclass(model, ChairStatus):
                     created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_assessment_source)
-                elif issubclass(model, TreatmentEpisode):
-                    created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_episode_content)
                 self._models[key] = created
         return self._models[key]
 
@@ -228,9 +239,16 @@ class RequestContract:
                 name, annotation = 'applicability', Literal['applicable', 'not_applicable']
                 definition = Field(default='applicable', description='Clinical applicability of this specialty.')
             elif name in ('p_refs', 'e_refs', 'corpus_ids', 'confirmed_pharmacy_actions'):
-                annotation = list[self.domains[name]]
+                annotation = (distinct_list(self.domains[name]) if name in ('p_refs', 'e_refs')
+                              else list[self.domains[name]])
                 if name == 'p_refs' and issubclass(model, MDTAction):
                     definition = Field(min_length=1)
+                elif name == 'e_refs' and not self.evidence and not field.is_required():
+                    annotation = Annotated[annotation, Field(max_length=0)]
+            elif issubclass(model, TreatmentEpisode) and name == 'components':
+                component = self._fields(DrugComponent)
+                component['name'][1].description = 'Use one medication name as written in the cited record for this course.'
+                annotation = list[create_model('EpisodeComponent', __base__=WireModel, **component)]
             elif name == 'actions' and issubclass(model, ChairSynthesis):
                 action = self._model(ChairAction)
                 if self.adoptable_judgments:
@@ -258,7 +276,11 @@ class RequestContract:
                 definition = Field(description='Reference attached to the original item. Use null to append.')
             elif name in ('finding_indices', 'no_action_reason_finding_indices', 'resolved_prior_findings'):
                 name = {'resolved_prior_findings':'resolved_finding_ids'}.get(name, name.replace('indices', 'ids'))
-                annotation = list[self.domains['findings']]
+                if name == 'resolved_finding_ids' and self.resolvable_findings is not None:
+                    annotation = distinct_list(vocabulary('ResolvableFinding', self.resolvable_findings))
+                    definition = Field(default_factory=list, max_length=len(self.resolvable_findings))
+                else:
+                    annotation = list[self.domains['findings']]
                 definition.description = 'Distinct references attached to the original findings.'
             elif issubclass(model, MDTAction) and name == 'action_id':
                 name, annotation = 'action_key', ActionKey | None

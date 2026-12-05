@@ -16,6 +16,8 @@ def finding_id(index):
 class LocalReferences:
     """A mapping belongs to one request's source snapshot. Never search by similar text."""
     def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False, revision=False):
+        self.action_revision = None
+        self.resolvable_findings = None
         self.by_path = {}
         self.by_id = {}
         self.specialists = specialists

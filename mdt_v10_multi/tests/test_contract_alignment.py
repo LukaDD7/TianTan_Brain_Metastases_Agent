@@ -3,6 +3,8 @@ import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from mdt_v10.llm import OutputValidationError
+from mdt_v10_multi.budget import MultiConfig, StageBoyue
 from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import AuditorOutput, ChairDraft, MDTDraft, OncologyAssessment
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError
@@ -24,20 +26,161 @@ def test_assessment_wire_schema_requires_structured_p_or_e_source():
     assert not validator.is_valid(candidate({'statement': 'Synthetic'}))
 
 
-@pytest.mark.parametrize('episode', [
-    {'p_refs': ['P0001']},
-    {'p_refs': ['P0001'], 'treatment_line': '  '},
-    {'p_refs': ['P0001'], 'stop_reason': None, 'administration_dates_as_reported': ['']},
-])
-def test_treatment_episode_wire_schema_rejects_reference_only_or_blank_content(episode):
-    rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(), payload())
-    schema = rec.contract.schema.model_json_schema()
+def oncology_boundary(evidence=()):
+    return CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(), {
+        'patient_spans': [
+            {'id': 'P0001', 'text': 'FixtureA plus FixtureB started as the protocol regimen.'},
+            {'id': 'P0002', 'text': 'Local irradiation was performed. FixtureC was used separately.'},
+            {'id': 'P0003', 'text': 'Chest lesion smaller on interval imaging.'},
+            {'id': 'P0004', 'text': 'FixtureA and FixtureC were given in separate courses.'},
+            {'id': 'P0005', 'text': '未记录用药成分。'},
+            {'id': 'P0006', 'text': 'FixtureA was stopped, and FixtureC was administered plus supportive therapy.'},
+            {'id': 'P0007', 'text': 'FixtureA was discussed and was never used.'},
+            {'id': 'P0008', 'text': '试验甲片（FixtureA，口服片剂）联合试验乙片（FixtureB）启动。'},
+            {'id': 'P0009', 'text': 'FixtureA plus FixtureB was not administered.'},
+            {'id': 'P0010', 'text': 'FixtureA plus FixtureB was planned but deferred.'},
+            {'id': 'P0011', 'text': 'FixtureA was not yet administered.'},
+        ],
+        'evidence': [{'id': ref} for ref in evidence],
+    })
+
+
+def oncology_answer(*episodes):
+    return {'applicability': 'applicable', 'specialty_details': {'episodes': list(episodes)}}
+
+
+def provider_parameters(recovery):
+    provider = StageBoyue(MultiConfig(), api_key='offline-test')
+    provider.stage = recovery.stage
+    return provider._body(recovery.contract.schema, 'Fixture')['tools'][0]['function']['parameters']
+
+
+def test_treatment_episode_wire_is_flat_and_each_level_owns_its_source():
+    rec = oncology_boundary()
+    schema = provider_parameters(rec)
+    episode = schema['$defs']['TreatmentEpisode']
+    assert 'anyOf' not in episode and 'oneOf' not in episode
+    assert episode['required'] == ['p_refs']
+    assert next(iter(episode['properties'])) == 'p_refs'
+    assert set(episode['properties']) == {'p_refs', 'components', 'responses', 'treatment_line',
+                                         'administration_dates_as_reported', 'stop_reason'}
+    assert episode['properties']['components']['items']['$ref'] == '#/$defs/EpisodeComponent'
+    assert 'as written in the cited record' in schema['$defs']['EpisodeComponent']['properties']['name']['description']
+    assert 'English generic ingredient' in schema['$defs']['DrugComponent']['properties']['name']['description']
     validator = Draft202012Validator(schema)
-    def candidate(item):
-        return {'applicability': 'applicable', 'specialty_details': {'episodes': [item]}}
-    assert not validator.is_valid(candidate(episode))
-    assert validator.is_valid(candidate({'p_refs': ['P0001'], 'treatment_line': 'Synthetic line'}))
-    assert validator.is_valid(candidate({'p_refs': ['P0001'], 'components': [{'name': 'Synthetic drug'}]}))
+    item = {'components': [{'name': 'FixtureA'}, {'name': 'FixtureB'}], 'p_refs': ['P0001']}
+    response = {'statement': 'Chest lesion smaller on interval imaging.', 'p_refs': ['P0003']}
+    for bad in ({'components': item['components']}, {**item, 'p_refs': []},
+                {**item, 'responses': [{'statement': response['statement']}]},
+                {**item, 'responses': [{**response, 'p_refs': []}]}):
+        raw = oncology_answer(bad)
+        assert not validator.is_valid(raw)
+        with pytest.raises(OutputValidationError, match='required source is missing'):
+            rec.submit(raw, last=True)
+        assert rec.submitted == raw and rec.accepted_input is None and rec.repair is None
+    raw = oncology_answer(item | {'responses': [response]})
+    assert validator.is_valid(raw)
+    [accepted] = rec.submit(raw).specialty_details.episodes
+    assert accepted.p_refs == ['P0001'] and accepted.responses[0].p_refs == ['P0003']
+
+
+@pytest.mark.parametrize(('names', 'refs'), [
+    (['FixtureA', 'FixtureC'], ['P0001', 'P0002']),
+    (['FixtureA', 'FixtureC'], ['P0004']),
+    (['FixtureA', 'FixtureC'], ['P0006']),
+    (['FixtureA'], ['P0007']),
+    (['FixtureA', 'FixtureB'], ['P0009']),
+    (['FixtureA', 'FixtureB'], ['P0010']),
+    (['FixtureA'], ['P0011']),
+    (['FixtureA', 'Local irradiation'], ['P0001', 'P0002']),
+    (['FixtureA'], ['P0002']),
+    (['未记录'], ['P0005']),
+])
+def test_unbound_or_unrelated_episode_requires_its_own_correction(names, refs):
+    rec = oncology_boundary()
+    good = {'components': [{'name': 'FixtureC'}], 'p_refs': ['P0002']}
+    bad = {'components': [{'name': name} for name in names], 'p_refs': refs}
+    raw = oncology_answer(good, bad)
+    assert Draft202012Validator(provider_parameters(rec)).is_valid(raw)
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    [problem] = rec.repair.issues
+    assert problem.path == ('specialty_details', 'episodes', 1)
+    assert rec.submitted == raw and rec.accepted_input is None and not rec.isolated
+    with pytest.raises(LocalError):
+        rec.submit(raw, last=True)
+
+
+def test_documented_combination_preserves_reported_component_names_and_aliases():
+    rec = oncology_boundary()
+    names = ['试验乙片', '试验甲片（FixtureA）']
+    raw = oncology_answer({'components': [{'name': name} for name in names], 'p_refs': ['P0008']})
+    [episode] = rec.submit(raw).specialty_details.episodes
+    assert [component.name for component in episode.components] == names
+
+
+@pytest.mark.parametrize('values', [
+    {'administration_dates_as_reported': ['未记录']},
+    {'treatment_line': '未记载', 'stop_reason': 'Not documented'},
+])
+def test_source_reference_and_missing_value_text_do_not_establish_an_episode(values):
+    rec = oncology_boundary()
+    raw = oncology_answer({'p_refs': ['P0005'], **values})
+    assert Draft202012Validator(provider_parameters(rec)).is_valid(raw)
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    assert rec.accepted_input is None and rec.submitted == raw
+
+
+def test_episode_repair_reuses_the_frozen_vocabulary_and_preserves_the_other_episode():
+    rec = oncology_boundary()
+    preserved = {'components': [{'name': 'FixtureC'}], 'p_refs': ['P0002']}
+    bad = {'components': [{'name': 'FixtureA'}, {'name': 'FixtureC'}], 'p_refs': ['P0004']}
+    raw = oncology_answer(preserved, bad)
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    repair = rec.repair
+    parameters = StageBoyue(MultiConfig(), api_key='offline-test')._parameters(repair.schema)
+    validator = Draft202012Validator(parameters)
+    valid = {'components': [{'name': 'FixtureA'}], 'p_refs': ['P0001']}
+    assert not validator.is_valid({'edit_1': valid | {'p_refs': ['P9999']}})
+    assert validator.is_valid({'edit_1': valid})
+    with pytest.raises(OutputValidationError, match='does not belong'):
+        oncology_boundary().submit({'edit_1': valid}, repair=repair, last=True)
+    accepted = rec.submit({'edit_1': valid}, repair=repair, last=True)
+    assert [x.model_dump(exclude_defaults=True) for x in accepted.specialty_details.episodes] == [preserved, valid]
+    assert rec.submitted == raw
+
+
+@pytest.mark.parametrize('evidence', [(), ('E0001', 'E0007')])
+def test_wire_and_runtime_agree_on_empty_and_populated_evidence_domains(evidence):
+    rec = oncology_boundary(evidence)
+    schema = provider_parameters(rec)
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    domain = schema['$defs']['ExternalSource']
+    assert not {'minLength', 'maxLength'} & domain.keys()
+    if evidence:
+        assert domain['enum'] == list(evidence)
+    patient_claim = {'statement': 'Review the recorded synthetic course.', 'p_refs': ['P0001']}
+    for assessment in (patient_claim, patient_claim | {'e_refs': []}):
+        raw = oncology_answer() | {'assessment': [assessment]}
+        assert validator.is_valid(raw) and rec.submit(raw).assessment[0].e_refs == []
+    for source in ('E0001', 'E0007', 'E9999', 'P0001'):
+        raw = oncology_answer() | {'assessment': [patient_claim | {'e_refs': [source]}]}
+        evidence_use = oncology_answer() | {'evidence_uses': [
+            {'claim': 'Synthetic evidence claim.', 'e_refs': [source], 'population_match': 'Fixture population.'}]}
+        assert validator.is_valid(raw) == validator.is_valid(evidence_use) == (source in evidence)
+        for candidate in (raw, evidence_use):
+            if source in evidence:
+                assert rec.submit(candidate)
+            else:
+                with pytest.raises(OutputValidationError, match='outside the visible source view'):
+                    rec.submit(candidate, last=True)
+    empty_use = oncology_answer() | {'evidence_uses': [{'claim': 'Fixture', 'population_match': 'Fixture', 'e_refs': []}]}
+    assert not validator.is_valid(empty_use)
+    with pytest.raises(OutputValidationError, match='required source is missing'):
+        rec.submit(empty_use, last=True)
 
 
 def test_reference_only_episode_gets_one_item_repair_and_preserves_valid_assessment():

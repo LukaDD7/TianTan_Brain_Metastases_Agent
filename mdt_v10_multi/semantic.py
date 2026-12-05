@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from .content import assess_content
 from .pharmacy import identified_name
+from .validation import Problem
 
 
 SCALAR_NARRATIVE_FIELDS = {
@@ -34,6 +35,16 @@ INCOMPLETE_PROCEDURE = re.compile(
     r'(?:开颅)?(?:手术|肿瘤|病灶)?切|(?:a )?series of)'
 )
 PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
+EPISODE_CLAUSE = re.compile(r'[。；;！!？?\n]|\.(?=\s|$)')
+REGIMEN_LINK = re.compile(r'\+|联合(?:使用)?|合用|联用|plus|(?:was |were )?(?:combined with|co-administered with)|in combination with')
+REGIMEN_LIST_SEPARATOR = re.compile(r',|、|和|与|及|and')
+REGIMEN_LIST_END = re.compile(r'\s*(?:联合(?:使用|给药|治疗|方案)|联用|合用|(?:were |was )?(?:administered|given) together\b)')
+SEPARATE_COURSES = re.compile(r'先后|改用|另行|\b(?:instead|followed by|separate courses?)\b')
+EPISODE_NON_ADMINISTRATION = re.compile(
+    r'(?:未曾|尚未|从未|未实际|未)(?:使用|服用|接受|给药|开始|启动|联合|合用|联用)|并非联合|'
+    r'\b(?:never|not(?: yet)?) (?:used|taken|given|administered|started|received|combined)\b|'
+    r'\b(?:proposed|planned) (?:only|but (?:deferred|withheld))\b')
+UNRECORDED_EPISODE_VALUE = re.compile(r'(?:未记录|未记载|无记录|未记录的(?:用药|药物)|not (?:recorded|documented))(?:[(:].*)?')
 
 
 def _path(path):
@@ -239,6 +250,80 @@ def _normalized(value):
     if isinstance(value, str):
         return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', value)).strip().casefold()
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+
+
+def _reported_component_pattern(name):
+    # Parentheses can include a reported alias and another descriptor in the source.
+    base, _, alias = name.partition('(')
+    if not base.strip() or alias and not alias.endswith(')'):
+        return re.compile(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])')
+    base = r'(?<![a-z0-9])' + re.escape(base.rstrip()) + r'(?![a-z0-9])'
+    if alias:
+        return re.compile(base + r'\s*\(\s*' + re.escape(alias[:-1].strip()) + r'\s*(?:,[^()]*)?\)')
+    return re.compile(base + r'(?:\s*\([^()]*\))?')
+
+
+def _records_combination(clause, matches):
+    if SEPARATE_COURSES.search(clause):
+        return False
+    occurrences = sorted((match.start(), match.end(), index)
+                         for index, group in enumerate(matches) for match in group)
+    size = len(matches)
+    for i in range(len(occurrences) - size + 1):
+        adjacent = occurrences[i:i + size]
+        if len({row[2] for row in adjacent}) != size:
+            continue
+        links = [clause[left[1]:right[0]].strip() for left, right in zip(adjacent, adjacent[1:])]
+        if (all(REGIMEN_LINK.fullmatch(link) for link in links)
+                or all(REGIMEN_LIST_SEPARATOR.fullmatch(link) for link in links)
+                and REGIMEN_LIST_END.match(clause, adjacent[-1][1])):
+            return True
+    return False
+
+
+def _missing_episode_value(value):
+    text = _normalized(value).rstrip('。.!?').strip()
+    return not identified_name(text) or UNRECORDED_EPISODE_VALUE.fullmatch(text) is not None
+
+
+def treatment_episode_problems(value, patient_spans):
+    """Require documented medication identities and explicitly linked regimens in the cited spans."""
+    details = value.get('specialty_details')
+    episodes = details.get('episodes') if isinstance(details, dict) else None
+    if not isinstance(episodes, list):
+        return
+    sources = {span['id']: span['text'] for span in patient_spans if isinstance(span.get('text'), str)}
+    for index, episode in enumerate(episodes):
+        if not isinstance(episode, dict):
+            continue
+        path = ('specialty_details', 'episodes', index)
+        dates = episode.get('administration_dates_as_reported', [])
+        dates = dates if isinstance(dates, list) else []
+        if any(isinstance(text, str) and _missing_episode_value(text)
+               for text in (episode.get('treatment_line'), episode.get('stop_reason'), *dates)):
+            yield Problem(path, 'Omit unrecorded line, dates or stop reason and explain material gaps separately.',
+                          category='episode_source')
+        components = episode.get('components')
+        if not isinstance(components, list) or not components:
+            continue
+        if not all(isinstance(row, dict) and isinstance(row.get('name'), str) for row in components):
+            continue  # The wire validator identifies missing or wrongly typed component fields.
+        if any(_missing_episode_value(row['name']) for row in components):
+            yield Problem(path, 'Use only identified, documented components. Put missing information in limitations or decision gaps.',
+                          category='episode_source')
+            continue
+        patterns = [_reported_component_pattern(_normalized(row['name'])) for row in components]
+        clauses = [_normalized(clause) for ref in episode['p_refs']
+                   for clause in EPISODE_CLAUSE.split(sources.get(ref, ''))]
+        matched = [(clause, [list(pattern.finditer(clause)) for pattern in patterns])
+                   for clause in clauses if not EPISODE_NON_ADMINISTRATION.search(clause)]
+        if not all(any(groups[i] for _, groups in matched) for i in range(len(patterns))):
+            yield Problem(path, 'Use medication names as documented in the cited passages that record the treatment course.',
+                          category='episode_source')
+        elif len(patterns) > 1 and not any(all(groups) and _records_combination(clause, groups)
+                                            for clause, groups in matched):
+            yield Problem(path, 'Group components only when a cited original passage explicitly records one combination regimen.',
+                          category='episode_source')
 
 
 def _duplicate_actions(value, findings):
