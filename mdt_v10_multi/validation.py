@@ -110,7 +110,8 @@ CONTROL_HEADING = re.compile(r'(?:(?:对照|质控)(?:组)?(?:结果|记录)?(?:
 STATUS_FRAGMENT = re.compile(r'[，,]')
 STATUS_RETROSPECTIVE = re.compile(
     r'^\s*(?:(?:(?:以上|上述)(?:结果|陈述|结论|表述|内容)?|(?:该|此)?(?:最终|正式)?(?:结果|结论))\s*(?:均|仅|尚)?(?:为|系|是)?\s*'
-    r'(?:假设|示例|待(?:确认|核实)|未(?:确认|核实))|'
+    r'(?:假设|示例|待(?:确认|核实)|未(?:确认|核实)|'
+    r'(?:仍|尚)?(?:需|须)(?:由)?(?:实验室)?(?:确认|核实)(?=\s*(?:$|[。；;!?！？])))|'
     r'(?:the above|(?:the|this) result|this statement)\s+(?:is|was|remains)\s+(?:hypothetical|unconfirmed|an example)\b)',
     re.IGNORECASE)
 SPECIMEN_UNAVAILABLE = re.compile(r'未(?:取材|采样|送检)|\bnot (?:sampled|submitted|biopsied)\b', re.IGNORECASE)
@@ -207,7 +208,7 @@ def _matching_status_excerpts(row, quote, source, status):
     for span in source:
         if quote is not None and quote not in span:
             continue
-        clauses = STATUS_CLAUSE.split(span)
+        clauses = [clause for clause in STATUS_CLAUSE.split(span) if clause.strip()]
         for clause_index, sentence in enumerate(clauses):
             if clause_index + 1 < len(clauses) and STATUS_RETROSPECTIVE.match(clauses[clause_index + 1]):
                 continue
@@ -227,8 +228,9 @@ def _matching_status_excerpts(row, quote, source, status):
             qualifier_index = max((i for i, part in enumerate(fragments) if STATUS_RETROSPECTIVE.match(part)), default=-1)
             fragments = fragments[qualifier_index + 1:]
             for i, fragment in enumerate(fragments):
+                notes = re.findall(r'\(([^()]*)\)', fragment)
                 if (STATUS_UNCERTAINTY.search(fragment) or STATUS_CONTROL.search(fragment)
-                        or NON_MEASURED_VALUE.search(fragment)):
+                        or NON_MEASURED_VALUE.search(fragment) or any(map(STATUS_RETROSPECTIVE.match, notes))):
                     continue
                 match = _status_subject(fragment, subject)
                 if match is None:
