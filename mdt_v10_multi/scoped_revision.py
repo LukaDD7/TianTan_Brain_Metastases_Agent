@@ -54,7 +54,7 @@ def revision_focus(draft, findings, context):
             action_refs.add(target)
         related = {row['target_id']: row for row in links if action_refs.intersection(row['action_refs'])}
         action_refs.update(ref for row in related.values() for ref in row['action_refs'])
-        for ref in action_refs:
+        for ref in sorted(action_refs):
             if ref in rows:
                 related[ref] = rows[ref]
         if affected in draft['specialist_dispositions'] and affected['target'] in upstream:

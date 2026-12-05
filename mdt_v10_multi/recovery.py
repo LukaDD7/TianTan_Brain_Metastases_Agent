@@ -527,7 +527,7 @@ class CandidateRecovery:
             typ, raw = nodes[path]
             model = model_type(typ, raw)
             if model and issubclass(model, TreatmentEpisode) and error['type'] == 'value_error':
-                issues.append(Problem(path, reason, typ))
+                issues.append(Problem(path, reason, typ, isolate=path))
                 continue
             if model and issubclass(model, PatientFinding) and error['type'] == 'value_error':
                 continue  # captured by the independent two-field date validator

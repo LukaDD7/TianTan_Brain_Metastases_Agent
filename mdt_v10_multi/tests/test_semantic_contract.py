@@ -112,6 +112,21 @@ def test_reference_only_treatment_episode_is_not_clinical_content():
             boundary('primary_oncology', OncologyAssessment).submit(candidate, last=True)
 
 
+def test_empty_treatment_episode_is_isolated_without_removing_documented_sibling():
+    episode = {'p_refs': ['P0001'], 'components': [{'name': 'ExampleDrug'}]}
+    raw = {'execution_status': 'completed', 'specialty_details': {'episodes': [
+        episode, {'p_refs': ['P0002']}]}}
+    recovery = boundary('primary_oncology', OncologyAssessment)
+    with pytest.raises(LocalError):
+        recovery.submit(raw)
+    result = recovery.submit({'edit_1': {'p_refs': ['P0002']}}, repair=recovery.repair, last=True)
+    retained, = result.specialty_details.episodes
+    assert retained.p_refs == episode['p_refs'] and retained.components[0].name == 'ExampleDrug'
+    isolated, = recovery.isolated
+    assert isolated.location == 'specialty_details/episodes/1'
+    assert recovery.attempts[-1]['status'] == 'partial'
+
+
 def test_pharmacy_reconciliation_requires_an_explicit_semantic_entry_kind():
     recovery = boundary('oncology_pharmacy', PharmacyAssessment)
     schema = recovery.contract.schema.model_json_schema()

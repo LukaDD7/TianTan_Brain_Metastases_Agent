@@ -13,7 +13,7 @@ from mdt_v10.models import EvidenceItem
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, StageBoyue, _compact_schema
 from .evidence import EvidenceAccess
 from .interface import LocalReferences
-from .models import (Foundation, Local, MDTDraft, PharmacyDeltaOutput, Preparation, ReviewRecord,
+from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
                      RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
 from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
                        delta_targets, supplement_reconciliation)
@@ -185,9 +185,14 @@ class RunArchive:
                 path = 'roles/oncology_pharmacy/reconciliation.json'
                 archived = self.read(path) if (self.path / path).is_file() else {}
                 prior_targets = {row['id']: PharmacyTarget.model_validate(row) for row in archived.get('targets', ())}
-                unchanged = {target.id for target in targets if target == prior_targets.get(target.id)}
-                checked = [check for check in pharmacy.specialty_details.checks if check.target in unchanged]
-                run.reconciliation_checks = complete_checks(checked, targets, evidence)
+                if replay and archived:
+                    targets = list(prior_targets.values())
+                    run.reconciliation_checks = [PharmacyCheck.model_validate(row) for row in archived['checks']
+                                                 if row['target'] in prior_targets]
+                else:
+                    unchanged = {target.id for target in targets if target == prior_targets.get(target.id)}
+                    checked = [check for check in pharmacy.specialty_details.checks if check.target in unchanged]
+                    run.reconciliation_checks = complete_checks(checked, targets, evidence)
                 if archived:
                     run.write(path, archived)
             run.pharmacy_targets = targets
@@ -277,7 +282,12 @@ class ReplayRun(Run):
             payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
         prompt = stage_prompt((PROMPTS / prompt_file).read_text(encoding='utf-8'), payload, stage, refs=refs,
                               focused=self.config.upstream_interface == 'focused')
-        if json.loads(prompt.partition(INPUT_SEPARATOR)[2]) != archived_context:
+        replay_context = json.loads(prompt.partition(INPUT_SEPARATOR)[2])
+        if stage == 'revise':
+            for context in (replay_context, archived_context):
+                for focus in context.get('revision_focus', ()):
+                    focus['related_items'].sort(key=lambda row: row.get('target_id', row.get('source_id', '')))
+        if replay_context != archived_context:
             raise ValueError('current stage context differs from the original reply context')
         recovery = self.candidate_recovery(stage, schema, refs, payload, check)
         wire = recovery.contract.schema.model_json_schema()

@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 import re
 from typing import Any
+from unicodedata import normalize
 
 from pydantic import BaseModel
 
@@ -97,13 +98,17 @@ SPECULATIVE_ASSAY = re.compile(
 STATUS_CLAUSE = re.compile(r'[。；;！？!?\n]|\.(?=\s|$)|但(?:是)?|而|且|\b(?:but|whereas|however|while)\b', re.IGNORECASE)
 STATUS_UNCERTAINTY = re.compile(r'无法(?:确认|判断)|不能(?:确认|判定|排除)|不确定|疑似|疑为|假设|如果|'
                                 r'\b(?:cannot confirm|cannot rule out|unclear whether|suspected|if|might)\b', re.IGNORECASE)
+STATUS_CONTROL = re.compile(r'对照|质控|\bcontrols?\b', re.IGNORECASE)
+STATUS_FRAGMENT = re.compile(r'[，,]')
+SPECIMEN_HEADING = re.compile(r'\s*(?:(?:记录|报告|显示|提示|示|reported\b|showed\b).*)?$', re.IGNORECASE)
+MARKER_HEADING = re.compile(r'\s*(?:(?:\w{0,20}(?:标记|标志物)|(?:bio)?marker)\s*[:：]?\s*)?$', re.IGNORECASE)
 STATUS_CONNECTOR = (r'\s*(?:(?:检测|测序|结果|表达|呈|提示|为|显示)\s*|'
                     r'(?:test(?:ing)?|result(?:s)?|expression|was|were|is|reported as)\b\s*)*[:：=]?\s*')
 RESULT_STATUS = {
     'positive': (r'(?<!未)检出|(?<!未)检测到|(?<!not )\bdetected\b',
                  r'阳性|检出|\(\s*\+\s*\)|\b(?:positive|detected)\b'),
-    'negative': (r'未检出|未发现|\bnot detected\b',
-                 r'阴性|未检出|野生型|\(\s*[-−]\s*\)|\b(?:negative|not detected|wild[- ]type)\b'),
+    'negative': (r'未检出|未检测到|未发现|\bnot detected\b',
+                 r'阴性|未检出|未检测到|野生型|\(\s*[-−]\s*\)|\b(?:negative|not detected|wild[- ]type)\b'),
     'pending': (r'等待|待(?:行|查)|\bpending\b', r'待(?:报告|回报|出结果|行|查)|尚待|\b(?:pending|awaited)\b'),
     'not_performed': (r'未(?:行|做|进行|开展|接受|测)|\b(?:no testing for|did not test)\b',
                       r'未(?:做|行|检测|进行|开展)|\bnot (?:tested|performed|done)\b'),
@@ -113,7 +118,7 @@ RESULT_STATUS = {
 def _status_subject(text, name):
     if not isinstance(name, str) or not name.strip():
         return None
-    name = name.strip()
+    name = normalize('NFKC', name.strip())
     start = r'(?<![a-z0-9])' if re.match(r'[a-z0-9]', name, re.IGNORECASE) else ''
     end = r'(?![a-z0-9])' if re.search(r'[a-z0-9]$', name, re.IGNORECASE) else ''
     return re.search(start + re.escape(name) + end, text, re.IGNORECASE)
@@ -123,29 +128,41 @@ def _test_status_supported(row, quote, source, status):
     subject = row.get('alteration') or row.get('assay')
     if not subject or quote is not None and not isinstance(quote, str):
         return False
-    qualifiers = [row[field] for field in ('assay', 'specimen') if row.get(field)]
+    assay, specimen = row.get('assay'), row.get('specimen')
     prefix, suffix = RESULT_STATUS[status]
     for span in source:
         if quote is not None and quote not in span:
             continue
-        snippets = STATUS_CLAUSE.split(quote) if quote is not None else [None]
-        for clause in STATUS_CLAUSE.split(span):
-            if STATUS_UNCERTAINTY.search(clause):
+        for sentence in STATUS_CLAUSE.split(span):
+            selected = sentence if quote is None else next((part for part in STATUS_CLAUSE.split(quote)
+                                                             if part.strip() and part.strip() in sentence), '')
+            if specimen and not _status_subject(normalize('NFKC', selected), specimen):
                 continue
-            for snippet in snippets:
-                excerpt = clause if snippet is None else snippet.strip()
-                if not excerpt or excerpt not in clause or not all(_status_subject(excerpt, name) for name in qualifiers):
+            fragments = [normalize('NFKC', part) for part in STATUS_FRAGMENT.split(sentence)]
+            for i, fragment in enumerate(fragments):
+                if (STATUS_UNCERTAINTY.search(fragment) or STATUS_CONTROL.search(fragment)
+                        or assay and not _status_subject(fragment, assay)):
                     continue
-                match = _status_subject(excerpt, subject)
+                match = _status_subject(fragment, subject)
                 if match is None:
                     continue
-                before, after = excerpt[:match.start()], excerpt[match.end():]
-                assay = row.get('assay')
-                if assay and assay != subject:
-                    after = re.sub(r'^\s*' + re.escape(assay), '', after, count=1, flags=re.IGNORECASE)
-                if (re.search(rf'(?:{prefix})\s*$', before, re.IGNORECASE)
-                        or re.match(rf'{STATUS_CONNECTOR}(?:{suffix})', after, re.IGNORECASE)):
-                    return True
+                before, after = fragment[:match.start()], fragment[match.end():]
+                if specimen and not _status_subject(before, specimen):
+                    prior = fragments[i - 1] if i else ''
+                    heading = _status_subject(prior, specimen)
+                    if (not heading or not SPECIMEN_HEADING.fullmatch(prior[heading.end():])
+                            or STATUS_UNCERTAINTY.search(prior) or STATUS_CONTROL.search(prior)
+                            or not MARKER_HEADING.fullmatch(before)):
+                        continue
+                assay_suffix = (re.match(r'^\s*' + re.escape(normalize('NFKC', assay)), after, re.IGNORECASE)
+                                if assay and assay != subject else None)
+                status_start = assay_suffix.end() if assay_suffix else 0
+                left = re.search(rf'(?:{prefix})\s*$', before, re.IGNORECASE)
+                right = re.match(rf'{STATUS_CONNECTOR}(?:{suffix})', after[status_start:], re.IGNORECASE)
+                if left or right:
+                    assertion = (left.group() + match.group()) if left else (match.group() + after[:status_start + right.end()])
+                    if assertion in normalize('NFKC', selected):
+                        return True
     return False
 
 
@@ -156,7 +173,7 @@ def molecular_result_problems(row, path, patient):
     status, quote = row.get('result_status'), row.get('status_excerpt')
     statement, assay = row.get('statement'), row.get('assay')
     reasons = []
-    if isinstance(assay, str) and not any(_status_subject(span, assay) for span in source):
+    if isinstance(assay, str) and not any(_status_subject(normalize('NFKC', span), assay) for span in source):
         reasons.append('Use the documented assay name or null.')
     if isinstance(statement, str) and SPECULATIVE_ASSAY.search(statement) and not any(statement in span for span in source):
         reasons.append('Keep hypothetical assay methods in an explicitly conditional assessment or decision gap.')
@@ -168,6 +185,11 @@ def molecular_result_problems(row, path, patient):
                 or not _test_status_supported(row, quote, source, asserted)):
             reasons.append('Quote the verbatim status assertion in status_excerpt, including the same marker or '
                            'assay and the stated specimen. If the matching assertion is absent, report the result as unknown.')
+        statement_subject = {**row, 'assay': None} if row.get('alteration') else row
+        if isinstance(statement, str) and any(
+                other != asserted and _test_status_supported(statement_subject, None, [statement], other)
+                for other in RESULT_STATUS):
+            reasons.append('Keep the narrative and structured result consistent for the same marker and specimen.')
     if isinstance(statement, str) and status not in ('not_performed', 'not_tested') and TEST_NOT_PERFORMED.search(statement):
         reasons.append('Keep the statement and status consistent. Describe absent documentation as unknown.')
     if reasons:

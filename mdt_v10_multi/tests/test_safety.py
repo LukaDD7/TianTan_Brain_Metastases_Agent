@@ -181,6 +181,15 @@ def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_
 
 @pytest.mark.parametrize(('source', 'excerpt', 'status', 'supported'), [
     ('脑组织ALK阴性', '脑组织ALK阴性', 'negative', True),
+    ('脑组织ALK（−）', '脑组织ALK（−）', 'negative', True),
+    ('脑组织ALK阴性对照符合预期，患者标本待回报', '脑组织ALK阴性', 'negative', False),
+    ('脑组织ALK阳性对照符合预期，患者标本待回报', '脑组织ALK阳性', 'positive', False),
+    ('脑组织 ＡＬＫ（＋） ＣＯＮＴＲＯＬ，患者标本待回报', None, 'positive', False),
+    ('脑组织ALK阴性，阴性对照符合预期', '脑组织ALK阴性', 'negative', True),
+    ('脑组织未取材，肺组织ALK阳性', None, 'positive', False),
+    ('脑组织未取材，肺组织ALK阴性', '脑组织未取材，肺组织ALK阴性', 'negative', False),
+    ('肺组织ALK阳性（脑组织未取材）', '肺组织ALK阳性（脑组织未取材）', 'positive', False),
+    ('脑组织记录腺样形态，银叶标记ALK阳性', '脑组织记录腺样形态，银叶标记ALK阳性', 'positive', True),
     ('脑组织 EGFR阴性但ALK结果待报告', '脑组织 EGFR阴性但ALK结果待报告', 'negative', False),
     ('无法确认脑组织 ALK阴性', '脑组织 ALK阴性', 'negative', False),
     ('脑组织未行ALK检测', '脑组织未行ALK检测', 'not_performed', True),
@@ -188,11 +197,21 @@ def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_
     ('肺组织ALK阳性。脑组织未取材。', None, 'positive', False),
     ('脑组织ALK阳性。肺组织未取材。', None, 'positive', True),
     ('脑组织未检出 ALK', None, 'positive', False),
+    ('脑组织未检测到ALK', '脑组织未检测到ALK', 'negative', True),
 ])
 def test_molecular_status_uses_claimed_marker_and_specimen_in_original_assertion(source, excerpt, status, supported):
     row = {'alteration': 'ALK', 'specimen': '脑组织', 'statement': 'Fixture result.', 'p_refs': ['P0001'],
            'result_status': status, 'status_excerpt': excerpt}
     assert (not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))) is supported
+
+
+def test_molecular_result_narrative_and_assay_agree_with_source():
+    source = '脑组织 ＩＨＣ：ALK阴性'
+    row = {'alteration': 'ALK', 'specimen': '脑组织', 'assay': 'IHC', 'statement': source, 'p_refs': ['P0001'],
+           'result_status': 'negative', 'status_excerpt': source}
+    assert not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
+    row['statement'] = '脑组织ALK阳性'
+    assert list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
 
 
 def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default_report(tmp_path):

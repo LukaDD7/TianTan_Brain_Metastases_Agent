@@ -198,7 +198,7 @@ class OncologyDetails(StrictModel):
 
 
 class MolecularResult(PatientFinding):
-    alteration: str | None = None
+    alteration: str | None = Field(default=None, description='Documented marker or alteration name, without the result or an inferred assay.')
     specimen: str | None = None
     assay: str | None = Field(default=None, description='Assay explicitly named in the cited patient record. Use its documented wording or null.')
     result_status: Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
