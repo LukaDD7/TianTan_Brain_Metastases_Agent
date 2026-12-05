@@ -339,6 +339,12 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 continue
             former = former.model_copy(update={'scope': 'decision'})
         field, _, index = former.target.partition('/')
+        action_scope = not index and field in ('report', 'actions') and former.category in {'clinical_safety', 'pharmacy'}
+        allows_missing_item = former.category in {'omission', 'specialist_coverage'}
+        if action_scope and len(initial.actions) > 1:
+            # A broad finding cannot identify which existing action a revision had to correct.
+            unresolved.append(former)
+            continue
         if _withdrawal_obscures_target(initial, field, index, withdrawn):
             unresolved.append(former.model_copy(update={'target': field}))
             continue
@@ -355,10 +361,12 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                               for edit in edits.specialist_dispositions)
             targets = [] if finding_index in resolved and handled else [former.target]
         elif field == 'report':
+            sections = ('actions',) if action_scope and initial.actions else DRAFT_SECTIONS
             changed = (edits is not None and finding_index in edits.no_action_reason_finding_indices
                        and initial.no_action_reason != draft.no_action_reason) or any(
-                _linked_change(section, initial, draft, edits, finding_index, former.category)
-                for section in DRAFT_SECTIONS)
+                _linked_change(section, initial, draft, edits, finding_index, former.category,
+                               existing_only=True)
+                for section in sections)
             targets = [] if changed and finding_index in resolved else ['report']
         elif field == 'no_action_reason':
             linked = edits is not None and finding_index in edits.no_action_reason_finding_indices
@@ -366,7 +374,10 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
         elif field in DRAFT_SECTIONS:
             before, after = getattr(initial, field), getattr(draft, field)
             if not index:
-                targets = [] if _linked_change(field, initial, draft, edits, finding_index, former.category) else [field]
+                existing_only = bool(before) or not allows_missing_item
+                changed = _linked_change(field, initial, draft, edits, finding_index, former.category,
+                                         existing_only=existing_only)
+                targets = [] if changed else [field]
             else:
                 old = before[int(index)]
                 unchanged = [f'{field}/{position}' for position, item in enumerate(after)

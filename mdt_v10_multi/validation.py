@@ -97,7 +97,7 @@ SPECULATIVE_ASSAY = re.compile(
     r'(?:may|might|likely)\b.{0,25}\b(?:IHC|PCR|NGS|FISH|sequencing)\b', re.IGNORECASE)
 STATUS_CLAUSE = re.compile(r'[。；;\n]|(?<=[！？!?])|\.(?=\s|$)|但(?:是)?|而|且|\b(?:but|whereas|however|while)\b',
                            re.IGNORECASE)
-STATUS_UNCERTAINTY = re.compile(r'(?:无法|不能|未能|尚未|未予)(?:确认|判断|判定|证实|核实|排除)|不确定|疑似|疑为|假设|如果|'
+STATUS_UNCERTAINTY = re.compile(r'(?:无法|不能|未能|尚未|未予|未)(?:确认|判断|判定|证实|核实|排除)|不确定|疑似|疑为|假设|如果|'
                                 r'(?:结果|阳性|阴性)(?:尚)?待(?:确认|核实|排除)|'
                                 r'是否(?:检出|检测到|阳性|阴性)|(?:阳性|阴性)与否|可能|倾向|待排|[?？]|'
                                 r'\b(?:cannot confirm|cannot rule out|not confirmed|unconfirmed|whether|suspected|'
@@ -107,6 +107,11 @@ STATUS_CONTROL = re.compile(r'对照|质控|\bcontrols?\b', re.IGNORECASE)
 CONTROL_HEADING = re.compile(r'(?:(?:对照|质控)(?:组)?(?:结果|记录)?(?:如下|见下)?|\bcontrols?)\s*[:：]?\s*$',
                              re.IGNORECASE)
 STATUS_FRAGMENT = re.compile(r'[，,]')
+STATUS_RETROSPECTIVE = re.compile(
+    r'^\s*(?:(?:以上|上述)(?:结果|陈述|结论|表述|内容)?\s*(?:均|仅|尚)?(?:为|系|是)?\s*'
+    r'(?:假设|示例|待(?:确认|核实)|未(?:确认|核实))|'
+    r'(?:the above|this result|this statement)\s+(?:is|was|remains)\s+(?:hypothetical|unconfirmed|an example)\b)',
+    re.IGNORECASE)
 SPECIMEN_UNAVAILABLE = re.compile(r'未(?:取材|采样|送检)|\bnot (?:sampled|submitted|biopsied)\b', re.IGNORECASE)
 SPECIMEN_INTRO = re.compile(r'\s*(?:[^():]+:\s*)?(?:(?:患者|本例|本次|来自|取自)\s*的?\s*)?')
 SPECIMEN_HEADING = re.compile(r'\s*(?:(?:记录|报告|显示|提示|示)(?:[^():]{1,24}形态)?|reported|showed)?\s*:?\s*',
@@ -133,7 +138,7 @@ MOLECULAR_STATUS_TEXT = {
     'uncertain': '所引病历中，该检测或结果的状态待核实。',
     'unavailable': '该检测结果当前不可核实。',
 }
-MOLECULAR_RESULT_RUNTIME_FIELDS = ('statement', 'anatomical_compartment', 'comparison_target')
+MOLECULAR_RESULT_RUNTIME_FIELDS = ('statement', 'certainty', 'anatomical_compartment', 'comparison_target')
 RESULT_STATUS = {
     'positive': (r'(?<!未)检出|(?<!未)检测到|(?<!not )\bdetected\b',
                  r'阳性|检出|\(\s*\+\s*\)|\b(?:positive|detected)\b'),
@@ -214,6 +219,8 @@ def _test_status_supported(row, quote, source, status):
             if specimen and not _status_subject(selected, specimen):
                 continue
             fragments = STATUS_FRAGMENT.split(sentence)
+            if any(STATUS_RETROSPECTIVE.match(fragment) for fragment in fragments[1:]):
+                continue
             for i, fragment in enumerate(fragments):
                 if (STATUS_UNCERTAINTY.search(fragment) or STATUS_CONTROL.search(fragment)
                         or NON_MEASURED_VALUE.search(fragment)):
@@ -264,7 +271,7 @@ def _test_status_supported(row, quote, source, status):
     return False
 
 
-def molecular_result_problems(row, path, patient):
+def molecular_result_problems(row, path, patient, *, require_excerpt=False):
     refs = row.get('p_refs')
     source = [patient[ref] for ref in (refs if isinstance(refs, list) else [])
               if isinstance(ref, str) and ref in patient]
@@ -282,13 +289,15 @@ def molecular_result_problems(row, path, patient):
     if status == 'not_documented':
         if row.get('certainty', 'reported') != 'uncertain' or quote is not None:
             reasons.append('Use uncertain certainty and no status_excerpt for an undocumented test or result.')
+        if any(_test_status_supported(row, None, source, other) for other in RESULT_STATUS):
+            reasons.append('The cited record gives a status for this subject. Use that status with its verbatim excerpt.')
         narrative_subject = {**row, 'specimen': None, 'assay': None if row.get('alteration') else assay}
         if isinstance(statement, str) and any(
                 _test_status_supported(narrative_subject, None, [statement], other) for other in RESULT_STATUS):
             reasons.append('Describe the documentation gap. Put any actual result in a separate sourced row.')
     asserted = 'not_performed' if status == 'not_tested' else status
     if isinstance(asserted, str) and asserted in RESULT_STATUS:
-        if (asserted in ('negative', 'not_performed') and not quote
+        if ((require_excerpt or asserted in ('negative', 'not_performed')) and not quote
                 or not _test_status_supported(row, quote, source, asserted)):
             reasons.append('Quote the verbatim status assertion in status_excerpt, including the same marker or '
                            'assay and the stated specimen. If the matching assertion is absent, report the result as unknown.')

@@ -448,8 +448,8 @@ class CandidateRecovery:
                     status = row.get('result_status') if isinstance(row, dict) else None
                     if isinstance(status, str) and status in MOLECULAR_STATUS_TEXT:
                         row['statement'] = MOLECULAR_STATUS_TEXT[status]
-                        if status in ('not_documented', 'uncertain', 'unavailable'):
-                            row['certainty'] = 'uncertain'
+                        row['certainty'] = ('uncertain' if status in ('not_documented', 'uncertain', 'unavailable')
+                                            else 'reported')
         if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
             for _, check in list_rows(value.get('specialty_details', value), 'checks'):
                 token = check.get('target') if isinstance(check, dict) else None
@@ -674,9 +674,10 @@ class CandidateRecovery:
                         issues.extend(action_quantity_problems(row, ('proposed_actions', i), self.evidence, self.patient))
                 details = semantic.get('specialty_details')
                 if self.stage == 'molecular_pathology':
-                    for i, row in list_rows(details, 'results'):
+                    for i, row in list_rows(decoded.get('specialty_details'), 'results'):
                         if isinstance(row, dict):
-                            issues.extend(molecular_result_problems(row, ('specialty_details', 'results', i), self.patient))
+                            path = ('specialty_details', 'results', i)
+                            issues.extend(molecular_result_problems(row, path, self.patient, require_excerpt=True))
                 if self.stage == 'radiation':
                     for i, row in list_rows(details, 'plans'):
                         if isinstance(row, dict):

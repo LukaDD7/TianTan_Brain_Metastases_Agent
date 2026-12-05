@@ -110,6 +110,27 @@ def test_aggregation_cannot_hide_same_clinical_error(location):
     assert unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
     edit.actions[0].replacement.action = 'Corrected fixture option'
     assert not unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
+    added = option.model_copy(update={'action_id': 'A2', 'action': 'Retrieve a separate record'})
+    append = DraftRevision(actions=[{'index': None, 'replacement': added, 'reason': 'New option',
+                                   'finding_indices': [0]}])
+    assert unresolved_findings(old, apply_revision(old, append), prior, audit, append)
+    if location in ('actions', 'report'):
+        omission = prior[0].model_copy(update={'category': 'omission'})
+        assert unresolved_findings(old, apply_revision(old, append), [omission], audit, append)
+        empty = old.model_copy(update={'actions': [], 'no_action_reason': 'Awaiting an option'})
+        assert bool(unresolved_findings(empty, apply_revision(empty, append), [omission], audit, append)) == (
+            location == 'report')
+    if location == 'report':
+        unrelated_append = DraftRevision(uncertainties=[{'index': None, 'finding_indices': [0],
+            'reason': 'Track a separate concern', 'replacement': 'Separate question to verify.'}])
+        assert unresolved_findings(old, apply_revision(old, unrelated_append), [omission], audit, unrelated_append)
+        safety = prior[0].model_copy(update={'category': 'clinical_safety'})
+        unrelated = DraftRevision(current_status=[{'index': 0, 'finding_indices': [0],
+            'reason': 'Refine a different observation',
+            'replacement': {'statement': 'Separate fixture observation', 'p_refs': ['P0001']}}])
+        assert unresolved_findings(old, apply_revision(old, unrelated), [safety], audit, unrelated)
+        with_two_actions = apply_revision(old, append)
+        assert unresolved_findings(with_two_actions, apply_revision(with_two_actions, edit), [safety], audit, edit)
 
 
 def test_changed_source_disposition_needs_reverification():

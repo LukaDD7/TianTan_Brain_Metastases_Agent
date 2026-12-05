@@ -221,6 +221,8 @@ def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_
     ('脑组织测序结果：ALK（VAF 12%），仅为阳性对照。', None, 'positive', False),
     ('以下为阳性对照。脑组织测序结果：ALK（VAF 12%）。患者样本未送检。', None, 'positive', False),
     ('脑组织测序结果：ALK（VAF 12%），EGFR未检出。', '脑组织测序结果：ALK（VAF 12%）', 'positive', True),
+    ('脑组织ALK阳性，以上系假设。', '脑组织ALK阳性', 'positive', False),
+    ('脑组织ALK阳性，另一检测待核实。', '脑组织ALK阳性', 'positive', True),
 ])
 def test_molecular_status_uses_claimed_marker_and_specimen_in_original_assertion(source, excerpt, status, supported):
     row = {'alteration': 'ALK', 'specimen': '脑组织', 'statement': 'Fixture result.', 'p_refs': ['P0001'],

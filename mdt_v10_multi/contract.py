@@ -258,6 +258,7 @@ class RequestContract:
             allowed = ('prior_irradiation',)
         elif self.focused and model is MolecularResult:
             allowed = tuple(name for name in allowed if name not in MOLECULAR_RESULT_RUNTIME_FIELDS)
+            required.update(('alteration', 'status_excerpt'))
         if self.focused and self.stage in ClinicalRoles and not self.evidence:
             if issubclass(model, SpecialistAssessment):
                 allowed = tuple(name for name in allowed if name != 'evidence_uses')
