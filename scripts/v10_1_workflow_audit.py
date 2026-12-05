@@ -45,16 +45,17 @@ def budget_preflight(calls):
     output_limit = MultiConfig(reasoning_effort='low').output_limit('prepare')
     require(calls[0]['stage'] == 'prepare' and calls[0]['max_output_tokens'] == output_limit,
             'Prepare differs from production CLI configuration')
-    blocked = output_limit > LIMITS['output_tokens']
+    blocked = output_limit is not None and output_limit > LIMITS['output_tokens']
+    output_limits = [call['max_output_tokens'] for call in calls]
     return {'limits': LIMITS, 'production_mode': 'observe', 'model': calls[0]['requested_model'],
             'reasoning_effort': 'low', 'prepare_max_output_tokens': output_limit,
             'estimated_input_for_first_post': calls[0]['estimated_input_tokens'],
             'offline_sum_input_reservations': sum(c['estimated_input_tokens'] for c in calls),
-            'offline_sum_output_limits': sum(c['max_output_tokens'] for c in calls),
+            'offline_sum_output_limits': None if None in output_limits else sum(output_limits),
             'live_status': 'NOT RUN', 'live_logical_requests': 0, 'live_posts': 0,
             'actual_live_usage': None, 'stop_before': 'prepare.first_post' if blocked else None,
             'reason': 'first non-streaming output reservation exceeds campaign budget' if blocked else
-                      'offline audit only; aggregate dispatch guard required for a live campaign'}
+                      'offline audit only'}
 
 
 def canonical_opinion(node, paths, path):
@@ -370,7 +371,7 @@ def trace_run(result, gateway, events, delta):
                'provider_request_id': call['provider_request_id'], 'prompt_sha256': call['prompt_sha256'],
                'schema_sha256': call['schema_sha256'], 'request_sha256': call['request_fingerprint'],
                'input_artifact_sha256': digest(ctx), 'parsed_output_sha256': digest(parsed), 'output_artifact_sha256': result_hash,
-               'estimated_input_bytes_plus_overhead': call['estimated_input_tokens'], 'max_output_tokens': body['max_tokens'],
+               'estimated_input_bytes_plus_overhead': call['estimated_input_tokens'], 'max_output_tokens': body.get('max_tokens'),
                'simulated_input_tokens': call['input_tokens'], 'simulated_output_tokens': call['output_tokens'],
                'real_usage': None, 'finish_reason': call['finish_reason'], 'validation': record['execution_status'],
                'reference_binding': 'verified for fixture', 'recovery': call['operation'],

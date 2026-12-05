@@ -5,6 +5,14 @@ description: Audit and implement agent-facing contracts when creating or changin
 
 # Agent interface audit
 
+## Prompt-first, Code-second
+
+For semantic failures, start with the task and clinical guidance in the prompt or runtime skill, then inspect the context and interface the model sees, then consider model and inference strategy. Change runtime logic when an engineering responsibility or a reliable safety boundary calls for it. Fix confirmed deterministic defects directly, including broken timeouts, ineffective capacity changes, incorrect state transitions and lost bindings.
+
+Improve the quality of the task description. Remove conflicting or repeated instructions, explain reusable reasoning methods and keep examples applicable across cases. Give the agent the actual sources it needs to distinguish facts, inferences and missing information, judge evidence applicability and revise a clinical finding. Avoid one-off checks, new required fields and clinical rules driven by a single failure. The runtime still owns deterministic binding, assembly, state, traceability and release safeguards, with independent review for clinical meaning.
+
+This skill guides the coding agent. Verify that any changed clinical prompt or runtime skill is present in the actual first-answer and repair requests. Compare saved replies with an authorized live recheck when evaluating a semantic change.
+
 ## Workflow
 
 1. **Understand the semantic task.** Describe one real decision the agent makes, the evidence it needs and the result it communicates. Identify the execution work that can be done without interpreting meaning.

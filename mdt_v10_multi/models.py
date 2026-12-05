@@ -199,7 +199,7 @@ class OncologyDetails(StrictModel):
 
 class MolecularResult(PatientFinding):
     alteration: str | None = Field(default=None, description='Exact marker or variant name in the cited patient text. Keep interpretation in a separate assessment.')
-    specimen: str | None = Field(default=None, description='The linked specimen name as literally recorded. Use null when the report does not link this result to a named specimen.')
+    specimen: str | None = Field(default=None, description='Copy the full linked specimen label from the cited patient text, including its qualifiers. Use null if no specimen label can be linked to this result.')
     assay: str | None = Field(default=None, description='Assay explicitly named in the cited patient record. Use its documented wording or null.')
     result_status: Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
                            'uncertain', 'unavailable', 'not_tested']
@@ -597,7 +597,7 @@ class ModelRequest(ModelCallRecord):
     prompt_sha256: str
     schema_sha256: str
     draft_sha256: str | None = None
-    max_output_tokens: int
+    max_output_tokens: int | None
     context_input_estimate: int | None = None
     estimate_deviation: int | None = None
     reservation_overrun: dict[str, int] = Field(default_factory=dict)

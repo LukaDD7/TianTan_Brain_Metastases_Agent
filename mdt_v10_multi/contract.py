@@ -279,9 +279,10 @@ class RequestContract:
                               else list[self.domains[name]])
                 if name == 'p_refs' and issubclass(model, MDTAction):
                     definition = Field(min_length=1)
-                elif name == 'e_refs' and not self.evidence and not field.is_required():
+                if name == 'e_refs' and not self.evidence and not field.is_required():
                     annotation = Annotated[annotation, Field(max_length=0)]
-                elif name in ('p_refs', 'e_refs') and self.focused and self.stage in ClinicalRoles:
+                elif name in ('p_refs', 'e_refs') and (
+                        self.stage == 'revise' or self.focused and self.stage in ClinicalRoles):
                     size = len(self.patient if name == 'p_refs' else self.evidence)
                     annotation = Annotated[annotation, Field(max_length=size)]
                 if (model is AssessmentItem and name == 'p_refs' and self.focused
@@ -316,6 +317,8 @@ class RequestContract:
             elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]
                 annotation = list[self._model(item, section=name)]
+            elif section == 'current_status' and name == 'replacement':
+                annotation = self._model(ChairStatus) | None
             elif section and name == 'index':
                 name = 'target_id'
                 annotation = vocabulary(section.title().replace('_','') + 'Target', self.originals.get(section, ())) | None

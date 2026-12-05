@@ -28,7 +28,7 @@ def main(argv=None):
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
-    parser.add_argument('--max-output-tokens', type=int)
+    parser.add_argument('--max-output-tokens', type=int, help='显式设置单次输出上限。观察模式默认使用 Provider 设置。')
     parser.add_argument('--max-total-output-tokens', type=int)
     parser.add_argument('--max-input-tokens', type=int)
     parser.add_argument('--max-total-tokens', type=int)

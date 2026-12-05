@@ -12,6 +12,17 @@
 - 如实记录实际用量、耗时、请求及错误。未回传用量或费用标为未知。续跑按原始 P/E、前序回执及当前稿件配对核验，标记为续跑或回放。
 - 专科部分交接或失败后可执行下游调试。Readiness、药学核对、证据校验及独立同稿审核决定默认报告能否呈现综合决定。临床产物标记 `REQUIRES CLINICAL REVIEW`。
 
+## Prompt-first, Code-second
+
+本原则适用于本仓的 Agent 系统开发和优化，与 Capability-first Development 和 Agent-centric Interface Design 配套。先明确 Agent 应具备的能力、要做的判断及真实验收方式。
+
+- 临床理解、证据适用性、事实与推断、专科判断、Chair 裁决和 Revision 的默认优化顺序为 **Prompt / Skill → 实际上下文与 Agent-facing Interface → 模型与推理策略 → Runtime / Code**。按真实失败定位选择改动，继续真实运行、观察、优化和复验。
+- 先检查目标、角色边界、认知方法、证据和输出要求是否一致。优先删除陈旧、重复或冲突的要求，改善信息组织，提炼可跨病例复用的方法。示例服务于认知方法，避免把病例答案或逐次失败的特例写进指令。
+- 临床运行时 Prompt / Skill 应教会 Agent 区分病历事实、推断和缺失，评价证据适用性，理解治疗暴露和时序，裁决冲突，制定行动前提并按独审意见实质修订。检查首答与修复实际发出的上下文，确认改动进入请求。项目开发 Skill 指导 Coding Agent，临床指令通过运行时入口进入模型上下文。
+- 直接修复已确认的超时、无效扩容、错误状态转换、引用绑定、数据传递等工程缺陷。Runtime 负责标识、结构、状态、补丁合并、溯源、传输和必要的临床安全与发布校验，独立审核负责核实临床和证据判断。新增规则前核对能否由提示、上下文或确定性转换解决，以及代码是否能泛化。
+
+这是日常开发的默认策略。根据证据选择验证范围，保留实际请求、原答和接纳结果。
+
 ## Agent-centric Interface Design
 
 Agent-facing interfaces should reflect the semantic structure of the task, rather than the implementation structure of the system. **让 Agent 处理语义复杂性，让程序吸收工程复杂性。**

@@ -81,7 +81,7 @@ class MultiConfig(RunConfig):
     max_input_tokens: int = Field(default=760_000, ge=1, le=1_500_000)
     max_total_output_tokens: int = Field(default=128_000, ge=1, le=1_000_000)
     max_total_tokens: int = Field(default=888_000, ge=1, le=2_500_000)
-    max_output_tokens: int = Field(default=FLASH_OUTPUT_SETTING, ge=256)
+    max_output_tokens: int | None = Field(default=None, ge=256)
     max_request_input_tokens: int = Field(default=48_000, ge=1, le=131_072)
     tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
     request_timeout_seconds: float = Field(default=480, gt=0)
@@ -102,11 +102,13 @@ class MultiConfig(RunConfig):
         if isinstance(data, dict) and data.get('budget_mode') == 'governed':
             return {'upstream_interface': 'legacy', 'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
                     'max_total_tokens': 1_700_000, 'max_request_input_tokens': 131_072,
-                    'wall_time_seconds': 3_600, **data}
+                    'max_output_tokens': FLASH_OUTPUT_SETTING, 'wall_time_seconds': 3_600, **data}
         return data
 
     @model_validator(mode='after')
     def check_time(self):
+        if self.budget_mode != 'observe' and self.max_output_tokens is None:
+            raise ValueError('bounded and governed modes require an output limit')
         if self.bounded:
             if self.wall_time_seconds <= self.finalize_reserve_seconds:
                 raise ValueError('wall time must leave time before the finalization reserve')
@@ -129,9 +131,10 @@ class MultiConfig(RunConfig):
 
     def input_limit(self, stage, output_tokens=None):
         output_tokens = self.output_limit(stage) if output_tokens is None else output_tokens
+        remaining_context = self.context_window_tokens - (output_tokens or 0)
         if self.governed:
-            return min(self.max_request_input_tokens, self.context_window_tokens - output_tokens)
-        return min(LIMITS[stage].input, self.max_request_input_tokens, self.context_window_tokens - output_tokens)
+            return min(self.max_request_input_tokens, remaining_context)
+        return min(LIMITS[stage].input, self.max_request_input_tokens, remaining_context)
 
     def output_limit(self, stage):
         return min(LIMITS[stage].output, self.max_output_tokens) if self.bounded else self.max_output_tokens
@@ -222,7 +225,11 @@ class StageBoyue(BoyueProvider):
 
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
-        body['max_tokens'] = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
+        output_limit = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
+        if output_limit is None:
+            body.pop('max_tokens')
+        else:
+            body['max_tokens'] = output_limit
         if self.execution_id:
             # The forced function name binds the response to this dispatch without a clinical output field.
             name = f'{response_model.__name__[:30]}_{self.execution_id}'
@@ -557,19 +564,29 @@ class GlobalBudget(RequestBudget):
         calls = [call for call in self.calls if (call.stage == 'pharmacy_delta') == delta
                  and not (call.provider == 'boyue' and not call.transport_attempts
                           and call.transport_status == 'TRANSPORT_FAILED')]
-        retries = [call for call in calls for _ in call.transport_attempts[1:]]
-        return (len(calls) + len(retries),
-                sum(call.input_tokens if call.input_tokens is not None else call.estimated_input_tokens for call in calls)
-                + sum(call.estimated_input_tokens for call in retries),
-                sum(call.output_tokens if call.output_tokens is not None else call.max_output_tokens for call in calls)
-                + sum(call.max_output_tokens for call in retries))
+        attempts, inputs = 0, 0
+        outputs = []
+        for call in calls:
+            count = max(1, len(call.transport_attempts))
+            attempts += count
+            if self.config.budget_mode == 'observe' and call.transport_attempts:
+                count = sum(attempt.post_observed_or_uncertain for attempt in call.transport_attempts)
+            if not count:
+                continue
+            estimated = call.estimated_input_tokens
+            inputs += call.input_tokens if call.input_tokens is not None else estimated
+            inputs += (count - 1) * estimated
+            outputs.append(call.output_tokens if call.output_tokens is not None else call.max_output_tokens)
+            outputs.extend([call.max_output_tokens] * (count - 1))
+        return attempts, inputs, None if None in outputs else sum(outputs)
 
     def totals(self):
         if self.config.governed:
             with self._budget_lock:
                 return tuple(sum(values) for values in zip(*(self._usage_upper(row) for row in self._accounted_reservations),
                                                            (0, 0, 0)))
-        return tuple(regular + delta for regular, delta in zip(self.counts(), self.counts(delta=True)))
+        return tuple(regular + delta if regular is not None and delta is not None else None
+                     for regular, delta in zip(self.counts(), self.counts(delta=True)))
 
     def observed_usage(self):
         usage = {'model_requests': self.totals()[0], 'logical_requests': len(self.calls),
@@ -690,8 +707,14 @@ class GlobalBudget(RequestBudget):
             self.remaining_seconds() >= len(stages) * self.config.request_timeout_seconds
         )
 
-    def length_retry_output_limit(self, stage):
-        return min(self.config.output_limit(stage) * 2, self.config.max_output_tokens)
+    def length_retry_output_limit(self, stage, *, observed_output=None):
+        base = self.config.output_limit(stage)
+        if base is None:
+            # Boyue accepts this explicit setting. Request it only after truncation
+            # and only when it could increase the provider's effective default.
+            retry_limit = FLASH_OUTPUT_SETTING * 2
+            return retry_limit if observed_output is None or observed_output < retry_limit else None
+        return min(base * 2, self.config.max_output_tokens)
 
     def output_for_request(self, stage, estimated_input=None):
         if self.pending is not None and self.pending.stage == stage:
@@ -699,10 +722,10 @@ class GlobalBudget(RequestBudget):
         base = self.config.output_limit(stage)
         attempts = [call for call in self.calls if call.stage == stage]
         if len(attempts) == 1 and attempts[0].finish_reason == 'length':
-            limit = self.length_retry_output_limit(stage)
+            limit = self.length_retry_output_limit(stage, observed_output=attempts[0].output_tokens)
             if self.config.bounded and estimated_input is not None:
-                limit = min(limit, self.config.context_window_tokens - estimated_input)
-            return max(base, limit)
+                limit = max(base, min(limit, self.config.context_window_tokens - estimated_input))
+            return limit
         return base
 
     def _new_governed_reservation(self, call, *, recovery):
@@ -938,7 +961,8 @@ class GlobalBudget(RequestBudget):
                     self.tripped = 'provider usage exceeded the reserved tokens'
                 else:
                     self.warn('input_tokens_above_byte_estimate', call.input_tokens, estimated)
-            if call.output_tokens is not None and call.output_tokens > call.max_output_tokens:
+            if (call.output_tokens is not None and call.max_output_tokens is not None
+                    and call.output_tokens > call.max_output_tokens):
                 if self.config.bounded:
                     self.tripped = 'provider usage exceeded the reserved tokens'
                 else:

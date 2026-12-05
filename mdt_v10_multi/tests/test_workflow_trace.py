@@ -10,7 +10,9 @@ from scripts.v10_1_workflow_audit import rehearse
 def test_full_synthetic_orchestrator_offline(tmp_path, delta, gate):
     trace = rehearse(tmp_path, delta=delta)
     assert trace['real_posts'] == 0 and trace['gate'] == gate
-    assert trace['live_preflight']['stop_before'] == 'prepare.first_post'
+    assert trace['live_preflight']['live_status'] == 'NOT RUN'
+    assert trace['live_preflight']['prepare_max_output_tokens'] is None
+    assert trace['live_preflight']['offline_sum_output_limits'] is None
     assert len(trace['stages']) == (12 if delta else 11)
     assert all(stage['downstream_handoff_hashes'] for stage in trace['stages'])
     assert [event['at'] for event in trace['events']] == sorted(event['at'] for event in trace['events'])

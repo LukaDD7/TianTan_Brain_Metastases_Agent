@@ -203,7 +203,7 @@ def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):
                       wall_time_seconds=0.001)
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=provider)
     ledger = read(result, 'execution.json')
-    assert settings.output_limit('prepare') == settings.output_limit('orchestrator') == 32_768
+    assert settings.output_limit('prepare') is None and settings.output_limit('orchestrator') is None
     assert tuple(row[0] for row in provider.requests) == INITIAL_STAGES
     assert ledger['stop_reason'] is None
     assert ledger['observed_usage']['reasoning_tokens'] == 12_000
@@ -379,7 +379,12 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
     assert retry['estimated_input_tokens'] <= settings.input_limit('prepare', output_tokens=retry['max_output_tokens'])
 
 
-def test_actual_wire_retry_after_truncation_spends_larger_reserved_cap(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('mode', 'options', 'expected_caps', 'truncated_tokens'), [
+    ('bounded', {}, [5000, 10000], 5000),
+    ('observe', {}, [None, 65_536], 32_768),
+    ('observe', {'max_output_tokens': 6000}, [6000, 6000], 6000),
+])
+def test_actual_wire_retry_after_truncation(tmp_path, monkeypatch, mode, options, expected_caps, truncated_tokens):
     import httpx
     from mdt_v10 import http
 
@@ -390,21 +395,22 @@ def test_actual_wire_retry_after_truncation_spends_larger_reserved_cap(tmp_path,
     def request(method, url, *, timeout_seconds, headers, json):
         body = decoder.raw_decode(json['messages'][1]['content'])[0]
         stage = adapter.stage
-        seen.append((stage, json['max_tokens']))
+        seen.append((stage, json.get('max_tokens')))
+        assert 'max_tokens' not in json or json['max_tokens'] is not None
         truncated = stage == 'imaging' and sum(row[0] == 'imaging' for row in seen) == 1
         value = '{"truncated":' if truncated else provider.reply(stage, body)
-        return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': 5000 if truncated else 250},
+        return httpx.Response(200, json={'usage': {'prompt_tokens': 900, 'completion_tokens': truncated_tokens if truncated else 250},
             'choices': [{'finish_reason': 'length' if truncated else 'tool_calls', 'message': {'tool_calls': [{'function': {
                 'name': json['tool_choice']['function']['name'], 'arguments': value,
             }}]}}]})
 
-    settings = config(api_base='https://example.invalid/v1')
+    settings = config(api_base='https://example.invalid/v1', budget_mode=mode, **options)
     adapter = StageBoyue(settings, api_key='fixture')
     monkeypatch.setattr(http, 'request', request)
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=adapter)
     execution = read(result, 'execution.json')
     imaging = [row for row in execution['model_calls'] if row['stage'] == 'imaging']
-    assert [row['max_output_tokens'] for row in imaging] == [5000, 10000]
-    assert [cap for role, cap in seen if role == 'imaging'] == [5000, 10000]
+    assert [row['max_output_tokens'] for row in imaging] == expected_caps
+    assert [cap for role, cap in seen if role == 'imaging'] == expected_caps
     assert [row['status'] for row in imaging] == ['failed', 'completed']
-    assert execution['global_budget_used'] == [10, 9000, 7250]
+    assert execution['global_budget_used'] == [10, 9000, truncated_tokens + 2250]

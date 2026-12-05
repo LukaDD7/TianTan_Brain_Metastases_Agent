@@ -26,7 +26,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
   -f "$case_path" --out workspace/traces/dev
 ```
 
-将 `case_path` 设为授权合成病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认模型为 `deepseek-v4.1-flash`，可通过 `--model deepseek-v4-pro` 切换。单请求输出上限与时限通过 `--max-output-tokens` 和 `--request-timeout-seconds` 设置。需要外部取证时显式提供 `--external-tools pubmed label oncokb`，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
+将 `case_path` 设为授权合成病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认模型为 `deepseek-v4.1-flash`，可通过 `--model deepseek-v4-pro` 切换。观察模式初次请求采用 Provider 的输出设置。收到 `length` 时，有限重生成可显式请求更高的输出上限。可用 `--max-output-tokens` 固定上限，用 `--request-timeout-seconds` 指定单请求时限。需要外部取证时显式提供 `--external-tools pubmed label oncokb`，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
 
 在同一条命令后添加以下选项即可定点运行。
 

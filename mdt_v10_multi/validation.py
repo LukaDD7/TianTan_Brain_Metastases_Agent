@@ -327,9 +327,10 @@ def molecular_result_problems(row, path, patient, *, require_excerpt=False):
     if isinstance(asserted, str) and asserted in RESULT_STATUS:
         if ((require_excerpt or asserted in ('negative', 'not_performed')) and not quote
                 or not _test_status_supported(row, quote, source, asserted)):
-            reasons.append('Cite the patient record that explicitly states this status for the named marker or assay. '
-                           'Use specimen and assay only when linked to this result. If the record does not support a result, '
-                           'describe the uncertainty.')
+            reasons.append('Re-read the cited patient text. This row does not bind a unique result for the supplied '
+                           'marker or assay, status and qualifiers. Copy the full linked specimen and assay labels, '
+                           'including qualifiers, or use null for a qualifier that cannot be linked. If the status '
+                           'itself lacks support, describe the uncertainty.')
         statement_subject = {**row, 'assay': None} if row.get('alteration') else row
         if isinstance(statement, str) and any(
                 other != asserted and _test_status_supported(statement_subject, None, [statement], other)

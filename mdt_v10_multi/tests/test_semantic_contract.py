@@ -123,13 +123,13 @@ def test_molecular_excerpt_binding_does_not_pick_one_of_two_conflicting_statuses
     recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(),
                                  {'patient_spans': [{'id': 'P0001', 'text': source}], 'evidence': []}, focused=True)
     candidate = {'specialty_details': {'results': [result]}}
-    with pytest.raises(LocalError, match='explicitly states this status'):
+    with pytest.raises(LocalError, match='does not bind a unique result'):
         recovery.submit(candidate)
     result['specimen'] = '肺组织'
     accepted, = recovery.submit(candidate).specialty_details.results
     assert accepted.status_excerpt == '肺组织Q7阳性'
     recovery.patient['P0001'] = '肺组织Q7阳性。肺组织Q7阳性复核记录。'
-    with pytest.raises(LocalError, match='explicitly states this status'):
+    with pytest.raises(LocalError, match='does not bind a unique result'):
         recovery.submit(candidate)
 
 
@@ -354,6 +354,41 @@ def test_revision_targets_survive_reordering_and_bind_add_replace_withdraw_and_g
                     [dict(index=0, replacement=None, reason='Fixture')]):
         with pytest.raises(OutputValidationError):
             rec.submit({'actions':invalid}, last=True)
+
+
+def test_revision_repairs_patient_status_statement_and_source_together():
+    initial = MDTDraft(current_status=[{'statement': 'Original synthetic status', 'p_refs': ['P0001']}],
+                       no_action_reason='The synthetic record has no actionable clinical finding')
+    refs = LocalReferences(draft=initial, revision=True)
+    view = refs.draft_view(initial)
+    rec = boundary('revise', DraftRevision, refs, draft_to_revise=view, evidence=[{'id': 'E0001'}])
+    status_schema = rec.contract.schema.model_json_schema()['$defs']['ChairStatus']
+    assert set(status_schema['required']) == {'statement', 'p_refs'}
+    assert status_schema['properties']['p_refs']['minItems'] == 1
+    assert status_schema['properties']['p_refs']['maxItems'] == 2
+    raw = {'current_status': [{'target_id': view['current_status'][0]['target_id'],
+                              'reason': 'Correct the synthetic status',
+                              'replacement': {'e_refs': ['E0001']}}],
+           'uncertainties': [{'target_id': None, 'reason': 'Record the related uncertainty',
+                              'replacement': 'The timing of the synthetic assessment is unknown'}]}
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    repair = rec.repair
+    problem, = repair.issues
+    assert problem.path == ('current_status', 0, 'replacement')
+    assert problem.members == ('statement', 'p_refs')
+    for patch in ({'statement': 'Corrected synthetic status', 'p_refs': []},
+                  {'statement': 'Corrected synthetic status', 'p_refs': ['P9999']}):
+        with pytest.raises(OutputValidationError):
+            rec.submit({'edit_1': patch}, repair=repair, last=True)
+    accepted = rec.submit({'edit_1': {'statement': 'Corrected synthetic status', 'p_refs': ['P0002']}},
+                          repair=repair, last=True)
+    revised = apply_revision(initial, accepted)
+    validate_draft_structure(revised)
+    assert revised.current_status[0].statement == 'Corrected synthetic status'
+    assert revised.current_status[0].p_refs == ['P0002']
+    assert revised.current_status[0].e_refs == ['E0001']
+    assert revised.uncertainties == [raw['uncertainties'][0]['replacement']]
 
 
 def test_revision_isolates_only_a_degenerate_append_and_preserves_a_valid_replacement():

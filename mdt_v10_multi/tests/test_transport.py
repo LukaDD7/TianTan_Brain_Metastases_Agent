@@ -123,6 +123,26 @@ def test_transient_fault_then_one_candidate(tmp_path, monkeypatch, fault, kind, 
     assert saved['transport_attempts'] == [a.model_dump(), b.model_dump()]
 
 
+@pytest.mark.parametrize('fault,possible_post', [(httpx.ConnectError, False), (httpx.ReadTimeout, True)])
+def test_observe_uncapped_retry_counts_usage_only_for_possible_posts(tmp_path, monkeypatch, fault, possible_post):
+    run = fixture_run(tmp_path, budget_mode='observe', max_output_tokens=None)
+
+    def handle(req, body, n):
+        if n == 1:
+            raise fault('synthetic fault')
+        return returned(body)
+
+    gateway = Gateway(monkeypatch, handle)
+    result, _ = imaging(run)
+    call, = run.budget.calls
+    assert result and len(gateway.requests) == 2
+    assert run.budget.totals() == (2, 80 + possible_post * call.estimated_input_tokens,
+                                   None if possible_post else 15)
+    usage = run.budget.observed_usage()
+    assert usage['physical_posts'] == 1 + possible_post
+    assert usage['provider_usage_unknown_posts'] == int(possible_post)
+
+
 @pytest.mark.parametrize('code,expected', [(408, 2), (429, 2), (500, 2), (502, 2), (503, 2),
                                           (504, 2), (401, 1), (403, 1), (422, 1), (501, 1), (307, 1)])
 def test_status_policy_and_diagnostic_allowlist(tmp_path, monkeypatch, code, expected):

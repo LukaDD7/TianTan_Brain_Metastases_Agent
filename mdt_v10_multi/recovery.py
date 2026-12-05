@@ -146,6 +146,10 @@ def model_type(annotation, raw=None):
     return None
 
 
+def revision_status_replacement(path):
+    return len(path) >= 3 and path[0] == 'current_status' and path[2] == 'replacement'
+
+
 def typed_locations(schema, value, path=(), *, check_shape=False):
     """Walk fields in the branch selected by the submitted discriminator."""
     yield path, schema, value
@@ -167,7 +171,8 @@ def typed_locations(schema, value, path=(), *, check_shape=False):
             raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema')
         if model:
             for name, field in model.model_fields.items():
-                if check_shape and name in ('p_refs', 'e_refs') and field.is_required() and not value.get(name):
+                if (check_shape and name in ('p_refs', 'e_refs') and field.is_required() and not value.get(name)
+                        and not revision_status_replacement(path)):
                     raise OutputValidationError('required source is missing from submitted content')
                 yield from typed_locations(field.rebuild_annotation(), value.get(name), (*path, name),
                                            check_shape=check_shape)
@@ -554,6 +559,15 @@ class CandidateRecovery:
             if not path or path not in nodes:
                 raise OutputValidationError(reason) from exc
             if path[-1] in ('p_refs', 'e_refs') and error['type'] in ('missing', 'too_short'):
+                if wire and revision_status_replacement(path) and path[-1] == 'p_refs':
+                    parent = path[:-1]
+                    members = ('statement', 'p_refs')
+                    correction = create_model('PatientStatusCorrection', __base__=WireModel,
+                                              **{name: (nodes[(*parent, name)][0], ...) for name in members})
+                    issues.append(Problem(parent, 'Supply the complete patient status statement and the original P '
+                                                 'references that directly support it.', correction,
+                                          members=members, category='related_fields'))
+                    continue
                 raise OutputValidationError('required source is missing from submitted content') from exc
             if wire and path[-1] in ('target','target_id'):
                 reason = 'use the exact reference attached to the applicable item in this request'
@@ -700,6 +714,8 @@ class CandidateRecovery:
             model = model_type(typ, raw)
             if model is None or not isinstance(raw, dict):
                 continue
+            if issubclass(model, AssessmentItem) and revision_status_replacement(path):
+                continue  # The wire requires a P source and offers a statement-and-source correction.
             if issubclass(model, AssessmentItem) and not (raw.get('p_refs') or raw.get('e_refs')):
                 raise OutputValidationError('assessment requires a P or E reference')
             if path[:1] == ('current_status',) and issubclass(model, AssessmentItem) and not raw.get('p_refs'):
