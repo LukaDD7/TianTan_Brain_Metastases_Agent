@@ -72,6 +72,7 @@ EXPECTED_SECONDS = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 120) | {
 
 class MultiConfig(RunConfig):
     budget_mode: Literal['observe', 'bounded', 'governed'] = 'observe'
+    upstream_interface: Literal['focused', 'legacy'] = 'focused'
     max_model_requests: int = Field(default=22, ge=1, le=80)
     max_physical_requests: int = Field(default=30, ge=1, le=80)
     max_recovery_requests: int = Field(default=6, ge=0, le=22)
@@ -80,7 +81,7 @@ class MultiConfig(RunConfig):
     max_input_tokens: int = Field(default=760_000, ge=1, le=1_500_000)
     max_total_output_tokens: int = Field(default=128_000, ge=1, le=1_000_000)
     max_total_tokens: int = Field(default=888_000, ge=1, le=2_500_000)
-    max_output_tokens: int = Field(default=FLASH_OUTPUT_SETTING, ge=256, le=FLASH_OUTPUT_SETTING)
+    max_output_tokens: int = Field(default=FLASH_OUTPUT_SETTING, ge=256)
     max_request_input_tokens: int = Field(default=48_000, ge=1, le=131_072)
     tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
     request_timeout_seconds: float = Field(default=480, gt=0)
@@ -97,9 +98,9 @@ class MultiConfig(RunConfig):
     @classmethod
     def bounded_defaults(cls, data):
         if isinstance(data, dict) and data.get('budget_mode') == 'bounded':
-            return {'max_output_tokens': 12_000, 'request_timeout_seconds': 150, **data}
+            return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150, **data}
         if isinstance(data, dict) and data.get('budget_mode') == 'governed':
-            return {'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
+            return {'upstream_interface': 'legacy', 'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
                     'max_total_tokens': 1_700_000, 'max_request_input_tokens': 131_072,
                     'wall_time_seconds': 3_600, **data}
         return data
@@ -114,7 +115,7 @@ class MultiConfig(RunConfig):
             if (self.max_model_requests > 22 or self.max_input_tokens > 760_000
                     or self.max_total_output_tokens > 128_000):
                 raise ValueError('legacy bounded mode retains its original aggregate limits')
-        elif self.max_output_tokens >= self.context_window_tokens:
+        elif self.governed and self.max_output_tokens >= self.context_window_tokens:
             raise ValueError('output setting must leave space in the configured context window')
         return self
 
@@ -581,8 +582,22 @@ class GlobalBudget(RequestBudget):
             values = [getattr(call, key) for call in self.calls if getattr(call, key) is not None]
             usage[key] = sum(values) if values else None
             usage[f'{key}_reported_requests'] = len(values)
+        posts = 0
+        usage_unknown = 0
+        for call in self.calls:
+            # A connect failure can be a transport attempt without a possible POST.
+            sent = sum(attempt.post_observed_or_uncertain for attempt in call.transport_attempts)
+            posts += sent
+            usage_unknown += max(0, sent - int(call.input_tokens is not None and call.output_tokens is not None))
+        usage['physical_posts'] = posts
+        usage['provider_usage_unknown_posts'] = usage_unknown
+        reported_costs = [call for call in self.calls if call.provider_cost is not None]
+        currencies = {call.provider_cost_currency for call in reported_costs}
+        usage['provider_cost'] = 'unknown'
+        if posts and len(reported_costs) == posts and len(currencies) == 1 and None not in currencies:
+            usage['provider_cost'] = {'amount': sum(call.provider_cost for call in reported_costs),
+                                      'currency': currencies.pop()}
         if self.config.governed:
-            usage['physical_posts'] = self.totals()[0]
             usage['budget_accounting'] = self.accounting()
             usage['budget_trace_events'] = len(self.budget_trace)
         return usage
@@ -620,6 +635,9 @@ class GlobalBudget(RequestBudget):
         return sum(max(0, len(call.transport_attempts) - 1) for call in self.calls)
 
     def retry_block(self, call):
+        if self.config.budget_mode == 'observe':
+            retries = len(call.transport_attempts) - 1
+            return 'request_retry_limit' if retries >= self.config.max_transport_retries else None
         if self.tripped:
             return 'model_or_token_budget'
         if self.transport_retries >= self.config.max_transport_retries:
@@ -644,6 +662,8 @@ class GlobalBudget(RequestBudget):
         return sum(EXPECTED_SECONDS[stage] for stage in self.reserve) + recovery * 90
 
     def retry_seconds(self):
+        if self.config.budget_mode == 'observe':
+            return self.stage_deadline - time.monotonic()
         if self.config.governed:
             return self.remaining_seconds() - self._expected_downstream_seconds()
         return self.remaining_seconds() - len(self.reserve) * self.config.request_timeout_seconds
@@ -760,8 +780,7 @@ class GlobalBudget(RequestBudget):
             responded = next((attempt for attempt in reversed(call.transport_attempts) if attempt.response_received), None)
             for index, row in enumerate(rows):
                 attempt = by_attempt.get(row.attempt_id)
-                known_unsent = (attempt is not None and not attempt.outcome_unknown and not attempt.response_received
-                                and 'REQUEST_WRITING' not in attempt.phases) or (
+                known_unsent = (attempt is not None and not attempt.post_observed_or_uncertain) or (
                                     attempt is None and not call.transport_attempts and call.provider == 'boyue'
                                     and call.transport_status == 'TRANSPORT_FAILED')
                 before = self.totals()
@@ -801,8 +820,6 @@ class GlobalBudget(RequestBudget):
                 raise BudgetExhausted('prompt character limit exceeded')
         elif self.config.bounded:
             self.check_request_budget(prompt, estimated, output_limit)
-        elif self.transport_retries:
-            self.check_aggregate_budget(estimated, output_limit)
         timeout = self.dispatch_timeout(self.config.request_timeout_seconds)
         if timeout <= 0:
             raise BudgetExhausted('wall time reserved for downstream stages or exhausted')

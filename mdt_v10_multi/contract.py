@@ -9,15 +9,18 @@ from types import UnionType
 from typing import Annotated, Literal, Union, get_args, get_origin
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchema, create_model
+from pydantic_core import PydanticUndefined
 from typing_extensions import TypeAliasType
 
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
                            SemanticKey, UnresolvedIssue)
-from .fields import NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES, WireModel, fields_for, handoff_dump
+from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES,
+                     WireModel, fields_for, handoff_dump)
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
                      ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceTask, MDTAction, MDTDraft,
-                     MolecularEvidenceQuery, PatientFinding, PharmacyCheck, Procedure, SpecialistAssessment,
+                     MolecularEvidenceQuery, PatientFinding, PharmacyCheck, PharmacyDetails, Preparation,
+                     Procedure, RadiationDetails, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
 from .validation import validate_refs
 
@@ -68,12 +71,13 @@ def vocabulary(name, values):
 
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
-    def __init__(self, stage, schema, refs, payload):
+    def __init__(self, stage, schema, refs, payload, *, focused=False):
         legacy_chair = stage == 'orchestrator' and issubclass(schema, MDTDraft)
         owner = schema if legacy_chair else next((base for base in schema.__mro__ if base in STAGES.values()), None)
         if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
+        self.focused = focused
         self.legacy_chair = legacy_chair
         self.paths = dict(refs.by_id)
         self.patient = frozenset(row['id'] for row in payload['patient_spans'])
@@ -218,7 +222,8 @@ class RequestContract:
             else:
                 name = section.title().replace('_', '') + 'Edit' if section else model.__name__
                 created = create_model(name, __base__=WireModel, **self._fields(model, section=section))
-                if issubclass(model, AssessmentItem) and not issubclass(model, ChairStatus):
+                if (issubclass(model, AssessmentItem) and not issubclass(model, ChairStatus)
+                        and not (self.focused and self.stage in FOCUSED_JUDGMENT_ROLES)):
                     created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_assessment_source)
                 self._models[key] = created
         return self._models[key]
@@ -228,7 +233,35 @@ class RequestContract:
         narratives = {name for base in model.__mro__ for name in NARRATIVE_OUTPUT.get(base, ())}
         if section == 'uncertainties':
             narratives.add('replacement')
-        for name in fields_for(model, OUTPUT):
+        allowed = fields_for(model, OUTPUT)
+        required = set()
+        if self.focused and model is Preparation:
+            allowed = (*allowed, 'medication_coverage')
+            required.update(allowed)
+        elif self.focused and issubclass(model, SpecialistAssessment) and self.stage in FOCUSED_JUDGMENT_ROLES:
+            duplicates = {'patient_findings'}
+            required.add('assessment')
+            if self.stage == 'neurosurgery':
+                duplicates.update(('specialty_details', 'evidence_uses'))
+                required.update(('proposed_actions', 'decision_gaps'))
+            elif self.stage == 'radiation' or not self.evidence:
+                duplicates.add('evidence_uses')
+            allowed = tuple(name for name in allowed if name not in duplicates)
+        elif self.focused and self.stage == 'oncology_pharmacy':
+            if issubclass(model, SpecialistAssessment):
+                allowed = ('execution_status', 'specialty_details', 'decision_gaps', 'limitations')
+            elif model is PharmacyDetails:
+                # Safety reasoning is attached to each checked exposure, regimen or procedure.
+                allowed = ('medication_coverage', 'reconciled_medications', 'checks')
+                required = set(allowed)
+        elif self.focused and self.stage == 'radiation' and model is RadiationDetails:
+            allowed = ('prior_irradiation',)
+        if self.focused and self.stage in ClinicalRoles and not self.evidence:
+            if issubclass(model, SpecialistAssessment):
+                allowed = tuple(name for name in allowed if name != 'evidence_uses')
+            elif model is ActionProposal:
+                allowed = tuple(name for name in allowed if name != 'parameters')
+        for name in allowed:
             if names is not None and name not in names:
                 continue
             field = model.model_fields[name]
@@ -245,6 +278,12 @@ class RequestContract:
                     definition = Field(min_length=1)
                 elif name == 'e_refs' and not self.evidence and not field.is_required():
                     annotation = Annotated[annotation, Field(max_length=0)]
+                elif name in ('p_refs', 'e_refs') and self.focused and self.stage in ClinicalRoles:
+                    size = len(self.patient if name == 'p_refs' else self.evidence)
+                    annotation = Annotated[annotation, Field(max_length=size)]
+                if (model is AssessmentItem and name == 'p_refs' and self.focused
+                        and self.stage in FOCUSED_JUDGMENT_ROLES):
+                    definition = Field(min_length=1)
             elif issubclass(model, TreatmentEpisode) and name == 'components':
                 component = self._fields(DrugComponent)
                 component['name'][1].description = 'Use one medication name as written in the cited record for this course.'
@@ -304,6 +343,13 @@ class RequestContract:
                 definition.description = 'Exact reference supplied alongside the corresponding item.'
             else:
                 annotation = self._type(field.annotation)
+            if name in required:
+                definition.default = PydanticUndefined
+                definition.default_factory = None
+                if name == 'medication_coverage':
+                    annotation = next(kind for kind in get_args(annotation) if kind is not type(None))
+                elif name == 'assessment':
+                    definition.description = 'Distinct, sourced clinical judgments for an applicable assessment.'
             if not self.legacy_chair and name in narratives:
                 definition.metadata = [*definition.metadata, NARRATIVE_SCHEMA]
             fields[name] = (annotation, definition)

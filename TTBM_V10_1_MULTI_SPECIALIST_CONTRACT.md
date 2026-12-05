@@ -1,8 +1,8 @@
 # TTBM V10.1 多专科 MDT 实施契约
 
-医院交付要求独立运行六个临床专科、Evidence Auditor 和 MDT Orchestrator。每个角色有专属指令、独立请求上下文、可验证的专科输出和运行记录。同一已授权模型可以承担多个角色，每个角色各自发送请求。当前工作在 `v10-multi-specialist-mdt`，分支起点 `9bc44dcc99d78a118b73c44e08d0732859b6846d`。V10.0 研究冻结基准为 `cf0c5bee6d5fe31cee78a4aac6656c82018a6d05`，分支起点另含三份已完成的临床能力研究文档。`mdt_v10/` 保留 V10.0 独立入口。[V10.0 基线契约](TTBM_V10_MINIMAL_REBUILD_CONTRACT.md) · [临床能力离线研究](docs/v10/CLINICAL_CAPABILITY_OFFLINE_REVIEW.md)
+医院交付要求独立运行六个临床专科、Evidence Auditor 和 MDT Orchestrator。每个角色有专属指令、独立请求上下文、可验证的专科输出和运行记录。同一已授权模型可以承担多个角色，每个角色各自发送请求。V10.1 当前开发从 `c2fc2825` 开始。`mdt_v10/` 保留 V10.0 独立入口，其研究冻结基准为 `cf0c5bee6d5fe31cee78a4aac6656c82018a6d05`。 [V10.0 基线契约](TTBM_V10_MINIMAL_REBUILD_CONTRACT.md) · [临床能力离线研究](docs/v10/CLINICAL_CAPABILITY_OFFLINE_REVIEW.md)
 
-当前实施位于 `mdt_v10_multi/`。研发默认观察病例累计资源，以独立角色执行、完整取证、主席稿和独立审核验证真实链路。有限阶段、Provider 约束和发布安全判断分别保留。实际患者、真实运行和原始引用留在授权环境。[运行入口](docs/v10.1/README.md) · [功能迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) · [证据与执行计划](docs/v10.1/EVIDENCE_AND_EXECUTION.md) · [评测方案](docs/v10.1/EVALUATION.md)
+当前实施位于 `mdt_v10_multi/`。开发默认观测累计资源，支持全链路、按角色运行、续跑和离线回放。Provider 限制、有限重试和临床发布安全条件继续执行。历史研究配额和预检仅在显式选择相应模式时生效。实际患者、真实运行和原始引用留在授权环境。 [运行入口](docs/v10.1/README.md) · [功能迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) · [证据与执行计划](docs/v10.1/EVIDENCE_AND_EXECUTION.md) · [评测方案](docs/v10.1/EVALUATION.md)
 
 ## 执行路径
 

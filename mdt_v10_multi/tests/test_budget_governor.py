@@ -100,10 +100,13 @@ def test_deadline_before_first_attempt_is_known_unsent_not_uncertain_usage(tmp_p
     assert any(row['event'] == 'released_unsent' for row in run.budget.budget_trace)
 
 
-def test_outcome_unknown_and_retry_have_independent_reservations(tmp_path, monkeypatch):
+@pytest.mark.parametrize('status_code', [None, 429])
+def test_sent_failure_and_retry_have_independent_reservations(tmp_path, monkeypatch, status_code):
     run = governed_run(tmp_path)
     def handle(req, body, n):
         if n == 1:
+            if status_code is not None:
+                return httpx.Response(status_code)
             raise httpx.ReadTimeout('synthetic')
         response = returned(body).json()
         response['usage']['prompt_tokens'] = run.budget.pending.estimated_input_tokens + 1
@@ -111,12 +114,15 @@ def test_outcome_unknown_and_retry_have_independent_reservations(tmp_path, monke
     Gateway(monkeypatch, handle)
     assert imaging(run)[0]
     call, = run.budget.calls
-    assert [a.outcome_unknown for a in call.transport_attempts] == [True, False]
+    assert [a.outcome_unknown for a in call.transport_attempts] == [status_code is None, False]
+    assert call.transport_attempts[0].http_status == status_code
     assert run.budget.totals() == (2, 2 * call.estimated_input_tokens + 1, 512 + 15)
     accounting = run.budget.accounting()
     assert accounting['uncertain']['physical_requests'] == 1
     assert accounting['uncertain']['output_tokens'] == 512
     assert accounting['confirmed']['output_tokens'] == 15
+    usage = run.budget.observed_usage()
+    assert usage['physical_posts'] == 2 and usage['provider_usage_unknown_posts'] == 1
     assert len({r['attempt_id'] for r in run.budget.budget_trace if r['event'] == 'reserved'}) == 2
     classified = [r for r in run.budget.budget_trace if r['event'] == 'usage_classified']
     assert [r['usage_classification']['reservation_overrun'] for r in classified] == [{}, {'input_tokens': 1}]
@@ -268,6 +274,7 @@ def test_recovery_request_consumes_instead_of_duplicating_its_pool_reservation(t
     run.budget.before_request('synthetic recovery', first.estimated_input_tokens)
     assert run.budget.pending.attempt == 2
     assert run.budget.totals() == (2, first.input_tokens + first.estimated_input_tokens, 15 + 512)
+    assert run.budget.observed_usage()['physical_posts'] == 1
     run.budget.release_unsent(run.budget.pending)
 
 

@@ -6,7 +6,8 @@ from pathlib import Path
 
 from mdt_v10.llm import BudgetExhausted
 
-from .budget import MultiConfig
+from .budget import INITIAL_STAGES, MultiConfig
+from .development import RunArchive, run_target
 from .models import ClinicalRoles
 from .pipeline import run_mdt
 
@@ -14,12 +15,19 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='TianTan V10.1 多专科 MDT 研究运行')
+    parser = argparse.ArgumentParser(description='TianTan V10.1 多专科 MDT 开发与研究运行')
     parser.add_argument('-f', '--file', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument('--stage', choices=(*INITIAL_STAGES, 'revise'), help='只执行指定阶段')
+    execution.add_argument('--from-stage', choices=INITIAL_STAGES, help='从指定阶段继续执行主流程')
+    archive = parser.add_mutually_exclusive_group()
+    archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
+    archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的原始首答')
     parser.add_argument('--model', default='deepseek-v4.1-flash')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
+    parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
     parser.add_argument('--max-output-tokens', type=int)
     parser.add_argument('--max-total-output-tokens', type=int)
     parser.add_argument('--max-input-tokens', type=int)
@@ -33,7 +41,7 @@ def main(argv=None):
     parser.add_argument('--request-timeout-seconds', type=float)
     parser.add_argument('--clinical-as-of')
     parser.add_argument('--knowledge-cutoff')
-    parser.add_argument('--guideline-manifest', type=Path, default=ROOT / 'mdt_v10/guidelines.json')
+    parser.add_argument('--guideline-manifest', type=Path)
     parser.add_argument('--external-tools', nargs='*', choices=('pubmed', 'label', 'oncokb'), default=[])
     parser.add_argument('--no-revision', action='store_true')
     parser.add_argument('--authorize-not-applicable', nargs='*', choices=ClinicalRoles, default=[],
@@ -41,25 +49,55 @@ def main(argv=None):
     parser.add_argument('--no-provisional-synthesis', action='store_true',
                         help='Final Readiness 未通过时不启动 Chair 或独立审核。')
     args = parser.parse_args(argv)
+    stage = args.stage or args.from_stage
+    if args.replay and not args.stage:
+        parser.error('--replay 需要 --stage')
+    if args.reuse and (not stage or stage == 'prepare'):
+        parser.error('--reuse 需要一个 Prepare 之后的阶段')
+    if (args.from_stage and args.from_stage != 'prepare' or stage in {'evidence_auditor', 'revise'}) and not (args.reuse or args.replay):
+        parser.error('该阶段需要 --reuse 指定前序材料')
+    if stage and args.budget_mode != 'observe':
+        parser.error('定点开发和续跑使用默认观察模式')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     logging.getLogger('httpx').setLevel(logging.WARNING)
     option_names = ('max_output_tokens', 'max_total_output_tokens', 'max_input_tokens', 'max_total_tokens',
                     'max_model_requests', 'max_physical_requests', 'max_recovery_requests', 'max_transport_retries',
                     'wall_time_seconds', 'context_window_tokens', 'request_timeout_seconds')
     limits = {key: getattr(args, key) for key in option_names if getattr(args, key) is not None}
+    if args.upstream_interface is not None:
+        limits['upstream_interface'] = args.upstream_interface
     try:
-        result = run_mdt(args.file.read_bytes(), MultiConfig(
-            model_name=args.model, reasoning_effort=args.reasoning_effort, guideline_manifest=str(args.guideline_manifest),
+        archived = RunArchive(args.reuse or args.replay) if args.reuse or args.replay else None
+        archived_settings = archived.execution['configuration'] if archived else {}
+        if args.replay:
+            limits.setdefault('upstream_interface', archived_settings.get('upstream_interface', 'legacy'))
+            limits['chair_interface'] = archived_settings.get('chair_interface', 'semantic')
+            limits['chair_projection'] = archived_settings.get('chair_projection', True)
+        config = MultiConfig(
+            model_name=args.model, reasoning_effort=args.reasoning_effort,
+            guideline_manifest=str(args.guideline_manifest or archived_settings.get('guideline_manifest')
+                                   or ROOT / 'mdt_v10/guidelines.json'),
             external_tools=args.external_tools, allow_revision=not args.no_revision, budget_mode=args.budget_mode,
             authorized_not_applicable_roles=args.authorize_not_applicable,
             allow_provisional_synthesis=not args.no_provisional_synthesis, **limits,
-        ), output_root=args.out, clinical_as_of=args.clinical_as_of, knowledge_cutoff=args.knowledge_cutoff)
+        )
+        input_bytes = args.file.read_bytes()
+        boundaries = dict(clinical_as_of=args.clinical_as_of, knowledge_cutoff=args.knowledge_cutoff)
+        if stage and (args.stage or args.from_stage != 'prepare'):
+            directory, result = run_target(input_bytes, config, out=args.out, stage=stage, archive=archived,
+                                           continuation=bool(args.from_stage), replay=bool(args.replay), **boundaries)
+            if args.stage:
+                print(f'{stage}  {result.execution_status}  {result.candidate_integrity or "no_candidate"}')
+                print(directory)
+                return 0 if result.candidate_integrity == 'full' else 2
+        else:
+            result = run_mdt(input_bytes, config, output_root=args.out, **boundaries)
     except KeyboardInterrupt:
         parser.exit(130, '运行由操作者取消，执行台账已保存到输出目录。\n')
     except BudgetExhausted as exc:
         parser.exit(1, f'预算预检或执行边界阻止了运行：{exc}\n')
     except (OSError, UnicodeError, ValueError) as exc:
-        parser.exit(1, f'无法完成运行 ({type(exc).__name__})\n')
+        parser.exit(1, f'无法完成运行 ({type(exc).__name__})。详情见输出目录中的执行记录。\n')
     print(f'{result.report.status}  model_requests={result.model_requests}  tool_calls={result.tool_calls}')
     print(result.run_dir)
     return result.exit_code

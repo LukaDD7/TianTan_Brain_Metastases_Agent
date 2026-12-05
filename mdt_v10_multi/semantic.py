@@ -286,7 +286,7 @@ def _missing_episode_value(value):
     return not identified_name(text) or UNRECORDED_EPISODE_VALUE.fullmatch(text) is not None
 
 
-def treatment_episode_problems(value, patient_spans):
+def treatment_episode_problems(value, patient_spans, *, require_reported_line=False):
     """Require documented medication identities and explicitly linked regimens in the cited spans."""
     details = value.get('specialty_details')
     episodes = details.get('episodes') if isinstance(details, dict) else None
@@ -303,6 +303,13 @@ def treatment_episode_problems(value, patient_spans):
                for text in (episode.get('treatment_line'), episode.get('stop_reason'), *dates)):
             yield Problem(path, 'Omit unrecorded line, dates or stop reason and explain material gaps separately.',
                           category='episode_source')
+        refs = episode.get('p_refs')
+        source_texts = [sources[ref] for ref in refs if isinstance(ref, str) and ref in sources] if isinstance(refs, list) else []
+        line = episode.get('treatment_line')
+        if (require_reported_line and source_texts and isinstance(line, str) and not _missing_episode_value(line)
+                and not any(_normalized(line) in _normalized(source) for source in source_texts)):
+            yield Problem((*path, 'treatment_line'), 'Quote the documented treatment line from this course’s P source or omit the field.',
+                          category='episode_source')
         components = episode.get('components')
         if not isinstance(components, list) or not components:
             continue
@@ -313,8 +320,9 @@ def treatment_episode_problems(value, patient_spans):
                           category='episode_source')
             continue
         patterns = [_reported_component_pattern(_normalized(row['name'])) for row in components]
-        clauses = [_normalized(clause) for ref in episode['p_refs']
-                   for clause in EPISODE_CLAUSE.split(sources.get(ref, ''))]
+        if not source_texts:
+            continue  # Request-local reference validation handles missing/invalid P.
+        clauses = [_normalized(clause) for source in source_texts for clause in EPISODE_CLAUSE.split(source)]
         matched = [(clause, [list(pattern.finditer(clause)) for pattern in patterns])
                    for clause in clauses if not EPISODE_NON_ADMINISTRATION.search(clause)]
         if not all(any(groups[i] for _, groups in matched) for i in range(len(patterns))):

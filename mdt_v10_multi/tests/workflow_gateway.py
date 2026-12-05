@@ -133,7 +133,7 @@ class WorkflowGateway:
 def run_fixture(root, *, source=None, provider=None, settings=None):
     settings = settings or MultiConfig(api_base='https://workflow.invalid/v1', reasoning_effort='low',
                                        external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'),
-                                       chair_interface='legacy')
+                                       chair_interface='legacy', upstream_interface='legacy')
     provider = provider or StageBoyue(settings, api_key='offline-placeholder')
     return run_mdt(source or (FIXTURES / 'patient.txt').read_bytes(), settings, provider=provider,
                    output_root=root, clinical_as_of='2031-04-04', knowledge_cutoff='2031-04-04')

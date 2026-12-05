@@ -13,7 +13,7 @@ from typing_extensions import TypeAliasType
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
-from .fields import NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
+from .fields import FOCUSED_JUDGMENT_ROLES, NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairSynthesis
@@ -273,7 +273,7 @@ class CandidateRecovery:
             return super().__new__(SemanticChairRecovery)
         return super().__new__(cls)
 
-    def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None):
+    def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None, *, focused=False):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
         self.submitted = self.accepted_input = self.merged = None
@@ -284,7 +284,7 @@ class CandidateRecovery:
         self.patch_error = None
         self.before_request = before_request
         self.repair = None
-        self.contract = RequestContract(stage, schema, refs, payload)
+        self.contract = RequestContract(stage, schema, refs, payload, focused=focused)
         self.findings = self.contract.findings
         self.action_mapping = {}
 
@@ -430,6 +430,8 @@ class CandidateRecovery:
             applicability = value.pop('applicability', 'applicable')
             if applicability in ('applicable', 'not_applicable'):
                 value['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
+            if self.contract.focused and self.stage == 'neurosurgery':
+                value['specialty_details'] = {}
         if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
             for _, check in list_rows(value.get('specialty_details', value), 'checks'):
                 token = check.get('target') if isinstance(check, dict) else None
@@ -623,7 +625,8 @@ class CandidateRecovery:
         elif self.stage in ClinicalRoles:
             issues.extend(specialist_content_problems(semantic, self.stage))
             if self.stage == 'primary_oncology':
-                issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans']))
+                issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans'],
+                                                         require_reported_line=self.contract.focused))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         issues.extend(stage_content_problems(semantic, self.stage))
@@ -672,6 +675,8 @@ class CandidateRecovery:
             if not issues or self.stage != 'revise':
                 try:
                     self.contract.validate_sources(typed)
+                    if self.contract.focused and not issues:
+                        self._check_focused_coverage(typed)
                     final = self.validate(typed.model_copy(deep=True)) if self.validate else typed
                 except LocalError as exc:
                     issues.extend(exc.problems)
@@ -681,6 +686,18 @@ class CandidateRecovery:
                         return final
         issues = self._wire_scopes(issues, slots)
         raise LocalError(*ordered_problems(issues))
+
+    def _check_focused_coverage(self, output):
+        if self.stage == 'prepare':
+            coverage = output.medication_coverage
+            if coverage == 'extracted' and not output.actual_medications:
+                raise OutputValidationError('extracted medication coverage requires a sourced medication entry')
+            if coverage == 'no_relevant_exposure' and output.actual_medications:
+                raise OutputValidationError('no relevant exposure conflicts with submitted medication entries')
+            if coverage == 'insufficient_information' and not output.limitations:
+                raise OutputValidationError('explain which medication information could not be verified')
+        elif self.stage in FOCUSED_JUDGMENT_ROLES and output.execution_status == 'completed' and not output.assessment:
+            raise OutputValidationError('an applicable specialty must supply its source-linked clinical judgment')
 
     def _wire_scopes(self, issues, slots):
         result = []

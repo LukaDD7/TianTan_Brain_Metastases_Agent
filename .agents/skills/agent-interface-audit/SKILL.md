@@ -13,7 +13,7 @@ description: Audit and implement agent-facing contracts when creating or changin
 4. **Allocate responsibility.** Assign evidence interpretation, tradeoffs and uncertainty to the agent. Assign identity, reference resolution, structural assembly, state transitions, deterministic checks and defaults to the runtime. Identify safety decisions that require independent review.
 5. **Design the boundary.** Sketch the semantic input and output, request-local vocabulary, canonical object and persisted receipt. Use one authority for the allowed values. Attach references to their objects. Bind replies to the originating request outside the agent payload. Specify how stored older records are read.
 6. **Audit failure and recovery.** Separate field, item, dependent-object, whole-output and safety failures. Collect independent issues before retry. For related fields, edit the smallest complete semantic unit. Specify which siblings survive, when quarantine is safe, which errors must reject the submission and where the original is retained.
-7. **Implement and verify.** Write a failing invariant test before changing the boundary. Exercise the ordinary provider path, illegal reference, wrong type, simultaneous errors, partial repair, quarantine, required source loss, wrong execution or case and downstream publication. Compare the original with the merged result outside the permitted scope. Use fixed historical replies when authorized and distinguish them from constructed corrections.
+7. **Implement and verify.** Reproduce the observed failure with the saved reply or an authorized live synthetic call. Add focused regression cases for the changed boundary and verify downstream publication. Compare the original with the merged result outside the permitted scope. Distinguish original replies, reconstructed fixtures, and live results. Iterate as evidence arrives.
 8. **Report.** Name the observed leakage and former owner, the new wire and storage contracts, code changes, evidence from tests and replay, and outstanding risks or domain acceptance. Record the effect on valid content and the reasons for rejections.
 
 ## Review checklist
@@ -31,7 +31,7 @@ description: Audit and implement agent-facing contracts when creating or changin
 
 ## Provider Contract Audit
 
-Inspect the actual first-answer and repair POSTs through the production adapter. Check the forced function name, response envelope, argument JSON, canonical validation and request-local binding separately. Record gateway request ID and completion ID separately. Distinguish gateway acceptance, completed function calls and verified runtime outputs. Real-provider probes must respect the authorized dataset, request count including retries, and output limit.
+Inspect the actual first-answer and repair POSTs through the ordinary adapter. Check the forced function name, response envelope, argument JSON, canonical validation and request-local binding separately. Record gateway request ID and completion ID separately. Distinguish gateway acceptance, completed function calls and verified runtime outputs. For development, run the authorized synthetic dataset with the provider's actual limits and record each real send and its outcome.
 
 ## Schema Drift Audit
 
@@ -39,8 +39,8 @@ Compare each role's reviewed field list against canonical fields, nested types, 
 
 ## Transport Boundary Audit
 
-Trace scheduling, budget reservation, HTTP dispatch, response parsing, structural repair and independent review. Record observed phases, cause types, errno, status, safe response metadata and missing usage. Exercise response loss after sending, caller cancellation, ledger write failure, failed review, and two simultaneous runs. Keep the original dossier, current draft and matching review identifiable through the final publication decision.
+Trace scheduling, HTTP dispatch, response parsing, structural repair and independent review. Record observed phases, cause types, errno, status, safe response metadata and missing usage. Exercise relevant failure paths and concurrent runs when a change affects them. Keep the original dossier, current draft and matching review identifiable through the final publication decision.
 
 ## Retry / Idempotency Audit
 
-Verify immutable request parameters and logical identity across distinct physical attempts. Count each send against request, time and token limits and reserve downstream capacity. Check terminal and transient errors, jitter, Retry-After, interrupted backoff and uncertainty after a lost response. Require documented provider support before depending on an idempotency mechanism. Demonstrate single candidate admission and downstream execution with offline faults. Track structural repair, regeneration and clinical revision independently.
+Verify immutable request parameters and logical identity across distinct physical attempts. Record each send with actual usage and elapsed time. Check terminal and transient errors, jitter, Retry-After, interrupted backoff and uncertainty after a lost response. Require documented provider support before depending on idempotency. Apply downstream capacity reservations only in explicitly selected research modes. Keep structural repair, regeneration and clinical revision separately identifiable.

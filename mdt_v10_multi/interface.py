@@ -15,7 +15,7 @@ def finding_id(index):
 
 class LocalReferences:
     """A mapping belongs to one request's source snapshot. Never search by similar text."""
-    def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False, revision=False):
+    def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False, revision=False, revision_prefix=None):
         self.action_revision = None
         self.resolvable_findings = None
         self.by_path = {}
@@ -30,7 +30,7 @@ class LocalReferences:
         for i, target in enumerate(pharmacy, 1):
             self.add(target.id, f'RX{i:03d}')
         if draft is not None:
-            prefix = 'prior.' if prior else (f'T{uuid4().hex[:10]}.' if revision else '')
+            prefix = 'prior.' if prior else ((revision_prefix or f'T{uuid4().hex[:10]}.') if revision else '')
             self.add('report', prefix + 'report')
             self.add('no_action_reason', prefix + 'no_action_reason')
             count = 0

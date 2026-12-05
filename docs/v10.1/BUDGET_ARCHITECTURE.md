@@ -1,5 +1,7 @@
 # V10.1 Budget-aware Runtime
 
+本文记录历史受控研究及可选管控模式。日常开发从 V10.1 CLI 直接运行。 [开发运行入口](README.md)
+
 ## 上一轮为什么在首个 POST 前停止
 
 阻断来自 `scripts/v10_1_workflow_audit.py:23-57` 的离线审计脚本：外部 `LIMITS['output_tokens']=30000` 直接与生产 Prepare 的 32,768 比较，得到 `stop_before='prepare.first_post'`。这不是 Boyue 拒绝，也不是当时生产 `run_mdt` 已实施的全局预算守卫。

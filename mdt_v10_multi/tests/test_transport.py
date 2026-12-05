@@ -112,8 +112,12 @@ def test_transient_fault_then_one_candidate(tmp_path, monkeypatch, fault, kind, 
     assert b.duplicate_possible and b.phase == 'VALIDATED'
     assert b.response_received and b.usage_received and b.provider_request_id == 'gateway-synthetic'
     assert b.completion_id == 'completion-synthetic' and b.finish_reason == 'tool_calls'
-    assert run.budget.observed_usage()['transport_retries'] == 1
-    assert run.budget.observed_usage()['field_repair'] == run.budget.observed_usage()['regenerate'] == 0
+    usage = run.budget.observed_usage()
+    assert usage['transport_retries'] == 1
+    assert usage['transport_http_attempts'] == 2
+    assert usage['physical_posts'] == 1 + int(unknown)
+    assert usage['provider_usage_unknown_posts'] == int(unknown)
+    assert usage['field_repair'] == usage['regenerate'] == 0
     assert len(run.llm.candidates) == len(run.provider.responses) == 1
     saved = json.loads((run.run_dir / 'execution.json').read_text())['model_calls'][0]
     assert saved['transport_attempts'] == [a.model_dump(), b.model_dump()]
@@ -147,6 +151,7 @@ def test_status_policy_and_diagnostic_allowlist(tmp_path, monkeypatch, code, exp
 
 @pytest.mark.parametrize('fault,kind', [
     (caused(httpx.ConnectError('redacted'), ssl.SSLCertVerificationError(1, 'redacted')), 'tls'),
+    (caused(httpx.ConnectError('CERTIFICATE_VERIFY_FAILED'), ssl.SSLEOFError(1, 'redacted')), 'tls'),
     (caused(httpx.ConnectError('redacted'), socket.gaierror(socket.EAI_NONAME, 'redacted')), 'dns'),
     (caused(httpx.ConnectError('redacted'), PermissionError(errno.EACCES, 'redacted')), 'connection_denied'),
     (httpx.ProxyError('redacted'), 'proxy_error'),
@@ -306,7 +311,7 @@ def test_shared_adapter_cannot_reuse_previous_candidate_on_failed_run(tmp_path, 
     assert old.budget.calls[0].logical_request_id != fresh.budget.calls[0].logical_request_id
 
 
-def test_observe_retry_reserves_downstream_time(tmp_path, monkeypatch):
+def test_observe_retry_uses_the_current_stage_deadline(tmp_path, monkeypatch):
     run = fixture_run(tmp_path, budget_mode='observe', wall_time_seconds=5, finalize_reserve_seconds=0)
     def handle(req, body, n):
         if n == 1:
@@ -314,9 +319,26 @@ def test_observe_retry_reserves_downstream_time(tmp_path, monkeypatch):
         return returned(body)
     gateway = Gateway(monkeypatch, handle)
     result, record = imaging(run)
-    assert result is None and record.transport_status == 'TRANSPORT_FAILED'
-    assert len(gateway.requests) == 1 and not gateway.delays
-    assert run.budget.calls[0].transport_attempts[0].retry_decision == 'downstream_time_reserve'
+    assert result is not None and record.transport_status == 'COMPLETED'
+    assert len(gateway.requests) == 2 and len(gateway.delays) == 1
+
+
+@pytest.mark.parametrize('currency,expected', [('USD', {'amount': 0.5, 'currency': 'USD'}), (None, 'unknown')])
+def test_observe_sums_costs_with_a_reported_currency(tmp_path, monkeypatch, currency, expected):
+    run = fixture_run(tmp_path, budget_mode='observe')
+
+    def handle(req, body, n):
+        response = returned(body).json()
+        response['usage']['cost'] = 0.25
+        if currency is not None:
+            response['usage']['currency'] = currency
+        return httpx.Response(200, json=response)
+
+    Gateway(monkeypatch, handle)
+    assert imaging(run)[0]
+    assert imaging(run)[0]
+    assert [call.provider_cost for call in run.budget.calls] == [0.25, 0.25]
+    assert run.budget.observed_usage()['provider_cost'] == expected
 
 
 def test_elapsed_during_write_ahead_releases_unsent_budget(tmp_path, monkeypatch):

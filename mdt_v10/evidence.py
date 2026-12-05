@@ -36,6 +36,9 @@ class EvidenceRegistry:
     def items(self) -> list[EvidenceItem]:
         return list(self._items)
 
+    def _next_id(self) -> str:
+        return f"E{len(self._items) + 1:04d}"
+
     def register(self, candidate: EvidenceCandidate) -> EvidenceItem:
         digest = hashlib.sha256(candidate.excerpt.encode("utf-8")).hexdigest()
         key = (candidate.source_type, candidate.locator.strip(), digest)
@@ -47,7 +50,7 @@ class EvidenceRegistry:
                 if (item.source_type, item.locator.strip(), item.content_sha256) == key
             )
         item = EvidenceItem(
-            id=f"E{len(self._items) + 1:04d}",
+            id=self._next_id(),
             **candidate.model_dump(),
             retrieved_at=datetime.now(timezone.utc).isoformat(),
             content_sha256=digest,

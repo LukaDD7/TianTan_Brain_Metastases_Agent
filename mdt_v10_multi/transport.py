@@ -74,6 +74,11 @@ class TransportAttempt(StrictModel):
     outcome_unknown: bool = True  # conservative if the process disappears during I/O
     status: str = 'IN_PROGRESS'
 
+    @property
+    def post_observed_or_uncertain(self):
+        return (self.outcome_unknown or self.response_received or self.http_status is not None
+                or 'REQUEST_WRITING' in self.phases or 'REQUEST_SENT' in self.phases)
+
     def mark(self, phase):
         if phase != self.phase:
             self.phases.append(phase)
@@ -159,13 +164,22 @@ def classify(exc, attempt):
     if code is not None and not 200 <= code < 300:
         temporary = code in (408, 429, 500, 502, 503, 504)
         return Failure(f'http_{code}', 2 if temporary else 0, code == 408 or 500 <= code < 600)
-    tls_error = has(ssl.SSLError) or any('certificate_verify_failed' in str(e).lower() for e in chain)
+    # Nonblocking TLS reads and writes appear in the exception context when an
+    # already-sent HTTP request times out. They do not identify a TLS failure.
+    certificate_error = (has(ssl.SSLCertVerificationError)
+                         or any('certificate_verify_failed' in str(e).lower() for e in chain))
+    tls_error = certificate_error or any(isinstance(e, ssl.SSLError)
+        and not isinstance(e, (ssl.SSLWantReadError, ssl.SSLWantWriteError)) for e in chain)
     if has((httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError)):
         fault = next(e for e in chain if isinstance(e, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError,
                                                         httpx.WriteTimeout, httpx.RemoteProtocolError)))
         return Failure(type(fault).__name__, 0 if tls_error else 1, True)
     if tls_error:
-        return Failure('tls')
+        sent = any(phase in attempt.phases for phase in ('REQUEST_WRITING', 'REQUEST_SENT'))
+        if (has(ssl.SSLEOFError) and not certificate_error and not sent
+                and attempt.phase in ('CONNECTING', 'CONNECTED')):
+            return Failure('tls_handshake_eof', 1)
+        return Failure('tls', unknown=sent)
     if has(socket.gaierror):
         return Failure('dns', 2 if all(e.errno == socket.EAI_AGAIN for e in chain if isinstance(e, socket.gaierror)) else 0)
     if has(httpx.ConnectTimeout):

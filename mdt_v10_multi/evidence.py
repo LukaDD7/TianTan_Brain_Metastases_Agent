@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import json
 import logging
 import os
@@ -104,6 +106,27 @@ class EvidenceRegistry(BaselineRegistry):
     def freeze(self):
         self.frozen = True
         return self.items
+
+    def _next_id(self):
+        return f'E{int(self._items[-1].id[1:]) + 1:04d}' if self._items else super()._next_id()
+
+    def restore(self, items):
+        if self.frozen or self._items:
+            raise RuntimeError('evidence can only be restored to an empty registry')
+        previous = 0
+        keys = set()
+        restored = []
+        for item in items:
+            number = int(item.id[1:])
+            key = (item.source_type, item.locator.strip(), item.content_sha256)
+            if (number <= previous or key in keys
+                    or hashlib.sha256(item.excerpt.encode()).hexdigest() != item.content_sha256):
+                raise ValueError('archived evidence has inconsistent identifiers or content fingerprints')
+            keys.add(key)
+            restored.append(item.model_copy(deep=True))
+            previous = number
+        self._items = restored
+        self._keys = keys
 
 
 def _publication_date(article):

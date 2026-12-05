@@ -21,7 +21,7 @@ from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, repea
 from .interface import LocalReferences, finding_id
 from .contract import attached_sources
 from .fields import PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff, handoff_dump
-from .recovery import CandidateRecovery, SemanticChairRecovery
+from .recovery import CandidateRecovery
 from .chair_schema import ChairSynthesis
 from .projection import label_chair_judgments, project_chair_context
 from .validation import LocalError, Problem, validate_refs
@@ -37,13 +37,14 @@ from .safety import (
 )
 from .transport import TransportFailure
 from .models import (
-    AssessmentItem, AuditorOutput, ChairDraft, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
+    AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
     PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
 )
 
 PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
+PREPARATION_UNAVAILABLE = '自动准备不可用，后续角色以原始病历为依据。'
 
 
 def _json_value(value):
@@ -178,6 +179,7 @@ class Run:
         self.budget.receipt = self.record_provider_receipt
         self.budget.request_receipt = self.record_provider_request
         self.provider_requests = {}
+        self.source_snapshot = {}
         self.evidence = []
         self.source_files = _source_hashes()
         self.source_hash = digest(self.source_files)
@@ -197,6 +199,10 @@ class Run:
         self.last_submission = None
         self.chair_readiness = None
         self.synthesis_mode = 'not_run'
+        self.execution_kind = 'fresh'
+        self.origin = None
+        self.initial_draft_sha256 = None
+        self.revision_reference_prefix = None
 
     @staticmethod
     def checked_boundary(value):
@@ -206,6 +212,8 @@ class Run:
 
     def write(self, name, value):
         _write_json(self.run_dir / name, value)
+        if name in {'sources/evidence.json', 'sources/patient.json', 'sources/retrieval.json'}:
+            self.source_snapshot[name] = digest(value)
 
     def record_provider_request(self, stage, logical_request_id, body):
         records = self.provider_requests.setdefault(stage, [])
@@ -227,6 +235,8 @@ class Run:
                     or request['request_sha256'] != digest(request['body'])):
                 raise RuntimeError('provider receipt does not belong to the reserved request')
         self._response_start = len(raw)
+        if 'provider_envelope' in raw[-1]:
+            call.provider_envelope_sha256 = digest(raw[-1]['provider_envelope'])
         response = raw[-1].get('response') or {}
         arguments = raw[-1].get('wire_arguments')
         if arguments is None:
@@ -257,6 +267,9 @@ class Run:
         self.write('execution.json', {
             'run_id': self.run_dir.name, 'input_sha256': self.input_sha256,
             'commit': self.git_commit, 'source_sha256': self.source_hash,
+            'source_snapshot': self.source_snapshot,
+            'execution_kind': self.execution_kind, 'origin': self.origin,
+            'initial_draft_sha256': self.initial_draft_sha256,
             'configuration': self.config, 'status': status, 'started_at': self.started_at,
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'elapsed_seconds': time.monotonic() - self.budget.started,
@@ -280,6 +293,8 @@ class Run:
         }
 
     def reserve_after(self, stage):
+        if self.config.budget_mode == 'observe':
+            return ()
         if stage == 'revise':
             return ('re_review', 're_review') if self.config.bounded else ('re_review',)
         if stage == 'pharmacy_delta':
@@ -288,9 +303,7 @@ class Run:
         if stage not in INITIAL_STAGES:
             return ()
         remaining = INITIAL_STAGES[INITIAL_STAGES.index(stage) + 1:]
-        if not self.config.bounded:
-            # Observe-mode baseline requests are unchanged. Extra transport sends must
-            # leave capacity for the mandatory downstream roles even in this mode.
+        if self.config.governed:
             return remaining
         extra = tuple(task for task in ('orchestrator', 'evidence_auditor') if task in remaining)
         if extra and self.budget.can_reserve((stage, *remaining, *extra)):
@@ -304,6 +317,10 @@ class Run:
         LOGGER.info('stage %s skipped: %s', stage, reason)
         self.checkpoint()
         return record
+
+    def candidate_recovery(self, stage, schema, refs, payload, check, before_request=None):
+        return CandidateRecovery(stage, schema, refs, payload, validate=check, before_request=before_request,
+                                 focused=self.config.upstream_interface == 'focused')
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
         self.last_submission = None
@@ -337,8 +354,7 @@ class Run:
             self.write(f'roles/{stage}/request_{attempt}.json', {'prompt': current_prompt, 'schema': wire_schema})
 
         def make_recovery():
-            recovery_type = SemanticChairRecovery if stage == 'orchestrator' and schema is ChairSynthesis else CandidateRecovery
-            return recovery_type(stage, schema, refs, payload, validate=check, before_request=before_request)
+            return self.candidate_recovery(stage, schema, refs, payload, check, before_request)
 
         recovery = make_recovery()
 
@@ -470,17 +486,18 @@ class Run:
             raise KeyboardInterrupt
         return output, record
 
-    def prepare(self):
+    def prepare(self, *, catalog=None):
         self.budget.reserve = self.reserve_after('prepare')
-        catalog = self.retrieval.load_catalog()
+        catalog = self.retrieval.load_catalog() if catalog is None else catalog
         payload = {**self.context(), 'available_guidelines': [
             {'corpus_id': row['corpus_id'], 'title': row['title']} for row in catalog
         ]}
         def check(preparation):
             return self.retrieval.validate_preparation(preparation, visible_catalog=payload['available_guidelines'])
 
-        output, _ = self.generate('prepare', 'prepare', Preparation, 'prepare.md', payload, check=check)
-        return output or Preparation(limitations=['自动准备不可用，后续角色以原始病历为依据。'])
+        prompt = 'prepare_focused.md' if self.config.upstream_interface == 'focused' else 'prepare.md'
+        output, _ = self.generate('prepare', 'prepare', Preparation, prompt, payload, check=check)
+        return output or Preparation(limitations=[PREPARATION_UNAVAILABLE])
 
     def specialist(self, role, prepared, upstream):
         evidence = self.retrieval.view(role, upstream)
@@ -505,6 +522,11 @@ class Run:
             if opinion.execution_status == 'completed' and details.reconciled_medications:
                 effective_targets, details.checks = supplement_reconciliation(
                     prepared, upstream, details, self.pharmacy_targets, {item.id: item for item in evidence})
+            if self.config.upstream_interface == 'focused' and details.medication_coverage:
+                status = details.medication_coverage.status
+                exposures = any(target.kind == 'actual_medication' for target in effective_targets)
+                if (status == 'extracted' and not exposures) or (status == 'no_relevant_exposure' and exposures):
+                    raise OutputValidationError('reconcile medication exposure coverage with the sourced exposure records')
             return opinion
 
         check = validate_opinion
@@ -512,7 +534,10 @@ class Run:
             payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
             check = validate_reconciliation
 
-        output, record = self.generate(role, role, SPECIALTY_MODELS[role], f'roles/{role}.md', payload, check=check, refs=refs)
+        prompt = f'roles/{role}.md'
+        if self.config.upstream_interface == 'focused' and role in {'neurosurgery', 'radiation', 'oncology_pharmacy'}:
+            prompt = f'roles/{role}_focused.md'
+        output, record = self.generate(role, role, SPECIALTY_MODELS[role], prompt, payload, check=check, refs=refs)
         if role == 'oncology_pharmacy' and output is not None:
             self.pharmacy_targets = effective_targets
         self.specialists.append(SpecialistRun(record=record, opinion=output))
@@ -533,7 +558,8 @@ class Run:
         stage = 'orchestrator' if previous is None else 'revise'
         targets, checks = self.pharmacy_coverage()
         original = revision_view(MDTDraft.model_validate(previous)) if previous is not None else None
-        refs = LocalReferences(self.specialists, targets, original, revision=original is not None)
+        refs = LocalReferences(self.specialists, targets, original, revision=original is not None,
+                               revision_prefix=self.revision_reference_prefix)
         opinions = refs.specialist_view(self.specialists)
         missing = [{'role': run.record.role, 'execution_status': run.record.execution_status}
                    for run in self.specialists if run.record.execution_status != 'completed' or run.opinion is None]
@@ -747,10 +773,15 @@ class Run:
     def revise_once(self, prepared, initial, review):
         if not (self.audit_matches(initial, review) and review.material_findings):
             return initial, review
-        can_revise = self.config.allow_revision and any(item.repairable_with_current_sources for item in review.material_findings)
+        if not self.config.allow_revision:
+            self.skip('revise', 'orchestrator', '本次运行关闭自动修订。')
+            return initial, review
+        if not any(item.repairable_with_current_sources for item in review.material_findings):
+            self.skip('revise', 'orchestrator', '重大问题需要补充资料或证据。')
+            return initial, review
         recovery_stages = ('revise', 're_review') if self.config.governed else ('revise', 'revise', 're_review', 're_review')
-        if not can_revise or not self.budget.can_reserve(recovery_stages):
-            self.skip('revise', 'orchestrator', '本轮修订条件或修订与重审的预留预算不足。')
+        if self.config.budget_mode != 'observe' and not self.budget.can_reserve(recovery_stages):
+            self.skip('revise', 'orchestrator', '所选研究模式的修订与重审预算不足。')
             return initial, review
         revision = self.chair(prepared, previous=initial, findings=review.findings)
         if revision is None:
@@ -798,6 +829,8 @@ class Run:
             limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
         if preparation_failed:
             limitations.append('自动准备失败。患者资料由原始病历和各科观察核对。')
+        if self.execution_kind == 'continued':
+            limitations.append('本次为从既有执行记录续跑的研究稿，执行来源见 execution.json。')
         if draft is None:
             limitations.append('主席稿未生成。综合优先级与治疗时序由 MDT 团队核查。')
         reviewed = self.audit_matches(draft, review)
@@ -827,7 +860,7 @@ class Run:
         if source_gaps:
             limitations.append(f'主席稿有 {len(source_gaps)} 条判断或行动的来源关系待核实，见授权科研稿。')
         safe = (final_ready and reviewed and not material and not incomplete and not isolated
-                and not delta_failed and not source_gaps)
+                and not delta_failed and not source_gaps and self.execution_kind != 'continued')
         patient = {span.id: span.text for span in self.spans}
         timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
@@ -906,7 +939,40 @@ class Run:
         return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=self.budget.totals()[0],
                          tool_calls=len(self.budget.tool_operations))
 
-    def execute(self):
+    def finish_handoff(self, prepared):
+        missing_upstream = any(r.role in {'prepare', 'primary_oncology'} and r.execution_status != 'completed'
+                               for r in self.stages)
+        pharmacy = next((r.opinion for r in self.specialists if r.record.role == 'oncology_pharmacy'), None)
+        medication_review = pharmacy.specialty_details.medication_coverage if pharmacy else None
+        exposures = any(target.kind == 'actual_medication' for target in self.pharmacy_targets)
+        exposure_verified = self.config.upstream_interface == 'legacy' or bool(medication_review and (
+            (medication_review.status == 'extracted' and exposures)
+            or (medication_review.status == prepared.medication_coverage == 'no_relevant_exposure' and not exposures)
+        ))
+        self.write('roles/oncology_pharmacy/reconciliation.json', {'targets': self.pharmacy_targets,
+                   'checks': self.pharmacy_coverage()[1], 'upstream_missing': missing_upstream,
+                   'prepare_medication_coverage': prepared.medication_coverage,
+                   'pharmacy_medication_coverage': medication_review, 'exposure_verified': exposure_verified})
+        self.evidence = self.retrieval.freeze()
+        self.write('sources/evidence.json', self.evidence)
+        targets, checks = self.pharmacy_coverage()
+        self.chair_readiness = assess_chair_readiness(
+            self.specialists, targets, checks,
+            authorized_not_applicable=self.config.authorized_not_applicable_roles,
+            medication_exposure_verified=exposure_verified,
+        )
+        self.synthesis_mode = 'final' if self.chair_readiness.final_ready else 'provisional'
+        self.write('chair_readiness.json', self.chair_readiness)
+
+    def initial_chair(self, prepared):
+        if not self.chair_readiness.final_ready and not self.config.allow_provisional_synthesis:
+            self.synthesis_mode = 'not_run'
+            self.skip('orchestrator', 'orchestrator', 'Final Readiness 未通过，且本次运行禁用 Provisional Synthesis。')
+            return None
+        return self.chair(prepared, synthesis_mode=self.synthesis_mode, readiness=self.chair_readiness)
+
+    def execute(self, *, requested=INITIAL_STAGES, prepared=None, initial=None, component=False,
+                archived_retrieval=(), prepare_catalog=None, prior_review=None):
         if self.config.governed:
             self.write('run_manifest.json', {
                 'run_id': self.run_dir.name, 'input_sha256': self.input_sha256,
@@ -919,48 +985,64 @@ class Run:
                 raise BudgetExhausted('infeasible governed preflight: ' + json.dumps(preflight['shortfalls'], sort_keys=True))
         self.checkpoint()
         self.write('sources/patient.json', self.spans)
-        prepared = self.prepare()
-        tasks = prepared.evidence_tasks
-        self.retrieval.retrieve('prepare', ('shared',), tasks)
-        self.active_stage = 'imaging'
-        self.retrieval.retrieve('imaging', Foundation, tasks)
-        for role in Foundation:
-            self.specialist(role, prepared, ())
-        foundation = tuple(self.specialists)
-        self.active_stage = 'neurosurgery'
-        self.retrieval.retrieve('neurosurgery', Local, tasks)
-        for role in Local:
-            self.specialist(role, prepared, foundation)
-        self.pharmacy_targets = collect_targets(prepared, self.specialists)
-        self.active_stage = 'oncology_pharmacy'
-        self.retrieval.labels(self.pharmacy_targets)
-        self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), tasks)
-        self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
-        missing_upstream = any(r.role in {'prepare', 'primary_oncology'} and r.execution_status != 'completed'
-                               for r in self.stages)
-        self.write('roles/oncology_pharmacy/reconciliation.json', {'targets': self.pharmacy_targets,
-                   'checks': self.pharmacy_coverage()[1], 'upstream_missing': missing_upstream})
-        self.evidence = self.retrieval.freeze()
-        self.write('sources/evidence.json', self.evidence)
-        targets, checks = self.pharmacy_coverage()
-        self.chair_readiness = assess_chair_readiness(
-            self.specialists, targets, checks,
-            authorized_not_applicable=self.config.authorized_not_applicable_roles,
-        )
-        self.synthesis_mode = 'final' if self.chair_readiness.final_ready else 'provisional'
-        self.write('chair_readiness.json', self.chair_readiness)
-        if not self.chair_readiness.final_ready and not self.config.allow_provisional_synthesis:
-            self.synthesis_mode = 'not_run'
-            self.skip('orchestrator', 'orchestrator', 'Final Readiness 未通过，且本次运行禁用 Provisional Synthesis。')
-            initial = None
-        else:
-            initial = self.review_changes(self.chair(prepared, synthesis_mode=self.synthesis_mode,
-                                                    readiness=self.chair_readiness))
-        if initial:
+        if 'prepare' in requested:
+            prepared = self.prepare(catalog=prepare_catalog)
+        elif (self.execution_kind != 'offline_replay'
+              and (set(requested).intersection(ClinicalRoles) - set(archived_retrieval))):
+            self.retrieval.load_catalog()
+        prepared = prepared or Preparation(limitations=[PREPARATION_UNAVAILABLE])
+        if set(requested).intersection(Foundation + Local + ('oncology_pharmacy',)) and 'shared' not in archived_retrieval:
+            self.retrieval.retrieve('prepare', ('shared',), prepared.evidence_tasks)
+        for group in (Foundation, Local):
+            # Local roles share the same foundation snapshot, including when both are rerun.
+            upstream = tuple(run for run in self.specialists if run.record.role in Foundation) if group == Local else ()
+            active = tuple(role for role in group if role in requested)
+            if active:
+                self.active_stage = active[0]
+                self.retrieval.retrieve(active[0], tuple(role for role in active if role not in archived_retrieval),
+                                        prepared.evidence_tasks)
+                for role in active:
+                    self.specialist(role, prepared, upstream)
+        if 'oncology_pharmacy' in requested:
+            self.pharmacy_targets = collect_targets(prepared, self.specialists)
+            self.active_stage = 'oncology_pharmacy'
+            if 'oncology_pharmacy' not in archived_retrieval:
+                self.retrieval.labels(self.pharmacy_targets)
+                self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), prepared.evidence_tasks)
+            self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
+        if set(requested).intersection({'orchestrator', 'evidence_auditor', 'revise'}):
+            self.finish_handoff(prepared)
+        if 'orchestrator' in requested:
+            initial = self.initial_chair(prepared)
+            if not component:
+                initial = self.review_changes(initial)
+        elif initial is not None:
+            if not self.chair_readiness.final_ready and not self.config.allow_provisional_synthesis:
+                self.synthesis_mode = 'not_run'
+                initial = None
+            elif not component:
+                initial = self.review_changes(initial)
+        if initial is not None:
             self.write('drafts/initial.json', initial)
-        initial_review = self.audit(initial)
-        if initial_review:
-            self.write('drafts/initial_review.json', initial_review)
+            self.initial_draft_sha256 = digest(initial)
+            self.checkpoint()
+        initial_review = None
+        if 'evidence_auditor' in requested:
+            initial_review = self.audit(initial)
+            if initial_review:
+                self.write('drafts/initial_review.json', initial_review)
+        if 'revise' in requested:
+            if prior_review is None:
+                raise ValueError('revision debugging requires an archived draft and its paired initial review')
+            if initial is None:
+                self.skip('revise', 'orchestrator', 'Final Readiness 未通过，且本次运行禁用 Provisional Synthesis。')
+            else:
+                revision = self.chair(prepared, previous=initial, findings=prior_review.findings)
+                if revision is not None:
+                    self.write('drafts/revision.json', revision)
+        if component:
+            self.checkpoint('component_finished', finished_at=_utc_now())
+            return self.stages[-1]
         draft, review = self.revise_once(prepared, initial, initial_review)
         return self.finalize(prepared, draft, review)
 

@@ -71,6 +71,7 @@ OUTPUT = {
     m.RadiationPlan: ('technique', 'target', 'p_refs', 'e_refs', 'total_dose', 'dose_per_fraction', 'fractions'),
     m.RadiationDetails: ('prior_irradiation', 'plans'),
     m.PharmacyCheck: ('target', 'target_note', 'status', 'assessment', 'p_refs', 'e_refs', 'support_excerpt'),
+    m.MedicationCoverageReview: ('status', 'statement', 'p_refs'),
     m.PharmacyDetails: ('reconciled_medications', 'checks', 'interactions', 'perioperative_conditions', 'monitoring'),
     **dict.fromkeys((m.ImagingAssessment, m.OncologyAssessment, m.MolecularAssessment,
                      m.NeurosurgeryAssessment, m.RadiationAssessment, m.PharmacyAssessment), SPECIALTY),
@@ -115,6 +116,7 @@ NARRATIVE_OUTPUT = {
     m.Procedure: ('name',),
     m.DecisionGap: GAP,
     m.PharmacyCheck: ('assessment', 'target_note'),
+    m.MedicationCoverageReview: ('statement',),
     m.EvidenceTask: ('fallback_purpose',),
     m.MDTAction: ('pharmacy_change',),
     m.MDTDraft: ('no_action_reason',),
@@ -127,6 +129,8 @@ NARRATIVE_OUTPUT = {
 # replaces canonical link values with the handles on the objects in the current view.
 HANDOFF = {
     **OUTPUT,
+    m.Preparation: (*OUTPUT[m.Preparation], 'medication_coverage'),
+    m.PharmacyDetails: (*OUTPUT[m.PharmacyDetails], 'medication_coverage'),
     **{model: (*SPECIALTY, 'role') for model in m.SPECIALTY_MODELS.values()},
     m.ActionProposal: (*ACTION, 'pharmacy_procedure', 'pharmacy_review_status'),
     m.DraftAssessment: (*ASSESSMENT, 'source_status'),
@@ -144,6 +148,8 @@ HANDOFF = {
 STAGES = {'prepare': m.Preparation, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
           'orchestrator': ChairSynthesis, 'revise': m.DraftRevision,
           'evidence_auditor': m.AuditorOutput, 're_review': m.ReReviewOutput}
+
+FOCUSED_JUDGMENT_ROLES = frozenset({'neurosurgery', 'primary_oncology', 'radiation'})
 
 SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
 OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')

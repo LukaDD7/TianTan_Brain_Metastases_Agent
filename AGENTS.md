@@ -1,9 +1,16 @@
 # TianTan Brain Metastases MDT Agent · V10.1 协作协议
 
-> **当前分支** `v10.1-chair-real-validation`（基线 `v10.1-chair-cognitive-redesign` · `5483ac4`）
+> **开发分支** `v10.1-development-loop`（基线 `c2fc2825`）
 > **实施契约** [`TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md`](TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md)
 
-医院交付需要独立运行 Imaging、Primary Oncology、Molecular Pathology、Neurosurgery、Radiation、Oncology Pharmacy、Evidence Auditor 和 MDT Orchestrator。V10.1 简化各角色的工程执行、专科交接和审核。先按 [迁移矩阵](docs/v10.1/MIGRATION_MATRIX.md) 做设计和合成验证。实施改动后做一次独立对抗式复核，核对角色隔离、来源、失败路径、预算与最终报告所对应的审阅。真实病例及运行材料留在授权本地环境。
+医院交付需要独立运行 Imaging、Primary Oncology、Molecular Pathology、Neurosurgery、Radiation、Oncology Pharmacy、Evidence Auditor 和 MDT Orchestrator。实施改动后做一次独立对抗式复核，核对角色隔离、来源、失败路径和最终报告所对应的审阅。真实病例及运行材料留在授权本地环境。
+
+## V10.1 开发运行
+
+- 先用授权合成病例运行，检查真实输入、原答与失败位置，再修改并复验。开发入口为 `python -m mdt_v10_multi`，支持全链路、定点运行、续跑和离线回放。[运行方式](docs/v10.1/README.md)
+- 开发授权覆盖本项目的合成调用、模型替换、复验及 E2E。默认观察模式直接派发，使用本次运行自己的网络超时与有限重试。历史额度、审批、结算、未回传费用和研究阶段预检属于显式选用的历史实验路径。
+- 如实记录实际用量、耗时、请求及错误。未回传用量或费用标为未知。续跑按原始 P/E、前序回执及当前稿件配对核验，标记为续跑或回放。
+- 专科部分交接或失败后可执行下游调试。Readiness、药学核对、证据校验及独立同稿审核决定默认报告能否呈现综合决定。临床产物标记 `REQUIRES CLINICAL REVIEW`。
 
 ## Agent-centric Interface Design
 
@@ -28,7 +35,7 @@ Before adding retries, prompts, or schema fields to fix an Agent output error, a
 
 - Chair 默认使用 `ChairSynthesis` 临床语义接口。模型提交整体判断、独立专科判断处置、MDT 行动和未决问题。请求局部 `judgment_key` 指向独立判断，`adopt_judgment_key` 可精确采纳已有行动，`action_key/depends_on` 表达临床依赖。P/E 管理、采纳来源继承、正式 Action ID、时间线和对象装配由 Runtime 负责，药学执行核对由 Pharmacy 负责。`chair_assembly.py` 生成 canonical `MDTDraft`，再进入药学增量、独立审核、修订重审及 Readiness Gate。跨专科新综合的来源保持 unresolved，直到证据核对和同稿重审闭合。`chair_interface=legacy` 与 `chair_projection=False` 用于受控对照和历史回归，默认生产路径为语义接口加保留矩阵验证后的输入投影。
 - 模型可见字段、嵌套对象、工具参数和交接视图须有明确的字段清单与规范对象映射。首答和定点修复使用同一来源快照。新增内部字段须测试实际发出的 Schema、提示与下游证据可见性。
-- Transport Retry、Structured Repair、Full Regeneration、Semantic Revision 分别计量。传输层仅重发冻结的同一逻辑请求，为每次发送分配独立尝试 ID。每次重发都要核对错误类别、Retry-After、阶段时间、物理请求和 Token 预算、下游预留及独立重试上限。
+- Transport Retry、Structured Repair、Full Regeneration、Semantic Revision 分别记载。传输重试维持本次逻辑请求内容，为每次发送分配独立尝试 ID。按错误类别、Retry-After、请求期限和重试上限决定是否重试。研究预算与下游预留适用于显式选择的管控模式。
 - 传输记录保留指纹、已观察阶段、底层异常类型和 errno、状态码与经筛选的响应头。送达或处理不确定时标记 `outcome_unknown`。没有正式幂等保证时重发须标记 `duplicate_possible`。费用和用量只采信 Provider 实报。
 - 传输失败时保留已取得的材料，禁止把缺席答复写成空模型输出、零问题独审或虚构意见。主席稿须与当前运行、稿件和独审台账指纹配对，禁止跨运行复用旧审核。失去配对的有效科研稿留在授权目录，默认报告限制发布。
 - 验收分别记录禁网故障注入、Schema 本地检查、真实 Provider 合成组件与临床流程。真实病例与原始回复的使用范围遵从当轮授权。[传输审计](docs/v10.1/TRANSPORT_RELIABILITY_REPORT.md) · [Provider 验收](docs/v10.1/PROVIDER_SMOKE_TEST_REPORT.md)

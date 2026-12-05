@@ -243,9 +243,19 @@ class ReconciledMedication(MedicationUse):
         description='Classify this reconciliation entry as an actual medication exposure or a missing-information category.')
 
 
+MedicationCoverage = Literal['extracted', 'no_relevant_exposure', 'insufficient_information']
+
+
+class MedicationCoverageReview(StrictModel):
+    status: MedicationCoverage
+    statement: NonEmpty
+    p_refs: list[PRef] = Field(min_length=1)
+
+
 class PharmacyDetails(StrictModel):
     reconciled_medications: list[ReconciledMedication] = Field(default_factory=list)
     checks: list[PharmacyCheck] = Field(default_factory=list)
+    medication_coverage: MedicationCoverageReview | None = Field(default=None, exclude_if=lambda value: value is None)
     interactions: list[AssessmentItem] = Field(default_factory=list)
     perioperative_conditions: list[AssessmentItem] = Field(default_factory=list)
     monitoring: list[AssessmentItem] = Field(default_factory=list)
@@ -367,6 +377,8 @@ class Preparation(StrictModel):
     decision_gaps: list[DecisionGap] = Field(default_factory=list)
     evidence_tasks: list[EvidenceTask] = Field(default_factory=list, max_length=12)
     limitations: list[str] = Field(default_factory=list)
+    medication_coverage: MedicationCoverage | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
 
 SourceStatus = Literal['unresolved']
@@ -594,6 +606,7 @@ class ModelRequest(ModelCallRecord):
     wire_output_chars: int | None = None
     provider_request_id: str | None = None
     completion_id: str | None = None
+    provider_envelope_sha256: str | None = None
     provider_cost: float | None = None
     provider_cost_currency: str | None = None
     logical_request_id: str | None = None
@@ -611,7 +624,7 @@ class ModelRequest(ModelCallRecord):
 class ReadinessBlocker(StrictModel):
     role: Role
     code: Literal['missing_record', 'duplicate_record', 'unavailable', 'unauthorized_not_applicable',
-                  'partial_handoff', 'inconsistent_record', 'pharmacy_coverage_missing']
+                  'partial_handoff', 'inconsistent_record', 'pharmacy_coverage_missing', 'medication_exposure_unverified']
     detail: NonEmpty
 
 
@@ -625,7 +638,7 @@ class ChairReadiness(StrictModel):
 class MDTReport(StrictModel):
     status: Literal['complete', 'restricted', 'incomplete']
     clinical_approval: Literal[False] = False
-    research_notice: str = 'AI 辅助研究材料，仅供授权医生独立审阅，未经临床批准，不得作为医嘱或直接用于诊疗。'
+    research_notice: str = 'REQUIRES CLINICAL REVIEW · AI 辅助研究材料，仅供授权医生独立审阅，未经临床批准，不得作为医嘱或直接用于诊疗。'
     input_sha256: str
     clinical_as_of: str | None
     knowledge_cutoff: str | None

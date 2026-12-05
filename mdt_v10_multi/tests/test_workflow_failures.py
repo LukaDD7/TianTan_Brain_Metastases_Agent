@@ -134,9 +134,13 @@ def test_unavailable_local_patch_preserves_independent_validated_content(tmp_pat
                for stage, _, ctx in gateway.bodies if stage != 'imaging')
     first, repair = [c for c in read(result, 'execution.json')['model_calls'] if c['stage'] == 'imaging']
     assert (first['operation'], repair['operation']) == ('initial', 'field_repair')
-    assert gateway.counts['imaging'] == 2
     if patch_outcome == 'response_lost':
-        assert repair['transport_attempts'][-1]['retry_decision'] == 'model_or_token_budget'
+        assert gateway.counts['imaging'] == 3
+        first_send, resend = repair['transport_attempts']
+        assert first_send['outcome_unknown'] and not first_send['duplicate_possible']
+        assert resend['outcome_unknown'] and resend['duplicate_possible']
+    else:
+        assert gateway.counts['imaging'] == 2
     assert result.report.status == 'incomplete' and result.report.decision is None
     assert result.report.synthesis_mode == 'provisional'
     candidates = read(result, 'roles/imaging/candidates.json')
@@ -288,7 +292,7 @@ def test_two_runs_keep_evidence_opinions_and_audits_separate(tmp_path, monkeypat
 
     settings = MultiConfig(api_base='https://workflow.invalid/v1', reasoning_effort='low',
                            external_tools=[], guideline_manifest=str(folder / 'manifest.json'),
-                           chair_interface='legacy')
+                           chair_interface='legacy', upstream_interface='legacy')
     adapter = StageBoyue(settings, api_key='offline-placeholder')
     runs = []
     final = Run.finalize
