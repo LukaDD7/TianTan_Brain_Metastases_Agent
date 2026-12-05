@@ -25,7 +25,8 @@ from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
 from .safety import action_quantity_problems, radiation_plan_quantity_problems
-from .validation import (LocalError, Problem, action_reason_problem, decision_content_problem,
+from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
+                         action_reason_problem, decision_content_problem,
                          dependent_edit_problem, disposition_problems, location, molecular_result_problems,
                          pharmacy_check_problems, task_problems)
 
@@ -305,6 +306,11 @@ class CandidateRecovery:
                 applicability = 'applicable' if previous == 'completed' else 'not_applicable'
                 if value.setdefault('applicability', applicability) != applicability:
                     raise OutputValidationError('conflicting submitted specialty applicability')
+        if self.contract.focused and self.stage == 'molecular_pathology':
+            for _, row in list_rows(value.get('specialty_details'), 'results'):
+                if isinstance(row, dict):
+                    for field in MOLECULAR_RESULT_RUNTIME_FIELDS:
+                        row.pop(field, None)
         for _, task in list_rows(value, 'evidence_tasks'):
             provider = task.get('provider') if isinstance(task, dict) else None
             if not isinstance(provider, str) or provider not in TOOL_ARGUMENTS:
@@ -437,6 +443,13 @@ class CandidateRecovery:
                 value['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
             if self.contract.focused and self.stage == 'neurosurgery':
                 value['specialty_details'] = {}
+            if self.contract.focused and self.stage == 'molecular_pathology':
+                for _, row in list_rows(value.get('specialty_details'), 'results'):
+                    status = row.get('result_status') if isinstance(row, dict) else None
+                    if isinstance(status, str) and status in MOLECULAR_STATUS_TEXT:
+                        row['statement'] = MOLECULAR_STATUS_TEXT[status]
+                        if status in ('not_documented', 'uncertain', 'unavailable'):
+                            row['certainty'] = 'uncertain'
         if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
             for _, check in list_rows(value.get('specialty_details', value), 'checks'):
                 token = check.get('target') if isinstance(check, dict) else None

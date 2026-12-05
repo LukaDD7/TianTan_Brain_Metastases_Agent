@@ -84,6 +84,26 @@ def test_specialty_result_has_a_two_field_date_patch_and_cannot_be_dropped():
     assert not recovery.isolated
 
 
+@pytest.mark.parametrize('status', ['positive', 'uncertain', 'not_documented', 'unavailable'])
+def test_molecular_handoff_uses_structured_result_instead_of_raw_specimen_claim(status):
+    raw_statement = 'Q7在脑组织中为阳性。'
+    source = '肺组织Q7阳性。' if status == 'positive' else '脑组织测序结果待回报。'
+    certainty = 'reported' if status == 'positive' else 'uncertain'
+    result = {'result_status': status, 'statement': raw_statement, 'certainty': certainty, 'p_refs': ['P0001']}
+    if status == 'positive':
+        result['alteration'] = 'Q7'
+    raw = {'assessment': [{'statement': '结果尚待核对。', 'p_refs': ['P0001']}],
+           'specialty_details': {'results': [result]}}
+    recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(),
+                                 {'patient_spans': [{'id': 'P0001', 'text': source}], 'evidence': []}, focused=True)
+    schema = recovery.contract.schema.model_json_schema()['$defs']['MolecularResult']['properties']
+    assert {'statement', 'comparison_target', 'anatomical_compartment'}.isdisjoint(schema)
+    accepted, = recovery.submit(raw).specialty_details.results
+    assert accepted.result_status == status and accepted.certainty == certainty
+    assert '脑组织' not in accepted.statement and accepted.p_refs == ['P0001']
+    assert recovery.submitted['specialty_details']['results'][0]['statement'] == raw_statement
+
+
 def rx_target(name):
     return PharmacyTarget(id=name, kind='procedure', context='Synthetic procedure', p_refs=['P0001'])
 

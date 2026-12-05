@@ -171,6 +171,36 @@ def test_linked_nested_reference_correction_counts_but_deleting_action_reference
     edit.actions[0].replacement.e_refs = option.e_refs
     edit.actions[0].replacement.parameters[0].e_refs = ['E0001']
     assert not unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
+    edit.actions[0].replacement = None
+    edit.no_action_reason = 'The proposed action was withdrawn.'
+    assert unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
+
+
+@pytest.mark.parametrize(('target', 'linked_section'), [
+    ('actions/0', 'actions'), ('actions', 'actions'), ('report', 'actions'),
+    ('report', 'sequence'), ('sequence/0', 'sequence'), ('sequence', 'sequence'),
+])
+def test_withdrawal_and_unrelated_changes_cannot_close_an_action_finding(target, linked_section):
+    option = MDTAction.model_validate(action(candidate(), action_id='A1'))
+    old = MDTDraft(current_status=[{'statement': 'Fixture status', 'p_refs': ['P0001']}], actions=[option],
+                   sequence=[{'action_ids': ['A1'], 'statement': 'Proceed later.', 'p_refs': ['P0001']}])
+    additional = option.model_copy(update={'action_id': 'A2', 'action': 'Request separate records'})
+    edits = DraftRevision(actions=[{'index': 0, 'replacement': None, 'reason': 'Withdraw'},
+                                  {'index': None, 'replacement': additional, 'reason': 'Add a separate option'}],
+                          sequence=[{'index': 0, 'replacement': None, 'reason': 'Remove withdrawn dependency'}])
+    link = edits.sequence[0] if linked_section == 'sequence' else edits.actions[-1]
+    link.finding_indices = [0]
+    finding = AuditFinding.model_validate({**MAJOR, 'target': target, 'category': 'clinical_safety'})
+    audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
+    assert unresolved_findings(old, apply_revision(old, edits), [finding], audit, edits)
+
+    replacement = option.model_copy(update={'intent': 'defer', 'rationale': 'Confirm the documented prerequisite.'})
+    edits = DraftRevision(actions=[{'index': 0, 'replacement': replacement, 'reason': 'Defer pending confirmation',
+                                   'finding_indices': [0]}],
+                          sequence=[{'index': 0, 'reason': 'Correct timing', 'finding_indices': [0],
+                                     'replacement': {'action_ids': ['A1'], 'statement': 'Reassess after confirmation.',
+                                                     'p_refs': ['P0001']}}])
+    assert not unresolved_findings(old, apply_revision(old, edits), [finding], audit, edits)
 
 
 @pytest.mark.parametrize('target', ['actions', 'report'])

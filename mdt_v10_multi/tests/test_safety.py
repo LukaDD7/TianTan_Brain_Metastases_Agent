@@ -196,13 +196,42 @@ def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_
     ('脑组织未行EGFR检测且ALK结果待回报', '脑组织未行EGFR检测且ALK结果待回报', 'not_performed', False),
     ('肺组织ALK阳性。脑组织未取材。', None, 'positive', False),
     ('脑组织ALK阳性。肺组织未取材。', None, 'positive', True),
+    ('非脑组织ALK阳性。', None, 'positive', False),
+    ('脑组织报告提及肺组织，ALK阳性。', None, 'positive', False),
+    ('脑组织ALK阳性未能确认。', None, 'positive', False),
+    ('脑组织ALK阳性可能性待排。', None, 'positive', False),
+    ('脑组织ALK阴性倾向。', '脑组织ALK阴性', 'negative', False),
+    ('脑组织ALK阳性？', '脑组织ALK阳性', 'positive', False),
     ('脑组织未检出 ALK', None, 'positive', False),
     ('脑组织未检测到ALK', '脑组织未检测到ALK', 'negative', True),
+    ('脑组织ALK未检测到', '脑组织ALK未检测到', 'not_performed', False),
+    ('脑组织测序结果：ALK（变异丰度 12.5%）', '脑组织测序结果：ALK（变异丰度 12.5%）', 'positive', True),
+    ('脑组织测序结果：ALK（变异丰度 0%）', None, 'positive', False),
+    ('脑组织测序结果：ALK（变异丰度 120%）', None, 'positive', False),
+    ('脑组织测序结果：未检测到ALK（VAF 12%）', None, 'positive', False),
+    ('脑组织拟检测ALK（VAF 12%）', None, 'positive', False),
+    ('脑组织未取材，肺组织测序结果：ALK（VAF 12%）', None, 'positive', False),
+    ('脑组织未取材（肺组织测序结果：ALK（VAF 12%））。', None, 'positive', False),
+    ('脑组织未取材（肺组织ALK阳性）。', None, 'positive', False),
+    ('脑组织未取材：肺组织测得ALK阳性。', None, 'positive', False),
+    ('肺组织报告（脑组织未取材）：ALK阳性。', None, 'positive', False),
+    ('脑组织与肺组织同时送检：肺组织报告确认ALK阳性。', None, 'positive', False),
+    ('脑组织：ALK阳性是判阳阈值示例。肺组织：ALK阳性。', None, 'positive', False),
+    ('脑组织测序结果：ALK（VAF 12%）为判阳阈值，实际结果待报告。', None, 'positive', False),
+    ('脑组织测序结果：ALK（VAF 12%），仅为阳性对照。', None, 'positive', False),
+    ('以下为阳性对照。脑组织测序结果：ALK（VAF 12%）。患者样本未送检。', None, 'positive', False),
+    ('脑组织测序结果：ALK（VAF 12%），EGFR未检出。', '脑组织测序结果：ALK（VAF 12%）', 'positive', True),
 ])
 def test_molecular_status_uses_claimed_marker_and_specimen_in_original_assertion(source, excerpt, status, supported):
     row = {'alteration': 'ALK', 'specimen': '脑组织', 'statement': 'Fixture result.', 'p_refs': ['P0001'],
            'result_status': status, 'status_excerpt': excerpt}
     assert (not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))) is supported
+
+
+@pytest.mark.parametrize('source', ['未见检出ALK。', '当前无证据检出ALK。', 'No ALK positive results.'])
+def test_molecular_negated_detection_without_a_named_specimen_is_not_positive(source):
+    row = {'alteration': 'ALK', 'p_refs': ['P0001'], 'result_status': 'positive', 'status_excerpt': source}
+    assert list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
 
 
 def test_molecular_result_narrative_and_assay_agree_with_source():
@@ -212,6 +241,25 @@ def test_molecular_result_narrative_and_assay_agree_with_source():
     assert not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
     row['statement'] = '脑组织ALK阳性'
     assert list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
+
+
+@pytest.mark.parametrize(('status', 'result_text'), [('positive', '阳性'), ('negative', '阴性')])
+def test_molecular_assay_must_perform_the_marker_test(status, result_text):
+    source = f'脑组织IHC ALK{result_text}（NGS未行）。'
+    row = {'alteration': 'ALK', 'specimen': '脑组织', 'assay': 'NGS', 'p_refs': ['P0001'],
+           'result_status': status, 'status_excerpt': source}
+    assert list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
+    row['assay'] = 'IHC'
+    assert not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
+
+
+def test_undocumented_molecular_status_cannot_carry_a_result_in_its_text():
+    source = '脑组织的随访计划注明需核对ALK报告。'
+    row = {'alteration': 'ALK', 'specimen': '脑组织', 'p_refs': ['P0001'], 'certainty': 'uncertain',
+           'result_status': 'not_documented', 'statement': '脑组织ALK阳性。'}
+    assert list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
+    row['statement'] = '脑组织ALK阳性与否尚无记录。'
+    assert not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))
 
 
 def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default_report(tmp_path):

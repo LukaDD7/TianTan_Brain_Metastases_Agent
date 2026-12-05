@@ -22,7 +22,7 @@ from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, C
                      MolecularEvidenceQuery, MolecularResult, PatientFinding, PharmacyCheck, PharmacyDetails, Preparation,
                      Procedure, RadiationDetails, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
-from .validation import validate_refs
+from .validation import MOLECULAR_RESULT_RUNTIME_FIELDS, validate_refs
 
 
 # These aliases are local to one answer. A descriptive key can be used before a formal ID exists.
@@ -256,6 +256,8 @@ class RequestContract:
                 required = set(allowed)
         elif self.focused and self.stage == 'radiation' and model is RadiationDetails:
             allowed = ('prior_irradiation',)
+        elif self.focused and model is MolecularResult:
+            allowed = tuple(name for name in allowed if name not in MOLECULAR_RESULT_RUNTIME_FIELDS)
         if self.focused and self.stage in ClinicalRoles and not self.evidence:
             if issubclass(model, SpecialistAssessment):
                 allowed = tuple(name for name in allowed if name != 'evidence_uses')

@@ -269,7 +269,8 @@ def _edit_changes(field, before, after, edit, category):
     if any(not _substantive_change(field, original, item, category) for item in after):
         return False
     if edit.replacement is None:
-        return True
+        # A withdrawn action needs a visible clinical disposition to close its finding.
+        return field != 'actions'
     current = edit.replacement
     if field == 'actions':
         current = next((item for item in after if item.action_id == current.action_id), None)
@@ -298,6 +299,18 @@ def _linked_change(field, initial, draft, edits, finding_index, category, *, exi
                for edit in getattr(edits, field))
 
 
+def _withdrawal_obscures_target(initial, field, index, withdrawn):
+    if not withdrawn:
+        return False
+    if field == 'report' or (field == 'actions' and not index):
+        return True
+    if field in ('sequence', 'decision_gaps'):
+        rows = getattr(initial, field)
+        affected = [rows[int(index)]] if index else rows
+        return any(withdrawn.intersection(row.action_ids) for row in affected)
+    return False
+
+
 def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None):
     if not audit:
         return []
@@ -310,6 +323,7 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
     new_corrections = {row.target for row in draft.specialist_dispositions
                        if row.target in corrections and row not in initial.specialist_dispositions}
     source_only = {finding.target for finding in audit.findings if finding.scope == 'source_opinion'}
+    withdrawn = {action.action_id for action in initial.actions} - {action.action_id for action in draft.actions}
     for finding_index, former in enumerate(prior_findings):
         if former.severity == 'minor':
             continue
@@ -325,6 +339,9 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 continue
             former = former.model_copy(update={'scope': 'decision'})
         field, _, index = former.target.partition('/')
+        if _withdrawal_obscures_target(initial, field, index, withdrawn):
+            unresolved.append(former.model_copy(update={'target': field}))
+            continue
         if field == 'specialists':
             handled = former.target in corrections and any(
                 _linked_change(section, initial, draft, edits, finding_index, former.category, existing_only=True)

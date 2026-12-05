@@ -95,15 +95,45 @@ TEST_NOT_PERFORMED = re.compile(
 SPECULATIVE_ASSAY = re.compile(
     r'(?:可能|疑似|推测|或为).{0,18}(?:免疫组化|测序|蛋白|RNA|NGS|PCR|FISH|检测方法)|'
     r'(?:may|might|likely)\b.{0,25}\b(?:IHC|PCR|NGS|FISH|sequencing)\b', re.IGNORECASE)
-STATUS_CLAUSE = re.compile(r'[。；;！？!?\n]|\.(?=\s|$)|但(?:是)?|而|且|\b(?:but|whereas|however|while)\b', re.IGNORECASE)
-STATUS_UNCERTAINTY = re.compile(r'无法(?:确认|判断)|不能(?:确认|判定|排除)|不确定|疑似|疑为|假设|如果|'
-                                r'\b(?:cannot confirm|cannot rule out|unclear whether|suspected|if|might)\b', re.IGNORECASE)
+STATUS_CLAUSE = re.compile(r'[。；;\n]|(?<=[！？!?])|\.(?=\s|$)|但(?:是)?|而|且|\b(?:but|whereas|however|while)\b',
+                           re.IGNORECASE)
+STATUS_UNCERTAINTY = re.compile(r'(?:无法|不能|未能|尚未|未予)(?:确认|判断|判定|证实|核实|排除)|不确定|疑似|疑为|假设|如果|'
+                                r'(?:结果|阳性|阴性)(?:尚)?待(?:确认|核实|排除)|'
+                                r'是否(?:检出|检测到|阳性|阴性)|(?:阳性|阴性)与否|可能|倾向|待排|[?？]|'
+                                r'\b(?:cannot confirm|cannot rule out|not confirmed|unconfirmed|whether|suspected|'
+                                r'possible|possibly|if|might)\b',
+                                re.IGNORECASE)
 STATUS_CONTROL = re.compile(r'对照|质控|\bcontrols?\b', re.IGNORECASE)
+CONTROL_HEADING = re.compile(r'(?:(?:对照|质控)(?:组)?(?:结果|记录)?(?:如下|见下)?|\bcontrols?)\s*[:：]?\s*$',
+                             re.IGNORECASE)
 STATUS_FRAGMENT = re.compile(r'[，,]')
-SPECIMEN_HEADING = re.compile(r'\s*(?:(?:记录|报告|显示|提示|示|reported\b|showed\b).*)?$', re.IGNORECASE)
+SPECIMEN_UNAVAILABLE = re.compile(r'未(?:取材|采样|送检)|\bnot (?:sampled|submitted|biopsied)\b', re.IGNORECASE)
+SPECIMEN_INTRO = re.compile(r'\s*(?:[^():]+:\s*)?(?:(?:患者|本例|本次|来自|取自)\s*的?\s*)?')
+SPECIMEN_HEADING = re.compile(r'\s*(?:(?:记录|报告|显示|提示|示)(?:[^():]{1,24}形态)?|reported|showed)?\s*:?\s*',
+                              re.IGNORECASE)
 MARKER_HEADING = re.compile(r'\s*(?:(?:\w{0,20}(?:标记|标志物)|(?:bio)?marker)\s*[:：]?\s*)?$', re.IGNORECASE)
-STATUS_CONNECTOR = (r'\s*(?:(?:检测|测序|结果|表达|呈|提示|为|显示)\s*|'
-                    r'(?:test(?:ing)?|result(?:s)?|expression|was|were|is|reported as)\b\s*)*[:：=]?\s*')
+STATUS_CONNECTOR = (r'\s*(?:(?:检测|测序|结果|表达|呈|提示|为|显示|报告|记录|测得|证实|确认|免疫组化)\s*|'
+                    r'(?:test(?:ing)?|result(?:s)?|expression|was|were|is|reported as|NGS|IHC|PCR|FISH)\b\s*)*[:：=]?\s*')
+VARIANT_RESULT_HEADING = re.compile(r'(?:(?:分子|基因)?(?:检测|测序)|分子|基因)结果\s*:\s*$|'
+                                    r'\b(?:sequencing|molecular) results?\s*:\s*$', re.IGNORECASE)
+VARIANT_FREQUENCY = re.compile(r'\s*(?:突变|变异|融合)?\s*\(\s*(?:(?:突变|变异|融合)(?:率|频率|丰度)?|'
+                               r'VAF|allele frequency)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%\s*\)\s*', re.IGNORECASE)
+NON_MEASURED_VALUE = re.compile(r'参考(?:范围|值)|示例|阈值|界值|检出限|'
+                                r'\b(?:example|reference range|threshold|cutoff|limit of detection)\b', re.IGNORECASE)
+NON_RESULT_CONTEXT = re.compile(r'拟(?:行|做|检测)|计划(?:检测|测序|行)|未见|未检出|未检测到|阴性|'
+                                r'\b(?:planned|negative|not detected)\b', re.IGNORECASE)
+NEGATED_DETECTION = re.compile(r'未(?:见|能|检出|检测到)|(?:没有|无)(?:明确)?证据|不支持|'
+                                r'\b(?:no|not|without)\b', re.IGNORECASE)
+MOLECULAR_STATUS_TEXT = {
+    'positive': '病历记录该检测结果为阳性或检出。',
+    'negative': '病历记录该检测结果为阴性或未检出。',
+    'pending': '病历记录该检测或结果待完成。',
+    'not_performed': '病历明确记载该检测未实施。',
+    'not_documented': '所引病历未记录该检测或结果。',
+    'uncertain': '所引病历中，该检测或结果的状态待核实。',
+    'unavailable': '该检测结果当前不可核实。',
+}
+MOLECULAR_RESULT_RUNTIME_FIELDS = ('statement', 'anatomical_compartment', 'comparison_target')
 RESULT_STATUS = {
     'positive': (r'(?<!未)检出|(?<!未)检测到|(?<!not )\bdetected\b',
                  r'阳性|检出|\(\s*\+\s*\)|\b(?:positive|detected)\b'),
@@ -111,7 +141,7 @@ RESULT_STATUS = {
                  r'阴性|未检出|未检测到|野生型|\(\s*[-−]\s*\)|\b(?:negative|not detected|wild[- ]type)\b'),
     'pending': (r'等待|待(?:行|查)|\bpending\b', r'待(?:报告|回报|出结果|行|查)|尚待|\b(?:pending|awaited)\b'),
     'not_performed': (r'未(?:行|做|进行|开展|接受|测)|\b(?:no testing for|did not test)\b',
-                      r'未(?:做|行|检测|进行|开展)|\bnot (?:tested|performed|done)\b'),
+                      r'未(?:做|行|检测(?!到)|进行|开展)|\bnot (?:tested|performed|done)\b'),
 }
 
 
@@ -124,6 +154,44 @@ def _status_subject(text, name):
     return re.search(start + re.escape(name) + end, text, re.IGNORECASE)
 
 
+def _specimen_subject(text, name):
+    match = _status_subject(text, name)
+    return match if match and SPECIMEN_INTRO.fullmatch(text[:match.start()]) else None
+
+
+def _parenthetical_start(text):
+    depth = 0
+    for index in range(len(text) - 1, -1, -1):
+        if text[index] == ')':
+            depth += 1
+        elif text[index] == '(':
+            if depth == 0:
+                return index + 1
+            depth -= 1
+    return 0
+
+
+def _reported_variant_frequency(before, after, sentence, specimen, assay):
+    heading = VARIANT_RESULT_HEADING.search(before)
+    if (not heading or STATUS_UNCERTAINTY.search(sentence) or STATUS_CONTROL.search(sentence)
+            or NON_MEASURED_VALUE.search(sentence) or NON_RESULT_CONTEXT.search(before)):
+        return False
+    if specimen:
+        label = before[:heading.start()].strip()
+        sample = re.escape(normalize('NFKC', specimen).strip())
+        method = r'(?:\s*' + re.escape(normalize('NFKC', assay).strip()) + r')?' if assay else ''
+        if not re.fullmatch(sample + method, label, re.IGNORECASE):
+            return False
+    measurement = VARIANT_FREQUENCY.fullmatch(after)
+    return bool(measurement and 0 < float(measurement[1]) <= 100)
+
+
+def _status_link(text, status_prefix):
+    text = re.sub(rf'(?:{status_prefix})\s*$', '', text, flags=re.IGNORECASE)
+    return bool(re.fullmatch(STATUS_CONNECTOR, text, re.IGNORECASE)
+                or VARIANT_RESULT_HEADING.fullmatch(text.strip()))
+
+
 def _test_status_supported(row, quote, source, status):
     subject = row.get('alteration') or row.get('assay')
     if not subject or quote is not None and not isinstance(quote, str):
@@ -133,35 +201,65 @@ def _test_status_supported(row, quote, source, status):
     for span in source:
         if quote is not None and quote not in span:
             continue
-        for sentence in STATUS_CLAUSE.split(span):
+        clauses = STATUS_CLAUSE.split(span)
+        for clause_index, sentence in enumerate(clauses):
+            if clause_index:
+                previous_clause = clauses[clause_index - 1]
+                if CONTROL_HEADING.search(previous_clause) or NON_MEASURED_VALUE.search(previous_clause):
+                    continue
             selected = sentence if quote is None else next((part for part in STATUS_CLAUSE.split(quote)
                                                              if part.strip() and part.strip() in sentence), '')
-            if specimen and not _status_subject(normalize('NFKC', selected), specimen):
+            selected = normalize('NFKC', selected)
+            sentence = normalize('NFKC', sentence)
+            if specimen and not _status_subject(selected, specimen):
                 continue
-            fragments = [normalize('NFKC', part) for part in STATUS_FRAGMENT.split(sentence)]
+            fragments = STATUS_FRAGMENT.split(sentence)
             for i, fragment in enumerate(fragments):
                 if (STATUS_UNCERTAINTY.search(fragment) or STATUS_CONTROL.search(fragment)
-                        or assay and not _status_subject(fragment, assay)):
+                        or NON_MEASURED_VALUE.search(fragment)):
                     continue
                 match = _status_subject(fragment, subject)
                 if match is None:
                     continue
                 before, after = fragment[:match.start()], fragment[match.end():]
-                if specimen and not _status_subject(before, specimen):
+                scope_start = _parenthetical_start(before)
+                before = before[scope_start:]
+                if status == 'positive' and NEGATED_DETECTION.search(before):
+                    continue
+                sample = _specimen_subject(before, specimen)
+                method = _status_subject(before, assay)
+                method_after = _status_subject(after, assay)
+                status_start = method_after.end() if method_after and not after[:method_after.start()].strip() else 0
+                if assay and subject != assay:
+                    direct_method = (method and not _parenthetical_start(before[:method.start()])
+                                     and _status_link(before[method.end():], prefix))
+                    if not (direct_method or status_start):
+                        continue
+                if sample:
+                    sample_link = before[sample.end():]
+                    if method and method.start() >= sample.end():
+                        sample_link = before[sample.end():method.start()] + before[method.end():]
+                    if not _status_link(sample_link.removeprefix('的'), prefix):
+                        continue
+                if specimen and not sample:
+                    if scope_start:
+                        continue
                     prior = fragments[i - 1] if i else ''
-                    heading = _status_subject(prior, specimen)
+                    heading = _specimen_subject(prior, specimen)
                     if (not heading or not SPECIMEN_HEADING.fullmatch(prior[heading.end():])
                             or STATUS_UNCERTAINTY.search(prior) or STATUS_CONTROL.search(prior)
+                            or SPECIMEN_UNAVAILABLE.search(prior)
                             or not MARKER_HEADING.fullmatch(before)):
                         continue
-                assay_suffix = (re.match(r'^\s*' + re.escape(normalize('NFKC', assay)), after, re.IGNORECASE)
-                                if assay and assay != subject else None)
-                status_start = assay_suffix.end() if assay_suffix else 0
                 left = re.search(rf'(?:{prefix})\s*$', before, re.IGNORECASE)
                 right = re.match(rf'{STATUS_CONNECTOR}(?:{suffix})', after[status_start:], re.IGNORECASE)
+                if (not right and status == 'positive' and not scope_start
+                        and _reported_variant_frequency(before, after[status_start:], sentence, specimen, assay)
+                        and fragment.strip() in selected):
+                    return True
                 if left or right:
                     assertion = (left.group() + match.group()) if left else (match.group() + after[:status_start + right.end()])
-                    if assertion in normalize('NFKC', selected):
+                    if assertion in selected:
                         return True
     return False
 
@@ -173,12 +271,21 @@ def molecular_result_problems(row, path, patient):
     status, quote = row.get('result_status'), row.get('status_excerpt')
     statement, assay = row.get('statement'), row.get('assay')
     reasons = []
-    if isinstance(assay, str) and not any(_status_subject(normalize('NFKC', span), assay) for span in source):
-        reasons.append('Use the documented assay name or null.')
+    for field in ('alteration', 'specimen', 'assay'):
+        value = row.get(field)
+        if isinstance(value, str) and not any(_status_subject(normalize('NFKC', span), value) for span in source):
+            reasons.append(f'Use the documented {field} name or null.')
+    if quote is not None and (not isinstance(quote, str) or not any(quote in span for span in source)):
+        reasons.append('Use a contiguous verbatim excerpt from a cited patient record.')
     if isinstance(statement, str) and SPECULATIVE_ASSAY.search(statement) and not any(statement in span for span in source):
         reasons.append('Keep hypothetical assay methods in an explicitly conditional assessment or decision gap.')
-    if status == 'not_documented' and row.get('certainty', 'reported') != 'uncertain':
-        reasons.append('Use uncertain for an undocumented test or result.')
+    if status == 'not_documented':
+        if row.get('certainty', 'reported') != 'uncertain' or quote is not None:
+            reasons.append('Use uncertain certainty and no status_excerpt for an undocumented test or result.')
+        narrative_subject = {**row, 'specimen': None, 'assay': None if row.get('alteration') else assay}
+        if isinstance(statement, str) and any(
+                _test_status_supported(narrative_subject, None, [statement], other) for other in RESULT_STATUS):
+            reasons.append('Describe the documentation gap. Put any actual result in a separate sourced row.')
     asserted = 'not_performed' if status == 'not_tested' else status
     if isinstance(asserted, str) and asserted in RESULT_STATUS:
         if (asserted in ('negative', 'not_performed') and not quote

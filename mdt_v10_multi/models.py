@@ -198,13 +198,13 @@ class OncologyDetails(StrictModel):
 
 
 class MolecularResult(PatientFinding):
-    alteration: str | None = Field(default=None, description='Documented marker or alteration name, without the result or an inferred assay.')
-    specimen: str | None = None
+    alteration: str | None = Field(default=None, description='Exact marker or variant name in the cited patient text. Keep interpretation in a separate assessment.')
+    specimen: str | None = Field(default=None, description='The linked specimen name as literally recorded. Use null when the report does not link this result to a named specimen.')
     assay: str | None = Field(default=None, description='Assay explicitly named in the cited patient record. Use its documented wording or null.')
     result_status: Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
                            'uncertain', 'unavailable', 'not_tested']
     status_excerpt: NonEmpty | None = Field(default=None, exclude_if=lambda value: value is None,
-        description='Verbatim patient record for a negative result or unperformed test, naming the same marker or assay and any specified specimen.')
+        description='Quote the reported result verbatim, including the same marker or assay and any named specimen. Required for negative and not_performed. Use null when documentation is absent.')
 
 
 class MolecularDetails(StrictModel):
