@@ -99,18 +99,19 @@ STATUS_CLAUSE = re.compile(r'[。；;\n]|(?<=[！？!?])|\.(?=\s|$)|但(?:是)?|
                            re.IGNORECASE)
 STATUS_UNCERTAINTY = re.compile(r'(?:无法|不能|未能|尚未|未予|未)(?:确认|判断|判定|证实|核实|排除)|不确定|疑似|疑为|假设|如果|'
                                 r'(?:结果|阳性|阴性)(?:尚)?待(?:确认|核实|排除)|'
+                                r'阳性\s*(?:或者?|还是)\s*阴性|阴性\s*(?:或者?|还是)\s*阳性|'
                                 r'是否(?:检出|检测到|阳性|阴性)|(?:阳性|阴性)与否|可能|倾向|待排|[?？]|'
                                 r'\b(?:cannot confirm|cannot rule out|not confirmed|unconfirmed|whether|suspected|'
-                                r'possible|possibly|if|might)\b',
+                                r'possible|possibly|if|might|positive or negative|negative or positive)\b',
                                 re.IGNORECASE)
 STATUS_CONTROL = re.compile(r'对照|质控|\bcontrols?\b', re.IGNORECASE)
 CONTROL_HEADING = re.compile(r'(?:(?:对照|质控)(?:组)?(?:结果|记录)?(?:如下|见下)?|\bcontrols?)\s*[:：]?\s*$',
                              re.IGNORECASE)
 STATUS_FRAGMENT = re.compile(r'[，,]')
 STATUS_RETROSPECTIVE = re.compile(
-    r'^\s*(?:(?:以上|上述)(?:结果|陈述|结论|表述|内容)?\s*(?:均|仅|尚)?(?:为|系|是)?\s*'
+    r'^\s*(?:(?:(?:以上|上述)(?:结果|陈述|结论|表述|内容)?|(?:该|此)?(?:最终|正式)?(?:结果|结论))\s*(?:均|仅|尚)?(?:为|系|是)?\s*'
     r'(?:假设|示例|待(?:确认|核实)|未(?:确认|核实))|'
-    r'(?:the above|this result|this statement)\s+(?:is|was|remains)\s+(?:hypothetical|unconfirmed|an example)\b)',
+    r'(?:the above|(?:the|this) result|this statement)\s+(?:is|was|remains)\s+(?:hypothetical|unconfirmed|an example)\b)',
     re.IGNORECASE)
 SPECIMEN_UNAVAILABLE = re.compile(r'未(?:取材|采样|送检)|\bnot (?:sampled|submitted|biopsied)\b', re.IGNORECASE)
 SPECIMEN_INTRO = re.compile(r'\s*(?:[^():]+:\s*)?(?:(?:患者|本例|本次|来自|取自)\s*的?\s*)?')
@@ -138,7 +139,7 @@ MOLECULAR_STATUS_TEXT = {
     'uncertain': '所引病历中，该检测或结果的状态待核实。',
     'unavailable': '该检测结果当前不可核实。',
 }
-MOLECULAR_RESULT_RUNTIME_FIELDS = ('statement', 'certainty', 'anatomical_compartment', 'comparison_target')
+MOLECULAR_RESULT_RUNTIME_FIELDS = ('statement', 'certainty', 'anatomical_compartment', 'comparison_target', 'status_excerpt')
 RESULT_STATUS = {
     'positive': (r'(?<!未)检出|(?<!未)检测到|(?<!not )\bdetected\b',
                  r'阳性|检出|\(\s*\+\s*\)|\b(?:positive|detected)\b'),
@@ -197,10 +198,10 @@ def _status_link(text, status_prefix):
                 or VARIANT_RESULT_HEADING.fullmatch(text.strip()))
 
 
-def _test_status_supported(row, quote, source, status):
+def _matching_status_excerpts(row, quote, source, status):
     subject = row.get('alteration') or row.get('assay')
     if not subject or quote is not None and not isinstance(quote, str):
-        return False
+        return
     assay, specimen = row.get('assay'), row.get('specimen')
     prefix, suffix = RESULT_STATUS[status]
     for span in source:
@@ -208,19 +209,23 @@ def _test_status_supported(row, quote, source, status):
             continue
         clauses = STATUS_CLAUSE.split(span)
         for clause_index, sentence in enumerate(clauses):
+            if clause_index + 1 < len(clauses) and STATUS_RETROSPECTIVE.match(clauses[clause_index + 1]):
+                continue
             if clause_index:
                 previous_clause = clauses[clause_index - 1]
                 if CONTROL_HEADING.search(previous_clause) or NON_MEASURED_VALUE.search(previous_clause):
                     continue
             selected = sentence if quote is None else next((part for part in STATUS_CLAUSE.split(quote)
                                                              if part.strip() and part.strip() in sentence), '')
+            original = sentence.strip()
             selected = normalize('NFKC', selected)
             sentence = normalize('NFKC', sentence)
             if specimen and not _status_subject(selected, specimen):
                 continue
             fragments = STATUS_FRAGMENT.split(sentence)
-            if any(STATUS_RETROSPECTIVE.match(fragment) for fragment in fragments[1:]):
-                continue
+            # A retrospective qualifier covers preceding text in this clause.
+            qualifier_index = max((i for i, part in enumerate(fragments) if STATUS_RETROSPECTIVE.match(part)), default=-1)
+            fragments = fragments[qualifier_index + 1:]
             for i, fragment in enumerate(fragments):
                 if (STATUS_UNCERTAINTY.search(fragment) or STATUS_CONTROL.search(fragment)
                         or NON_MEASURED_VALUE.search(fragment)):
@@ -263,18 +268,39 @@ def _test_status_supported(row, quote, source, status):
                 if (not right and status == 'positive' and not scope_start
                         and _reported_variant_frequency(before, after[status_start:], sentence, specimen, assay)
                         and fragment.strip() in selected):
-                    return True
+                    yield original
+                    break
                 if left or right:
                     assertion = (left.group() + match.group()) if left else (match.group() + after[:status_start + right.end()])
                     if assertion in selected:
-                        return True
-    return False
+                        yield original
+                        break
+
+
+def _test_status_supported(row, quote, source, status):
+    return next(_matching_status_excerpts(row, quote, source, status), None) is not None
+
+
+def _molecular_sources(row, patient):
+    refs = row.get('p_refs')
+    return [patient[ref] for ref in (refs if isinstance(refs, list) else [])
+            if isinstance(ref, str) and ref in patient]
+
+
+def bind_molecular_result_excerpt(row, patient):
+    status = row['result_status']
+    if status not in RESULT_STATUS:
+        return None
+    source = _molecular_sources(row, patient)
+    matches = set(_matching_status_excerpts(row, None, source, status))
+    if len(matches) == 1 and not any(_test_status_supported(row, None, source, other)
+                                      for other in RESULT_STATUS if other != status):
+        return next(iter(matches))
+    return None
 
 
 def molecular_result_problems(row, path, patient, *, require_excerpt=False):
-    refs = row.get('p_refs')
-    source = [patient[ref] for ref in (refs if isinstance(refs, list) else [])
-              if isinstance(ref, str) and ref in patient]
+    source = _molecular_sources(row, patient)
     status, quote = row.get('result_status'), row.get('status_excerpt')
     statement, assay = row.get('statement'), row.get('assay')
     reasons = []
@@ -288,9 +314,9 @@ def molecular_result_problems(row, path, patient, *, require_excerpt=False):
         reasons.append('Keep hypothetical assay methods in an explicitly conditional assessment or decision gap.')
     if status == 'not_documented':
         if row.get('certainty', 'reported') != 'uncertain' or quote is not None:
-            reasons.append('Use uncertain certainty and no status_excerpt for an undocumented test or result.')
+            reasons.append('An undocumented test or result must remain uncertain without an excerpt.')
         if any(_test_status_supported(row, None, source, other) for other in RESULT_STATUS):
-            reasons.append('The cited record gives a status for this subject. Use that status with its verbatim excerpt.')
+            reasons.append('The cited record gives a status for this subject. Use that documented status.')
         narrative_subject = {**row, 'specimen': None, 'assay': None if row.get('alteration') else assay}
         if isinstance(statement, str) and any(
                 _test_status_supported(narrative_subject, None, [statement], other) for other in RESULT_STATUS):
@@ -299,8 +325,9 @@ def molecular_result_problems(row, path, patient, *, require_excerpt=False):
     if isinstance(asserted, str) and asserted in RESULT_STATUS:
         if ((require_excerpt or asserted in ('negative', 'not_performed')) and not quote
                 or not _test_status_supported(row, quote, source, asserted)):
-            reasons.append('Quote the verbatim status assertion in status_excerpt, including the same marker or '
-                           'assay and the stated specimen. If the matching assertion is absent, report the result as unknown.')
+            reasons.append('Cite the patient record that explicitly states this status for the named marker or assay. '
+                           'Use specimen and assay only when linked to this result. If the record does not support a result, '
+                           'describe the uncertainty.')
         statement_subject = {**row, 'assay': None} if row.get('alteration') else row
         if isinstance(statement, str) and any(
                 other != asserted and _test_status_supported(statement_subject, None, [statement], other)

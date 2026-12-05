@@ -26,7 +26,7 @@ from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask
 from .pharmacy import pharmacy_reference
 from .safety import action_quantity_problems, radiation_plan_quantity_problems
 from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
-                         action_reason_problem, decision_content_problem,
+                         action_reason_problem, bind_molecular_result_excerpt, decision_content_problem,
                          dependent_edit_problem, disposition_problems, location, molecular_result_problems,
                          pharmacy_check_problems, task_problems)
 
@@ -450,6 +450,7 @@ class CandidateRecovery:
                         row['statement'] = MOLECULAR_STATUS_TEXT[status]
                         row['certainty'] = ('uncertain' if status in ('not_documented', 'uncertain', 'unavailable')
                                             else 'reported')
+                        row['status_excerpt'] = bind_molecular_result_excerpt(row, self.patient)
         if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
             for _, check in list_rows(value.get('specialty_details', value), 'checks'):
                 token = check.get('target') if isinstance(check, dict) else None

@@ -90,17 +90,17 @@ def test_molecular_handoff_uses_structured_result_instead_of_raw_specimen_claim(
     source = '肺组织Q7阳性。' if status == 'positive' else '脑组织测序结果待回报。'
     certainty = 'reported' if status == 'positive' else 'uncertain'
     result = {'result_status': status, 'statement': raw_statement, 'p_refs': ['P0001'],
-              'alteration': 'Q7' if status == 'positive' else None,
-              'status_excerpt': source if status == 'positive' else None}
+              'alteration': 'Q7' if status == 'positive' else None}
     raw = {'assessment': [{'statement': '结果尚待核对。', 'p_refs': ['P0001']}],
            'specialty_details': {'results': [result]}}
     recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(),
                                  {'patient_spans': [{'id': 'P0001', 'text': source}], 'evidence': []}, focused=True)
     schema = recovery.contract.schema.model_json_schema()['$defs']['MolecularResult']
-    assert {'statement', 'certainty', 'comparison_target', 'anatomical_compartment'}.isdisjoint(schema['properties'])
-    assert {'alteration', 'status_excerpt'} <= set(schema['required'])
+    runtime_fields = {'statement', 'certainty', 'comparison_target', 'anatomical_compartment', 'status_excerpt'}
+    assert runtime_fields.isdisjoint(schema['properties']) and 'alteration' in schema['required']
     accepted, = recovery.submit(raw).specialty_details.results
     assert accepted.result_status == status and accepted.certainty == certainty
+    assert accepted.status_excerpt == (source.rstrip('。') if status == 'positive' else None)
     assert '脑组织' not in accepted.statement and accepted.p_refs == ['P0001']
     assert recovery.submitted['specialty_details']['results'][0]['statement'] == raw_statement
 
@@ -108,13 +108,29 @@ def test_molecular_handoff_uses_structured_result_instead_of_raw_specimen_claim(
 @pytest.mark.parametrize('source', ['肺组织Q7阳性。', '肺组织Q7结果待报告。'])
 def test_focused_molecular_gap_cannot_contradict_the_same_documented_result(source):
     result = {'result_status': 'not_documented', 'alteration': 'Q7', 'specimen': '肺组织',
-              'status_excerpt': None, 'p_refs': ['P0001']}
+              'p_refs': ['P0001']}
     raw = {'assessment': [{'statement': '请核对检测记录。', 'p_refs': ['P0001']}],
            'specialty_details': {'results': [result]}}
     recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(),
                                  {'patient_spans': [{'id': 'P0001', 'text': source}], 'evidence': []}, focused=True)
     with pytest.raises(LocalError, match='cited record gives a status'):
         recovery.submit(raw)
+
+
+def test_molecular_excerpt_binding_does_not_pick_one_of_two_conflicting_statuses():
+    result = {'result_status': 'positive', 'alteration': 'Q7', 'p_refs': ['P0001']}
+    source = '肺组织Q7阳性。脑组织Q7阴性。'
+    recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(),
+                                 {'patient_spans': [{'id': 'P0001', 'text': source}], 'evidence': []}, focused=True)
+    candidate = {'specialty_details': {'results': [result]}}
+    with pytest.raises(LocalError, match='explicitly states this status'):
+        recovery.submit(candidate)
+    result['specimen'] = '肺组织'
+    accepted, = recovery.submit(candidate).specialty_details.results
+    assert accepted.status_excerpt == '肺组织Q7阳性'
+    recovery.patient['P0001'] = '肺组织Q7阳性。肺组织Q7阳性复核记录。'
+    with pytest.raises(LocalError, match='explicitly states this status'):
+        recovery.submit(candidate)
 
 
 def rx_target(name):

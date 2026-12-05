@@ -47,8 +47,7 @@ def reply(stage, context):
                                     'certainty': 'uncertain', 'p_refs': ['P0005']}]
         if stage == 'molecular_pathology':
             details['results'] = [{'statement': '虚构标记阳性。', 'alteration': 'Q7', 'specimen': '虚构肺腺癌组织标本',
-                                    'result_status': 'positive', 'p_refs': ['P0002'],
-                                    'status_excerpt': source['P0002'].split('。', 1)[0]}]
+                                    'result_status': 'positive', 'p_refs': ['P0002']}]
         if stage == 'primary_oncology':
             details['actual_medications'] = [CLOUDSAIL]
         if stage == 'oncology_pharmacy':
