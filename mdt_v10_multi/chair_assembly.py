@@ -17,6 +17,7 @@ from .models import (
     SpecialistDisposition,
     StrictModel,
 )
+from .pharmacy import explicit_procedure_scope
 from .validation import Problem
 
 
@@ -290,7 +291,8 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
             row = action.model_dump(exclude={'action_key', 'depends_on', 'coordination'})
             row.update(p_refs=[], source_status='unresolved')
             if action.procedure:
-                row['pharmacy_procedure'] = 'invasive' if action.kind == 'surgery' else 'other'
+                row['pharmacy_procedure'] = ('invasive' if action.kind == 'surgery'
+                                             else explicit_procedure_scope(action.procedure) or 'other')
             if action.components or action.procedure:
                 row['pharmacy_change'] = '主席新增药物或操作意图，需核对当前适用范围。'
             provenance[f'actions/{index}'] = 'unresolved'

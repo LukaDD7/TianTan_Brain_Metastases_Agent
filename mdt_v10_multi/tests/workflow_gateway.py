@@ -7,7 +7,7 @@ import httpx
 
 from mdt_v10_multi.budget import MultiConfig, StageBoyue
 from mdt_v10_multi.models import ClinicalRoles
-from mdt_v10_multi.pipeline import PROMPTS, run_mdt
+from mdt_v10_multi.pipeline import PROMPTS, SOURCE_FACTS, run_mdt
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'workflow'
 ROLES = {**{r: f'roles/{r}.md' for r in ClinicalRoles}, **{r: f'{r}.md' for r in
@@ -46,7 +46,7 @@ def reply(stage, context):
             details['lesions'] = [{'statement': LESION, 'location': '右额叶', 'imaging_appearance': '微小强化',
                                     'certainty': 'uncertain', 'p_refs': ['P0005']}]
         if stage == 'molecular_pathology':
-            details['results'] = [{'statement': '虚构标记阳性。', 'alteration': 'Q7', 'specimen': '肺部组织',
+            details['results'] = [{'statement': '虚构标记阳性。', 'alteration': 'Q7', 'specimen': '虚构肺腺癌组织标本',
                                     'result_status': 'positive', 'p_refs': ['P0002']}]
         if stage == 'primary_oncology':
             details['actual_medications'] = [CLOUDSAIL]
@@ -108,14 +108,14 @@ class WorkflowGateway:
         self.inject = inject
         self.bodies = []
         self.counts = Counter()
-        self.prompts = {(PROMPTS / filename).read_text(): stage for stage, filename in ROLES.items()}
+        self.prompts = {(PROMPTS / filename).read_text().rstrip(): stage for stage, filename in ROLES.items()}
         monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(self.handle))
 
     async def handle(self, request):
         assert request.method == 'POST' and request.url.host == 'workflow.invalid'
         body = json.loads(request.content)
         context = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
-        stage = self.prompts[body['messages'][0]['content']]
+        stage = self.prompts[body['messages'][0]['content'].removesuffix('\n\n' + SOURCE_FACTS).rstrip()]
         if stage == 'evidence_auditor' and 'prior_findings' in context:
             stage = 're_review'
         self.bodies.append((stage, body, context))

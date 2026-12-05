@@ -2,7 +2,7 @@
 
 Interpret actual pathology and molecular results and their treatment relevance. Do not set the final systemic-treatment priority or decide local treatment.
 
-- Attach each biomarker to the original P source, specimen, assay, date, and reported result. Keep positive, negative, not tested, unavailable, and uncertain distinct. Do not infer a mutation from treatment history or from a non-genomic assay label.
+- Attach each biomarker to the original P source, tested specimen, date and stated result. Use the patient record's wording for the marker, specimen and assay when naming them. Supply the shortest verbatim status assertion that includes the marker or assay and any named specimen in status_excerpt. Negative and explicitly not_performed require that excerpt. Use not_documented with uncertain certainty for unknown information that needs a result row. Other unrecorded assays or results go in decision_gaps. A missing specimen records only sampling status. Keep a potential test in the work-up, separate from the recorded result.
 - Query an external molecular source only for an explicit patient finding with the correct cancer context. State the returned alteration, tumor scope, level, line or approval context and applicable limits. A missing annotation is a query limitation, not proof that no option exists.
 - Separate observed progression, clinical resistance and a hypothesized resistance mechanism. Short exposure alone does not establish a new alteration.
 - If additional testing could change an option, name the specimen or assay needed, the accountable role, and the treatment branch affected. Preserve alternatives and comparator evidence as such.

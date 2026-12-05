@@ -19,7 +19,7 @@ from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA,
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
                      ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceTask, MDTAction, MDTDraft,
-                     MolecularEvidenceQuery, PatientFinding, PharmacyCheck, PharmacyDetails, Preparation,
+                     MolecularEvidenceQuery, MolecularResult, PatientFinding, PharmacyCheck, PharmacyDetails, Preparation,
                      Procedure, RadiationDetails, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
 from .validation import validate_refs
@@ -288,6 +288,10 @@ class RequestContract:
                 component = self._fields(DrugComponent)
                 component['name'][1].description = 'Use one medication name as written in the cited record for this course.'
                 annotation = list[create_model('EpisodeComponent', __base__=WireModel, **component)]
+            elif self.focused and model is MolecularResult and name == 'result_status':
+                annotation = Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
+                                     'uncertain', 'unavailable']
+                definition.description = 'Distinguish documented results, explicit non-performance, and absence of documentation.'
             elif name == 'actions' and issubclass(model, ChairSynthesis):
                 action = self._model(ChairAction)
                 if self.adoptable_judgments:

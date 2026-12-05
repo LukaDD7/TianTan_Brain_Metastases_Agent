@@ -56,7 +56,7 @@ SECTIONS = ('current_status', 'timeline', 'actions', 'sequence', 'specialist_dif
 OUTPUT = {
     m.PatientFinding: FINDING,
     m.ImagingLesion: (*FINDING, 'location', 'size_as_reported', 'imaging_appearance'),
-    m.MolecularResult: (*FINDING, 'alteration', 'specimen', 'assay', 'result_status'),
+    m.MolecularResult: (*FINDING, 'alteration', 'specimen', 'assay', 'result_status', 'status_excerpt'),
     m.AssessmentItem: ASSESSMENT,
     m.EvidenceUse: ('claim', 'e_refs', 'population_match', 'disease_compartment', 'treatment_line', 'endpoint', 'limitations'),
     m.DrugComponent: ('name', 'route', 'formulation'),
@@ -166,7 +166,7 @@ PROMPT_FIELDS = {
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
     'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),
-    'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'historical_input'),
+    'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'revision_focus', 'historical_input'),
     'evidence_auditor': AUDIT_INPUT, 're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits'),
 }
 

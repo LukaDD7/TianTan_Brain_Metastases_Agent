@@ -231,12 +231,49 @@ def apply_revision(initial, revision):
 
 
 def _reviewed_value(field, item, category):
-    if field != 'actions' or item is None:
+    if not isinstance(item, BaseModel):
         return item
-    ignore = {'priority', 'action_id', 'pharmacy_change'}
+    ignore = {'priority', 'action_id', 'pharmacy_change', 'source_status'}
     if category != 'pharmacy':
         ignore.update({'pharmacy_review_status', 'pharmacy_match'})
     return item.model_dump(exclude=ignore)
+
+
+def _clinical_content(value, references, path=()):
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key in {'p_refs', 'e_refs'}:
+                references[(*path, key)] = set(item)
+            else:
+                result[key] = _clinical_content(item, references, (*path, key))
+        return result
+    if isinstance(value, list):
+        return [_clinical_content(item, references, (*path, i)) for i, item in enumerate(value)]
+    return value
+
+
+def _substantive_change(field, before, after, category):
+    if after is None:
+        return False
+    before_refs, after_refs = {}, {}
+    former = _clinical_content(_reviewed_value(field, before, category), before_refs)
+    current = _clinical_content(_reviewed_value(field, after, category), after_refs)
+    return former != current or any(refs - before_refs.get(path, set()) for path, refs in after_refs.items())
+
+
+def _edit_changes(field, before, after, edit, category):
+    if edit.index is None:
+        return edit.replacement is not None
+    original = before[edit.index]
+    if any(not _substantive_change(field, original, item, category) for item in after):
+        return False
+    if edit.replacement is None:
+        return True
+    current = edit.replacement
+    if field == 'actions':
+        current = next((item for item in after if item.action_id == current.action_id), None)
+    return _substantive_change(field, original, current, category)
 
 
 def _section_changed(field, initial, draft, category):
@@ -252,27 +289,23 @@ def _section_changed(field, initial, draft, category):
     return before != after
 
 
-def _linked_change(field, initial, draft, edits, finding_index, category):
+def _linked_change(field, initial, draft, edits, finding_index, category, *, existing_only=False):
     if edits is None or not _section_changed(field, initial, draft, category):
         return False
-    original = getattr(initial, field)
-    final_actions = {action.action_id: action for action in draft.actions} if field == 'actions' else {}
-    for edit in getattr(edits, field):
-        if finding_index not in edit.finding_indices:
-            continue
-        if edit.index is None or edit.replacement is None:
-            return True
-        item = final_actions[edit.replacement.action_id] if field == 'actions' else edit.replacement
-        if _reviewed_value(field, item, category) != _reviewed_value(field, original[edit.index], category):
-            return True
-    return False
+    before, after = getattr(initial, field), getattr(draft, field)
+    return any(finding_index in edit.finding_indices and (not existing_only or edit.index is not None)
+               and _edit_changes(field, before, after, edit, category)
+               for edit in getattr(edits, field))
 
 
-def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=()):
+def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None):
     if not audit:
         return []
     unresolved = []
     resolved = set(audit.resolved_prior_findings)
+    verified = verified if verified is not None else set()
+    recurring = {(finding.target, finding.category) for finding in audit.findings
+                 if finding.severity != 'minor' and finding.scope == 'decision'}
     corrections = corrective_targets(draft)
     new_corrections = {row.target for row in draft.specialist_dispositions
                        if row.target in corrections and row not in initial.specialist_dispositions}
@@ -287,22 +320,23 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
             retained = any(row in initial.specialist_dispositions and row.target == former.target
                            and row.disposition in CORRECTIVE_DISPOSITIONS for row in draft.specialist_dispositions)
             if retained or former.target in source_only:
+                if finding_index in resolved:
+                    verified.add(finding_index)
                 continue
             former = former.model_copy(update={'scope': 'decision'})
         field, _, index = former.target.partition('/')
         if field == 'specialists':
-            handled = former.target in new_corrections or former.target in source_only
-            if not handled and former.target in corrections:
-                handled = any(_linked_change(section, initial, draft, edits, finding_index, former.category)
-                              for section in DRAFT_SECTIONS)
+            handled = former.target in corrections and any(
+                _linked_change(section, initial, draft, edits, finding_index, former.category, existing_only=True)
+                for section in ('current_status', 'timeline', 'actions', 'sequence', 'specialist_differences')
+            )
             if not handled and edits is not None:
                 handled = any(finding_index in edit.finding_indices and edit.replacement is not None
                               and edit.replacement.target in new_corrections
-                              and edit.replacement.target.startswith(former.target + '/')
+                              and (edit.replacement.target == former.target
+                                   or edit.replacement.target.startswith(former.target + '/'))
                               for edit in edits.specialist_dispositions)
-            if finding_index in resolved and handled:
-                continue
-            targets = [former.target]
+            targets = [] if finding_index in resolved and handled else [former.target]
         elif field == 'report':
             changed = (edits is not None and finding_index in edits.no_action_reason_finding_indices
                        and initial.no_action_reason != draft.no_action_reason) or any(
@@ -310,19 +344,28 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 for section in DRAFT_SECTIONS)
             targets = [] if changed and finding_index in resolved else ['report']
         elif field == 'no_action_reason':
-            targets = [] if initial.no_action_reason != draft.no_action_reason and finding_index in resolved else [field]
+            linked = edits is not None and finding_index in edits.no_action_reason_finding_indices
+            targets = [] if linked and initial.no_action_reason != draft.no_action_reason and finding_index in resolved else [field]
         elif field in DRAFT_SECTIONS:
             before, after = getattr(initial, field), getattr(draft, field)
             if not index:
                 targets = [] if _linked_change(field, initial, draft, edits, finding_index, former.category) else [field]
             else:
-                old = _reviewed_value(field, before[int(index)], former.category)
-                targets = [f'{field}/{position}' for position, item in enumerate(after)
-                           if _reviewed_value(field, item, former.category) == old]
+                old = before[int(index)]
+                unchanged = [f'{field}/{position}' for position, item in enumerate(after)
+                             if not _substantive_change(field, old, item, former.category)]
+                linked = any(edit.index == int(index) and finding_index in edit.finding_indices
+                             and _edit_changes(field, before, after, edit, former.category)
+                             for edit in getattr(edits, field, ()))
+                targets = unchanged or ([] if linked else [field])
             if not targets and finding_index not in resolved:
                 targets = [field]
         else:
             targets = [former.target]
+        if not targets and (former.target, former.category) in recurring:
+            targets = [former.target]
+        if not targets:
+            verified.add(finding_index)
         for target in targets:
             unresolved.append(former.model_copy(update={'target': target}))
     return unresolved

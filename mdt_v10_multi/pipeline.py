@@ -30,9 +30,10 @@ from .pharmacy import (action_statuses, action_targets, audited_actions, bind_de
                        complete_checks, delta_targets, reconciliation_limitations, selected_delta_checks,
                        supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
+from .scoped_revision import revision_focus
 from .safety import (
-    assess_chair_readiness, draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist,
-    unresolved_draft_sources,
+    action_quantity_problems, assess_chair_readiness, draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist,
+    retain_linked_actions, sequence_quantity_problems, unresolved_draft_sources,
     restrict_actions, source_observations, validate_draft_structure,
 )
 from .transport import TransportFailure
@@ -45,6 +46,12 @@ from .models import (
 PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
 PREPARATION_UNAVAILABLE = '自动准备不可用，后续角色以原始病历为依据。'
+SOURCE_FACTS = (
+    '区分病历明载事实、临床推断和资料缺失。只有病历明确说明某项检查未做时，才写明确未做。'
+    '阴性必须有明确的结果与适用标本。未提及的检测、方法或结果保持未知。'
+    '保留反应所指的具体病灶、部位、对照和观察时点。局部缩小不能作为全身控制的依据。'
+    '普通临床前提用文字表达。待定剂量、阈值、分次和时间写成待核对项。只有适用原文直接支持的执行数值才使用 parameters。'
+)
 
 
 def _json_value(value):
@@ -78,14 +85,17 @@ def _write_json(path, value):
     atomic_write_text(path, data + '\n')
 
 
-def stage_prompt(instruction, payload, stage, *, refs=None):
+def stage_prompt(instruction, payload, stage, *, refs=None, focused=False):
     fields = PROMPT_FIELDS[stage]
     if stage == 'revise' and refs is not None and refs.action_revision is not None:
         fields = SCOPED_REVISION_INPUT
     if stage == 're_review' and refs is not None and refs.resolvable_findings is not None:
         fields = SCOPED_RE_REVIEW_INPUT
     visible = {key: value for key, value in payload.items() if key in fields}
-    return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
+    if focused:
+        instruction = instruction.rstrip() + '\n\n' + SOURCE_FACTS
+    return instruction + INPUT_SEPARATOR + json.dumps(
+        visible, ensure_ascii=False, separators=(',', ':'))
 
 
 def unavailable_patch_reason(exc, call, replies):
@@ -363,7 +373,8 @@ class Run:
             if isinstance(self.provider, StageBoyue):
                 self.provider.stage = stage
 
-            prompt = stage_prompt(instruction, payload, stage, refs=refs)
+            focused = self.config.upstream_interface == 'focused'
+            prompt = stage_prompt(instruction, payload, stage, refs=refs, focused=focused)
             if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
@@ -371,7 +382,7 @@ class Run:
                 while catalog and self.provider.estimate_input_tokens(response_model=recovery.contract.schema, prompt=prompt) > retry_input_limit - 512:
                     catalog.pop()
                     recovery = make_recovery()
-                    prompt = stage_prompt(instruction, payload, stage)
+                    prompt = stage_prompt(instruction, payload, stage, focused=focused)
             prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
             request_model = recovery.contract.schema
             wire_schema = request_model.model_json_schema()
@@ -592,8 +603,11 @@ class Run:
         if previous is not None:
             historical = historical or isinstance(previous, dict)
             schema, prompt = DraftRevision, 'revise.md'
-            payload.update(draft_to_revise=refs.draft_view(original), draft_sha256=digest(previous),
-                           findings=refs.findings_view(findings))
+            draft = refs.draft_view(original)
+            visible_findings = refs.findings_view(findings)
+            if self.config.upstream_interface == 'focused':
+                payload = {'revision_focus': revision_focus(draft, visible_findings, payload), **payload}
+            payload.update(draft_to_revise=draft, draft_sha256=digest(previous), findings=visible_findings)
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
 
@@ -606,6 +620,9 @@ class Run:
         return draft
 
     def chair_validator(self, specialists, targets, checks, *, original=None, findings=()):
+        patient = {span.id: span.text for span in self.spans}
+        evidence = {item.id: item for item in self.evidence}
+
         def check(value):
             if original is not None:
                 indices = [i for field in DRAFT_SECTIONS for edit in getattr(value, field) for i in edit.finding_indices]
@@ -620,9 +637,14 @@ class Run:
                     validator(draft)
                 except LocalError as exc:
                     problems.extend(exc.problems)
+            if self.config.upstream_interface == 'focused':
+                for index, action in enumerate(draft.actions):
+                    problems.extend(action_quantity_problems(action.model_dump(), ('actions', index), evidence, patient))
+                for index, step in enumerate(draft.sequence):
+                    problems.extend(sequence_quantity_problems(step, ('sequence', index), patient))
             if problems:
                 raise LocalError(*(revision_problems(original, value, problems) if original is not None else problems))
-            validate_refs(handoff_dump(draft), {span.id for span in self.spans}, {item.id for item in self.evidence})
+            validate_refs(handoff_dump(draft), set(patient), set(evidence))
             fresh_ids = {edit.replacement.action_id for edit in value.actions
                          if edit.replacement and edit.replacement.pharmacy_change} if original is not None else set()
             draft.actions = action_statuses(draft.actions, targets, checks, fresh_ids=fresh_ids)
@@ -751,20 +773,26 @@ class Run:
                 notes.append('药学确认缺少可继承的核对记录，相关行动仍按原核对状态展示。涉及 ' + '、'.join(unsupported))
             result = result.model_copy(update={'findings': findings, 'confirmed_pharmacy_actions': [
                 aid for aid in result.confirmed_pharmacy_actions if aid in eligible]})
+        submitted_resolutions = set(result.resolved_prior_findings) if isinstance(result, ReReviewOutput) else set()
+        verified = set()
         if refs.resolvable_findings is not None:
-            resolved = set(result.resolved_prior_findings) if result is not None else set()
-            if any(finding_id(i) not in refs.resolvable_findings for i in resolved):
+            if any(finding_id(i) not in refs.resolvable_findings for i in submitted_resolutions):
                 raise ValueError('scoped re-review attempted to close a finding outside the accepted revision')
-            unresolved = [finding for i, finding in enumerate(prior_findings) if i not in resolved]
+            verified = submitted_resolutions
+            unresolved = [finding for i, finding in enumerate(prior_findings) if i not in verified]
         else:
             unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
-                                             repeated=repeated) if prior else []
+                                             repeated=repeated, verified=verified) if prior else []
+            unverified = sorted(i for i in submitted_resolutions - verified if prior_findings[i].severity != 'minor')
+            if unverified:
+                notes.append('重审申报关闭但稿件变化或复核发现仍不足以关闭的初审问题：'
+                             + '、'.join(finding_id(i) for i in unverified))
         review = ReviewRecord(run_id=self.run_dir.name, draft_sha256=payload['draft_sha256'],
                             execution=record, findings=result.findings if result else None,
                             verification_notes=notes,
                             unresolved_prior_findings=unresolved,
                             confirmed_pharmacy_actions=result.confirmed_pharmacy_actions if result else [],
-                            resolved_prior_findings=result.resolved_prior_findings if isinstance(result, ReReviewOutput) else [])
+                            resolved_prior_findings=sorted(verified))
         if result is not None:
             self.review_digests[stage] = digest(review)
         self.review_history.append(review.model_copy(deep=True))
@@ -869,15 +897,20 @@ class Run:
             limitations.append('准备阶段限制中含待核实的执行参数，原文见授权研究稿。')
         decision = None
         if safe:
-            actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of)
-            withheld = len(actions) != len(draft.actions) or draft_has_unstructured_instruction(draft, patient)
+            actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of, patient)
+            unsafe_prose = draft_has_unstructured_instruction(draft, patient)
+            withheld = len(actions) != len(draft.actions) or unsafe_prose
             if withheld:
-                limitations.append('部分行动的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动和综合时序。')
-            if withheld:
+                limitations.append('部分决策的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动及其依赖。')
                 timeline = source_observations(draft.timeline, patient)
+                actions = [] if unsafe_prose else retain_linked_actions(draft, actions)
                 if actions:
+                    ids = {action.action_id for action in actions}
                     summary = AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])
-                    decision = MDTDraft(current_status=[summary], timeline=timeline, actions=actions)
+                    decision = MDTDraft(current_status=[summary], timeline=timeline, actions=actions,
+                                        sequence=[step for step in draft.sequence if set(step.action_ids) <= ids],
+                                        decision_gaps=[gap for gap in draft.decision_gaps
+                                                       if gap.action_ids and set(gap.action_ids) <= ids])
             else:
                 decision = reviewed_draft
                 limitations.extend(msg for msg in prepared.limitations if msg not in held_limits)

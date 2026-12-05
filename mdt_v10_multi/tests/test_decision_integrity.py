@@ -153,6 +153,24 @@ def test_existing_disputed_specialist_correction_needs_a_real_change():
     for target in (item.target, 'specialists/radiation'):
         prior = [AuditFinding.model_validate({**MAJOR, 'target': target})]
         assert unresolved_findings(old, apply_revision(old, edit), prior, review, edit)
+        unrelated = DraftRevision(uncertainties=[{'index': None, 'replacement': 'Check administrative context.',
+                                                  'reason': 'Unrelated addition', 'finding_indices': [0]}])
+        assert unresolved_findings(old, apply_revision(old, unrelated), prior, review, unrelated)
+
+
+def test_linked_nested_reference_correction_counts_but_deleting_action_reference_does_not():
+    option = MDTAction.model_validate({**action(candidate(), action_id='A1'), 'e_refs': ['E0001', 'E0002'],
+        'parameters': [{'name': 'Spacing', 'value': '10', 'unit': 'mm', 'e_refs': ['E0002']}]})
+    old = MDTDraft(current_status=[{'statement': 'Fixture patient status', 'p_refs': ['P0001']}], actions=[option])
+    edit = DraftRevision(actions=[{'index': 0, 'reason': 'Correct source', 'finding_indices': [0],
+                                   'replacement': option.model_copy(deep=True)}])
+    audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
+    prior = [AuditFinding.model_validate({**MAJOR, 'target': 'actions/0', 'category': 'evidence'})]
+    edit.actions[0].replacement.e_refs = ['E0001']
+    assert unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
+    edit.actions[0].replacement.e_refs = option.e_refs
+    edit.actions[0].replacement.parameters[0].e_refs = ['E0001']
+    assert not unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
 
 
 @pytest.mark.parametrize('target', ['actions', 'report'])

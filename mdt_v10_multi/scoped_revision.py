@@ -1,4 +1,4 @@
-"""Assemble source-backed action replacements without exposing the rest of the draft."""
+"""Build actionable revision context and preserve historical scoped replacements."""
 from dataclasses import dataclass
 from typing import Literal
 
@@ -11,6 +11,72 @@ from .decision import apply_revision
 from .fields import WireModel
 from .interface import finding_id
 from .models import DraftEdit, DraftRevision, MDTAction, MDTDraft
+
+
+def _rows_with_label(value, field):
+    if isinstance(value, list):
+        for item in value:
+            yield from _rows_with_label(item, field)
+    elif isinstance(value, dict):
+        if field in value:
+            yield value[field], value
+        for item in value.values():
+            yield from _rows_with_label(item, field)
+
+
+def _sources_in(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from _sources_in(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in {'p_refs', 'e_refs'}:
+                yield from item
+            else:
+                yield from _sources_in(item)
+
+
+def revision_focus(draft, findings, context):
+    """Place exact targets next to their dependencies using the existing request labels."""
+    rows = dict(_rows_with_label(draft, 'target_id'))
+    upstream = dict(_rows_with_label(context['upstream_opinions'], 'source_id'))
+    links = [*draft['sequence'], *draft['decision_gaps']]
+    focus = []
+    for finding in findings:
+        if finding['scope'] != 'decision':
+            continue
+        target = finding['target']
+        affected = rows.get(target, upstream.get(target))
+        if affected is None:
+            continue
+        action_refs = set(affected.get('action_refs', ()))
+        if affected in draft['actions']:
+            action_refs.add(target)
+        related = {row['target_id']: row for row in links if action_refs.intersection(row['action_refs'])}
+        action_refs.update(ref for row in related.values() for ref in row['action_refs'])
+        for ref in action_refs:
+            if ref in rows:
+                related[ref] = rows[ref]
+        if affected in draft['specialist_dispositions'] and affected['target'] in upstream:
+            related[affected['target']] = upstream[affected['target']]
+        for row in draft['specialist_dispositions']:
+            if row['target'] == target:
+                related[row['target_id']] = row
+        related.pop(target, None)
+        match_ids = {ref for row in (affected, *related.values())
+                     for ref in (row.get('pharmacy_match') or {}).get('check_targets', ())}
+        targets = [row for row in context['pharmacy_targets']
+                   if row.get('action_ref') in action_refs or row['id'] in match_ids]
+        rx_ids = match_ids | {row['id'] for row in targets}
+        checks = [row for row in context['pharmacy_checks'] if row['target'] in rx_ids]
+        source_ids = set(_sources_in([finding, affected, *related.values(), *targets, *checks]))
+        focus.append({
+            'finding_id': finding['finding_id'], 'affected': affected, 'related_items': list(related.values()),
+            'pharmacy_targets': targets, 'pharmacy_checks': checks,
+            'patient_spans': [row for row in context['patient_spans'] if row['id'] in source_ids],
+            'evidence': [row for row in context['evidence'] if row['id'] in source_ids],
+        })
+    return focus
 
 
 @dataclass(frozen=True)

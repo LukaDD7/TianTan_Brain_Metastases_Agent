@@ -3,6 +3,7 @@ import pytest
 from mdt_v10.llm import LLMCallError
 from mdt_v10_multi.budget import INITIAL_STAGES
 from mdt_v10_multi.pipeline import digest, run_mdt
+from mdt_v10_multi.validation import molecular_result_problems
 
 from test_evidence import PlannedProvider, action, candidate, manifest
 from test_execution import PATIENT, ScriptedProvider, assert_annotated_draft, config, read
@@ -19,7 +20,11 @@ class RevisingProvider(ScriptedProvider):
         if stage == 'evidence_auditor':
             response['findings'] = [MAJOR]
         if stage == 'revise':
-            response = {'current_status': [{'target_id': context['draft_to_revise']['current_status'][0]['target_id'], 'replacement': {'statement': 'Corrected as described in the fixture.', 'p_refs': ['P0001']}, 'reason': 'Fixture correction'}]}
+            response = {'current_status': [{
+                'target_id': context['draft_to_revise']['current_status'][0]['target_id'],
+                'replacement': {'statement': 'Corrected as described in the fixture.', 'p_refs': ['P0001']},
+                'reason': 'Fixture correction', 'finding_ids': ['F001'],
+            }]}
         if stage == 're_review':
             response['resolved_finding_ids'] = ['F001']
         return response
@@ -157,11 +162,37 @@ def test_default_actions_require_the_correct_number_and_complete_unit():
 
 @pytest.mark.parametrize('target', ['specialists/primary_oncology', 'report'])
 def test_unchanged_specialist_major_findings_keep_default_report_restricted(tmp_path, target):
-    provider = RevisingProvider({'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S003' if target.startswith('specialists/') else target}]}]})
+    def unrelated_edit(context):
+        return {'current_status': [{
+            'target_id': context['draft_to_revise']['current_status'][0]['target_id'],
+            'replacement': {'statement': 'Unrelated fixture wording.', 'p_refs': ['P0001']},
+            'reason': 'Unrelated wording change',
+        }]}
+
+    provider = RevisingProvider({
+        'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S003' if target.startswith('specialists/') else target}]}],
+        'revise': [unrelated_edit],
+    })
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert result.report.status == 'restricted'
     assert result.report.review_status == 'major_findings'
     assert read(result, 'drafts/revision_review.json')['unresolved_prior_findings'][0]['target'] == target
+
+
+@pytest.mark.parametrize(('source', 'excerpt', 'status', 'supported'), [
+    ('脑组织ALK阴性', '脑组织ALK阴性', 'negative', True),
+    ('脑组织 EGFR阴性但ALK结果待报告', '脑组织 EGFR阴性但ALK结果待报告', 'negative', False),
+    ('无法确认脑组织 ALK阴性', '脑组织 ALK阴性', 'negative', False),
+    ('脑组织未行ALK检测', '脑组织未行ALK检测', 'not_performed', True),
+    ('脑组织未行EGFR检测且ALK结果待回报', '脑组织未行EGFR检测且ALK结果待回报', 'not_performed', False),
+    ('肺组织ALK阳性。脑组织未取材。', None, 'positive', False),
+    ('脑组织ALK阳性。肺组织未取材。', None, 'positive', True),
+    ('脑组织未检出 ALK', None, 'positive', False),
+])
+def test_molecular_status_uses_claimed_marker_and_specimen_in_original_assertion(source, excerpt, status, supported):
+    row = {'alteration': 'ALK', 'specimen': '脑组织', 'statement': 'Fixture result.', 'p_refs': ['P0001'],
+           'result_status': status, 'status_excerpt': excerpt}
+    assert (not list(molecular_result_problems(row, ('results', 0), {'P0001': source}))) is supported
 
 
 def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default_report(tmp_path):

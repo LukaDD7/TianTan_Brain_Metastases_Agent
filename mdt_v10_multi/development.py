@@ -15,7 +15,8 @@ from .evidence import EvidenceAccess
 from .interface import LocalReferences
 from .models import (Foundation, Local, MDTDraft, PharmacyDeltaOutput, Preparation, ReviewRecord,
                      RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
-from .pharmacy import action_statuses, bind_delta_isolations, collect_targets, delta_targets, supplement_reconciliation
+from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
+                       delta_targets, supplement_reconciliation)
 from .pipeline import PROMPTS, PREPARATION_UNAVAILABLE, Run, digest, stage_prompt
 from .transport import decode_json, safe_id
 from .validation import validate_refs
@@ -179,8 +180,16 @@ class RunArchive:
             targets = collect_targets(prepared, upstream)
             pharmacy = next((r.opinion for r in run.specialists if r.record.role == 'oncology_pharmacy'), None)
             if pharmacy and pharmacy.execution_status == 'completed':
-                targets, _ = supplement_reconciliation(prepared, upstream, pharmacy.specialty_details, targets,
-                                                       {item.id: item for item in run.retrieval.registry.items})
+                evidence = {item.id: item for item in run.retrieval.registry.items}
+                targets, _ = supplement_reconciliation(prepared, upstream, pharmacy.specialty_details, targets, evidence)
+                path = 'roles/oncology_pharmacy/reconciliation.json'
+                archived = self.read(path) if (self.path / path).is_file() else {}
+                prior_targets = {row['id']: PharmacyTarget.model_validate(row) for row in archived.get('targets', ())}
+                unchanged = {target.id for target in targets if target == prior_targets.get(target.id)}
+                checked = [check for check in pharmacy.specialty_details.checks if check.target in unchanged]
+                run.reconciliation_checks = complete_checks(checked, targets, evidence)
+                if archived:
+                    run.write(path, archived)
             run.pharmacy_targets = targets
         return prepared, {row.role for row in run.retrieval.records}
 
@@ -191,25 +200,57 @@ class RunArchive:
         self.copy_role(run, 'orchestrator', chair, record)
         run.origin['reused_outputs']['orchestrator'] = record.output_sha256
         draft = MDTDraft.model_validate(self.read('drafts/initial.json'))
+        archived_hash = digest(draft)
+        initial_hash = self.execution.get('initial_draft_sha256')
+        if initial_hash is not None and initial_hash != archived_hash:
+            raise ValueError('archived initial draft differs from its execution ledger')
         delta, delta_record = self.role('pharmacy_delta', PharmacyDeltaOutput)
-        if delta_record and delta_record.draft_sha256 == record.output_sha256:
-            run.delta_attempted = True
-            run.delta_targets = delta_targets(chair.actions, run.pharmacy_targets, owner='chair_delta')
-            if delta is not None:
-                run.delta_checks = delta.checks
-            if delta_record.isolated_items:
-                refs = LocalReferences(run.specialists, [*run.pharmacy_targets, *run.delta_targets], chair)
-                run.delta_isolations = bind_delta_isolations(delta_record.isolated_items, run.delta_targets, refs.by_id)
-            self.copy_role(run, 'pharmacy_delta', delta, delta_record)
-            run.origin['reused_outputs']['pharmacy_delta'] = delta_record.output_sha256
-        targets, checks = run.pharmacy_coverage()
-        expected = chair.model_copy(update={'actions': action_statuses(chair.actions, targets, checks)}) if delta is not None else chair
-        if (digest(draft) != digest(expected)
-                or self.execution.get('initial_draft_sha256') not in (None, digest(draft))):
-            raise ValueError('archived initial draft differs from its Chair and Pharmacy Delta outputs')
-        run.initial_draft_sha256 = digest(draft)
+        matched_delta = delta is not None and delta_record.draft_sha256 == record.output_sha256
+        runtime_fields = {'actions': {'__all__': {'pharmacy_match', 'pharmacy_review_status'}}}
+        if draft.model_dump(exclude=runtime_fields) != chair.model_dump(exclude=runtime_fields):
+            raise ValueError('archived initial draft differs from its Chair output')
+        if archived_hash != digest(chair) and initial_hash is None and self.execution.get('selected_draft_sha256') != archived_hash:
+            self.initial_review(draft)
+        if matched_delta:
+            self.restore_delta(run, chair, delta, delta_record)
+        run.initial_draft_sha256 = archived_hash
         run.write('drafts/initial.json', draft)
         return draft
+
+    def restore_delta(self, run, chair, delta, record):
+        targets = delta_targets(chair.actions, run.pharmacy_targets, owner='chair_delta')
+        refs = LocalReferences(run.specialists, [*run.pharmacy_targets, *targets], chair)
+        request_path = 'roles/pharmacy_delta/request_1.json'
+        if record.call_indices:
+            request, _ = self.first_reply('pharmacy_delta')
+        elif (self.path / request_path).is_file():
+            request = self.read(request_path)
+            if hashlib.sha256(request['prompt'].encode()).hexdigest() != record.input_sha256:
+                raise ValueError('reused Pharmacy Delta request differs from its stage record')
+        else:
+            return  # Older continuations retained the output without the scope proof.
+        archived = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])['pharmacy_targets']
+        binding_path = 'roles/pharmacy_delta/references.json'
+        binding = self.read(binding_path)
+        if (binding['run_id'] != self.execution['run_id'] or binding['stage'] != record.stage
+                or binding['draft_sha256'] != record.draft_sha256):
+            raise ValueError('archived Pharmacy Delta targets disagree with the execution binding')
+
+        def scopes(rows, labels):
+            return {labels[row['id']]: {k: v for k, v in row.items() if k not in ('id', 'action_ref')}
+                    for row in rows}
+
+        if scopes(archived, binding['targets']) != scopes(refs.pharmacy_view(targets), refs.by_id):
+            return  # The live continuation can request new checks on the changed scope.
+        if not {check.target for check in delta.checks} <= {target.id for target in targets}:
+            raise ValueError('archived Pharmacy Delta checks do not match their original targets')
+        run.delta_attempted = True
+        run.delta_targets, run.delta_checks = targets, delta.checks
+        run.delta_isolations = bind_delta_isolations(record.isolated_items, targets, binding['targets'])
+        self.copy_role(run, 'pharmacy_delta', delta, record)
+        run.write(request_path, request)
+        run.write(binding_path, {**binding, 'run_id': run.run_dir.name})
+        run.origin['reused_outputs']['pharmacy_delta'] = record.output_sha256
 
     def initial_review(self, draft):
         review = ReviewRecord.model_validate(self.read('drafts/initial_review.json'))
@@ -231,8 +272,12 @@ class ReplayRun(Run):
         request, reply = self.archive.first_reply(stage)
         self.active_stage = stage
         refs = refs if refs is not None else LocalReferences()
-        prompt = stage_prompt((PROMPTS / prompt_file).read_text(encoding='utf-8'), payload, stage, refs=refs)
-        if json.loads(prompt.partition(INPUT_SEPARATOR)[2]) != json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2]):
+        archived_context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        if stage == 'revise' and 'revision_focus' not in archived_context:
+            payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
+        prompt = stage_prompt((PROMPTS / prompt_file).read_text(encoding='utf-8'), payload, stage, refs=refs,
+                              focused=self.config.upstream_interface == 'focused')
+        if json.loads(prompt.partition(INPUT_SEPARATOR)[2]) != archived_context:
             raise ValueError('current stage context differs from the original reply context')
         recovery = self.candidate_recovery(stage, schema, refs, payload, check)
         wire = recovery.contract.schema.model_json_schema()
@@ -284,6 +329,9 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
         prepared, restored = archive.restore(run, stage, replay=replay) if archive else (None, set())
         initial = archive.initial_draft(run) if stage in {'evidence_auditor', 'revise'} else None
         prior = archive.initial_review(initial) if stage == 'revise' else None
+        if stage == 'evidence_auditor' and not replay:
+            targets, checks = run.pharmacy_coverage()
+            initial = initial.model_copy(update={'actions': action_statuses(initial.actions, targets, checks)})
         catalog = None
         if replay:
             run.archive = archive

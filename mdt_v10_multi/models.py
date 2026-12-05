@@ -113,11 +113,11 @@ class MedicationUse(StrictModel):
 
 
 class EvidenceParameter(StrictModel):
-    name: NonEmpty
-    value: NonEmpty
-    unit: str | None = None
-    e_refs: list[ERef] = Field(min_length=1)
-    conditions: list[NonEmpty] = Field(min_length=1)
+    name: NonEmpty = Field(description='Clinical measurement or execution quantity. Use a complete, specific name.')
+    value: NonEmpty = Field(description='Number, bound or range as supported by the cited passage. Put its unit separately.')
+    unit: str | None = Field(default=None, description='Exact supported unit or scale, such as ratio, mm, Gy or fractions.')
+    e_refs: list[ERef] = Field(min_length=1, description='Cite the passage giving this exact quantity in the applicable setting.')
+    conditions: list[NonEmpty] = Field(default_factory=list, description='Only context needed to apply this quantity. General clinical conditions belong in prerequisites.')
 
 
 class ActionProposal(StrictModel):
@@ -135,7 +135,7 @@ class ActionProposal(StrictModel):
     procedure: str | None = None
     pharmacy_procedure: ProcedureSafety | None = Field(default=None, description='Pharmaceutical safety scope of an actual procedure, if applicable.')
     pharmacy_conditions: list[NonEmpty] = Field(default_factory=list, description='Material drug and procedural safety conditions, including concurrent medicines, monitoring and administration timing.')
-    parameters: list[EvidenceParameter] = Field(default_factory=list)
+    parameters: list[EvidenceParameter] = Field(default_factory=list, description='Optional. Include only decision-relevant quantities directly supported by an E passage. Use prerequisites or decision gaps for other conditions.')
     pharmacy_review_status: PharmacyStatus = 'unreviewed'
 
     @model_validator(mode='before')
@@ -200,8 +200,11 @@ class OncologyDetails(StrictModel):
 class MolecularResult(PatientFinding):
     alteration: str | None = None
     specimen: str | None = None
-    assay: str | None = None
-    result_status: Literal['positive', 'negative', 'pending', 'not_tested', 'uncertain', 'unavailable']
+    assay: str | None = Field(default=None, description='Assay explicitly named in the cited patient record. Use its documented wording or null.')
+    result_status: Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
+                           'uncertain', 'unavailable', 'not_tested']
+    status_excerpt: NonEmpty | None = Field(default=None, exclude_if=lambda value: value is None,
+        description='Verbatim patient record for a negative result or unperformed test, naming the same marker or assay and any specified specimen.')
 
 
 class MolecularDetails(StrictModel):

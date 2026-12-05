@@ -3,25 +3,35 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from pydantic import ValidationError
+
 from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
 from .content import chair_content_problems
 from .models import (
-    ChairReadiness, ClinicalRoles, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
+    ChairReadiness, ClinicalRoles, EvidenceParameter, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
 )
-from .pharmacy import missing_surgical_target, undefined_regimen
+from .pharmacy import missing_procedure_target, needs_pharmacy_review, undefined_regimen
 from .validation import LocalError, Problem, action_reason_problem, decision_content_problem
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
-NUMBER = r'[0-9]+(?:\.[0-9]+)?'
-RANGE_SEPARATOR = r'\s*[-–—~～至]\s*'
-QUANTITY = re.compile(rf'(?:[<>≤≥≈]=?\s*)?({NUMBER})(?:{RANGE_SEPARATOR}({NUMBER}))?')
+NUMBER = r'[+\-−]?[0-9]+(?:\.[0-9]+)?'
+RANGE_SEPARATOR = r'(?:\s*[-–—~～至]\s*|\s+to\s+)'
+QUANTITY = re.compile(rf'([<>≤≥≈]=?)?\s*({NUMBER})(?:{RANGE_SEPARATOR}({NUMBER}))?')
+COMPARATORS = {
+    '<': r'<(?![=])|\bless than\b|\bbelow\b|(?<!不)小于|(?<!不)低于',
+    '<=': r'<=|≤|\bless than or equal to\b|\bat most\b|\bup to\b|不超过|不大于',
+    '>': r'>(?![=])|\bgreater than\b|\babove\b|(?<!不)大于|高于',
+    '>=': r'>=|≥|\bgreater than or equal to\b|\bat least\b|不少于|不低于|不小于',
+    '≈': r'≈|\bapproximately\b|\babout\b|约',
+}
+BOUND_PREFIX = re.compile(r'(?:' + '|'.join(COMPARATORS.values()) + r'|[=+\-−])\s*$')
 UNIT_ALIASES = (
     ('month', 'months', '月', '个月'), ('week', 'weeks', '周'), ('day', 'days', '天', '日'),
     ('hour', 'hours', '小时'), ('gy', '戈瑞'), ('cgy', '厘戈瑞'), ('fraction', 'fractions', '次', '分次'),
-    ('mg', '毫克'), ('mcg', 'μg', 'ug', '微克'), ('g', '克'), ('ml', '毫升'),
+    ('mg', '毫克'), ('mcg', 'μg', 'ug', '微克'), ('g', '克'), ('ml', '毫升'), ('mm', '毫米'), ('cm', '厘米'),
 )
 EXEC_PARAMETER = re.compile(
     r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g(?!\s*/\s*l(?![a-z]))|mL|Gy|cGy|IU|U|fractions?|毫克|微克|克|毫升|戈瑞|次/日|次/天|分次)'
@@ -30,6 +40,19 @@ EXEC_PARAMETER = re.compile(
 )
 DIRECTIVE = re.compile(r'\b(?:administer|apply|prescribe|give|start|hold|resume|take|deliver|execute)\b|'
                        r'应予|建议|给予|予以|口服|静滴|注射|开立|开始|维持|暂停|恢复|实施|安排|照射|给药')
+DECISION_QUANTITY = re.compile(
+    rf'(?:[<>≤≥≈]=?\s*{NUMBER}|(?<![a-z0-9.]){NUMBER}(?:{RANGE_SEPARATOR}{NUMBER})?\s*'
+    r'(?:mg|mcg|[μu]g|g(?!\s*/\s*l(?![a-z]))|ml|gy|cgy|iu|mm|cm|%|fractions?|'
+    r'months?|weeks?|days?|hours?|毫克|微克|克|毫升|戈瑞|毫米|厘米|分次|次(?!要|数)|周|天|小时|个月))(?![a-z\d])'
+)
+HISTORICAL_QUANTITY = re.compile(
+    r'既往|曾|病历|原文|已记录|已照射|旧计划|影像显示|测得|现测|目前|现有|由.*(?:至|增|缩)|'
+    r'\b(?:historical|documented|prior|measured|reported|current)\b')
+THRESHOLD_OR_PLAN = re.compile(
+    r'阈值|安全间距|达到|低于|高于|不少于|不超过|间隔|疗程|分次|分割|必要时|若|一旦|'
+    r'\b(?:threshold|cutoff|clearance|limit|within|at least|if|every|after|above|below)\b')
+CLINICAL_CLAUSE = re.compile(r'[。；;，,\n]|(?<!\d)\.|\.(?!\d)')
+ACTION_PROSE = ('action', 'procedure', 'rationale', 'prerequisites', 'alternatives', 'pharmacy_conditions', 'risks')
 
 
 def normalized_text(value):
@@ -55,7 +78,24 @@ def draft_has_unstructured_instruction(draft, patient):
     prose = draft.model_dump(exclude={'timeline', 'actions', 'sequence'})
     return (has_unstructured_instruction(prose)
             or observations_have_instruction(draft.timeline, patient)
-            or any(contains_exec_parameter(step.statement) for step in draft.sequence))
+            or any(_operational_quantity(row.statement, _patient_text(row.p_refs or list(patient), patient),
+                                         contextual_fact=True) for row in draft.current_status)
+            or any(_operational_quantity(step.statement, _patient_text(step.p_refs, patient))
+                   for step in draft.sequence))
+
+
+def retain_linked_actions(draft, actions):
+    """Retain complete coordination groups when some of their actions are withheld."""
+    links = [set(step.action_ids) for step in [*draft.sequence, *draft.decision_gaps]]
+    remaining = {action.action_id for action in actions}
+    withheld = {action.action_id for action in draft.actions} - remaining
+    while True:
+        affected = set().union(*(group for group in links if group & withheld))
+        if affected <= withheld:
+            break
+        withheld.update(affected)
+    remaining -= withheld
+    return [action for action in actions if action.action_id in remaining]
 
 
 def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
@@ -67,11 +107,98 @@ def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
         return False
     aliases = next((aliases for aliases in UNIT_ALIASES if unit in aliases), (unit,))
     marker = '|'.join(re.escape(alias).replace(r'\ ', r'\s*') for alias in aliases)
-    low, high = match.groups()
-    quantity = re.escape(low) + (RANGE_SEPARATOR + re.escape(high) if high else '')
-    unit_pattern = rf'\s*(?:{marker})(?![A-Za-z0-9/%]|\s*[/每])' if unit else ''
-    pair = re.compile(rf'(?<![\d.]){quantity}(?![\d.]){unit_pattern}')
-    return any(pair.search(normalized_text(evidence[ref].excerpt)) for ref in parameter.e_refs)
+    comparator, low, high = match.groups()
+    comparator = {'≤': '<=', '≥': '>='}.get(comparator, comparator)
+    prefix = COMPARATORS.get(comparator, re.escape(comparator or ''))
+    quantity = (rf'(?:{prefix})\s*' if prefix else '') + re.escape(low)
+    if high:
+        quantity += RANGE_SEPARATOR + re.escape(high)
+    # A slash before a number can separate a total dose from its fraction count.
+    unit_pattern = rf'\s*(?:{marker})(?![a-z0-9%]|\s*(?:/(?!\s*\d)|每))' if unit else ''
+    pair = re.compile(rf'(?<![\d.a-z+\-−]){quantity}(?![\d.]){unit_pattern}')
+    for ref in parameter.e_refs:
+        if ref not in evidence:
+            continue
+        item = evidence[ref]
+        excerpt = normalized_text(item['excerpt'] if isinstance(item, dict) else item.excerpt)
+        for occurrence in pair.finditer(excerpt):
+            before = excerpt[:occurrence.start()]
+            if BOUND_PREFIX.search(before) or re.search(rf'\d\s*(?:{marker})?{RANGE_SEPARATOR}$', before):
+                continue
+            if re.match(rf'{RANGE_SEPARATOR}{NUMBER}', excerpt[occurrence.end():]):
+                continue
+            return True
+    return False
+
+
+def _patient_text(refs, patient):
+    return [normalized_text(patient[ref]) for ref in (refs if isinstance(refs, list) else [])
+            if isinstance(ref, str) and ref in patient]
+
+
+def _operational_quantity(text, cited_patient, *, contextual_fact=False):
+    for clause in CLINICAL_CLAUSE.split(normalized_text(text)):
+        numbers = list(DECISION_QUANTITY.finditer(clause))
+        if not numbers and not contains_exec_parameter(clause):
+            continue
+        if (numbers and (contextual_fact or HISTORICAL_QUANTITY.search(clause))
+                and not (DIRECTIVE.search(clause) or THRESHOLD_OR_PLAN.search(clause))
+                and all(any(re.search(rf'(?<![\d.]){re.escape(number.group())}(?![\da-z])', span)
+                            for span in cited_patient) for number in numbers)):
+            continue
+        return True
+    return False
+
+
+def action_quantity_problems(row, path, evidence, patient):
+    """Check intake using the same sources visible to the proposal. Meaning is independently reviewed."""
+    refs = list(patient) if row.get('source_status') == 'unresolved' else row.get('p_refs')
+    patient_text = _patient_text(refs, patient)
+    for field in ACTION_PROSE:
+        value = row.get(field)
+        if field == 'procedure' and isinstance(value, dict):
+            value = value.get('name')
+        texts = value if isinstance(value, list) else [value]
+        if any(isinstance(item, str) and _operational_quantity(item, patient_text, contextual_fact=field == 'rationale')
+               for item in texts):
+            yield Problem((*path, field), 'Keep the clinical action and qualitative conditions. Remove unsupported '
+                          'operational numbers from this field. Use a structured quantity only with direct E support.',
+                          isolate=path, category='operational_quantity')
+    if not isinstance(row.get('parameters'), list):
+        return
+    for raw in row['parameters']:
+        try:
+            parameter = EvidenceParameter.model_validate(raw)
+        except ValidationError:
+            continue  # Type and source-reference errors are collected by the wire validator.
+        if (not _parameter_has_numeric_support(parameter, evidence, require_unit=True)
+                or any(_operational_quantity(text, ()) for text in [parameter.name, *parameter.conditions])):
+            yield Problem((*path, 'parameters'), 'Use only a decision-relevant numeric value or range with its unit '
+                          'explicitly in a cited E passage. Keep qualitative conditions in prerequisites. Remove '
+                          'unsupported quantities from the entire action and keep the source or safety gap visible.',
+                          list[EvidenceParameter], path, category='quantity_source')
+            break
+
+
+def radiation_plan_quantity_problems(row, path, evidence):
+    for field in ('total_dose', 'dose_per_fraction', 'fractions'):
+        if row.get(field) is None:
+            continue
+        try:
+            parameter = EvidenceParameter.model_validate(row[field])
+        except ValidationError:
+            continue
+        if (not _parameter_has_numeric_support(parameter, evidence, require_unit=True)
+                or any(_operational_quantity(text, ()) for text in [parameter.name, *parameter.conditions])):
+            yield Problem((*path, field), 'Supply a directly supported quantity and qualitative conditions, or use null.',
+                          EvidenceParameter | None, path, category='quantity_source')
+
+
+def sequence_quantity_problems(step, path, patient):
+    refs = list(patient) if step.source_status == 'unresolved' else step.p_refs
+    if _operational_quantity(step.statement, _patient_text(refs, patient)):
+        yield Problem((*path, 'statement'), 'Describe clinical sequencing and qualitative triggers. Keep unverified '
+                      'dose, intervals and thresholds out of the coordination text.', category='operational_quantity')
 
 
 def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, authorized_not_applicable=(),
@@ -151,10 +278,12 @@ def validate_draft_structure(draft):
         raise LocalError(*problems)
 
 
-def action_needs_limitation(action, evidence, clinical_as_of):
+def action_needs_limitation(action, evidence, clinical_as_of, patient=None):
     if getattr(action, 'source_status', None) == 'unresolved':
         return True
-    if missing_surgical_target(action) or undefined_regimen(action):
+    if missing_procedure_target(action) or undefined_regimen(action):
+        return True
+    if action.pharmacy_review_status == 'not_applicable' and needs_pharmacy_review(action):
         return True
     if action.pharmacy_review_status in {'unreviewed', 'conditional', 'unsafe'}:
         return True
@@ -164,22 +293,27 @@ def action_needs_limitation(action, evidence, clinical_as_of):
     if any(not _parameter_has_numeric_support(parameter, evidence, require_unit=high_risk)
            for parameter in action.parameters):
         return True
-    operational_text = [action.action, action.procedure, action.rationale, *action.prerequisites, *action.alternatives,
-                        *action.pharmacy_conditions,
-                        *action.risks,
-                        *(condition for param in action.parameters for condition in param.conditions)]
-    if any(contains_exec_parameter(text) for text in operational_text):
+    if patient is None:
+        # Standalone and historical callers without a P snapshot still check execution directives.
+        if any(contains_exec_parameter(text) for field in ACTION_PROSE
+               for text in ([getattr(action, field)] if field in ('action', 'procedure', 'rationale')
+                            else getattr(action, field))):
+            return True
+    elif any(action_quantity_problems(action.model_dump(), (), evidence, patient)):
+        return True
+    if any(_operational_quantity(text, ()) for param in action.parameters for text in [param.name, *param.conditions]):
         return True
     cutoff = latest_date(clinical_as_of)
     if cutoff:
         refs = set(action.e_refs) | {ref for param in action.parameters for ref in param.e_refs}
-        if any((published := latest_date(evidence[ref].publication_date)) and published > cutoff for ref in refs):
+        if any(ref not in evidence or ((published := latest_date(evidence[ref].publication_date)) and published > cutoff)
+               for ref in refs):
             return True
     return False
 
 
-def restrict_actions(actions, evidence, clinical_as_of):
-    return [action for action in actions if not action_needs_limitation(action, evidence, clinical_as_of)]
+def restrict_actions(actions, evidence, clinical_as_of, patient=None):
+    return [action for action in actions if not action_needs_limitation(action, evidence, clinical_as_of, patient)]
 
 
 def source_matches(item, patient):

@@ -9,9 +9,34 @@ from pydantic import Field
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import StrictModel
 
-from .evidence import LABEL_ALIASES, label_identity, matches_label_form, normalized
+from .evidence import LABEL_ALIASES, LABEL_DRUGS, label_identity, matches_label_form, normalized
 from .models import DrugComponent, EvidenceParameter, MDTAction, MedicationUse, PRef, PharmacyCheck, PharmacyMatch, ProcedureSafety
 from .validation import LocalError, pharmacy_check_problems
+
+
+MEDICATION_CLASS = re.compile(
+    r'糖皮质激素|皮质(?:类固醇|激素)|类固醇|抗癫痫(?:药|治疗)|抗凝(?:药|剂|治疗)|抗血小板(?:药|治疗)|'
+    r'降颅压药|镇痛药|止吐药|(?:靶向|免疫|全身|脱水|激素|鞘内)治疗|化疗|化学治疗|'
+    r'\b(?:corticosteroid|glucocorticoid|steroid|anticonvulsant|antiepileptic|anticoagulant|'
+    r'antiplatelet|antiemetic|analgesic)s?\b|\b(?:chemotherapy|immunotherapy|targeted therapy|systemic therapy)\b',
+    re.IGNORECASE,
+)
+NAMED_MEDICATION = re.compile(
+    '|'.join(re.escape(name) for name in LABEL_ALIASES if not name.isascii())
+    + r'|\b(?:' + '|'.join(re.escape(name) for name in sorted(LABEL_DRUGS | LABEL_ALIASES.keys())
+                         if name.isascii()) + r')\b', re.IGNORECASE)
+CONTRAST_EXPOSURE = re.compile(
+    r'增强\s*(?:MRI|MR\b|CT)|(?:MRI|MR\b|CT)\s*增强|对比剂|造影剂|含钆|'
+    r'\b(?:contrast[- ]enhanced|gadolinium|contrast media|with contrast|DSC|DCE)\b', re.IGNORECASE)
+PERFUSION_IMAGING = re.compile(r'灌注(?:成像|检查|序列|\s*(?:MRI|MR\b|CT))|(?:MRI|MR\b|CT).*灌注|'
+                               r'\b(?:perfusion|PWI)\b', re.IGNORECASE)
+NONCONTRAST = re.compile(r'无增强|不增强|无(?:需)?对比剂|不使用(?:钆)?对比剂|平扫|动脉自旋标记|'
+                         r'\b(?:non[- ]?contrast|without contrast|ASL)\b', re.IGNORECASE)
+RECORD_REVIEW = re.compile(r'^\s*(?:(?:优先|尽快|紧急|先行?|应先)?(?:调阅|调取|查阅|复阅|阅片|复核既往)|'
+                           r'(?:review|retrieve|obtain)\b.*\b(?:records?|prior|previous|archived)\b)', re.IGNORECASE)
+NEW_EXPOSURE = re.compile(r'加做|安排|行(?:头颅|颅脑|脑|增强)|复查|补做|补充检查|给予|拟用|用药|'
+                          r'\b(?:order|perform|repeat|administer|prescribe|start|resume)\b', re.IGNORECASE)
+ACTION_CLAUSE = re.compile(r'[。；;，,\n]|\b(?:then|followed by)\b|必要时|如需', re.IGNORECASE)
 
 
 class MedicationReport(StrictModel):
@@ -115,7 +140,7 @@ def action_targets(actions, owner):
     for index, action in enumerate(actions):
         local_id = getattr(action, 'action_id', None)
         prefix = f'{owner}/actions/{local_id or index}'
-        procedure_safety = action.pharmacy_procedure
+        procedure_safety = explicit_procedure_scope(action.procedure) or action.pharmacy_procedure
         scope = dict(action_path=prefix, context=action.action, regimen=action.components, parameters=action.parameters,
                      procedure=action.procedure if procedure_safety else None, procedure_safety=procedure_safety,
                      pharmacy_conditions=action.pharmacy_conditions, prerequisites=action.prerequisites, p_refs=action.p_refs,
@@ -152,9 +177,15 @@ def supplement_reconciliation(prepared, upstream, pharmacist, original_targets, 
 def target_key(target):
     components = tuple(sorted(component_key(component) for component in target.components))
     regimen = tuple(sorted(component_key(component) for component in target.regimen))
-    parameters = tuple(sorted((normalized(param.name), normalized(param.value), normalized(param.unit))
+    parameters = tuple(sorted((normalized(param.name), normalized(param.value), normalized(param.unit),
+                               safety_conditions(param.conditions))
                               for param in target.parameters))
-    return target.kind, components, regimen, parameters, target.procedure_safety, normalized(target.procedure)
+    return (target.kind, components, regimen, parameters, target.procedure_safety, normalized(target.procedure),
+            safety_conditions(target.pharmacy_conditions))
+
+
+def safety_conditions(values):
+    return tuple(sorted({normalized(value) for value in values}))
 
 
 def identified_name(name):
@@ -170,6 +201,26 @@ def identified_name(name):
     }
 
 
+def identified_component(component):
+    return identified_name(component.name) and not MEDICATION_CLASS.fullmatch(normalized(component.name))
+
+
+def _intervention_clauses(text):
+    return (part for part in ACTION_CLAUSE.split(text or '')
+            if part.strip() and (not RECORD_REVIEW.search(part) or NEW_EXPOSURE.search(part)))
+
+
+def _procedure_exposure(text, *, include_unspecified_perfusion):
+    return any(CONTRAST_EXPOSURE.search(NONCONTRAST.sub('', part))
+               or (include_unspecified_perfusion and PERFUSION_IMAGING.search(part) and not NONCONTRAST.search(part))
+               for part in _intervention_clauses(text))
+
+
+def explicit_procedure_scope(procedure):
+    if _procedure_exposure(procedure, include_unspecified_perfusion=False):
+        return 'contrast'
+
+
 def _names_in(excerpt, names):
     normalized_excerpt = normalized(excerpt)
     return bool(names) and all(identified_name(name) and
@@ -178,7 +229,7 @@ def _names_in(excerpt, names):
 
 
 def _sourced_check(target, check, evidence):
-    if any(not identified_name(c.name) for c in [*target.components, *target.regimen]):
+    if any(not identified_component(c) for c in [*target.components, *target.regimen]):
         return False
     if target.kind == 'actual_medication':
         return all(set(row.medication.p_refs) & set(check.p_refs) for row in target.medication_reports)
@@ -247,7 +298,7 @@ def complete_checks(checks, targets, evidence, *, field=('checks',)):
 
 
 def _matching_groups(required, targets):
-    if any(not identified_name(c.name) for target in required for c in target.regimen):
+    if any(not identified_component(c) for target in required for c in target.regimen):
         return []
     by_path = {}
     for target in targets:
@@ -258,20 +309,54 @@ def _matching_groups(required, targets):
             for available in by_path.values() if keys <= available.keys()]
 
 
-def missing_surgical_target(action):
-    return bool(action.pharmacy_procedure and not identified_name(action.procedure)
-                or action.kind == 'surgery' and action.intent in {'consider', 'conditional'}
-                and not (identified_name(action.procedure) and action.pharmacy_procedure))
+def missing_procedure_target(action):
+    procedure = action.procedure
+    if action.pharmacy_procedure and not identified_name(procedure):
+        return True
+    if action.intent not in {'consider', 'conditional'}:
+        return False
+    if action.kind == 'surgery':
+        return not (identified_name(procedure) and action.pharmacy_procedure)
+    inferred_scope = explicit_procedure_scope(procedure)
+    if any(_procedure_exposure(value, include_unspecified_perfusion=True)
+           for value in action.alternatives):
+        return True
+    possible_exposures = [action.action, *(value for value in action.prerequisites if NEW_EXPOSURE.search(value))]
+    if not (inferred_scope or action.pharmacy_procedure == 'contrast') and any(
+            _procedure_exposure(value, include_unspecified_perfusion=False) for value in possible_exposures):
+        return True
+    if identified_name(procedure) and (inferred_scope or action.pharmacy_procedure or NONCONTRAST.search(procedure)):
+        return False
+    return any(_procedure_exposure(value, include_unspecified_perfusion=True)
+               for value in (action.action, procedure, *action.prerequisites))
 
 
 def needs_pharmacy_review(action):
     return bool(action.components or action.pharmacy_procedure or action.pharmacy_conditions
-                or getattr(action, 'pharmacy_change', None) or missing_surgical_target(action)
+                or explicit_procedure_scope(action.procedure)
+                or getattr(action, 'pharmacy_change', None) or missing_procedure_target(action)
                 or undefined_regimen(action))
 
 
 def undefined_regimen(action):
-    return action.kind == 'systemic' and action.intent in {'consider', 'conditional'} and not action.components
+    if action.components:
+        if not all(map(identified_component, action.components)):
+            return True
+        covered = {component_key(component)[0] for component in action.components}
+        for value in action.alternatives:
+            for part in _intervention_clauses(value):
+                named = {LABEL_ALIASES.get(normalized(match[0]), normalized(match[0]))
+                         for match in NAMED_MEDICATION.finditer(part)}
+                if named - covered or (not named and MEDICATION_CLASS.search(part)):
+                    return True
+        return False
+    if action.intent not in {'consider', 'conditional'}:
+        return False
+    return action.kind == 'systemic' or any(
+        MEDICATION_CLASS.search(part) or NAMED_MEDICATION.search(part)
+        for value in (action.action, *action.alternatives)
+        for part in _intervention_clauses(value)
+    )
 
 
 def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
@@ -294,7 +379,7 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
                 reviewed_path = f'chair_delta/actions/{required_action.action_id}'
                 compatible = [target for target in targets if target.action_path == reviewed_path]
 
-        identified = not (missing_surgical_target(required_action) or undefined_regimen(required_action))
+        identified = not (missing_procedure_target(required_action) or undefined_regimen(required_action))
         for group in _matching_groups(required, compatible) if required and identified else ():
             if not all(target.id in by_id for target in group):
                 continue

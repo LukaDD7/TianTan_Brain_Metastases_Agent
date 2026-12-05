@@ -87,6 +87,91 @@ def disposition_problems(differences, dispositions, active, allowed):
 
 
 INLINE_REF = re.compile(r'(?<![A-Za-z0-9])([PE]\d{4})(?![A-Za-z0-9])')
+TEST_NOT_PERFORMED = re.compile(
+    r'未(?:行|做|进行|开展|接受).{0,24}(?:检测|测序|活检|NGS|PCR|FISH|免疫组化)|'
+    r'(?:检测|测序|NGS|PCR|FISH|免疫组化).{0,12}(?:未做|未进行|未开展)|'
+    r'\b(?:not (?:tested|performed|done)|testing was not performed)\b', re.IGNORECASE)
+SPECULATIVE_ASSAY = re.compile(
+    r'(?:可能|疑似|推测|或为).{0,18}(?:免疫组化|测序|蛋白|RNA|NGS|PCR|FISH|检测方法)|'
+    r'(?:may|might|likely)\b.{0,25}\b(?:IHC|PCR|NGS|FISH|sequencing)\b', re.IGNORECASE)
+STATUS_CLAUSE = re.compile(r'[。；;！？!?\n]|\.(?=\s|$)|但(?:是)?|而|且|\b(?:but|whereas|however|while)\b', re.IGNORECASE)
+STATUS_UNCERTAINTY = re.compile(r'无法(?:确认|判断)|不能(?:确认|判定|排除)|不确定|疑似|疑为|假设|如果|'
+                                r'\b(?:cannot confirm|cannot rule out|unclear whether|suspected|if|might)\b', re.IGNORECASE)
+STATUS_CONNECTOR = (r'\s*(?:(?:检测|测序|结果|表达|呈|提示|为|显示)\s*|'
+                    r'(?:test(?:ing)?|result(?:s)?|expression|was|were|is|reported as)\b\s*)*[:：=]?\s*')
+RESULT_STATUS = {
+    'positive': (r'(?<!未)检出|(?<!未)检测到|(?<!not )\bdetected\b',
+                 r'阳性|检出|\(\s*\+\s*\)|\b(?:positive|detected)\b'),
+    'negative': (r'未检出|未发现|\bnot detected\b',
+                 r'阴性|未检出|野生型|\(\s*[-−]\s*\)|\b(?:negative|not detected|wild[- ]type)\b'),
+    'pending': (r'等待|待(?:行|查)|\bpending\b', r'待(?:报告|回报|出结果|行|查)|尚待|\b(?:pending|awaited)\b'),
+    'not_performed': (r'未(?:行|做|进行|开展|接受|测)|\b(?:no testing for|did not test)\b',
+                      r'未(?:做|行|检测|进行|开展)|\bnot (?:tested|performed|done)\b'),
+}
+
+
+def _status_subject(text, name):
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+    start = r'(?<![a-z0-9])' if re.match(r'[a-z0-9]', name, re.IGNORECASE) else ''
+    end = r'(?![a-z0-9])' if re.search(r'[a-z0-9]$', name, re.IGNORECASE) else ''
+    return re.search(start + re.escape(name) + end, text, re.IGNORECASE)
+
+
+def _test_status_supported(row, quote, source, status):
+    subject = row.get('alteration') or row.get('assay')
+    if not subject or quote is not None and not isinstance(quote, str):
+        return False
+    qualifiers = [row[field] for field in ('assay', 'specimen') if row.get(field)]
+    prefix, suffix = RESULT_STATUS[status]
+    for span in source:
+        if quote is not None and quote not in span:
+            continue
+        snippets = STATUS_CLAUSE.split(quote) if quote is not None else [None]
+        for clause in STATUS_CLAUSE.split(span):
+            if STATUS_UNCERTAINTY.search(clause):
+                continue
+            for snippet in snippets:
+                excerpt = clause if snippet is None else snippet.strip()
+                if not excerpt or excerpt not in clause or not all(_status_subject(excerpt, name) for name in qualifiers):
+                    continue
+                match = _status_subject(excerpt, subject)
+                if match is None:
+                    continue
+                before, after = excerpt[:match.start()], excerpt[match.end():]
+                assay = row.get('assay')
+                if assay and assay != subject:
+                    after = re.sub(r'^\s*' + re.escape(assay), '', after, count=1, flags=re.IGNORECASE)
+                if (re.search(rf'(?:{prefix})\s*$', before, re.IGNORECASE)
+                        or re.match(rf'{STATUS_CONNECTOR}(?:{suffix})', after, re.IGNORECASE)):
+                    return True
+    return False
+
+
+def molecular_result_problems(row, path, patient):
+    refs = row.get('p_refs')
+    source = [patient[ref] for ref in (refs if isinstance(refs, list) else [])
+              if isinstance(ref, str) and ref in patient]
+    status, quote = row.get('result_status'), row.get('status_excerpt')
+    statement, assay = row.get('statement'), row.get('assay')
+    reasons = []
+    if isinstance(assay, str) and not any(_status_subject(span, assay) for span in source):
+        reasons.append('Use the documented assay name or null.')
+    if isinstance(statement, str) and SPECULATIVE_ASSAY.search(statement) and not any(statement in span for span in source):
+        reasons.append('Keep hypothetical assay methods in an explicitly conditional assessment or decision gap.')
+    if status == 'not_documented' and row.get('certainty', 'reported') != 'uncertain':
+        reasons.append('Use uncertain for an undocumented test or result.')
+    asserted = 'not_performed' if status == 'not_tested' else status
+    if isinstance(asserted, str) and asserted in RESULT_STATUS:
+        if (asserted in ('negative', 'not_performed') and not quote
+                or not _test_status_supported(row, quote, source, asserted)):
+            reasons.append('Quote the verbatim status assertion in status_excerpt, including the same marker or '
+                           'assay and the stated specimen. If the matching assertion is absent, report the result as unknown.')
+    if isinstance(statement, str) and status not in ('not_performed', 'not_tested') and TEST_NOT_PERFORMED.search(statement):
+        reasons.append('Keep the statement and status consistent. Describe absent documentation as unknown.')
+    if reasons:
+        yield Problem(path, ' '.join(reasons), isolate=path, category='molecular_fact')
 
 
 def validate_refs(value, patient_ids, evidence_ids):

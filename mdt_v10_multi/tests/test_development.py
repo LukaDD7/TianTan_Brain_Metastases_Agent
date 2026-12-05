@@ -40,9 +40,9 @@ def test_focused_pharmacy_verifies_exposure_from_original_sources(
         return value
 
     gateway = WorkflowGateway(monkeypatch, reply)
-    gateway.prompts[(PROMPTS / 'prepare_focused.md').read_text()] = 'prepare'
+    gateway.prompts[(PROMPTS / 'prepare_focused.md').read_text().rstrip()] = 'prepare'
     for role in ('neurosurgery', 'radiation', 'oncology_pharmacy'):
-        gateway.prompts[(PROMPTS / 'roles' / f'{role}_focused.md').read_text()] = role
+        gateway.prompts[(PROMPTS / 'roles' / f'{role}_focused.md').read_text().rstrip()] = role
     settings = MultiConfig(api_base='https://workflow.invalid/v1', external_tools=[],
                            guideline_manifest=str(FIXTURES / 'manifest.json'), chair_interface='legacy')
     result = run_fixture(tmp_path, settings=settings)

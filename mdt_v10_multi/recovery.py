@@ -20,11 +20,14 @@ from .chair_schema import ChairSynthesis
 from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, vocabulary
+from .decision import DRAFT_SECTIONS
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
+from .safety import action_quantity_problems, radiation_plan_quantity_problems
 from .validation import (LocalError, Problem, action_reason_problem, decision_content_problem,
-                         dependent_edit_problem, disposition_problems, location, pharmacy_check_problems, task_problems)
+                         dependent_edit_problem, disposition_problems, location, molecular_result_problems,
+                         pharmacy_check_problems, task_problems)
 
 
 def at(value, path):
@@ -285,6 +288,8 @@ class CandidateRecovery:
         self.before_request = before_request
         self.repair = None
         self.contract = RequestContract(stage, schema, refs, payload, focused=focused)
+        self.patient = {row['id']: row['text'] for row in payload['patient_spans'] if 'text' in row}
+        self.evidence = {row['id']: row for row in payload['evidence']}
         self.findings = self.contract.findings
         self.action_mapping = {}
 
@@ -548,6 +553,29 @@ class CandidateRecovery:
 
     def _revision_effects(self, semantic):
         """A known withdrawal can break an untouched link even if a sibling edit cannot parse."""
+        focused = {row['finding_id']: {item['target_id'] for item in [row['affected'], *row['related_items']]
+                                      if 'target_id' in item}
+                   for row in self.payload.get('revision_focus', []) if 'target_id' in row['affected']}
+        addresses = {}
+        for section in DRAFT_SECTIONS:
+            for index, edit in list_rows(semantic, section):
+                if not isinstance(edit, dict) or not isinstance(edit.get('finding_ids'), list):
+                    continue
+                target = edit.get('target_id')
+                replacement = edit.get('replacement')
+                affected = {target} if isinstance(target, str) else set()
+                if isinstance(replacement, dict):
+                    links = replacement.get('action_refs')
+                    if isinstance(links, list):
+                        affected.update(ref for ref in links if isinstance(ref, str))
+                claimed = [ref for ref in edit['finding_ids'] if isinstance(ref, str)]
+                for ref in claimed:
+                    addresses.setdefault(ref, []).append(((section, index, 'finding_ids'), affected))
+        for ref, entries in addresses.items():
+            if ref in focused and all(affected.isdisjoint(focused[ref]) for _, affected in entries):
+                for path, _ in entries:
+                    yield Problem(path, 'Link the focused finding to an edit of its target or an affected '
+                                  'dependency. Explain the clinical reason for other additions.')
         action_edits = [row for _, row in list_rows(semantic, 'actions')]
         if any(not isinstance(e, dict) or 'replacement' not in e or 'target_id' not in e for e in action_edits):
             return
@@ -627,6 +655,19 @@ class CandidateRecovery:
             if self.stage == 'primary_oncology':
                 issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans'],
                                                          require_reported_line=self.contract.focused))
+            if self.contract.focused:
+                for i, row in list_rows(semantic, 'proposed_actions'):
+                    if isinstance(row, dict):
+                        issues.extend(action_quantity_problems(row, ('proposed_actions', i), self.evidence, self.patient))
+                details = semantic.get('specialty_details')
+                if self.stage == 'molecular_pathology':
+                    for i, row in list_rows(details, 'results'):
+                        if isinstance(row, dict):
+                            issues.extend(molecular_result_problems(row, ('specialty_details', 'results', i), self.patient))
+                if self.stage == 'radiation':
+                    for i, row in list_rows(details, 'plans'):
+                        if isinstance(row, dict):
+                            issues.extend(radiation_plan_quantity_problems(row, ('specialty_details', 'plans', i), self.evidence))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         issues.extend(stage_content_problems(semantic, self.stage))

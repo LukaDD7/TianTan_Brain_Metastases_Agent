@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from .decision import DRAFT_SECTIONS
-from .pharmacy import missing_surgical_target, undefined_regimen
+from .pharmacy import missing_procedure_target, undefined_regimen
 from .models import (
     ImagingDetails, MolecularDetails, NeurosurgeryDetails, OncologyDetails, PharmacyDetails,
     RadiationDetails,
@@ -81,7 +81,9 @@ def _medication_line(item):
 
 def _parameter_line(parameter):
     display = ' '.join(item for item in (parameter.name, parameter.value, parameter.unit) if item)
-    return _entry(display + '。前提 ' + '、'.join(parameter.conditions), e_refs=parameter.e_refs)
+    if parameter.conditions:
+        display += '。前提 ' + '、'.join(parameter.conditions)
+    return _entry(display, e_refs=parameter.e_refs)
 
 
 def _action_lines(action, *, research=False):
@@ -94,7 +96,7 @@ def _action_lines(action, *, research=False):
         lines.append('  - 操作 ' + text(action.procedure))
     if research and undefined_regimen(action):
         lines.append('  - 治疗方向待明确具体成分，药学及给药条件待核实。')
-    if research and missing_surgical_target(action):
+    if research and missing_procedure_target(action):
         lines.append('  - 操作名称或对应的药学安全范围待核实。')
     if getattr(action, 'action_id', None):
         lines.append(f'  - 药学核对 {PHARMACY_NAMES[action.pharmacy_review_status]}')
@@ -310,7 +312,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
                 lines.extend(['', '本轮未报告新增问题。'])
             if review.resolved_prior_findings:
                 indices = '、'.join(str(index + 1) for index in review.resolved_prior_findings)
-                lines.extend(['', f'审阅者申报已修复的初审问题编号 {indices}。'])
+                lines.extend(['', f'经稿件差异核对及独立重审确认的初审问题编号 {indices}。'])
             _section(lines, '### 仍待解决的初审问题', _findings(review.unresolved_prior_findings))
         if not report.review_history and report.audit_findings is not None:
             _section(lines, '## 独立审核意见', _findings(report.audit_findings))
