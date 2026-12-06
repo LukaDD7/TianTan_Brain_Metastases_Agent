@@ -1,4 +1,4 @@
-"""One structure retry, with typed replacements relative to the actual first answer."""
+"""Recover typed fields relative to the preceding candidate and its original request."""
 from __future__ import annotations
 
 import json
@@ -6,8 +6,9 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Annotated, get_args, get_origin
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model, model_validator
-from pydantic_core import from_json
+from annotated_types import MinLen
+from jiter import from_json
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model, model_validator
 from typing_extensions import TypeAliasType
 
 from mdt_v10.llm import OutputValidationError
@@ -19,12 +20,14 @@ from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_
 from .chair_schema import ChairSynthesis
 from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
-from .contract import RequestContract, ActionKey, vocabulary
+from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
 from .decision import DRAFT_SECTIONS
-from .models import (ActionProposal, AssessmentItem, ClinicalRoles, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
+from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
 from .safety import action_quantity_problems, radiation_plan_quantity_problems
+from .scoped_revision import LocalRevision, RevisionScope
+from .transport import decode_json
 from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
                          action_reason_problem, bind_molecular_result_excerpt, decision_content_problem,
                          dependent_edit_problem, disposition_problems, location, molecular_result_problems,
@@ -150,7 +153,7 @@ def revision_status_replacement(path):
     return len(path) >= 3 and path[0] == 'current_status' and path[2] == 'replacement'
 
 
-def typed_locations(schema, value, path=(), *, check_shape=False):
+def typed_locations(schema, value, path=(), *, check_shape=False, repair_sources=False):
     """Walk fields in the branch selected by the submitted discriminator."""
     yield path, schema, value
     plain = schema
@@ -159,7 +162,8 @@ def typed_locations(schema, value, path=(), *, check_shape=False):
     if isinstance(value, list) and get_origin(plain) is list:
         item_type, = get_args(plain)
         for i, row in enumerate(value):
-            yield from typed_locations(item_type, row, (*path, i), check_shape=check_shape)
+            yield from typed_locations(item_type, row, (*path, i), check_shape=check_shape,
+                                       repair_sources=repair_sources)
     elif isinstance(value, dict):
         model = model_type(schema, value)
         if model is None and check_shape and path[:1] == ('evidence_tasks',) and len(path) == 2:
@@ -172,10 +176,11 @@ def typed_locations(schema, value, path=(), *, check_shape=False):
         if model:
             for name, field in model.model_fields.items():
                 if (check_shape and name in ('p_refs', 'e_refs') and field.is_required() and not value.get(name)
-                        and not revision_status_replacement(path)):
+                        and not repair_sources and not revision_status_replacement(path)
+                        and any(isinstance(rule, MinLen) and rule.min_length > 0 for rule in field.metadata)):
                     raise OutputValidationError('required source is missing from submitted content')
                 yield from typed_locations(field.rebuild_annotation(), value.get(name), (*path, name),
-                                           check_shape=check_shape)
+                                           check_shape=check_shape, repair_sources=repair_sources)
     elif check_shape and contains_object(value):
         raise OutputValidationError('unexpected nested object in candidate; regenerate within the role schema')
 
@@ -186,9 +191,10 @@ def list_rows(value, field):
 
 
 class Repair:
-    def __init__(self, original, issues):
+    def __init__(self, original, issues, *, revision_scope=None):
         self.original = deepcopy(original)
         self.issues = issues
+        self.revision_scope = revision_scope
         self.attempted_fields = []
         self.applied_fields = []
         fields = {f'edit_{i}': (p.annotation, Field(description=p.reason))
@@ -196,6 +202,10 @@ class Repair:
         self.schema = create_model('FieldCorrections', __base__=WireModel, **fields)
 
     def prompt(self, original_prompt):
+        if self.revision_scope is not None:
+            repairs = self.revision_scope.repair_view(self.original, self.issues)
+            return (original_prompt + '\n\n仅提交本次标出的字段修正，其余临床编辑由程序保留。\n'
+                    + json.dumps(repairs, ensure_ascii=False, separators=(',', ':')))
         marked = deepcopy(self.original)
         tasks = {}
         for i, issue in enumerate(self.issues, 1):
@@ -276,16 +286,23 @@ class TimingCorrection(WireModel):
         return ObservationTiming.check_date(self)
 
 
+class AssessmentSourceCorrection(AssessmentItem, WireModel):
+    model_config = ConfigDict(json_schema_extra=require_assessment_source)
+
+
 class CandidateRecovery:
     def __new__(cls, stage, schema, refs, payload, **kwargs):
         if cls is CandidateRecovery and stage == 'orchestrator' and schema is ChairSynthesis:
             return super().__new__(SemanticChairRecovery)
         return super().__new__(cls)
 
-    def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None, *, focused=False):
+    def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None, *,
+                 focused=False, local_revision=False, grouped_molecular=False):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
         self.submitted = self.accepted_input = self.merged = None
+        self.original_candidate = None
+        self.applied_repair_paths = set()
         self.detected = []
         self.final_fields = []
         self.isolated = []
@@ -293,11 +310,23 @@ class CandidateRecovery:
         self.patch_error = None
         self.before_request = before_request
         self.repair = None
-        self.contract = RequestContract(stage, schema, refs, payload, focused=focused)
+        self.focused = focused
+        self.grouped_molecular = grouped_molecular
+        self.revision_scope = RevisionScope(payload, refs) if local_revision else None
+        self._bind_contract()
         self.patient = {row['id']: row['text'] for row in payload['patient_spans'] if 'text' in row}
         self.evidence = {row['id']: row for row in payload['evidence']}
         self.findings = self.contract.findings
         self.action_mapping = {}
+
+    def _bind_contract(self):
+        view = self.revision_scope.view() if self.revision_scope is not None else None
+        self.contract = RequestContract(self.stage, self.schema, self.refs, self.payload,
+                                        focused=self.focused, revision_view=view, grouped_molecular=self.grouped_molecular)
+
+    @property
+    def request_schema(self):
+        return LocalRevision if self.revision_scope is not None else self.contract.schema
 
     def _semantic_input(self, candidate):
         """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
@@ -448,7 +477,18 @@ class CandidateRecovery:
                 value['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
             if self.contract.focused and self.stage == 'neurosurgery':
                 value['specialty_details'] = {}
+            if self.contract.grouped_molecular:
+                value['specialty_details'] = {}
             if self.contract.focused and self.stage == 'molecular_pathology':
+                for _, row in list_rows(value, 'patient_findings'):
+                    if not isinstance(row, dict) or row.get('statement') is not None:
+                        continue
+                    refs = row.get('p_refs')
+                    if isinstance(refs, list) and refs and all(isinstance(ref, str) and ref in self.patient for ref in refs):
+                        selected = set(refs)
+                        row['p_refs'] = [ref for ref in self.patient if ref in selected]
+                        row['statement'] = '\n'.join(self.patient[ref] for ref in row['p_refs'])
+                        row['certainty'] = 'reported'
                 for _, row in list_rows(value.get('specialty_details'), 'results'):
                     status = row.get('result_status') if isinstance(row, dict) else None
                     if isinstance(status, str) and status in MOLECULAR_STATUS_TEXT:
@@ -488,6 +528,14 @@ class CandidateRecovery:
                         if token in seen:
                             problems.append(Problem((field,i,'target_id'), 'an original item can be edited only once'))
                         seen.add(token)
+                        if field == 'sequence' and self.revision_scope is not None:
+                            original = self.revision_scope.items[token]
+                            replacement = edit.get('replacement')
+                            if (isinstance(replacement, dict) and original.get('source_status') == 'unresolved'
+                                    and replacement.get('statement') == original['statement']
+                                    and not (replacement.get('p_refs') or replacement.get('e_refs'))):
+                                # A link edit preserves the existing unresolved claim.
+                                replacement['source_status'] = 'unresolved'
                     finding_ids(edit, 'finding_ids', 'finding_indices', (field,i))
             finding_ids(value, 'no_action_reason_finding_ids', 'no_action_reason_finding_indices', ())
         if self.stage == 're_review':
@@ -545,6 +593,9 @@ class CandidateRecovery:
                 raise OutputValidationError(reason) from exc
             typ, raw = nodes[path]
             model = model_type(typ, raw)
+            if (not wire and self.revision_scope is not None and model and issubclass(model, MDTAction)
+                    and error['type'] == 'value_error' and not raw.get('p_refs')):
+                continue  # The wire already localized the missing patient source.
             if model and issubclass(model, TreatmentEpisode) and error['type'] == 'value_error':
                 issues.append(Problem(path, reason, typ, isolate=path))
                 continue
@@ -567,6 +618,11 @@ class CandidateRecovery:
                     issues.append(Problem(parent, 'Supply the complete patient status statement and the original P '
                                                  'references that directly support it.', correction,
                                           members=members, category='related_fields'))
+                    continue
+                if wire and self.revision_scope is not None:
+                    source_kind = 'original patient passages' if path[-1] == 'p_refs' else 'evidence excerpts'
+                    issues.append(Problem(path, f'Choose the visible {source_kind} that directly support this edit.',
+                                          nodes[path][0], category='required_source'))
                     continue
                 raise OutputValidationError('required source is missing from submitted content') from exc
             if wire and path[-1] in ('target','target_id'):
@@ -654,7 +710,8 @@ class CandidateRecovery:
             return final
         semantic = self._semantic_input(candidate)
         wire = self.contract.schema
-        slots = {p:(t,v) for p,t,v in typed_locations(wire, semantic, check_shape=True)}
+        slots = {p:(t,v) for p,t,v in typed_locations(wire, semantic, check_shape=True,
+                                                     repair_sources=self.revision_scope is not None)}
         issues = []
         if self.stage == 'orchestrator' and not semantic.get('current_status'):
             raise OutputValidationError('current patient status requires original P references')
@@ -673,7 +730,7 @@ class CandidateRecovery:
             for rule in (decision_content_problem, action_reason_problem):
                 if issue := rule(decoded.get('actions'), decoded.get('no_action_reason')):
                     issues.append(issue)
-            issues.extend(chair_content_problems(semantic))
+            issues.extend(chair_content_problems(semantic, patient_text=self.patient))
             allowed = {self.contract.paths[s] for s in self.contract.specialist}
             differences = [row for _, row in list_rows(decoded, 'specialist_differences')]
             dispositions = [row for _, row in list_rows(decoded, 'specialist_dispositions')]
@@ -699,7 +756,7 @@ class CandidateRecovery:
                             issues.extend(radiation_plan_quantity_problems(row, ('specialty_details', 'plans', i), self.evidence))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
-        issues.extend(stage_content_problems(semantic, self.stage))
+        issues.extend(stage_content_problems(semantic, self.stage, patient_text=self.patient))
         for i, task in list_rows(semantic, 'evidence_tasks'):
             if isinstance(task, dict):
                 issues.extend(task_problems(task, ('evidence_tasks', i), self.contract.corpora))
@@ -717,6 +774,16 @@ class CandidateRecovery:
             if issubclass(model, AssessmentItem) and revision_status_replacement(path):
                 continue  # The wire requires a P source and offers a statement-and-source correction.
             if issubclass(model, AssessmentItem) and not (raw.get('p_refs') or raw.get('e_refs')):
+                if issubclass(model, DraftAssessment) and raw.get('source_status') == 'unresolved':
+                    continue
+                if self.revision_scope is not None and path[-1] == 'replacement':
+                    members = ('statement', 'p_refs', 'e_refs')
+                    correction = create_model('RevisionAssessmentCorrection', __base__=AssessmentSourceCorrection,
+                                              **{name: (slots[(*path, name)][0], ...) for name in members})
+                    issues.append(Problem(path, 'Supply the corrected statement and the P or E references '
+                                               'that directly support it. Leave the unused source list empty.',
+                                          correction, members=members, category='related_fields'))
+                    continue
                 raise OutputValidationError('assessment requires a P or E reference')
             if path[:1] == ('current_status',) and issubclass(model, AssessmentItem) and not raw.get('p_refs'):
                 raise OutputValidationError('current patient status requires original P references')
@@ -768,7 +835,8 @@ class CandidateRecovery:
                 raise OutputValidationError('no relevant exposure conflicts with submitted medication entries')
             if coverage == 'insufficient_information' and not output.limitations:
                 raise OutputValidationError('explain which medication information could not be verified')
-        elif self.stage in FOCUSED_JUDGMENT_ROLES and output.execution_status == 'completed' and not output.assessment:
+        elif ((self.stage in FOCUSED_JUDGMENT_ROLES or self.contract.grouped_molecular)
+              and output.execution_status == 'completed' and not output.assessment):
             raise OutputValidationError('an applicable specialty must supply its source-linked clinical judgment')
 
     def _wire_scopes(self, issues, slots):
@@ -808,7 +876,7 @@ class CandidateRecovery:
             result.append(replace(issue, path=path, annotation=annotation))
         return result
 
-    def submit(self, raw, *, repair=None, last=False):
+    def submit(self, raw, *, repair=None, last=False, expanded=False):
         if repair is not None and repair is not self.repair:
             raise OutputValidationError('field repair does not belong to this request and candidate')
         record = {'mode': 'repair' if repair else 'submission', 'status': 'rejected',
@@ -829,11 +897,24 @@ class CandidateRecovery:
             raw = json_object(raw)
             if repair is not None:
                 repair.note_attempt(raw)
-            else:
+            elif not expanded:
                 self.submitted = deepcopy(raw)
+                self.original_candidate = None
+                self.applied_repair_paths.clear()
             check_submission_identity(raw)
             if 'role' in raw and (repair or self.stage not in ClinicalRoles or raw['role'] != self.stage):
                 raise OutputValidationError('wrong role for this submission')
+            if self.revision_scope is not None and not repair and not expanded:
+                extra = self.revision_scope.extra.copy()
+                try:
+                    raw = self.revision_scope.expand(raw, self.contract.schema)
+                finally:
+                    if extra != self.revision_scope.extra:
+                        self._bind_contract()
+                        record['mode'] = 'context_expansion'
+                        record['added_context'] = sorted(self.revision_scope.extra - extra)
+            if not repair and not expanded:
+                self.original_candidate = deepcopy(raw) if self.revision_scope is not None else self.submitted
             self.contract.validate_sources(raw)
             if self.guard:
                 self.guard(raw)
@@ -848,6 +929,7 @@ class CandidateRecovery:
                 self.contract.validate_sources(candidate)
                 if self.guard:
                     self.guard(candidate)
+                self.applied_repair_paths.update(tuple(path) for path in repair.applied_fields)
             self.merged = candidate
             try:
                 result = self._validated(candidate)
@@ -864,7 +946,7 @@ class CandidateRecovery:
                         if original is not None:
                             at(repair_input, problem.path[:-1])[problem.path[-1]] = {
                                 name: getattr(original, name) for name in PatientFinding.model_fields}
-                    self.repair = Repair(repair_input, exc.problems)
+                    self.repair = Repair(repair_input, exc.problems, revision_scope=self.revision_scope)
                     record['allowed_scope'] = [p.record() for p in self.repair.issues]
                 if not last or not exc.problems or not all(p.isolate for p in exc.problems):
                     raise
@@ -880,6 +962,8 @@ class CandidateRecovery:
             record.update(status='partial' if self.isolated else 'accepted',
                           final_accepted_fields=self.final_fields,
                           isolated_items=[item.location for item in self.isolated])
+            if isinstance(result, MDTDraft) and self.isolated:
+                result = result.model_copy(update={'unresolved_items': [*result.unresolved_items, *self.isolated]})
             return result
         finally:
             if self.detected:
@@ -889,12 +973,12 @@ class CandidateRecovery:
                               repair_validation_error=self.patch_error,
                               merged_candidate=self.merged)
 
-    def retain_original_after_failed_patch(self, reason):
-        """Revalidate the first complete submission under its original isolation rules."""
-        if not self.repair or not self.detected or any(p.isolate is None for p in self.detected):
+    def retain_valid_candidate(self, reason):
+        """Revalidate the latest complete merge, including useful earlier patches."""
+        if self.merged is None or not self.detected or any(p.isolate is None for p in self.detected):
             return None
         try:
-            return self.submit(self.submitted, last=True)
+            return self.submit(self.merged, last=True, expanded=True)
         except (OutputValidationError, ValidationError):
             return None
         finally:
@@ -902,18 +986,21 @@ class CandidateRecovery:
 
     def check_unusable_patch_boundary(self, arguments):
         """Check the readable portion of a failed reply before revalidating the original."""
-        if arguments is None:
+        if arguments is None or isinstance(arguments, str) and not arguments.strip():
             return
         partial = False
         if isinstance(arguments, str):
             try:
-                value = json.loads(arguments)
-            except ValueError:
+                value = decode_json(arguments)
+            except json.JSONDecodeError:
                 partial = True
                 try:
-                    value = from_json(arguments, allow_partial=True)
-                except ValueError:
-                    return
+                    value = from_json(arguments.encode(), partial_mode=True, catch_duplicate_keys=True,
+                                      allow_inf_nan=False)
+                except (ValueError, RecursionError) as exc:
+                    raise OutputValidationError('patch arguments do not have a unique JSON interpretation') from exc
+            except (ValueError, RecursionError) as exc:
+                raise OutputValidationError('patch arguments do not have a unique JSON interpretation') from exc
         else:
             value = arguments
         if not isinstance(value, dict):
@@ -993,9 +1080,9 @@ class CandidateRecovery:
             def original_item(path):
                 # A repair of the enclosing collection may introduce or reorder rows.
                 # Its original is in the submission receipt and has no item-level pairing.
-                if self.repair and any(tuple(p) == path[:len(p)] for p in self.repair.applied_fields):
+                if any(p == path[:len(p)] for p in self.applied_repair_paths):
                     return None
-                raw = at(self.submitted, path)
+                raw = at(self.original_candidate, path)
                 return json.dumps(raw, ensure_ascii=False) if raw != at(candidate, path) else None
 
             self.isolated = [IsolatedItem(stage=self.stage, location=location(path),

@@ -6,8 +6,10 @@ import json
 import logging
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from calendar import month_abbr
+from itertools import count
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -21,6 +23,7 @@ from mdt_v10.models import EvidenceCandidate, LabelDrug, StrictModel
 from mdt_v10.retrieval import LiveEvidenceProvider
 
 from .models import ClinicalRole, ERef, EvidenceTask, PRef, PublicPaper
+from . import transport
 from .validation import LocalError, task_problems
 
 LOGGER = logging.getLogger(__name__)
@@ -176,7 +179,10 @@ class PublicSource(LiveEvidenceProvider):
             self.seen_public_requests.discard(json.dumps([url, params], sort_keys=True))
             raise
         except (http.HTTPRequestError, TimeoutError) as exc:
-            self.failed_requests[key] = exc
+            if budget.retryable_failure:
+                self.seen_public_requests.discard(json.dumps([url, params], sort_keys=True))
+            else:
+                self.failed_requests[key] = exc
             raise
         return response
 
@@ -235,9 +241,73 @@ class HTTPBudget:
     def __init__(self, ledger, phase):
         self.ledger = ledger
         self.phase = phase
+        self.retryable_failure = False
 
     def run_tool(self, operation, function):
-        return self.ledger.tool(self.phase, operation, function, network=True)
+        self.retryable_failure = False
+        if self.ledger.config.budget_mode != 'observe':
+            return self.ledger.tool(self.phase, operation, function, network=True)
+        progress = transport.RetryProgress()
+        last_error = None
+        for number in count(1):
+            if last_error is not None and progress.remaining() <= 0:
+                attempt.retry_decision = 'no_transport_progress'
+                self.ledger.checkpoint()
+                raise last_error
+            attempt = transport.TransportAttempt(number=number, timeouts=http.timeout_settings(
+                self.ledger.config.tool_timeout_seconds), duplicate_possible=number > 1)
+            failure = None
+
+            def read(timeout):
+                nonlocal failure
+                started = time.monotonic()
+                token = http.observation.set((attempt, None, None, None))
+                idle_token = http.inactivity.set(progress)
+                try:
+                    result = function(timeout)
+                    attempt.response_received, attempt.outcome_unknown = True, False
+                    attempt.mark('RESPONSE_BODY_RECEIVED')
+                    attempt.status = 'COMPLETED'
+                    return result
+                except (http.HTTPRequestError, OSError) as exc:
+                    failure = transport.classify(exc, attempt)
+                    attempt.failure_kind, attempt.outcome_unknown = failure.kind, failure.unknown
+                    attempt.status = 'OUTCOME_UNKNOWN' if failure.unknown else 'TRANSPORT_FAILED'
+                    raise
+                except KeyboardInterrupt:
+                    attempt.status, attempt.retry_decision = 'OUTCOME_UNKNOWN', 'interrupted'
+                    raise
+                finally:
+                    http.inactivity.reset(idle_token)
+                    http.observation.reset(token)
+                    attempt.elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+
+            try:
+                return self.ledger.tool(self.phase, operation, read, network=True, transport_attempt=attempt)
+            except (http.HTTPRequestError, OSError) as exc:
+                if failure is None:
+                    raise
+                last_error = exc
+                retryable = failure.retries or failure.kind == 'total_timeout'
+                self.retryable_failure = bool(retryable or failure.kind == 'transport_inactivity')
+                limit = self.ledger.config.max_transport_retries
+                delay = progress.pause(attempt) if retryable else None
+                if retryable and limit is not None and number > limit:
+                    attempt.retry_decision = 'request_retry_limit'
+                    delay = None
+                else:
+                    attempt.retry_decision = 'retry' if delay is not None else (
+                        'no_transport_progress' if retryable or failure.kind == 'transport_inactivity' else 'non_retryable')
+                attempt.retry_delay = delay or 0
+                self.ledger.checkpoint()
+                if delay is None:
+                    raise
+                try:
+                    time.sleep(delay)
+                except KeyboardInterrupt:
+                    attempt.retry_decision = 'backoff_interrupted'
+                    self.ledger.checkpoint()
+                    raise
 
 
 def normalized(text):
@@ -372,8 +442,10 @@ class RunEvidence:
                     outcome, detail = 'auth_failed', f'OncoKB HTTP {exc.status_code}，本次鉴权未通过。'
                 else:
                     outcome, detail = 'read_failed', str(exc)
+                    cacheable = self.config.budget_mode != 'observe' or exc.status_code in (401, 403, 404)
             except (OSError, ValueError, LookupError, TypeError, AttributeError, TimeoutError, ET.ParseError) as exc:
                 outcome, detail = 'read_failed', type(exc).__name__
+                cacheable = self.config.budget_mode != 'observe' or not isinstance(exc, OSError)
         row = EvidenceAccess(role=role, provider=provider, query=query, outcome=outcome, detail=detail, e_refs=ids,
                              tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs),
                              search_terms=list(search_terms))

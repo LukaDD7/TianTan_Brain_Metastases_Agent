@@ -22,11 +22,14 @@ def test_unidentified_procedure_cannot_be_verified_or_released(name):
 def test_typed_patch_preserves_other_items_and_real_error_positions(tmp_path):
     prep={'patient_findings':[ScriptedProvider.fact()],'evidence_tasks':[
         {'role':'shared','provider':'pubmed','query':str(i),'external_terms':['bad']} for i in range(2)]}
-    provider=ScriptedProvider({'prepare':[prep,{'edit_1':['AURA3'],'edit_2':['still invalid']}]})
+    provider=ScriptedProvider({'prepare':[prep,{'edit_1':['AURA3'],'edit_2':['still invalid']},
+                                          {'edit_1':['still invalid']}]})
     result=run_mdt(PATIENT,config(budget_mode='observe'),output_root=tmp_path,provider=provider)
-    first, second=read(result,'roles/prepare/candidates.json')
+    first, second, third=read(result,'roles/prepare/candidates.json')
     assert first['value']==prep and second['value']=={'edit_1':['AURA3'],'edit_2':['still invalid']}
     assert second['allowed_fields']==[['evidence_tasks',0,'external_terms'],['evidence_tasks',1,'external_terms']]
+    assert third['allowed_fields']==[['evidence_tasks',1,'external_terms']]
+    assert third['accepted_after']=='structure_no_progress'
     retained=read(result,'roles/prepare/output.json')
     assert retained['patient_findings'][0]['statement']==prep['patient_findings'][0]['statement']
     assert [t['external_terms'] for t in retained['evidence_tasks']]==[['AURA3']]

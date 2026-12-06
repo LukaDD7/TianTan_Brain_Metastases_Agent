@@ -15,7 +15,7 @@ from typing_extensions import TypeAliasType
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
                            SemanticKey, UnresolvedIssue)
 from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES,
-                     WireModel, fields_for, handoff_dump)
+                     WireModel, WireNarrative, fields_for, handoff_dump)
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
                      ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceTask, MDTAction, MDTDraft,
@@ -28,6 +28,7 @@ from .validation import MOLECULAR_RESULT_RUNTIME_FIELDS, validate_refs
 # These aliases are local to one answer. A descriptive key can be used before a formal ID exists.
 ActionKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 TaskRole = TypeAliasType('TaskRole', EvidenceTask.model_fields['role'].annotation)
+
 
 class DistinctItemsSchema:
     def __get_pydantic_json_schema__(self, core_schema, handler):
@@ -71,17 +72,21 @@ def vocabulary(name, values):
 
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
-    def __init__(self, stage, schema, refs, payload, *, focused=False):
+    def __init__(self, stage, schema, refs, payload, *, focused=False, revision_view=None, grouped_molecular=False):
         legacy_chair = stage == 'orchestrator' and issubclass(schema, MDTDraft)
         owner = schema if legacy_chair else next((base for base in schema.__mro__ if base in STAGES.values()), None)
         if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
         self.focused = focused
+        self.grouped_molecular = focused and stage == 'molecular_pathology' and grouped_molecular
         self.legacy_chair = legacy_chair
         self.paths = dict(refs.by_id)
-        self.patient = frozenset(row['id'] for row in payload['patient_spans'])
-        self.evidence = frozenset(row['id'] for row in payload['evidence'])
+        visible = payload if revision_view is None else revision_view
+        self.patient = frozenset(row['id'] for row in visible['patient_spans'])
+        self.patient_text = {row['id']: row['text'] for row in visible['patient_spans'] if 'text' in row}
+        self.evidence = frozenset(row['id'] for row in visible['evidence'])
+        self.revision_targets = None if revision_view is None else {row['target_id'] for row in visible['items']}
         self.corpora = frozenset(row['corpus_id'] for row in payload.get('available_guidelines', []))
         findings = payload.get('prior_findings', payload.get('findings', []))
         self.action_revision = refs.action_revision
@@ -118,6 +123,8 @@ class RequestContract:
         self.specialist = {key for key in visible_sources if key in self.paths
                            and self.paths[key].startswith('specialists/')
                            and self.paths[key].split('/')[1] in self.active_roles}
+        if revision_view is not None:
+            self.specialist.intersection_update(attached_sources(visible['specialist_items']))
         self.adoptions = {'current_status': {}, 'timeline': {}}
         for run in refs.specialists:
             if run.record.role not in self.active_roles:
@@ -145,11 +152,15 @@ class RequestContract:
             self.originals[section] = dict(indices)
         if 'draft_to_revise' in payload:
             self.actions = {label: formal for formal, label in refs.action_labels.items()}
+        self.visible_actions = (self.actions.keys() if self.revision_targets is None
+                                else self.actions.keys() & self.revision_targets)
+        editable_findings = (self.findings if revision_view is None
+                             else {row['finding_id'] for row in visible['findings']})
         self.domains = {field: vocabulary(name, values) for field, name, values in (
             ('p_refs', 'PatientSource', self.patient), ('e_refs', 'ExternalSource', self.evidence),
-            ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', self.findings),
+            ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', editable_findings),
             ('rx', 'PharmacyTargetId', self.rx), ('s', 'SpecialistItem', self.specialist),
-            ('audit', 'AuditTarget', self.audit), ('existing_action', 'OriginalAction', self.actions),
+            ('audit', 'AuditTarget', self.audit), ('existing_action', 'OriginalAction', self.visible_actions),
             ('judgment', 'IndependentJudgment', self.judgments),
             ('adoptable_judgment', 'AdoptableProposal', self.adoptable_judgments),
             ('status_adoption', 'StatusAdoption', self.adoptions['current_status']),
@@ -160,16 +171,19 @@ class RequestContract:
 
     def validate_sources(self, value):
         visible = handoff_dump(value) if isinstance(value, BaseModel) else value
-        validate_refs(visible, self.patient, self.evidence)
+        validate_refs(visible, self.patient, self.evidence, patient_text=self.patient_text)
 
     def dependent_edits(self, section, indices, action_keys, *, pending_keys):
         """Only missing edits to these original dependents may be appended to the first answer."""
         targets = [label for label, index in self.originals[section].items() if index in indices]
+        if self.revision_targets is not None and not set(targets) <= self.revision_targets:
+            raise ValueError('The dependent items require the draft context.')
         edit_type, = get_args(self.schema.model_fields[section].annotation)
         fields = {'target_id': (vocabulary('Affected' + section.title(), targets), ...)}
         item_type = next(t for t in get_args(edit_type.model_fields['replacement'].annotation) if t is not type(None))
         if 'action_refs' in item_type.model_fields:
-            allowed = vocabulary('RetainedAction', action_keys)
+            keys = set(action_keys) - (self.actions.keys() - self.visible_actions)
+            allowed = vocabulary('RetainedAction', keys)
             linked = list[allowed | ActionKey] if pending_keys else list[allowed]
             links = Field(min_length=1) if section == 'sequence' else Field(default_factory=list)
             item_type = create_model('Linked' + item_type.__name__, __base__=item_type, action_refs=(linked, links))
@@ -238,6 +252,11 @@ class RequestContract:
         if self.focused and model is Preparation:
             allowed = (*allowed, 'medication_coverage')
             required.update(allowed)
+        elif self.grouped_molecular and issubclass(model, SpecialistAssessment):
+            allowed = tuple(name for name in allowed if name != 'specialty_details')
+            required.add('assessment')
+        elif self.grouped_molecular and model is PatientFinding:
+            allowed = ('p_refs',)
         elif self.focused and issubclass(model, SpecialistAssessment) and self.stage in FOCUSED_JUDGMENT_ROLES:
             duplicates = {'patient_findings'}
             required.add('assessment')
@@ -279,6 +298,8 @@ class RequestContract:
                               else list[self.domains[name]])
                 if name == 'p_refs' and issubclass(model, MDTAction):
                     definition = Field(min_length=1)
+                if name == 'p_refs' and self.grouped_molecular and model is PatientFinding:
+                    definition.description = 'Complete patient lines from one report group, including linked qualifiers and headings.'
                 if name == 'e_refs' and not self.evidence and not field.is_required():
                     annotation = Annotated[annotation, Field(max_length=0)]
                 elif name in ('p_refs', 'e_refs') and (
@@ -296,6 +317,9 @@ class RequestContract:
                 annotation = Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
                                      'uncertain', 'unavailable']
                 definition.description = 'Distinguish documented results, explicit non-performance, and absence of documentation.'
+            elif self.focused and self.stage == 'molecular_pathology' and model is PatientFinding and name == 'statement':
+                annotation = WireNarrative | None
+                definition = Field(default=None, description='Sourced clinical observation. Omit to retain the complete original text of the cited report lines.')
             elif name == 'actions' and issubclass(model, ChairSynthesis):
                 action = self._model(ChairAction)
                 if self.adoptable_judgments:
@@ -321,7 +345,10 @@ class RequestContract:
                 annotation = self._model(ChairStatus) | None
             elif section and name == 'index':
                 name = 'target_id'
-                annotation = vocabulary(section.title().replace('_','') + 'Target', self.originals.get(section, ())) | None
+                targets = set(self.originals.get(section, ()))
+                if self.revision_targets is not None:
+                    targets &= self.revision_targets
+                annotation = vocabulary(section.title().replace('_','') + 'Target', targets) | None
                 definition = Field(description='Reference attached to the original item. Use null to append.')
             elif name in ('finding_indices', 'no_action_reason_finding_indices', 'resolved_prior_findings'):
                 name = {'resolved_prior_findings':'resolved_finding_ids'}.get(name, name.replace('indices', 'ids'))

@@ -13,7 +13,8 @@ from unittest.mock import patch
 from mdt_v10_multi.budget import INITIAL_STAGES, INPUT_SEPARATOR, MultiConfig
 from mdt_v10_multi.decision import DRAFT_SECTIONS
 from mdt_v10_multi.fields import handoff_dump
-from mdt_v10_multi.models import ClinicalRoles, DraftRevision, MDTDraft, PharmacyCheck, Preparation, SPECIALTY_MODELS
+from mdt_v10_multi.models import (ClinicalRoles, DraftRevision, MDTDraft, PharmacyCheck, Preparation,
+                                  ReviewRecord, SPECIALTY_MODELS)
 from mdt_v10_multi.pharmacy import PharmacyTarget, delta_targets
 from mdt_v10_multi.pipeline import Run, digest
 from mdt_v10_multi.tests.workflow_gateway import FIXTURES, OPINIONS, WorkflowGateway, add_chair_target, run_fixture
@@ -163,9 +164,13 @@ def compare_checks(view, stored, paths, opinions=None):
 def review_receipt(run, ledger, stage, draft, review):
     require(review['draft_sha256'] == digest(draft) == review['execution']['draft_sha256'], stage + ' draft')
     require(review['run_id'] == run.name and review['execution']['stage'] == stage, stage + ' identity')
-    require(digest(review) == ledger['review_sha256'][stage], stage + ' effective review')
-    evidence_call, = (c for c in ledger['model_calls'] if c['stage'] == stage)
-    require(evidence_call['draft_sha256'] == digest(draft) and evidence_call['status'] == 'completed', stage + ' call')
+    record = ReviewRecord.model_validate(review).execution
+    receipts = ledger['review_sha256']
+    require(digest(review) == receipts.get(Run.review_key(record), receipts.get(stage)), stage + ' effective review')
+    calls = ledger['model_calls']
+    matched = (calls[index - 1] for index in record.call_indices if 1 <= index <= len(calls))
+    require(any(call['stage'] == stage and call['draft_sha256'] == review['draft_sha256']
+                and call['status'] == 'completed' for call in matched), stage + ' call')
 
 
 def trace_run(result, gateway, events, delta):
@@ -196,8 +201,13 @@ def trace_run(result, gateway, events, delta):
     delta_rx = delta_targets(MDTDraft.model_validate(raw_chair).actions, base_rx, owner='chair_delta') if delta else []
     delta_checks = read(run / 'roles/pharmacy_delta/output.json')['checks'] if delta else []
     initial_paths = read(run / 'roles/evidence_auditor/references.json')['targets']
-    prior_paths = {(key if key.startswith(('S','RX')) else 'prior.' + key): path
-                   for key, path in initial_paths.items()}
+    prior_paths = {(key if key.startswith('S') else 'prior.' + key): path
+                   for key, path in initial_paths.items() if not key.startswith('RX')}
+    prior_target_ids = {target for action in initial['actions'] if action.get('pharmacy_match')
+                        for target in action['pharmacy_match']['check_targets']}
+    prior_targets = [target for target in base_rx + delta_rx if target.id in prior_target_ids]
+    prior_checks = [check for check in recon['checks'] + delta_checks if check['target'] in prior_target_ids]
+    prior_paths.update({f'prior.RX{i:03d}': target.id for i, target in enumerate(prior_targets, 1)})
     for key in revised:
         if key != 'current_status':
             require(initial[key] == revised[key], 'untargeted revision: ' + key)
@@ -318,6 +328,9 @@ def trace_run(result, gateway, events, delta):
                     stage + ' full opinion projection of ' + role)
             edge(role, stage, row, opinions[role])
         paths = mapping.get('targets', {})
+        if stage == 're_review':
+            compare_rx(ctx['prior_pharmacy_targets'], prior_targets, prior_paths, initial, opinions)
+            compare_checks(ctx['prior_pharmacy_checks'], prior_checks, prior_paths)
         if stage == 'oncology_pharmacy':
             # In this fixture the original two reporters describe one episode.
             earlier = base_rx[0].model_copy(update={'medication_reports': base_rx[0].medication_reports[:2]})

@@ -22,7 +22,7 @@ from mdt_v10_multi.decision import apply_revision, validate_dispositions
 from mdt_v10_multi.interface import LocalReferences, finding_id
 from mdt_v10_multi.models import DraftRevision, MDTDraft, ReReviewOutput, ReviewRecord
 from mdt_v10_multi.pharmacy import action_targets, target_key
-from mdt_v10_multi.pipeline import PROMPTS, digest, stage_prompt
+from mdt_v10_multi.pipeline import PROMPTS, Run, digest, stage_prompt
 from mdt_v10_multi.recovery import CandidateRecovery, json_object
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.scoped_revision import ActionRevisionBinding, RevisionReason, ScopedActionRevision
@@ -597,11 +597,13 @@ def verified_review_budget(previous):
     record, _ = qualified.accepted_stage(folder, ledger, RE_REVIEW)
     review = ReviewRecord.model_validate(archive.read(folder / 'drafts/revision_review.json'))
     result = summary['result']
+    receipts = ledger['review_sha256']
+    review_hash = receipts.get(Run.review_key(record), receipts.get(RE_REVIEW))
     if (not result['paired_review'] or not result['accepted'] or result['decision_published']
             or review.run_id != ledger['run_id'] or review.execution != record
             or not digest(archive.read(folder / 'drafts/revision.json')) == review.draft_sha256
             == result['draft_sha256'] == initial['result']['draft_sha256'] == ledger['selected_draft_sha256']
-            or not digest(review) == result['review_sha256'] == ledger['review_sha256'][RE_REVIEW]
+            or not digest(review) == result['review_sha256'] == review_hash
             or ledger['model_calls'] != summary['model_usage'] or summary['physical_attempts'] != 1
             or summary['round_physical_attempts'] != initial['physical_attempts'] + 1
             or summary['remaining_round_tokens'] != initial['remaining_round_tokens']

@@ -17,16 +17,16 @@
 
 ## V10.1 独立入口
 
-V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，主席请求前冻结 P/E。每个阶段最多一次诊断性结构重试，药学变更核对、报告整体修订和重审各最多一轮。
+V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，主席请求前冻结 P/E。观察模式根据诊断及补丁进展继续结构修复。主席默认按 Finding 修改局部字段，所见条目及相关 P/E 随本次请求绑定。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
 
-开发入口默认观察模式。直接运行和重试以本次请求期限、实际传输错误和 Provider 限制为准。累计用量和过去执行中的未知结果只供观察。显式选用 `--budget-mode bounded` 或 `governed` 可复现历史研究流程。
+开发入口默认观察模式。模型与外部取证按 Provider 限制执行，累计请求、时间和用量只记账。暂态错误退避后可再次派发，采用 Provider 的 `Retry-After`。连接和传输停滞有独立检测，持续 900 秒没有进展会结束本次逻辑请求。结构修复遇到同类无进展、永久错误或操作者取消时终止。显式选用 `--budget-mode bounded` 或 `governed` 可运行带研究配额的历史路径。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
   -f "$case_path" --out workspace/traces/dev
 ```
 
-将 `case_path` 设为授权合成病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认模型为 `deepseek-v4.1-flash`，可通过 `--model deepseek-v4-pro` 切换。观察模式初次请求采用 Provider 的输出设置。收到 `length` 时，有限重生成可显式请求更高的输出上限。可用 `--max-output-tokens` 固定上限，用 `--request-timeout-seconds` 指定单请求时限。需要外部取证时显式提供 `--external-tools pubmed label oncokb`，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
+将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认模型为 `deepseek-v4.1-flash`，可用 `--model` 切换到已获准的可用模型。观察模式默认采用 Provider 的输出设置，单次请求总时限默认不设。`--max-output-tokens`、`--request-timeout-seconds` 和 `--max-transport-retries` 可显式指定单次输出、单次发送总时长和同一逻辑请求的重试轮数。外部取证通过 `--external-tools pubmed label oncokb` 显式选择，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
 
 在同一条命令后添加以下选项即可定点运行。
 
@@ -38,8 +38,9 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
 | `--stage primary_oncology --replay "$run_dir"` | 将保存的原始首答交给当前校验器，记录 Schema 是否相同。离线回放产生零次 Provider 调用。 |
 | `--stage evidence_auditor --reuse "$run_dir"` | 对已有运行的已接纳稿件发起独立审核。 |
 | `--stage revise --reuse "$run_dir"` | 对已有运行中配对的初稿和初审进行修订调试。 |
+| `--revision-interface replacement` | 在受控对照中使用整条替换对象。默认 `local` 用字段改动表达。 |
 
-阶段的 `roles/<stage>/request_1.json` 保存提示、可见上下文和 Wire Schema，`provider_requests.json` 保存实际请求体，`provider_outputs.json` 保存原始响应。接纳、诊断及隔离见 `record.json`、`candidates.json` 和 `recovery.json`。运行来源与哈希见 `execution.json`。
+阶段的 `roles/<stage>/request_1.json` 保存提示、可见上下文和 Wire Schema，`provider_requests.json` 保存实际请求体，`provider_outputs.json` 保存原始响应。接纳、诊断及隔离见 `record.json`、`candidates.json` 和 `recovery.json`。重复阶段的回执放在各自的 `round_###/`。`drafts/revisions/round_###/` 保存修订前稿件、前序审核、实际改动、修改稿和同稿重审。`drafts/revision_rounds.json` 记录各轮收尾状态，`execution.json` 记录最终选定稿及独审哈希。
 
 `report.md` 与 `report.json` 是默认报告。退出码 `0` 对应 `complete`，`2` 对应 `restricted` 或 `incomplete`，`1` 对应输入、写盘或其他工程失败。前台运行可按 Ctrl+C 取消，退出码 `130`，已落盘材料和执行台账保留。`drafts/research_review.md` 汇集已取得的专科意见、Chair 行动、来源、未决事项和独立审阅。报告标记 `REQUIRES CLINICAL REVIEW`。病例、报告与调用原文只保存在授权目录。
 

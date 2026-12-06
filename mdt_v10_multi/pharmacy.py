@@ -55,6 +55,7 @@ class PharmacyTarget(StrictModel):
     regimen: list[DrugComponent] = Field(default_factory=list)
     parameters: list[EvidenceParameter] = Field(default_factory=list)
     pharmacy_conditions: list[str] = Field(default_factory=list)
+    pharmacy_change: str | None = Field(default=None, exclude_if=lambda value: value is None)
     prerequisites: list[str] = Field(default_factory=list)
     p_refs: list[PRef]
     patient_source_unbound: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -144,6 +145,7 @@ def action_targets(actions, owner):
         scope = dict(action_path=prefix, context=action.action, regimen=action.components, parameters=action.parameters,
                      procedure=action.procedure if procedure_safety else None, procedure_safety=procedure_safety,
                      pharmacy_conditions=action.pharmacy_conditions, prerequisites=action.prerequisites, p_refs=action.p_refs,
+                     pharmacy_change=getattr(action, 'pharmacy_change', None),
                      patient_source_unbound=isinstance(action, MDTAction) and action.source_status == 'unresolved')
         for component_index, component in enumerate(action.components):
             targets.append(PharmacyTarget(id=f'{prefix}/components/{component_index}', kind='component',
@@ -269,7 +271,12 @@ def _sourced_check(target, check, evidence):
     return False
 
 
-def complete_checks(checks, targets, evidence, *, field=('checks',)):
+def missing_check(target):
+    return PharmacyCheck(target=target.id, status='unreviewed',
+                         assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs)
+
+
+def complete_checks(checks, targets, evidence, *, field=('checks',), fill_missing=True):
     allowed = {target.id: target for target in targets}
     assigned = {}
     problems = list(pharmacy_check_problems([check.model_dump() for check in checks], allowed, field))
@@ -292,9 +299,8 @@ def complete_checks(checks, targets, evidence, *, field=('checks',)):
                     'assessment': '同一用药的来源状态有分歧，需对账。' + check.assessment})
         # A negative safety assessment is retained for independent verification even if it relies on P alone.
         assigned[check.target] = check
-    return [assigned.get(target.id) or PharmacyCheck(target=target.id, status='unreviewed',
-            assessment='药学输出未提供该项的来源与执行前提。', p_refs=target.p_refs) for target in targets
-            if target.id in assigned or not target.patient_source_unbound]
+    return [assigned.get(target.id) or missing_check(target) for target in targets
+            if target.id in assigned or (fill_missing and not target.patient_source_unbound)]
 
 
 def _matching_groups(required, targets):

@@ -269,7 +269,6 @@ def test_recovery_request_consumes_instead_of_duplicating_its_pool_reservation(t
     assert imaging(run)[0]
     first = run.budget.calls[0]
     assert run.budget.totals() == (1, 80, 15)
-    run.budget.start_stage('imaging', {}, ())
     run.budget.operation = 'regenerate'
     run.budget.before_request('synthetic recovery', first.estimated_input_tokens)
     assert run.budget.pending.attempt == 2

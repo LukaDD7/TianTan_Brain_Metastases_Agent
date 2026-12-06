@@ -4,7 +4,7 @@ import re
 import unicodedata
 from collections import Counter
 
-from .validation import Problem
+from .validation import Problem, is_verbatim_patient_statement
 
 
 PLACEHOLDERS = {'n/a', 'na', 'none', 'null', 'unknown', 'tbd', 'todo', 'no action', 'no further action',
@@ -38,10 +38,17 @@ def _repeated_output_closure(text):
 def _repetition(text):
     compact = re.sub(r'\s+', '', text)
     grams = [compact[i:i + 24] for i in range(max(0, len(compact) - 23))]
-    repeated_grams = bool(grams) and 1 - len(set(grams)) / len(grams) >= 0.2
-    sentences = [re.sub(r'\s+', '', row) for row in re.split(r'[。！？!?；;，,\n]+|(?<=[A-Za-z0-9\)])\.\s*', text)]
+    if grams and 1 - len(set(grams)) / len(grams) >= 0.2:
+        return True
+    sentences = [re.sub(r'\s+', '', row) for row in re.split(r'[。！？!?；;\n]+|\.(?=\s|$)', text)]
     counts = Counter(row for row in sentences if WORD.search(row))
-    return repeated_grams or max(counts.values(), default=0) >= 2
+    if max(counts.values(), default=0) >= 2:
+        return True
+    for sentence in sentences:
+        clauses = re.split(r'[，,]+', sentence)
+        if any(left == right and WORD.search(left) for left, right in zip(clauses, clauses[1:])):
+            return True
+    return False
 
 
 def assess_content(value, *, review_short_chinese=True, review_single_english=True):
@@ -92,7 +99,7 @@ def content_problem(path, value, *, isolate=None, review_short_chinese=True, rev
                    category=f'content_{status}')
 
 
-def chair_content_problems(value):
+def chair_content_problems(value, *, patient_text=None):
     if hasattr(value, 'model_dump'):
         value = value.model_dump(mode='json')
     if not isinstance(value, dict):
@@ -114,6 +121,8 @@ def chair_content_problems(value):
             if not isinstance(row, dict):
                 continue
             if 'source_ref' in row and 'statement' not in row:
+                continue
+            if section == 'timeline' and is_verbatim_patient_statement(row, patient_text):
                 continue
             location = (section, index) if isolatable else None
             for field in fields:
@@ -279,7 +288,7 @@ def specialist_content_problems(value, role):
     return problems
 
 
-def stage_content_problems(value, stage):
+def stage_content_problems(value, stage, *, patient_text=None):
     if stage == 'prepare':
         patterns = [
             *_fields_at(('patient_findings', '*'), _FACT_FIELDS),
@@ -307,15 +316,21 @@ def stage_content_problems(value, stage):
         ]
         critical = [('current_status', '*', 'reason'), ('current_status', '*', 'replacement', 'statement'),
                     ('no_action_reason',)]
+        timeline = value.get('timeline')
+        quoted_timeline = {('timeline', index, 'replacement', 'statement')
+                           for index, edit in enumerate(timeline if isinstance(timeline, list) else ())
+                           if isinstance(edit, dict) and isinstance(edit.get('replacement'), dict)
+                           and is_verbatim_patient_statement(edit['replacement'], patient_text)}
         return [*_content_at(value, critical, allow_short=True),
-                *_content_at(value, patterns, allow_short=True, isolate=True)]
+                *(problem for problem in _content_at(value, patterns, allow_short=True, isolate=True)
+                  if problem.path not in quoted_timeline)]
     return []
 
 
-def chair_task_adequacy(draft, specialists):
+def chair_task_adequacy(draft, specialists, *, patient_text=None):
     from .decision import independent_judgment_targets
 
-    content = chair_content_problems(draft)
+    content = chair_content_problems(draft, patient_text=patient_text)
     targets = independent_judgment_targets(specialists)
     covered = {role for role, paths in targets.items()
                if any(item.target in paths for item in draft.specialist_dispositions)}

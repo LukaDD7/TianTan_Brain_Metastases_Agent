@@ -1,4 +1,5 @@
 import json
+import ssl
 
 import httpx
 import pytest
@@ -138,6 +139,76 @@ def test_pharmacy_sees_complete_components_and_only_matching_source_versions(tmp
     assert len(read(result, 'roles/oncology_pharmacy/output.json')['specialty_details']['checks']) == 6
     assert sum(row['http'] for row in read(result, 'execution.json')['tool_operations']) == 4
     assert '影像科独立评估' in (result.run_dir / 'report.md').read_text()
+
+
+def test_observe_retries_interrupted_label_read_and_registers_one_source(tmp_path, monkeypatch):
+    from mdt_v10_multi import transport
+    from mdt_v10_multi.pharmacy import PharmacyTarget
+    from mdt_v10_multi.pipeline import Run
+
+    requests, delays = [], []
+
+    def handle(request):
+        assert request.method == 'GET' and request.url.host == 'api.fda.gov'
+        assert request.extensions['timeout']['read'] == http.IDLE_TIMEOUT_SECONDS
+        requests.append(str(request.url))
+        if len(requests) <= 4:
+            raise httpx.ReadError('synthetic interrupted read', request=request)
+        return httpx.Response(200, json={'results': [
+            {'set_id': 'fixture', 'openfda': {'route': ['ORAL'], 'generic_name': ['levetiracetam']},
+             'effective_time': '20250101', 'drug_interactions': ['Synthetic interaction source.']}]})
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    monkeypatch.setattr(transport.time, 'sleep', delays.append)
+    settings = config(budget_mode='observe', external_tools=['label'])
+    run = Run(settings, tmp_path, ScriptedProvider(), input_bytes=PATIENT,
+              clinical_as_of=None, knowledge_cutoff=None)
+    target = PharmacyTarget(id='fixture', kind='component', context='levetiracetam', p_refs=['P0001'],
+                            components=[candidate('levetiracetam', 'oral')])
+    run.retrieval.labels([target])
+    run.retrieval.labels([target])
+    assert len(requests) == 5 and requests == [requests[0]] * 5 and len(delays) == 4
+    tools = read(run, 'execution.json')['tool_operations']
+    assert [row['transport']['failure_kind'] for row in tools] == ['ReadError'] * 4 + [None]
+    assert [row['transport']['retry_decision'] for row in tools] == ['retry'] * 4 + ['none']
+    assert [row.id for row in run.retrieval.registry.items] == ['E0001']
+    assert [(row.outcome, row.e_refs) for row in run.retrieval.records] == [
+        ('read', ['E0001']), ('reused', ['E0001'])]
+
+
+@pytest.mark.parametrize('temporary', [False, True])
+def test_observe_reuses_permanent_public_failure_across_roles(tmp_path, monkeypatch, temporary):
+    from mdt_v10_multi.evidence import HTTPBudget
+    from mdt_v10_multi.pipeline import Run
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            if temporary:
+                return httpx.Response(503)
+            raise httpx.ConnectError('synthetic certificate failure') from ssl.SSLCertVerificationError(
+                'synthetic certificate verification failed')
+        return httpx.Response(200, json={'esearchresult': {'idlist': []}})
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    settings = config(budget_mode='observe', external_tools=['pubmed'], max_transport_retries=0)
+    run = Run(settings, tmp_path, ScriptedProvider(), input_bytes=PATIENT,
+              clinical_as_of=None, knowledge_cutoff=None)
+    source = run.retrieval.source
+    with pytest.raises(http.HTTPRequestError) as first:
+        source.read_pubmed(['brain metastases'], HTTPBudget(run.budget, 'prepare'), None)
+    later = HTTPBudget(run.budget, 'imaging')
+    if temporary:
+        assert source.read_pubmed(['brain metastases'], later, None) == ([], [])
+    else:
+        with pytest.raises(http.HTTPRequestError) as repeated:
+            source.read_pubmed(['brain metastases'], later, None)
+        assert repeated.value is first.value
+    tools = read(run, 'execution.json')['tool_operations']
+    assert len(requests) == len(tools) == (2 if temporary else 1)
+    assert tools[0]['transport']['retry_decision'] == ('request_retry_limit' if temporary else 'non_retryable')
 
 
 def test_chinese_drug_and_form_reuse_the_exact_public_label_identity(tmp_path, monkeypatch):

@@ -13,6 +13,7 @@ from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.pharmacy import PharmacyTarget
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError
+from mdt_v10_multi.semantic import treatment_episode_problems
 
 
 def fact(label, p='P0001'):
@@ -133,6 +134,26 @@ def test_molecular_excerpt_binding_does_not_pick_one_of_two_conflicting_statuses
         recovery.submit(candidate)
 
 
+def test_grouped_molecular_report_copies_only_visible_source_lines_in_record_order():
+    report = '标本甲：Q7读数28%；R2报告待核对。'
+    heading = '标本甲检测报告'
+    payload = {'patient_spans': [{'id': 'P0001', 'text': heading}, {'id': 'P0002', 'text': report}],
+               'evidence': []}
+    recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(), payload, focused=True,
+                                 grouped_molecular=True)
+    assessment = {'statement': '测量读数保留原单位，待核对报告解读。', 'p_refs': ['P0002']}
+    raw = {'patient_findings': [{'p_refs': ['P0002', 'P0001']}], 'assessment': [assessment]}
+    output = recovery.submit(raw)
+    assert output.patient_findings[0].p_refs == ['P0001', 'P0002']
+    assert output.patient_findings[0].statement == f'{heading}\n{report}'
+    assert output.assessment[0].statement == assessment['statement']
+    assert output.specialty_details.results == []
+    for invalid in ('P9999', 'P0002'):
+        raw['patient_findings'] = [{'p_refs': ['P0002', invalid]}]
+        with pytest.raises(OutputValidationError):
+            recovery.submit(raw)
+
+
 def rx_target(name):
     return PharmacyTarget(id=name, kind='procedure', context='Synthetic procedure', p_refs=['P0001'])
 
@@ -174,6 +195,19 @@ def test_empty_treatment_episode_is_isolated_without_removing_documented_sibling
     isolated, = recovery.isolated
     assert isolated.location == 'specialty_details/episodes/1'
     assert recovery.attempts[-1]['status'] == 'partial'
+
+
+@pytest.mark.parametrize('text,names,accept', [
+    ('使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
+    ('使用虚构甲药80mg ivgtt d1，随后改用虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('尚未使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('使用虚构甲药2联合虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+])
+def test_episode_combination_respects_documented_dose_and_regimen_boundary(text, names, accept):
+    value = {'specialty_details': {'episodes': [
+        {'p_refs': ['P0001'], 'components': [{'name': name} for name in names]}]}}
+    problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}]))
+    assert bool(problems) is not accept
 
 
 def test_pharmacy_reconciliation_requires_an_explicit_semantic_entry_kind():
@@ -750,7 +784,9 @@ def test_archived_re_review_keeps_invalid_positions_out_of_accepted_counts(tmp_p
         arguments = json.dumps(wire_candidate)
         recorded = {'stage': 're_review', 'attempt': 1, 'value': candidate,
                     'status': entry['original_status'], 'error': entry['original_error']}
-        for name, rows in [('candidates', [recorded]), ('provider_outputs', [{'stage': 're_review', 'wire_arguments': arguments}])]:
+        receipt = {'stage': 're_review', 'wire_arguments': arguments, 'finish_reason': 'tool_calls',
+                   'expected_function': 'submit_review', 'returned_function': 'submit_review'}
+        for name, rows in [('candidates', [recorded]), ('provider_outputs', [receipt])]:
             (folder / f'{name}.json').write_text(json.dumps(rows))
         entry.update(candidate_file_sha256=hashlib.sha256((folder / 'candidates.json').read_bytes()).hexdigest(),
                      provider_file_sha256=hashlib.sha256((folder / 'provider_outputs.json').read_bytes()).hexdigest(),
@@ -843,7 +879,7 @@ def test_offline_cli_binds_re_review_to_archived_drafts_and_initial_review(tmp_p
         path.write_bytes(original)
     delta = folder/'roles/pharmacy_delta/output.json'
     saved_delta = delta.read_bytes()
-    delta.write_text(json.dumps({'checks': []}))
+    delta.write_text(json.dumps({'checks': [*json.loads(saved_delta)['checks'], check('foreign/scope')]}))
     with pytest.raises(ValueError, match='pharmacy|review'):
         main()
     delta.write_bytes(saved_delta)

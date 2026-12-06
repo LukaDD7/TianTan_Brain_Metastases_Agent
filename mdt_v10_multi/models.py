@@ -593,7 +593,7 @@ class ReviewRecord(StrictModel):
 
 
 class ModelRequest(ModelCallRecord):
-    attempt: int = Field(ge=1, le=2)
+    attempt: int = Field(ge=1)
     prompt_sha256: str
     schema_sha256: str
     draft_sha256: str | None = None

@@ -1,16 +1,225 @@
 """Build actionable revision context and preserve historical scoped replacements."""
 from dataclasses import dataclass
-from typing import Literal
+from copy import deepcopy
+from typing import Any, Literal, get_args
 
 from pydantic import Field, create_model
 
 from mdt_v10.llm import OutputValidationError
 
-from .contract import distinct_list
-from .decision import apply_revision
+from .contract import attached_sources, distinct_list
+from .decision import DRAFT_SECTIONS, apply_revision
 from .fields import WireModel
 from .interface import finding_id
 from .models import DraftEdit, DraftRevision, MDTAction, MDTDraft
+from .validation import INLINE_REF
+
+
+class RevisionEdit(WireModel):
+    target: str = Field(description='Target attached to an existing item, or an entry in additions.')
+    finding_ids: list[str] = Field(min_length=1)
+    changes: dict[str, Any] | None = Field(description='Only the changed fields. Null withdraws an existing item.')
+    reason: str = Field(min_length=1)
+
+
+class LocalRevision(WireModel):
+    edits: list[RevisionEdit] = Field(default_factory=list)
+    context_request: list[Literal['patient_spans', 'evidence', 'draft', 'specialist_opinions', 'pharmacy']] = Field(
+        default_factory=list, description='Request supporting context before submitting any edits.')
+
+
+class RevisionScope:
+    """A sparse editing view backed by one immutable draft and source snapshot."""
+
+    def __init__(self, payload, refs):
+        self.payload, self.refs = deepcopy(payload), refs
+        self.extra = set()
+        draft = self.payload['draft_to_revise']
+        for action in draft['actions']:
+            risk = action.pop('pharmacy_procedure', None)
+            if action.get('procedure') is not None or risk is not None:
+                action['procedure'] = {'name': action.get('procedure'), 'pharmacy_risk': risk}
+        self.items = {row['target_id']: row for section in DRAFT_SECTIONS for row in draft[section]}
+        self.additions = {f'new_{section}': section for section in DRAFT_SECTIONS}
+        self.findings = [row for row in self.payload['findings'] if row['scope'] == 'decision'
+                         and row['repairable_with_current_sources']]
+        active = {row['finding_id'] for row in self.findings}
+        self.focus = [row for row in self.payload['revision_focus'] if row['finding_id'] in active]
+        self.no_action = refs.by_path['no_action_reason']
+        self.upstream = dict(_rows_with_label(self.payload['upstream_opinions'], 'source_id'))
+
+    def view(self):
+        draft = self.payload['draft_to_revise']
+        items, opinions, targets, checks, associations = {}, {}, {}, {}, []
+        for row in self.focus:
+            linked = []
+            for item in (row['affected'], *row['related_items']):
+                if label := item.get('target_id'):
+                    items[label] = self.items[label]
+                else:
+                    label = item['source_id']
+                    opinions[label] = item
+                linked.append(label)
+            associations.append({'finding_id': row['finding_id'], 'related': list(dict.fromkeys(linked))})
+            targets.update((item['id'], item) for item in row['pharmacy_targets'])
+            checks.update((item['target'], item) for item in row['pharmacy_checks'])
+        for finding in self.findings:
+            section = self.refs.by_id.get(finding['target'])
+            if section in DRAFT_SECTIONS:
+                items.update((item['target_id'], item) for item in draft[section])
+        if 'draft' in self.extra:
+            items.update(self.items)
+        action_ids = set(items).intersection(self.refs.action_labels.values())
+        for section in ('sequence', 'decision_gaps'):
+            for row in draft[section]:
+                if action_ids.intersection(row['action_refs']):
+                    items.setdefault(row['target_id'], row)
+        for row in tuple(items.values()):
+            for ref in row.get('action_refs', ()):
+                if ref in self.items:
+                    items.setdefault(ref, self.items[ref])
+            if self.refs.by_id[row['target_id']].startswith('specialist_dispositions/'):
+                source = row['target']
+                if source in self.upstream:
+                    opinions.setdefault(source, self.upstream[source])
+        if 'specialist_opinions' in self.extra:
+            opinions.update((row['source_id'], row) for row in self.payload['upstream_opinions'])
+        if 'pharmacy' in self.extra:
+            targets.update((item['id'], item) for item in self.payload['pharmacy_targets'])
+            checks.update((item['target'], item) for item in self.payload['pharmacy_checks'])
+        source_ids = set(_sources_in([self.findings, list(items.values()), list(opinions.values()),
+                                      list(targets.values()), list(checks.values())]))
+        return {
+            'findings': self.findings, 'related_items': associations,
+            'items': [{**{key: val for key, val in row.items() if val not in (None, [], {}, '')},
+                       'section': self.refs.by_id[label].split('/')[0]} for label, row in items.items()],
+            'additions': self.additions,
+            'no_action_reason': {'target_id': self.no_action, 'statement': draft['no_action_reason']},
+            'available_context': [name for name in ('draft', 'patient_spans', 'evidence', 'specialist_opinions', 'pharmacy')
+                                  if name not in self.extra],
+            'specialist_items': list(opinions.values()), 'pharmacy_targets': list(targets.values()),
+            'pharmacy_checks': list(checks.values()),
+            **{name: self.payload[name] for name in ('clinical_as_of', 'knowledge_cutoff')},
+            **{name: [row for row in self.payload[name] if name in self.extra or row['id'] in source_ids]
+               for name in ('patient_spans', 'evidence')},
+        }
+
+    @staticmethod
+    def fields_for(section, full_wire):
+        if section in {'uncertainties', 'no_action_reason'}:
+            return {'value' if section == 'uncertainties' else 'statement'}
+        edit_type, = get_args(full_wire.model_fields[section].annotation)
+        replacement_type = next(t for t in get_args(edit_type.model_fields['replacement'].annotation)
+                                if t is not type(None))
+        return set(replacement_type.model_fields)
+
+    def request_view(self, full_wire):
+        return {**self.view(), 'editable_fields': {section: sorted(self.fields_for(section, full_wire))
+                                                   for section in DRAFT_SECTIONS}}
+
+    def repair_view(self, candidate, issues):
+        tasks = {}
+        for index, issue in enumerate(issues, 1):
+            section, *path = issue.path
+            task = {'section': section, 'reason': issue.reason}
+            if issue.dependent_rows:
+                task['affected_items'] = [self.refs.by_path[f'{section}/{i}'] for i in issue.dependent_rows]
+            elif path:
+                row = candidate[section][path[0]]
+                task.update(target=row['target_id'] or f'new_{section}', finding_ids=row.get('finding_ids', []))
+                value = row
+                for key in path[1:]:
+                    value = value.get(key) if isinstance(value, dict) else value[key]
+                if issue.members:
+                    value = {key: value.get(key) for key in issue.members}
+                elif path[1:] == ['replacement'] and isinstance(value, dict) and row['target_id']:
+                    original = self.items[row['target_id']]
+                    task['changes'] = {key: content for key, content in value.items() if original.get(key) != content}
+                if issue.category == 'required_source':
+                    original = self.items.get(row['target_id'], {})
+                    task['changes'] = {key: content for key, content in row['replacement'].items()
+                                       if original.get(key) != content}
+                if 'changes' not in task:
+                    task['value'] = value
+                fields = path[2:] if path[1:2] == ['replacement'] and path[2:] else path[1:]
+                task['fields'] = list(issue.members) or fields
+            else:
+                task['value'] = candidate.get(section)
+            tasks[f'edit_{index}'] = task
+        return {'allowed_fields': tasks}
+
+    def expand(self, raw, full_wire):
+        submission = LocalRevision.model_validate(raw)
+        view = self.view()
+        if submission.context_request:
+            more = set(submission.context_request) - self.extra
+            if submission.edits or not more:
+                raise OutputValidationError('Request new supporting context before sending edits.')
+            self.extra.update(more)
+            raise OutputValidationError('Requested context is now included. Use it to submit the clinical edits.')
+        if not submission.edits:
+            raise OutputValidationError('No clinical edits submitted for the available findings.')
+        visible = {row['target_id'] for row in view['items']}
+        linked_actions = visible | {ref for row in view['items'] for ref in row.get('action_refs', [])}
+        sources = set(attached_sources(view['specialist_items']))
+        findings = {row['finding_id'] for row in self.findings}
+        seen, expanded, errors = set(), {}, []
+        for edit in submission.edits:
+            target, changes = edit.target, edit.changes
+            if not set(edit.finding_ids) <= findings or len(set(edit.finding_ids)) != len(edit.finding_ids):
+                errors.append(f'{target}: use distinct findings from this request')
+                continue
+            if target in seen:
+                errors.append(f'{target}: combine changes to this item in one edit')
+                continue
+            if target not in self.additions:
+                seen.add(target)
+            if target == self.no_action:
+                if not changes or set(changes) != {'statement'} or not changes['statement']:
+                    errors.append(f'{target}: supply a changed statement')
+                    continue
+                expanded.update(no_action_reason=changes['statement'], no_action_reason_finding_ids=edit.finding_ids)
+                continue
+            original = self.items[target] if target in visible else None
+            section = self.refs.by_id[target].split('/')[0] if original else self.additions.get(target)
+            if section is None or (changes is None and original is None) or changes == {}:
+                errors.append(f'{target}: identify a visible item or addition and supply its changes')
+                continue
+            if section == 'actions' and changes is None:
+                draft = self.payload['draft_to_revise']
+                if any(row['target_id'] not in visible and target in row['action_refs']
+                       for name in ('sequence', 'decision_gaps') for row in draft[name]):
+                    self.extra.add('draft')
+                    raise OutputValidationError(
+                        'The withdrawal affects additional coordination or decision items. '
+                        'Their context is now included. Submit the clinical edits and reconcile those dependencies.')
+            replacement = None
+            if changes is not None:
+                allowed = self.fields_for(section, full_wire)
+                if changes.keys() - allowed:
+                    errors.append(f'{target}: allowed fields are {", ".join(sorted(allowed))}')
+                    continue
+                if ('target' in changes and (not isinstance(changes['target'], str) or changes['target'] not in sources)
+                        or isinstance(changes.get('action_refs'), list) and any(
+                            isinstance(ref, str) and ref in self.refs.action_labels.values() and ref not in linked_actions
+                            for ref in changes['action_refs'])):
+                    errors.append(f'{target}: use linked items shown in this request or request more context')
+                    continue
+                replacement = {key: val for key, val in (original or {}).items() if key in allowed} | changes
+                if section == 'actions' and 'procedure' in changes:
+                    procedure = changes['procedure']
+                    if isinstance(procedure, dict):
+                        replacement['procedure'] = {**((original or {}).get('procedure') or {}), **procedure}
+                    elif procedure is not None:
+                        errors.append(f'{target}: supply a procedure object with changed fields or null')
+                        continue
+                if section == 'uncertainties':
+                    replacement = replacement['value']
+            expanded.setdefault(section, []).append({'target_id': target if original else None, 'replacement': replacement,
+                                                      'finding_ids': edit.finding_ids, 'reason': edit.reason})
+        if errors:
+            raise OutputValidationError('; '.join(errors))
+        return expanded
 
 
 def _rows_with_label(value, field):
@@ -34,6 +243,8 @@ def _sources_in(value):
                 yield from item
             else:
                 yield from _sources_in(item)
+    elif isinstance(value, str):
+        yield from INLINE_REF.findall(value)
 
 
 def revision_focus(draft, findings, context):
@@ -41,6 +252,7 @@ def revision_focus(draft, findings, context):
     rows = dict(_rows_with_label(draft, 'target_id'))
     upstream = dict(_rows_with_label(context['upstream_opinions'], 'source_id'))
     links = [*draft['sequence'], *draft['decision_gaps']]
+    actions = {row['target_id']: row for row in draft['actions']}
     focus = []
     for finding in findings:
         if finding['scope'] != 'decision':
@@ -57,6 +269,10 @@ def revision_focus(draft, findings, context):
         for ref in sorted(action_refs):
             if ref in rows:
                 related[ref] = rows[ref]
+        if target in actions:
+            for row in draft['specialist_dispositions']:
+                if row.get('target') in upstream and set(_sources_in(row)).intersection(_sources_in(affected)):
+                    related.setdefault(row['target_id'], row)
         if affected in draft['specialist_dispositions'] and affected['target'] in upstream:
             related[affected['target']] = upstream[affected['target']]
         for row in draft['specialist_dispositions']:

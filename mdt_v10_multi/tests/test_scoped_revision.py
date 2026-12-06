@@ -7,16 +7,183 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from mdt_v10.llm import OutputValidationError
+from mdt_v10_multi.budget import MultiConfig, StageBoyue
+from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import AuditFinding, AuditorOutput, DraftRevision, MDTDraft
+from mdt_v10_multi.pharmacy import delta_targets
 from mdt_v10_multi.pipeline import digest
 from mdt_v10_multi.recovery import CandidateRecovery
-from mdt_v10_multi.scoped_revision import ScopedActionRevision
+from mdt_v10_multi.safety import validate_draft_structure
+from mdt_v10_multi.scoped_revision import ScopedActionRevision, revision_focus
 from scripts import v10_1_revision_closure as closure
 from workflow_gateway import envelope
 
 
 HISTORY = closure.archive.ROOT / 'workspace/traces/v10_1_mdt_workflow_closure_tXr2lS'
+
+
+def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources():
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Preserve the synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{'action_id': 'A1', 'kind': 'testing', 'intent': 'conditional',
+                     'action': 'Review the synthetic sampling procedure using E0001.',
+                     'rationale': 'The simulated finding requires confirmation.',
+                     'procedure': 'Synthetic tissue sampling', 'pharmacy_procedure': 'invasive',
+                     'prerequisites': ['Verify the original record before the procedure.'], 'p_refs': ['P0001']}],
+        'sequence': [{'statement': 'Review the synthetic record before scheduling.',
+                      'p_refs': ['P0001'], 'action_ids': ['A1']}],
+        'uncertainties': ['Keep the unedited uncertainty.'],
+    })
+    finding = AuditFinding(target='actions/0', category='pharmacy', severity='major',
+                           description='The synthetic prerequisites need clarification.',
+                           required_change='Clarify the reason and dependent timing.',
+                           repairable_with_current_sources=True)
+
+    def recovery():
+        refs = LocalReferences(draft=initial, revision=True)
+        draft, findings = refs.draft_view(initial), refs.findings_view([finding])
+        payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}],
+                   'evidence': [{'id': 'E0001'}, {'id': 'E0002'}],
+                   'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
+                   'clinical_as_of': None, 'knowledge_cutoff': None,
+                   'draft_to_revise': draft, 'findings': findings}
+        payload['revision_focus'] = revision_focus(draft, findings, payload)
+
+        def validate(edits):
+            revised = apply_revision(initial, edits)
+            validate_draft_structure(revised)
+            return revised
+
+        return CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True, validate=validate)
+
+    rec = recovery()
+    ids = rec.refs.by_path
+    view = rec.revision_scope.request_view(rec.contract.schema)
+    assert view['evidence'] == [{'id': 'E0001'}]
+    action = next(item for item in view['items'] if item['target_id'] == ids['actions/0'])
+    assert action['procedure'] == {'name': 'Synthetic tissue sampling', 'pharmacy_risk': 'invasive'}
+    answer = {'edits': [
+        {'target': ids['actions/0'], 'finding_ids': ['F001'], 'reason': 'Address the synthetic prerequisite.',
+         'changes': {'rationale': '待定'}},
+        {'target': ids['sequence/0'], 'finding_ids': ['F001'], 'reason': 'Coordinate timing with the procedure.',
+         'changes': {'statement': '待定'}},
+    ]}
+    hidden = deepcopy(answer)
+    hidden['edits'][0]['changes']['e_refs'] = ['E0002']
+    with pytest.raises(OutputValidationError, match='outside the visible source view'):
+        rec.submit(hidden)
+    with pytest.raises(OutputValidationError, match='visible item'):
+        recovery().submit(answer)
+
+    with pytest.raises(OutputValidationError, match='placeholder'):
+        rec.submit(answer)
+    corrections = {('actions', 0, 'replacement', 'rationale'): 'The planned sampling requires pharmacy review.',
+                   ('sequence', 0, 'replacement', 'statement'): 'Schedule after reviewing the procedural prerequisites.'}
+    assert {issue.path for issue in rec.repair.issues} == corrections.keys()
+    patched = rec.submit({f'edit_{index}': corrections[issue.path]
+                          for index, issue in enumerate(rec.repair.issues, 1)}, repair=rec.repair)
+    expected = initial.actions[0].model_copy(update={'rationale': corrections['actions', 0, 'replacement', 'rationale']})
+    assert patched.actions == [expected]
+    assert patched.current_status == initial.current_status and patched.uncertainties == initial.uncertainties
+    assert patched.sequence[0].action_ids == ['A1']
+    assert [target.procedure_safety for target in delta_targets(patched.actions, ())] == ['invasive']
+
+
+@pytest.mark.parametrize('p_refs,e_refs', [(['P0001'], []), ([], ['E0001'])])
+def test_local_assessment_source_repair_accepts_one_sourced_list(p_refs, e_refs):
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{'action_id': 'A1', 'action': 'Review the synthetic record.', 'kind': 'testing',
+                     'intent': 'consider', 'rationale': 'Verify the observation.', 'p_refs': ['P0001']}],
+        'sequence': [{'statement': 'Review before scheduling.', 'p_refs': ['P0001'], 'action_ids': ['A1']},
+                     {'statement': 'Document the observation.', 'p_refs': ['P0001'], 'action_ids': ['A1']}],
+    })
+    refs = LocalReferences(draft=initial, revision=True)
+    findings = refs.findings_view([AuditFinding(
+        target='actions/0', category='evidence', severity='major',
+        description='Check the sequence for the synthetic action.', required_change='Clarify its timing.',
+        repairable_with_current_sources=True, e_refs=['E0001'])])
+    draft = refs.draft_view(initial)
+    payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}],
+               'evidence': [{'id': 'E0001'}, {'id': 'E0002'}], 'upstream_opinions': [],
+               'pharmacy_targets': [], 'pharmacy_checks': [], 'clinical_as_of': None,
+               'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
+    payload['revision_focus'] = revision_focus(draft, findings, payload)
+    recovery = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True,
+                                 validate=lambda edits: apply_revision(initial, edits))
+    answer = {'edits': [
+        {'target': refs.by_path['sequence/0'], 'finding_ids': ['F001'], 'reason': 'Clarify the timing.',
+         'changes': {'statement': 'Review the observation before scheduling.', 'p_refs': []}},
+        {'target': refs.by_path['sequence/1'], 'finding_ids': ['F001'], 'reason': 'Clarify documentation.',
+         'changes': {'statement': 'Document the observation after review.'}},
+    ]}
+    with pytest.raises(OutputValidationError, match='P or E'):
+        recovery.submit(answer)
+    repair = recovery.repair
+    assert [issue.path for issue in repair.issues] == [('sequence', 0, 'replacement')]
+    correction = {'statement': 'Review the verified observation before scheduling.',
+                  'p_refs': p_refs, 'e_refs': e_refs}
+    wire = Draft202012Validator(StageBoyue(MultiConfig())._parameters(repair.schema))
+    wire.validate({'edit_1': correction})
+    for invalid in ({**correction, 'p_refs': [], 'e_refs': []},
+                    {**correction, 'e_refs': ['E0002']},
+                    {k: v for k, v in correction.items() if k != 'e_refs'}):
+        assert not wire.is_valid({'edit_1': invalid})
+        with pytest.raises(ValidationError):
+            repair.apply({'edit_1': invalid})
+    with pytest.raises(OutputValidationError, match='outside the visible source view'):
+        recovery.submit({'edit_1': {**correction, 'e_refs': ['E0002']}}, repair=repair)
+
+    patched = recovery.submit({'edit_1': correction}, repair=repair)
+    assert patched.sequence[0].model_dump() == {**initial.sequence[0].model_dump(), **correction}
+    assert patched.sequence[1] == initial.sequence[1].model_copy(update={
+        'statement': 'Document the observation after review.',
+    })
+    assert patched.current_status == initial.current_status and patched.actions == initial.actions
+
+
+def test_local_revision_loads_hidden_dependents_before_withdrawal():
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{'action_id': f'A{i}', 'action': f'Consider synthetic action {i}.', 'kind': 'testing',
+                     'rationale': 'Preserve the sourced reason.', 'intent': 'consider', 'p_refs': ['P0001']}
+                    for i in range(1, 5)],
+        'sequence': [{'statement': 'Coordinate the synthetic actions.', 'p_refs': ['P0001'],
+                      'action_ids': [f'A{i}', f'A{i + 1}']} for i in range(1, 4)],
+    })
+    refs = LocalReferences(draft=initial, revision=True)
+    findings = refs.findings_view([AuditFinding(target='actions/0', category='evidence', severity='major',
+        description='Review the dependency.', required_change='Resolve the synthetic conflict.',
+        repairable_with_current_sources=True)])
+    draft = refs.draft_view(initial)
+    payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
+               'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
+               'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
+    payload['revision_focus'] = revision_focus(draft, findings, payload)
+
+    def validate(edits):
+        revised = apply_revision(initial, edits)
+        validate_draft_structure(revised)
+        return revised
+
+    recovery = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True, validate=validate)
+    labels = refs.by_path
+    assert labels['actions/2'] in recovery.contract.revision_targets
+    assert labels['sequence/2'] not in recovery.contract.revision_targets
+    edits = [{'target': labels['actions/2'], 'finding_ids': ['F001'], 'reason': 'Withdraw the conflicting action.',
+              'changes': None}]
+    with pytest.raises(OutputValidationError, match='additional coordination'):
+        recovery.submit({'edits': edits})
+    assert recovery.attempts[-1]['added_context'] == ['draft']
+    for i, retained in ((1, 1), (2, 3)):
+        edits.append({'target': labels[f'sequence/{i}'], 'finding_ids': ['F001'], 'reason': 'Preserve valid links.',
+                      'changes': {'action_refs': [labels[f'actions/{retained}']]}})
+    revised = recovery.submit({'edits': edits})
+    assert [row.action_id for row in revised.actions] == ['A1', 'A2', 'A4']
+    assert revised.sequence[0] == initial.sequence[0]
+    assert [row.action_ids for row in revised.sequence[1:]] == [['A2'], ['A4']]
+    assert revised.current_status == initial.current_status
 
 
 def action_replacements():

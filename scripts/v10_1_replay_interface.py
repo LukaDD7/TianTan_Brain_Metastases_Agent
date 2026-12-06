@@ -19,14 +19,16 @@ from mdt_v10.models import EvidenceItem
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
 from mdt_v10_multi.evidence import EvidenceAccess
 from mdt_v10_multi.interface import LocalReferences
-from mdt_v10_multi.models import (ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
+from mdt_v10_multi.models import (ChairReadiness, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
                                  PharmacyDeltaOutput, Preparation, ReReviewOutput, ReviewRecord, RoleExecutionRecord,
                                  SPECIALTY_MODELS, SpecialistRun)
-from mdt_v10_multi.pharmacy import (PharmacyTarget, bind_delta_isolations, collect_targets, delta_targets,
-                                   supplement_reconciliation)
-from mdt_v10_multi.pipeline import PROMPTS, Run, digest, stage_prompt
-from mdt_v10_multi.recovery import CandidateRecovery, LocalError, at
-from scripts.v10_1_freeze_candidates import matches_completion
+from mdt_v10_multi.pharmacy import PharmacyTarget, collect_targets, supplement_reconciliation
+from mdt_v10_multi.pipeline import PROMPTS, Run, digest, submission_prompt
+from mdt_v10_multi.recovery import LocalError, at
+from scripts.v10_1_freeze_candidates import argument_sha, matches_completion, role_directories, verify_arguments
+
+
+EXTERNAL_PATCH_CLOSURES = {'unavailable_patch', 'undispatched_patch', 'malformed_patch', 'truncated_patch'}
 
 
 def read(path):
@@ -80,17 +82,21 @@ class Captured(Exception):
     pass
 
 
-def capture(run, invoke):
+def capture(run, invoke, *, archived_view=None):
     """Obtain the production stage context and validators without dispatching a request."""
     context = {}
     def intercept(stage, role, schema, prompt_file, payload, *, check, refs=None):
         refs = refs or LocalReferences()
-        from mdt_v10_multi.chair_schema import ChairSynthesis
-        from mdt_v10_multi.recovery import SemanticChairRecovery
-        recovery_type = SemanticChairRecovery if stage == 'orchestrator' and schema is ChairSynthesis else CandidateRecovery
-        recovery = recovery_type(stage, schema, refs, payload, validate=check)
+        if (stage == 'revise' and archived_view is not None and 'draft_to_revise' in archived_view
+                and 'revision_focus' not in archived_view):
+            payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
+        recovery = run.candidate_recovery(stage, schema, refs, payload, check)
+        if recovery.revision_scope is not None:
+            prompt_file = 'revise_local.md'
+        instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
         context.update(stage=stage, refs=refs, schema=schema, payload=payload, recovery=recovery,
-                       prompt=stage_prompt((PROMPTS / prompt_file).read_text(), payload, stage))
+                       prompt=submission_prompt(instruction, payload, stage, refs, recovery,
+                                                focused=run.config.upstream_interface == 'focused'))
         raise Captured()
     with patch.object(run, 'generate', intercept):
         try:
@@ -100,45 +106,233 @@ def capture(run, invoke):
     raise ValueError('stage was not reached')
 
 
-def saved_request(folder, call):
-    request = read(folder / 'roles' / call['stage'] / f"request_{call['attempt']}.json")
+def saved_request(folder, call, *, role_directory=None):
+    directory = role_directory if role_directory is not None else folder / 'roles' / call['stage']
+    request = read(directory / f"request_{call['attempt']}.json")
     if (hashlib.sha256(request['prompt'].encode()).hexdigest() != call['prompt_sha256']
             or hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest() != call['schema_sha256']):
         raise ValueError('archived prompt or schema does not match its dispatch')
     return request
 
 
-def review_snapshot(run, folder, stages):
-    """Restore the pharmaceutical coverage and notices that were visible before re-review."""
+def request_view(prompt):
+    return json.JSONDecoder().raw_decode(prompt.partition(INPUT_SEPARATOR)[2])[0]
+
+
+def revision_base_prompt(recovery, first_prompt):
+    if recovery.revision_scope is None:
+        return first_prompt
+    instruction = first_prompt.partition(INPUT_SEPARATOR)[0]
+    visible = recovery.revision_scope.request_view(recovery.contract.schema)
+    return instruction + INPUT_SEPARATOR + json.dumps(visible, ensure_ascii=False, separators=(',', ':'))
+
+
+def first_dispatch(ledger, record):
+    indices = record['call_indices']
+    index = indices[0] if indices else None
+    if type(index) is not int or not 1 <= index <= len(ledger['model_calls']):
+        raise ValueError('archived stage has no matching first dispatch')
+    call = ledger['model_calls'][index - 1]
+    if (call['stage'] != record['stage'] or call['attempt'] != 1
+            or call.get('draft_sha256') != record.get('draft_sha256')):
+        raise ValueError('archived stage request does not match its dispatch')
+    return call
+
+
+def archived_output(directory, record, schema):
+    if read(directory / 'record.json') != record:
+        raise ValueError(f"archived {record['stage']} record differs from the ledger")
+    if record['output_sha256'] is None:
+        return None
+    value = read(directory / 'output.json')
+    if digest(value) != record['output_sha256']:
+        raise ValueError(f"archived {record['stage']} output does not match its fingerprint")
+    return schema.model_validate(value)
+
+
+def reconciliation_checks(ledger, folder, receipt, targets):
+    checks = [PharmacyCheck.model_validate(row) for row in receipt['checks']]
+    outside_scope = [check for check in checks if check.target not in targets]
+    if outside_scope:
+        # Older continuations wrote the reused initial delta alongside base checks.
+        # Only recognize that exact output, paired with the reused Chair draft.
+        records = ledger['stages']
+        chair_index = next((i for i, row in enumerate(records) if row['stage'] == 'orchestrator'), -1)
+        if 0 <= chair_index < len(records) - 1:
+            chair, delta = records[chair_index:chair_index + 2]
+            _, directory = list(role_directories(folder, records))[chair_index + 1]
+            if (not chair['call_indices'] and not delta['call_indices']
+                    and delta['stage'] == 'pharmacy_delta' and delta['role'] == 'oncology_pharmacy'
+                    and chair['output_sha256'] is not None and delta['draft_sha256'] == chair['output_sha256']):
+                output = archived_output(directory, delta, PharmacyDeltaOutput)
+                if output is not None and outside_scope == output.checks:
+                    return [check for check in checks if check.target in targets]
+        raise ValueError('archived reconciliation checks include a target outside the base pharmacy scope')
+    return checks
+
+
+def review_snapshot(run, folder, stages, *, before_delta=None):
+    """Restore the pharmaceutical coverage and notices visible at the supplied ledger prefix."""
+    ledger = read(folder / 'execution.json')
+    if stages != ledger['stages'][:len(stages)]:
+        raise ValueError('review snapshot must use a prefix of the execution ledger')
     view = copy(run)
-    view.stages = [RoleExecutionRecord.model_validate(row) for row in stages]
+    view.stages = []
     reconciliation = read(folder / 'roles/oncology_pharmacy/reconciliation.json')
     view.pharmacy_targets = [PharmacyTarget.model_validate(t) for t in reconciliation['targets']]
-    view.reconciliation_checks = [PharmacyCheck.model_validate(c) for c in reconciliation['checks']]
-    view.delta_targets, view.delta_checks, view.delta_isolations = [], [], []
-    for i, record in enumerate(view.stages):
-        if record.stage != 'pharmacy_delta' or not record.draft_sha256:
-            continue
-        chair = 'revise' if any(r.stage == 'revise' for r in view.stages[:i]) else 'orchestrator'
-        original = read(folder / 'roles' / chair / 'output.json')
-        if digest(original) != record.draft_sha256:
-            raise ValueError('pharmacy delta does not match the submitted chair draft')
-        view.delta_targets = delta_targets(MDTDraft.model_validate(original).actions, view.pharmacy_targets, owner='chair_delta')
-        if record.isolated_items:
-            refs = read(folder / 'roles/pharmacy_delta/references.json')
-            if (refs['run_id'] != folder.name or refs['input_sha256'] != run.input_sha256
-                    or refs['stage'] != record.stage or refs['draft_sha256'] != record.draft_sha256):
+    target_ids = {target.id for target in view.pharmacy_targets}
+    view.reconciliation_checks = reconciliation_checks(ledger, folder, reconciliation, target_ids)
+    view.delta_targets, view.delta_checks, view.delta_isolations, view.delta_missing = [], [], [], set()
+
+    def restore_delta(draft, expected):
+        consumed = False
+
+        def generate(stage, role, schema, prompt_file, payload, *, check, refs):
+            nonlocal consumed
+            if expected is None:
+                raise ValueError('archived pharmacy scope lacks a recorded delta')
+            record, directory = expected
+            output = archived_output(directory, record, schema)
+            binding = read(directory / 'references.json')
+            if (binding['run_id'] != folder.name or binding['input_sha256'] != run.input_sha256
+                    or binding['stage'] != stage or record['stage'] != stage or record['role'] != role
+                    or binding['draft_sha256'] != record['draft_sha256']
+                    or record['draft_sha256'] != payload['draft_sha256']
+                    or binding['targets'] != refs.by_id):
                 raise ValueError('pharmacy references do not belong to the archived request')
-            view.delta_isolations = bind_delta_isolations(record.isolated_items, view.delta_targets, refs['targets'])
-        if record.output_sha256:
-            delta = read(folder / 'roles/pharmacy_delta/output.json')
-            if digest(delta) != record.output_sha256:
-                raise ValueError('pharmacy delta output does not match its fingerprint')
-            view.delta_checks = PharmacyDeltaOutput.model_validate(delta).checks
+            if record['call_indices']:
+                call = first_dispatch(ledger, record)
+                visible = request_view(saved_request(folder, call, role_directory=directory)['prompt'])
+                for field in ('pharmacy_targets', 'prior_pharmacy_targets'):
+                    if field in visible and visible[field] != payload[field]:
+                        raise ValueError('archived pharmacy request has a different review scope')
+            allowed = {refs.by_id[target['id']] for target in payload['pharmacy_targets']}
+            if output is not None and any(check.target not in allowed for check in output.checks):
+                raise ValueError('archived pharmacy check is outside the reviewed scope')
+            consumed = True
+            return output, RoleExecutionRecord.model_validate(record)
+
+        def skip(stage, role, reason):
+            nonlocal consumed
+            if expected is None:
+                raise ValueError('archived pharmacy scope lacks a recorded skip')
+            record, directory = expected
+            output = archived_output(directory, record, PharmacyDeltaOutput)
+            if (output is not None or record['stage'] != stage or record['role'] != role
+                    or record['call_indices'] or record['execution_status'] != 'not_attempted'):
+                raise ValueError('archived pharmacy skip does not match the recorded stage')
+            consumed = True
+
+        with patch.object(view, 'generate', generate), patch.object(view, 'skip', skip):
+            updated = view.review_changes(draft)
+        if expected is not None and not consumed:
+            raise ValueError('archived pharmacy stage does not match its chair scope')
+        return updated
+
+    def delta_draft(record):
+        if chair is None:
+            raise ValueError('pharmacy delta has no preceding chair draft')
+        if record['draft_sha256'] == digest(chair):
+            return chair
+        if record['draft_sha256'] == digest(effective) or not record['call_indices'] and record['draft_sha256'] is None:
+            return effective
+        raise ValueError('pharmacy delta does not match its chair draft')
+
+    paths = [directory for _, directory in role_directories(folder, stages)]
+    per_draft_scope = (folder / 'drafts/revision_rounds.json').is_file()
+    chair = effective = None
+    for i, (record, directory) in enumerate(zip(stages, paths, strict=True)):
+        stage = record['stage']
+        if stage in {'orchestrator', 'revise'} and record['output_sha256']:
+            chair = effective = archived_output(directory, record, MDTDraft)
+            delta_follows = (i + 1 < len(stages) and stages[i + 1]['stage'] == 'pharmacy_delta'
+                             or i + 1 == len(stages) and before_delta is not None)
+            if per_draft_scope and not delta_follows:
+                effective = restore_delta(chair, None)
+        elif stage == 'pharmacy_delta':
+            effective = restore_delta(delta_draft(record), (record, directory))
+        else:
+            chair = effective = None
+        view.stages.append(RoleExecutionRecord.model_validate(record))
+    if before_delta is not None:
+        return view, delta_draft(before_delta)
     return view
 
 
-def archived_re_review(run, folder, source):
+def archived_prior_pair(folder, ledger, occurrence, position):
+    rounds = read(folder / 'drafts/revision_rounds.json')
+    if not 1 <= occurrence <= len(rounds):
+        raise ValueError('archived revision round is missing')
+    path = folder / 'drafts/revisions' / f'round_{occurrence:03d}'
+    draft = read(path / 'original.json')
+    review = read(path / 'prior_review.json')
+    receipt = rounds[occurrence - 1]
+    draft_hash, review_hash = digest(draft), digest(review)
+    if receipt['original_sha256'] != draft_hash or receipt['prior_review_sha256'] != review_hash:
+        raise ValueError('revision round does not match its archived original draft and prior review')
+
+    paths = list(role_directories(folder, ledger['stages']))
+    prior_position = next((i for i in reversed(range(position))
+                           if ledger['stages'][i]['stage'] in {'evidence_auditor', 're_review'}), None)
+    prior_stage = 'evidence_auditor' if occurrence == 1 else 're_review'
+    raw_record = review['execution']
+    record = RoleExecutionRecord.model_validate(raw_record)
+    if (prior_position is None or raw_record != ledger['stages'][prior_position]
+            or raw_record != read(paths[prior_position][1] / 'record.json')
+            or record.stage != prior_stage or record.role != 'evidence_auditor'
+            or record.execution_status != 'completed' or review['findings'] is None
+            or review['run_id'] != folder.name or record.draft_sha256 != draft_hash or review['draft_sha256'] != draft_hash
+            or ledger.get('review_sha256', {}).get(Run.review_key(record)) != review_hash
+            or not any(1 <= idx <= len(ledger['model_calls'])
+                       and ledger['model_calls'][idx - 1]['stage'] == prior_stage
+                       and ledger['model_calls'][idx - 1]['draft_sha256'] == draft_hash
+                       and ledger['model_calls'][idx - 1]['status'] == 'completed' for idx in record.call_indices)):
+        raise ValueError('revision round does not match the preceding independent review')
+    if occurrence == 1:
+        previous = folder / 'drafts'
+        original_file, review_file = ('initial.json', 'initial_review.json')
+    else:
+        previous = path.with_name(f'round_{occurrence - 1:03d}')
+        original_file, review_file = ('draft.json', 'review.json')
+    if draft_hash != digest(read(previous / original_file)) or review_hash != digest(read(previous / review_file)):
+        raise ValueError('revision round does not use the preceding archived draft and review pair')
+    return draft, review, path, receipt
+
+
+def archived_revision(run, prepared, folder, ledger, position):
+    if ledger['run_id'] != folder.name or ledger['input_sha256'] != run.input_sha256:
+        raise ValueError('revision archive does not belong to the supplied run')
+    stages = ledger['stages']
+    occurrence, directory = list(role_directories(folder, stages))[position]
+    record = stages[position]
+    draft, prior, _, _ = archived_prior_pair(folder, ledger, occurrence, position)
+    if (record['stage'] != 'revise' or record['role'] != 'orchestrator'
+            or record['draft_sha256'] != digest(draft)):
+        raise ValueError('revision does not match the archived original draft')
+    bindings = read(directory / 'references.json')
+    report_label = next((label for label, path in bindings['targets'].items() if path == 'report'), '')
+    if (bindings['run_id'] != folder.name or bindings['input_sha256'] != run.input_sha256
+            or bindings['stage'] != 'revise' or bindings['draft_sha256'] != record['draft_sha256']
+            or not re.fullmatch(r'T[0-9a-f]{10}\.report', report_label)):
+        raise ValueError('archived revision references differ from the original draft binding')
+    first = saved_request(folder, first_dispatch(ledger, record), role_directory=directory)
+    visible = request_view(first['prompt'])
+    view = review_snapshot(run, folder, stages[:position])
+    view.chair_readiness = ChairReadiness.model_validate(read(folder / 'chair_readiness.json'))
+    view.synthesis_mode = 'final' if view.chair_readiness.final_ready else 'provisional'
+    view.revision_reference_prefix = report_label.removesuffix('report')
+    if 'revision_interface' not in ledger['configuration']:
+        view.config = view.config.model_copy(update={'revision_interface': 'replacement'})
+    review = ReviewRecord.model_validate(prior)
+    context = capture(view, lambda: view.chair(prepared, previous=MDTDraft.model_validate(draft),
+                                               findings=[*review.findings, *review.unresolved_prior_findings],
+                                               historical='historical_input' in visible), archived_view=visible)
+    if context['refs'].by_id != bindings['targets'] or context['payload']['draft_sha256'] != record['draft_sha256']:
+        raise ValueError('revision references differ from the reconstructed request')
+    return context
+
+
+def archived_re_review(run, folder, source, position=None):
     """Build the output decoder from a paired archive. This never certifies a new review."""
     ledger = read(folder / 'execution.json')
     upstream = ledger if source == folder else read(source / 'execution.json')
@@ -177,23 +371,50 @@ def archived_re_review(run, folder, source):
     if review_hash != digest(review):
         raise ValueError('initial review does not match its archived fingerprint')
 
-    current = read(folder / 'drafts/revision.json')
-    reviewed = read(folder / 'roles/re_review/record.json')
-    if (reviewed not in ledger['stages'] or reviewed['stage'] != 're_review' or reviewed['role'] != 'evidence_auditor'
-            or reviewed['draft_sha256'] != digest(current)):
+    stages = ledger['stages']
+    if position is None:
+        position = next(i for i, row in enumerate(stages) if row['stage'] == 're_review')
+    occurrence, directory = list(role_directories(folder, stages))[position]
+    reviewed = read(directory / 'record.json')
+    if reviewed != stages[position] or reviewed['stage'] != 're_review' or reviewed['role'] != 'evidence_auditor':
+        raise ValueError('re-review does not match the archived execution')
+    hashes = ledger.get('review_sha256', {})
+    rounds_path = folder / 'drafts/revision_rounds.json'
+    if source == folder and rounds_path.is_file():
+        prior_draft, prior_review, round_path, receipt = archived_prior_pair(folder, ledger, occurrence, position)
+        current = read(round_path / 'draft.json')
+        round_review = read(round_path / 'review.json')
+        if (receipt['draft_sha256'] != digest(current) or receipt['review_sha256'] != digest(round_review)
+                or round_review['execution'] != reviewed or round_review['draft_sha256'] != digest(current)
+                or round_review['run_id'] != folder.name):
+            raise ValueError('re-review round does not match the archived draft and review')
+        if reviewed['execution_status'] == 'completed':
+            review_key = Run.review_key(RoleExecutionRecord.model_validate(reviewed))
+            if hashes.get(review_key) != digest(round_review):
+                raise ValueError('re-review round does not match its execution fingerprint')
+        initial, review = prior_draft, prior_review
+        edits = DraftRevision.model_validate(read(round_path / 'edits.json'))
+    else:
+        if occurrence != 1:
+            raise ValueError('later re-review lacks a round archive')
+        current = read(folder / 'drafts/revision.json')
+        edits = DraftRevision.model_validate(read(folder / 'drafts/revision_edits.json'))
+    if reviewed['draft_sha256'] != digest(current):
         raise ValueError('re-review does not match the archived revision')
-    edits = DraftRevision.model_validate(read(folder / 'drafts/revision_edits.json'))
     if source == folder:
-        run = review_snapshot(run, folder, ledger['stages'][:ledger['stages'].index(reviewed)])
-    payload, refs, check = run.audit_inputs(MDTDraft.model_validate(current), initial=initial,
-                                          prior=ReviewRecord.model_validate(review), edits=edits)
-    request_path = folder / 'roles/re_review/request_1.json'
+        run = review_snapshot(run, folder, stages[:position])
+    prior_pharmacy = None
+    request_path = directory / 'request_1.json'
     if request_path.is_file():
-        first = ledger['model_calls'][reviewed['call_indices'][0] - 1]
-        if first['stage'] != 're_review' or first['attempt'] != 1 or first['draft_sha256'] != digest(current):
-            raise ValueError('re-review request does not match its dispatch')
-        prompt = saved_request(folder, first)['prompt']
+        prompt = saved_request(folder, first_dispatch(ledger, reviewed), role_directory=directory)['prompt']
         visible = json.loads(prompt.split(INPUT_SEPARATOR, 1)[1])
+        if 'prior_pharmacy_targets' in visible:
+            prior_position = next(i for i, stage in enumerate(stages[:position]) if stage == review['execution'])
+            prior_pharmacy = review_snapshot(run, folder, stages[:prior_position]).pharmacy_coverage()
+    payload, refs, check = run.audit_inputs(MDTDraft.model_validate(current), initial=initial,
+                                          prior=ReviewRecord.model_validate(review), edits=edits,
+                                          prior_pharmacy=prior_pharmacy)
+    if request_path.is_file():
         expected = {k: v for k, v in payload.items() if k not in ('draft_sha256', 'prior_draft_sha256') or k in visible}
         if digest(visible) != digest(expected):
             raise ValueError('archived re-review input differs from the paired clinical and pharmacy snapshots')
@@ -207,29 +428,36 @@ def archived_re_review(run, folder, source):
                 or revisions[-1]['status'] != 'accepted'
                 or DraftRevision.model_validate(revisions[-1]['value']) != edits):
             raise ValueError('re-review lacks a matching archived revision submission')
-    return dict(payload=payload, refs=refs, recovery=CandidateRecovery('re_review', ReReviewOutput, refs, payload, validate=check))
+    return dict(payload=payload, refs=refs, recovery=run.candidate_recovery('re_review', ReReviewOutput, refs, payload, check))
 
 
-def stage_context(run, prep, folder, stage, *, source_run=None):
+def stage_context(run, prep, folder, stage, *, source_run=None, position=None, request=None):
     if stage == 'prepare':
         with patch.object(run, 'evidence', []):
             return capture(run, run.prepare)
     if stage in ClinicalRoles:
         upstream = () if stage in Foundation else run.specialists[:3] if stage in Local else run.specialists[:5]
-        return capture(run, lambda: run.specialist(stage, prep, upstream))
+        grouped = (run.grouped_molecular if stage != 'molecular_pathology' or request is None
+                   else 'specialty_details' not in request['schema'].get('properties', {}))
+        with patch.object(run, 'grouped_molecular', grouped):
+            return capture(run, lambda: run.specialist(stage, prep, upstream))
     if stage == 'orchestrator':
         return capture(run, lambda: run.chair(prep))
-    if stage == 'pharmacy_delta':
-        draft = MDTDraft.model_validate(read(folder / 'roles/orchestrator/output.json'))
-        with patch.object(run, 'delta_attempted', False):
-            return capture(run, lambda: run.review_changes(draft))
     if stage == 're_review':
-        return archived_re_review(run, folder, source_run or folder)
+        return archived_re_review(run, folder, source_run or folder, position=position)
+    if stage in ('pharmacy_delta', 'evidence_auditor', 'revise'):
+        ledger = read(folder / 'execution.json')
+        stages = ledger['stages']
+        if position is None:
+            position = next(i for i, row in enumerate(stages) if row['stage'] == stage)
+    if stage == 'revise':
+        return archived_revision(run, prep, folder, ledger, position)
+    if stage == 'pharmacy_delta':
+        view, draft = review_snapshot(run, folder, stages[:position], before_delta=stages[position])
+        return capture(view, lambda: view.review_changes(draft))
     if stage == 'evidence_auditor':
         initial = MDTDraft.model_validate(read(folder / 'drafts/initial.json'))
-        stages = read(folder / 'execution.json')['stages']
-        before_audit = stages[:next(i for i, r in enumerate(stages) if r['stage'] == stage)]
-        view = review_snapshot(run, folder, before_audit)
+        view = review_snapshot(run, folder, stages[:position])
         return capture(view, lambda: view.audit(initial))
     raise ValueError(f'unsupported archive stage {stage}')
 
@@ -282,7 +510,7 @@ def import_old(raw, context):
 
 
 def geometry(candidate):
-    return {k: len(v) for k,v in candidate.items() if isinstance(v,list)}
+    return {k: len(v) for k,v in candidate.items() if isinstance(v,list)} if isinstance(candidate, dict) else {}
 
 
 def original_locations(raw, context, error):
@@ -316,41 +544,37 @@ def original_locations(raw, context, error):
     return []  # Keep the original diagnostic when its location cannot be established.
 
 
-def indexed_candidate(entry):
+def indexed_reply(entry, directory=None):
     stage, attempt = entry['stage'], entry['attempt']
-    if type(attempt) is not int or attempt not in (1, 2):
+    if type(attempt) is not int or attempt < 1:
         raise ValueError('invalid indexed attempt')
-    path = Path(entry['run']) / 'roles' / stage
+    path = directory if directory is not None else Path(entry['run']) / 'roles' / stage
     records = []
     for name, key in [('candidates', 'candidate_file_sha256'), ('provider_outputs', 'provider_file_sha256')]:
         data = (path / f'{name}.json').read_bytes()
         if hashlib.sha256(data).hexdigest() != entry[key]:
             raise ValueError('indexed candidate or provider receipt fingerprint differs')
-        records.append(json.loads(data)[attempt-1])
-    original, wire = records
+        records.append(json.loads(data))
+    matching = [(candidate, receipt) for candidate, receipt in zip(*records, strict=True)
+                if candidate['attempt'] == attempt]
+    if len(matching) != 1:
+        raise ValueError('indexed attempt does not identify one archived candidate and reply')
+    original, wire = matching[0]
     if (original['stage'] != stage or wire['stage'] != stage or original['attempt'] != attempt
             or original['status'] != entry['original_status'] or original['error'] != entry['original_error']
-            or hashlib.sha256(wire['wire_arguments'].encode()).hexdigest() != entry['wire_sha256']):
+            or argument_sha(wire) != entry['wire_sha256']):
         raise ValueError('index differs from the archived candidate or provider receipt')
     if 'call' in entry and not matches_completion(entry['call'], wire):
         raise ValueError('indexed provider response does not belong to the dispatch')
-    raw = original['value']
-    submitted = json.loads(wire['wire_arguments'])
-    if 'execution_id' in submitted and 'execution_id' not in raw:
-        # This generation archived the authenticated response and the stripped
-        # candidate separately. Both files and the exact wire bytes are pinned above.
-        if not isinstance(submitted.pop('execution_id'), str):
-            raise ValueError('invalid archived execution identity')
-    if digest(submitted) != digest(raw):
-        raise ValueError('archived wire arguments do not match the candidate')
-    return original
+    verify_arguments(original, wire)
+    return original, wire
 
 
-def offline_answer(context, entry, *, original=None, repair=None):
+def offline_answer(context, entry, *, original=None, repair=None, last=None):
     recovery = context['recovery']
     if recovery.stage != entry['stage']:
         raise ValueError('archived stage does not match the replay contract')
-    original = indexed_candidate(entry) if original is None else original
+    original = indexed_reply(entry)[0] if original is None else original
     raw, mode = original['value'], original.get('mode')
     try:
         locations = original_locations(raw, context, entry['original_error'])
@@ -360,13 +584,16 @@ def offline_answer(context, entry, *, original=None, repair=None):
                   original_error=entry['original_error'], original_locations=locations, exact_id_imports=[],
                   original_location_status='located' if locations else 'unlocated' if entry['original_error'] else 'none',
                   original_counts=geometry(raw))
+    if raw is None:
+        return dict(result, result='unusable_reply'), None
     try:
         candidate = raw
         if mode is None:
             candidate, result['exact_id_imports'] = import_old(raw, context)
         elif mode == 'field_repair' and repair is None:
             raise ValueError('archived repair requires its original candidate and checked edit scope')
-        output = recovery.submit(candidate, repair=repair, last=mode is None or entry['attempt'] == 2)
+        terminal = entry['attempt'] == 2 if last is None else last
+        output = recovery.submit(candidate, repair=repair, last=mode is None or terminal)
     except ValueError as exc:
         result.update(result='rejected', error=str(exc))
         return result,None
@@ -384,45 +611,106 @@ def events(targets):
 def replays(run, prepared, folder, entries, *, source_run=None):
     results, outputs = [], {}
     ledger = read(folder / 'execution.json')
-    if len({(r['stage'], r['attempt']) for r in entries}) != len(entries):
+    if (any(type(row['call_number']) is not int for row in entries)
+            or len({row['call_number'] for row in entries}) != len(entries)):
         raise ValueError('duplicate indexed candidate')
+    stages = ledger['stages']
+    paths = list(role_directories(folder, stages))
+    positions = {}
+    for position, saved in enumerate(stages):
+        for ordinal in saved['call_indices']:
+            if ordinal in positions:
+                raise ValueError('indexed call is shared by multiple stage receipts')
+            positions[ordinal] = position
     previous = {}
+    retried_repairs = set()
     for entry in sorted(entries, key=lambda row: row['call_number']):
         stage, ordinal = entry['stage'], entry['call_number']
-        saved = read(folder / 'roles' / stage / 'record.json')
-        if (Path(entry['run']).resolve() != folder.resolve() or type(ordinal) is not int
-                or not 1 <= ordinal <= len(ledger['model_calls']) or ordinal not in saved['call_indices']
-                or saved not in ledger['stages'] or saved['stage'] != stage
+        if ordinal not in positions or not 1 <= ordinal <= len(ledger['model_calls']):
+            raise ValueError('indexed candidate does not match its original dispatch')
+        position = positions[ordinal]
+        _, directory = paths[position]
+        saved = read(directory / 'record.json')
+        if (Path(entry['run']).resolve() != folder.resolve() or saved != stages[position]
+                or saved['stage'] != stage or saved['draft_sha256'] != entry['call'].get('draft_sha256')
                 or digest(entry['call']) != digest(ledger['model_calls'][ordinal-1]) or entry['call']['stage'] != stage
                 or entry['call']['attempt'] != entry['attempt'] or entry['input'] != run.input_sha256
                 or entry['commit'] != ledger['commit'] or entry['source'] != ledger['source_sha256']):
             raise ValueError('indexed candidate does not match its original dispatch')
-        original = indexed_candidate(entry)
+        original, wire = indexed_reply(entry, directory)
         mode = original.get('mode')
         if mode is not None and mode not in (('initial',) if entry['attempt'] == 1 else ('regenerate', 'field_repair')):
             raise ValueError('invalid archived candidate mode for indexed attempt')
         request = None
-        if mode or (folder / 'roles' / stage / f"request_{entry['attempt']}.json").exists():
-            request = saved_request(folder, entry['call'])
+        if mode or (directory / f"request_{entry['attempt']}.json").exists():
+            request = saved_request(folder, entry['call'], role_directory=directory)
+        preceding = previous.get(directory)
+        is_next = preceding is not None and preceding[2] == entry['attempt'] - 1
         repair = None
         if mode == 'field_repair':
-            if stage not in previous:
-                raise ValueError('indexed field repair has no paired first attempt')
-            context, first_prompt = previous[stage]
-            repair = context['recovery'].repair
+            if not is_next or not preceding[3]:
+                raise ValueError('indexed field repair has no paired preceding attempt')
+            context, first_prompt = preceding[:2]
+            recovery = context['recovery']
+            repair = recovery.repair
             if (repair is None or [list(p.path) for p in repair.issues] != original.get('allowed_fields')
-                    or repair.prompt(first_prompt) != request['prompt']
+                    or repair.prompt(revision_base_prompt(recovery, first_prompt)) != request['prompt']
                     or StageBoyue(run.config, api_key='offline')._parameters(repair.schema) != request['schema']):
                 raise ValueError('archived field repair scope differs from the reconstructed contract')
+        elif mode == 'regenerate' and is_next:
+            context, first_prompt = preceding[:2]
         else:
-            context = stage_context(run, prepared, folder, stage, source_run=source_run)
+            first = (saved_request(folder, first_dispatch(ledger, saved), role_directory=directory)
+                     if mode == 'regenerate' else request)
+            context = stage_context(run, prepared, folder, stage, source_run=source_run, position=position, request=first)
+            if mode == 'regenerate' and context['recovery'].revision_scope is not None:
+                raise ValueError('indexed revision regeneration has no paired preceding attempt')
+            if first is not None:
+                first_prompt = first['prompt']
         payload = context['payload']
-        if (saved['p_refs'] != [x['id'] for x in payload['patient_spans']] or saved['e_refs'] != [x['id'] for x in payload['evidence']]
-                or stage == 're_review' and entry['call']['draft_sha256'] != payload['draft_sha256']):
+        recovery = context['recovery']
+        if stage in {'pharmacy_delta', 'evidence_auditor', 'revise', 're_review'} and (
+                entry['call']['draft_sha256'] != payload['draft_sha256']):
             raise ValueError('indexed dispatch differs from its source or draft snapshot')
-        result, output = offline_answer(context, entry, original=original, repair=repair)
-        if mode == 'initial':
-            previous[stage] = (context, request['prompt'])
+        final_call = ordinal == saved['call_indices'][-1]
+        if recovery.revision_scope is None or final_call:
+            current_refs = ([row['id'] for row in payload['patient_spans']], [row['id'] for row in payload['evidence']])
+            if recovery.revision_scope is not None:
+                current_refs = sorted(recovery.contract.patient), sorted(recovery.contract.evidence)
+            if (saved['p_refs'], saved['e_refs']) != current_refs:
+                raise ValueError('indexed dispatch differs from its source or draft snapshot')
+        if stage == 'revise' and request is not None:
+            visible = request_view(request['prompt'])
+            expected = request_view(revision_base_prompt(recovery, context['prompt']))
+            if visible != expected:
+                raise ValueError('indexed revision request differs from the reconstructed scope')
+        if stage == 'pharmacy_delta' and request is not None and mode != 'field_repair':
+            visible = request_view(request['prompt'])
+            for field in ('pharmacy_targets', 'prior_pharmacy_targets'):
+                if field in visible and visible[field] != payload[field]:
+                    raise ValueError('indexed pharmacy request differs from its reconstructed scope')
+        closure = original.get('accepted_after')
+        external_closure = closure in EXTERNAL_PATCH_CLOSURES
+        last = entry['attempt'] > 1 and final_call and not external_closure
+        result, output = offline_answer(context, entry, original=original, repair=repair, last=last)
+        can_repair = result['result'] == 'rejected' and recovery.repair is not None and recovery.repair is not repair
+        if original.get('retry_decision') == 'resubmit_repair':
+            if (repair is None or repair in retried_repairs or result['result'] != 'unusable_reply'
+                    or not wire.get('malformed_tool_name') or wire.get('repeating_reference_list')):
+                raise ValueError('archived repair resend lacks a matching protocol failure')
+            recovery.check_unusable_patch_boundary(wire['wire_arguments'])
+            retried_repairs.add(repair)
+            can_repair = True
+        if external_closure:
+            schema = MDTDraft if stage in {'orchestrator', 'revise'} else context['schema']
+            archived = archived_output(directory, saved, schema)
+            if original['status'] != 'partial' or saved['candidate_integrity'] != 'partial' or archived is None:
+                raise ValueError('retained candidate does not match the recorded partial stage output')
+            result.update(result='archived_partial', recorded_closure=closure, archived_output=digest(archived))
+            output = None
+        result['call_number'] = ordinal
+        if mode is not None:
+            previous[directory] = (context, first_prompt, entry['attempt'], can_repair)
         if output is not None:
             outputs[stage,entry['attempt']]=output
         results.append(result)
@@ -447,7 +735,6 @@ def recovered_chair(run,prep,folder,entries):
     entry,=[e for e in entries if e['stage']=='orchestrator' and e['attempt']==2]
     result, draft = offline_answer(ctx,entry)
     assert result['result']=='partial'
-    draft=draft.model_copy(update={'unresolved_items':ctx['recovery'].isolated})
     raw=read(folder/'roles/orchestrator/candidates.json')[1]['value']
     assert len(draft.actions)==len(raw['actions'])==17 and len(draft.sequence)==len(raw['sequence'])==6
     assert draft.sequence==MDTDraft.model_validate(raw).sequence
@@ -476,9 +763,9 @@ def replay_specialist(run, prepared, folder, stage, control=None):
             and wire['finish_reason'] in ('tool_calls', 'stop') and matches_completion(call, wire)
             and digest(json.loads(wire['wire_arguments'])) == digest(original['value'])):
         raise ValueError('archived request, candidate and provider receipt must match')
-    context = stage_context(run, prepared, folder, stage)
+    context = stage_context(run, prepared, folder, stage, request=request)
     source_view = json.loads(request['prompt'].split(INPUT_SEPARATOR, 1)[1])
-    if source_view != context['payload']:
+    if source_view != request_view(context['prompt']):
         raise ValueError('archived specialty input differs from the supplied snapshot')
     recovery = context['recovery']
     try:

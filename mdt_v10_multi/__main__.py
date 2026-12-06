@@ -28,6 +28,7 @@ def main(argv=None):
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
+    parser.add_argument('--revision-interface', choices=('local', 'replacement'))
     parser.add_argument('--max-output-tokens', type=int, help='显式设置单次输出上限。观察模式默认使用 Provider 设置。')
     parser.add_argument('--max-total-output-tokens', type=int)
     parser.add_argument('--max-input-tokens', type=int)
@@ -62,7 +63,7 @@ def main(argv=None):
     logging.getLogger('httpx').setLevel(logging.WARNING)
     option_names = ('max_output_tokens', 'max_total_output_tokens', 'max_input_tokens', 'max_total_tokens',
                     'max_model_requests', 'max_physical_requests', 'max_recovery_requests', 'max_transport_retries',
-                    'wall_time_seconds', 'context_window_tokens', 'request_timeout_seconds')
+                    'wall_time_seconds', 'context_window_tokens', 'request_timeout_seconds', 'revision_interface')
     limits = {key: getattr(args, key) for key in option_names if getattr(args, key) is not None}
     if args.upstream_interface is not None:
         limits['upstream_interface'] = args.upstream_interface
@@ -73,6 +74,7 @@ def main(argv=None):
             limits.setdefault('upstream_interface', archived_settings.get('upstream_interface', 'legacy'))
             limits['chair_interface'] = archived_settings.get('chair_interface', 'semantic')
             limits['chair_projection'] = archived_settings.get('chair_projection', True)
+            limits.setdefault('revision_interface', archived_settings.get('revision_interface', 'replacement'))
         config = MultiConfig(
             model_name=args.model, reasoning_effort=args.reasoning_effort,
             guideline_manifest=str(args.guideline_manifest or archived_settings.get('guideline_manifest')

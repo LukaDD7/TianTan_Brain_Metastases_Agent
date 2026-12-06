@@ -13,7 +13,7 @@ from .models import (
     ChairReadiness, ClinicalRoles, EvidenceParameter, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
 )
 from .pharmacy import missing_procedure_target, needs_pharmacy_review, undefined_regimen
-from .validation import LocalError, Problem, action_reason_problem, decision_content_problem
+from .validation import LocalError, Problem, action_reason_problem, decision_content_problem, is_verbatim_patient_statement
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
@@ -161,8 +161,9 @@ def action_quantity_problems(row, path, evidence, patient):
         texts = value if isinstance(value, list) else [value]
         if any(isinstance(item, str) and _operational_quantity(item, patient_text, contextual_fact=field == 'rationale')
                for item in texts):
-            yield Problem((*path, field), 'Keep the clinical action and qualitative conditions. Remove unsupported '
-                          'operational numbers from this field. Use a structured quantity only with direct E support.',
+            yield Problem((*path, field), 'Remove prospective intervals, thresholds, doses or other executable numbers '
+                          'from this prose field, including numbers in cited recommendations. Keep the clinical reason '
+                          'and qualitative conditions. Use a structured quantity only with direct E support.',
                           isolate=path, category='operational_quantity')
     if not isinstance(row.get('parameters'), list):
         return
@@ -254,7 +255,7 @@ def unresolved_draft_sources(draft):
             for index, item in enumerate(getattr(draft, section)) if getattr(item, 'source_status', None) == 'unresolved']
 
 
-def validate_draft_structure(draft):
+def validate_draft_structure(draft, *, patient_text=None):
     if not draft.current_status or any(not item.p_refs and getattr(item, 'source_status', None) != 'unresolved'
                                        for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
@@ -264,7 +265,7 @@ def validate_draft_structure(draft):
     if not ids and any(step.action_ids for step in [*draft.sequence, *draft.decision_gaps]):
         raise OutputValidationError('actions is empty but sequence or gaps reference absent decisions. Supply the '
                                     'actual sourced actions and their local IDs, then link the sequence to them.')
-    problems = list(chair_content_problems(draft))
+    problems = list(chair_content_problems(draft, patient_text=patient_text))
     for rule in (decision_content_problem, action_reason_problem):
         if issue := rule(ids, draft.no_action_reason):
             problems.append(issue)
@@ -317,20 +318,23 @@ def restrict_actions(actions, evidence, clinical_as_of, patient=None):
 
 
 def source_matches(item, patient):
+    if is_verbatim_patient_statement(item.model_dump(include={'statement', 'p_refs'}), patient):
+        return True
     statement = normalized_text(item.statement).strip()
-    return bool(statement) and any(statement == normalized_text(patient[ref]).strip() for ref in item.p_refs)
+    return bool(statement) and any(ref in patient and statement == normalized_text(patient[ref]).strip() for ref in item.p_refs)
 
 
 def history_has_instruction(value, patient, refs=()):
     """Historical fields can quote a sourced order. Check the whole span, including negation."""
     if isinstance(value, dict):
         refs = value.get('p_refs', refs)
+        verbatim = is_verbatim_patient_statement(value, patient)
         return any(history_has_instruction(child, patient, refs) for key, child in value.items()
-                   if key not in ('p_refs', 'e_refs'))
+                   if key not in ('p_refs', 'e_refs') and not (key == 'statement' and verbatim))
     if isinstance(value, list):
         return any(history_has_instruction(child, patient, refs) for child in value)
     return (isinstance(value, str) and has_unstructured_instruction(value)
-            and not any(normalized_text(value).strip() == normalized_text(patient[ref]).strip() for ref in refs))
+            and not any(ref in patient and normalized_text(value).strip() == normalized_text(patient[ref]).strip() for ref in refs))
 
 
 def observations_have_instruction(findings, patient):

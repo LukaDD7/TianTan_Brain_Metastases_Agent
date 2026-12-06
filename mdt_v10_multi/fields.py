@@ -167,7 +167,9 @@ PROMPT_FIELDS = {
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
     'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),
     'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'revision_focus', 'historical_input'),
-    'evidence_auditor': AUDIT_INPUT, 're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits'),
+    'evidence_auditor': AUDIT_INPUT,
+    're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits',
+                  'prior_pharmacy_targets', 'prior_pharmacy_checks'),
 }
 
 

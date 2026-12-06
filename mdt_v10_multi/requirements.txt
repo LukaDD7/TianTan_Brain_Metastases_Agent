@@ -1,0 +1,2 @@
+-r ../mdt_v10/requirements.txt
+jiter==0.13.0

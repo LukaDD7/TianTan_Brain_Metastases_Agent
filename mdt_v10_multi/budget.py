@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from copy import copy
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from threading import Lock, RLock
 from uuid import uuid4
 
 from pydantic import Field, model_validator
+from pydantic_core import from_json
 
 from mdt_v10.boyue import BoyueProvider
 from mdt_v10.llm import BudgetExhausted, RequestBudget
@@ -83,8 +85,8 @@ class MultiConfig(RunConfig):
     max_total_tokens: int = Field(default=888_000, ge=1, le=2_500_000)
     max_output_tokens: int | None = Field(default=None, ge=256)
     max_request_input_tokens: int = Field(default=48_000, ge=1, le=131_072)
-    tool_timeout_seconds: float = Field(default=12, gt=0, le=12)
-    request_timeout_seconds: float = Field(default=480, gt=0)
+    tool_timeout_seconds: float | None = Field(default=None, gt=0)
+    request_timeout_seconds: float | None = Field(default=None, gt=0)
     wall_time_seconds: float = Field(default=3840, gt=0)
     finalize_reserve_seconds: float = Field(default=60, ge=0)
     allow_pharmacy_delta: bool = True
@@ -92,23 +94,29 @@ class MultiConfig(RunConfig):
     allow_provisional_synthesis: bool = True
     chair_interface: Literal['semantic', 'legacy'] = 'semantic'
     chair_projection: bool = True
-    max_transport_retries: int = Field(default=4, ge=0, le=22)
+    revision_interface: Literal['local', 'replacement'] = 'local'
+    max_transport_retries: int | None = Field(default=None, ge=0)
 
     @model_validator(mode='before')
     @classmethod
     def bounded_defaults(cls, data):
         if isinstance(data, dict) and data.get('budget_mode') == 'bounded':
-            return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150, **data}
+            return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150,
+                    'tool_timeout_seconds': 12, 'max_transport_retries': 4, 'revision_interface': 'replacement', **data}
         if isinstance(data, dict) and data.get('budget_mode') == 'governed':
             return {'upstream_interface': 'legacy', 'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
                     'max_total_tokens': 1_700_000, 'max_request_input_tokens': 131_072,
-                    'max_output_tokens': FLASH_OUTPUT_SETTING, 'wall_time_seconds': 3_600, **data}
+                    'max_output_tokens': FLASH_OUTPUT_SETTING, 'wall_time_seconds': 3_600,
+                    'request_timeout_seconds': 480, 'tool_timeout_seconds': 12, 'max_transport_retries': 4,
+                    'revision_interface': 'replacement', **data}
         return data
 
     @model_validator(mode='after')
     def check_time(self):
-        if self.budget_mode != 'observe' and self.max_output_tokens is None:
-            raise ValueError('bounded and governed modes require an output limit')
+        if self.budget_mode != 'observe' and any(value is None for value in (
+                self.max_output_tokens, self.request_timeout_seconds, self.tool_timeout_seconds,
+                self.max_transport_retries)):
+            raise ValueError('bounded and governed modes require their request, tool, retry and output limits')
         if self.bounded:
             if self.wall_time_seconds <= self.finalize_reserve_seconds:
                 raise ValueError('wall time must leave time before the finalization reserve')
@@ -275,18 +283,11 @@ class StageBoyue(BoyueProvider):
         if input_tokens is not None and output_tokens is not None:
             usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens,
                                reasoning_tokens=_token(details, 'reasoning_tokens'), text_tokens=_token(details, 'text_tokens'))
-        choices = envelope.get('choices')
-        first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-        message = first.get('message')
-        tool_calls = message.get('tool_calls') if isinstance(message, dict) else None
-        tool = tool_calls[0] if isinstance(tool_calls, list) and len(tool_calls) == 1 and isinstance(tool_calls[0], dict) else {}
-        function = tool.get('function')
-        arguments = function.get('arguments') if isinstance(function, dict) else None
+        message, function, ambiguous, finish_reason = transport.tool_reply_fields(envelope)
+        arguments = function.get('arguments')
         expected = body['tool_choice']['function']['name']
-        ambiguous = (isinstance(choices, list) and len(choices) > 1
-                     or isinstance(message, dict) and message.get('function_call') is not None)
-        matched = (not ambiguous and bool(self.execution_id)
-                   and isinstance(function, dict) and function.get('name') == expected)
+        returned_name = function.get('name')
+        matched = not ambiguous and bool(self.execution_id) and returned_name == expected
         usable = matched
         invalid_reason = None if usable else f'return one complete {response_model.__name__} tool call'
         invalid_arguments = False
@@ -302,25 +303,28 @@ class StageBoyue(BoyueProvider):
             else:
                 invalid_arguments = True
                 invalid_reason = 'return valid JSON tool arguments'
-        finish_reason = first.get('finish_reason')
-        if finish_reason is not None and finish_reason not in ('stop','tool_calls','length','content_filter','function_call'):
-            finish_reason = 'other'
+        # A malformed suffix on this exact name permits a new scoped request.
+        # The original response still fails exact function identity validation.
+        malformed_tool_name = (not ambiguous and bool(self.execution_id) and not matched
+                               and finish_reason in {'stop', 'tool_calls'}
+                               and transport.has_tool_name_markup(expected, returned_name))
         attempt.completion_id = transport.safe_id(envelope.get('id'), self.api_key)
         attempt.finish_reason = finish_reason
         attempt.usage_received = input_tokens is not None or output_tokens is not None
         receipt = {'stage': stage, 'logical_request_id': self.execution_id,
                    'response': {'id': attempt.completion_id, 'usage': usage_data},
                    'provider_envelope': envelope,
-                   'expected_function': expected, 'returned_function': transport.safe_id(function.get('name'), self.api_key)
-                   if isinstance(function, dict) else None,
+                   'expected_function': expected, 'returned_function': transport.safe_id(returned_name, self.api_key),
                    'wire_arguments': arguments, 'finish_reason': finish_reason}
         if invalid_arguments:
             receipt['invalid_arguments'] = True
         if invalid_envelope:
             receipt['invalid_envelope'] = True
-        if ambiguous or not matched and tool_calls not in (None, []):
+        if ambiguous or not matched and message.get('tool_calls') not in (None, []):
             receipt['unexpected_tool_call'] = True
-        if isinstance(message, dict) and isinstance(message.get('content'), str):
+        if malformed_tool_name:
+            receipt['malformed_tool_name'] = True
+        if isinstance(message.get('content'), str):
             receipt['assistant_text'] = message['content']
         self.responses.append(receipt)
         if finish_reason == 'length':
@@ -329,10 +333,40 @@ class StageBoyue(BoyueProvider):
         elif finish_reason not in {'tool_calls', 'stop'}:
             invalid_reason = 'provider did not finish with a completed tool response' if finish_reason is None else (
                 f'provider stopped before a complete structured response ({finish_reason})')
+        repeated_references = None
+        if self.config.budget_mode == 'observe' and (matched or malformed_tool_name):
+            repeated_references = repeating_reference_list(value)
+            if repeated_references:
+                receipt['repeating_reference_list'] = repeated_references
+                invalid_reason = 'provider repeated source references at scale; use a smaller structured submission'
         model = envelope.get('model')
         return ProviderResponse(value=value if usable and not invalid_reason else None, usage=usage,
                                 model_name=transport.safe_id(model, self.api_key), finish_reason=finish_reason,
-                                invalid_reason=invalid_reason)
+                                invalid_reason=invalid_reason, stop_recovery=repeated_references is not None,
+                                malformed_tool_name=malformed_tool_name,
+                                unusable_patch_arguments=arguments if malformed_tool_name else None)
+
+
+def repeating_reference_list(value):
+    if isinstance(value, str):
+        try:
+            value = from_json(value, allow_partial=True)
+        except (ValueError, RecursionError):
+            return None
+    remaining = [value]
+    while remaining:
+        node = remaining.pop()
+        if isinstance(node, dict):
+            for field in ('p_refs', 'e_refs'):
+                refs = node.get(field)
+                if isinstance(refs, list) and len(refs) >= 32 and all(isinstance(ref, str) for ref in refs):
+                    distinct = len(set(refs))
+                    if len(refs) >= 3 * distinct:
+                        return {'field': field, 'items': len(refs), 'distinct': distinct}
+            remaining.extend(node.values())
+        elif isinstance(node, list):
+            remaining.extend(node)
+    return None
 
 
 def _compact_schema(schema):
@@ -374,13 +408,18 @@ class GlobalBudget(RequestBudget):
         self.role = 'prepare'
         self.operation = 'initial'
         self.next_request_id = None
-        self.stage_deadline = self.started + 2 * config.request_timeout_seconds
+        self.stage_start_call = 0
+        self.stage_deadline = self._stage_deadline(self.started)
+
+    def _stage_deadline(self, now):
+        return float('inf') if self.config.budget_mode == 'observe' else now + 2 * self.config.request_timeout_seconds
 
     def start_stage(self, stage, schema, reserve, *, draft_sha256=None, role=None):
         self.stage = stage
         self.role = role or stage
         self.operation = 'semantic_revision' if stage == 'revise' else 'initial'
-        self.stage_deadline = time.monotonic() + 2 * self.config.request_timeout_seconds
+        self.stage_start_call = len(self.calls)
+        self.stage_deadline = self._stage_deadline(time.monotonic())
         self.schema_sha256 = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
         self.reserve = reserve
         self.draft_sha256 = draft_sha256
@@ -654,7 +693,8 @@ class GlobalBudget(RequestBudget):
     def retry_block(self, call):
         if self.config.budget_mode == 'observe':
             retries = len(call.transport_attempts) - 1
-            return 'request_retry_limit' if retries >= self.config.max_transport_retries else None
+            limit = self.config.max_transport_retries
+            return 'request_retry_limit' if limit is not None and retries >= limit else None
         if self.tripped:
             return 'model_or_token_budget'
         if self.transport_retries >= self.config.max_transport_retries:
@@ -710,17 +750,14 @@ class GlobalBudget(RequestBudget):
     def length_retry_output_limit(self, stage, *, observed_output=None):
         base = self.config.output_limit(stage)
         if base is None:
-            # Boyue accepts this explicit setting. Request it only after truncation
-            # and only when it could increase the provider's effective default.
-            retry_limit = FLASH_OUTPUT_SETTING * 2
-            return retry_limit if observed_output is None or observed_output < retry_limit else None
+            return None
         return min(base * 2, self.config.max_output_tokens)
 
     def output_for_request(self, stage, estimated_input=None):
         if self.pending is not None and self.pending.stage == stage:
             return self.pending.max_output_tokens
         base = self.config.output_limit(stage)
-        attempts = [call for call in self.calls if call.stage == stage]
+        attempts = self.calls[self.stage_start_call:]
         if len(attempts) == 1 and attempts[0].finish_reason == 'length':
             limit = self.length_retry_output_limit(stage, observed_output=attempts[0].output_tokens)
             if self.config.bounded and estimated_input is not None:
@@ -829,8 +866,8 @@ class GlobalBudget(RequestBudget):
         output_limit = self.output_for_request(stage, estimated)
         if stage == 'pharmacy_delta' and not self.config.allow_pharmacy_delta:
             raise BudgetExhausted('delta review disabled')
-        attempts = [call for call in self.calls if call.stage == stage]
-        if len(attempts) >= 2:
+        attempts = self.calls[self.stage_start_call:]
+        if self.config.budget_mode != 'observe' and len(attempts) >= 2:
             raise BudgetExhausted('stage already used its two model requests')
         if self.config.governed:
             if self.tripped:
@@ -904,6 +941,8 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('global request or token budget reserved or exhausted')
 
     def dispatch_timeout(self, timeout):
+        if timeout is None:
+            return float('inf')
         if self.config.governed:
             return min(timeout, self.remaining_seconds() - self._expected_downstream_seconds())
         if not self.config.bounded:
@@ -993,7 +1032,7 @@ class GlobalBudget(RequestBudget):
         if self.tripped and error is None and not self.config.governed:
             raise BudgetExhausted(self.tripped)
 
-    def tool(self, phase, operation, function, *, network=False):
+    def tool(self, phase, operation, function, *, network=False, transport_attempt=None):
         if self.config.bounded or self.config.governed:
             limits = LIMITS[phase]
             phase_rows = [row for row in self.tool_details if row['phase'] == phase]
@@ -1006,8 +1045,10 @@ class GlobalBudget(RequestBudget):
             raise BudgetExhausted('tool time reserved for downstream stages or exhausted')
         record = ToolCallRecord(operation=operation, status='failed', elapsed_seconds=0, error='tool outcome unavailable')
         self.tool_operations.append(record)
-        self.tool_details.append({'phase': phase, 'http': network, 'started_at': datetime.now(timezone.utc).isoformat(),
-                                  'call': record})
+        detail = {'phase': phase, 'http': network, 'started_at': datetime.now(timezone.utc).isoformat(), 'call': record}
+        if transport_attempt is not None:
+            detail['transport'] = transport_attempt
+        self.tool_details.append(detail)
         try:
             self.checkpoint()
         except (OSError, KeyboardInterrupt):
@@ -1023,7 +1064,7 @@ class GlobalBudget(RequestBudget):
         LOGGER.info('stage %s tool %s %s', phase, len(self.tool_operations), operation)
         start = time.monotonic()
         try:
-            result = function(timeout)
+            result = function(timeout if math.isfinite(timeout) else None)
             if time.monotonic() - start > timeout:
                 raise TimeoutError('tool exceeded its deadline')
             record.status, record.error = 'completed', None

@@ -342,7 +342,15 @@ def molecular_result_problems(row, path, patient, *, require_excerpt=False):
         yield Problem(path, ' '.join(reasons), isolate=path, category='molecular_fact')
 
 
-def validate_refs(value, patient_ids, evidence_ids):
+def is_verbatim_patient_statement(row, patient_text):
+    refs = row.get('p_refs')
+    return (bool(patient_text) and isinstance(refs, list) and bool(refs)
+            and all(isinstance(ref, str) and ref in patient_text for ref in refs)
+            and len(refs) == len(set(refs))
+            and row.get('statement') == '\n'.join(patient_text[ref] for ref in refs))
+
+
+def validate_refs(value, patient_ids, evidence_ids, *, patient_text=None):
     visible = patient_ids | evidence_ids
 
     def visit(node):
@@ -354,6 +362,8 @@ def validate_refs(value, patient_ids, evidence_ids):
                         raise OutputValidationError(f'{field} contains a reference outside the visible source view')
                     if len(child) != len(set(child)):
                         raise OutputValidationError(f'{field} contains a duplicate source reference')
+                if field == 'statement' and is_verbatim_patient_statement(node, patient_text):
+                    continue  # A complete original record may contain literal specimen identifiers.
                 visit(child)
         elif isinstance(node, list):
             for child in node:

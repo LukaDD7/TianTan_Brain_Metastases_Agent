@@ -115,8 +115,14 @@ def test_aggregation_cannot_hide_same_clinical_error(location):
                                    'finding_indices': [0]}])
     assert unresolved_findings(old, apply_revision(old, append), prior, audit, append)
     if location in ('actions', 'report'):
-        omission = prior[0].model_copy(update={'category': 'omission'})
-        assert unresolved_findings(old, apply_revision(old, append), [omission], audit, append)
+        omission = prior[0].model_copy(update={'category': 'omission',
+                                               'description': 'The separate records request is missing.',
+                                               'required_change': 'Add a distinct action to request the records.'})
+        assert bool(unresolved_findings(old, apply_revision(old, append), [omission], audit, append)) == (
+            location == 'report')
+        redundant = append.model_copy(deep=True)
+        redundant.actions[0].replacement = option.model_copy(update={'action_id': 'A2', 'p_refs': ['P0002']})
+        assert unresolved_findings(old, apply_revision(old, redundant), [omission], audit, redundant)
         empty = old.model_copy(update={'actions': [], 'no_action_reason': 'Awaiting an option'})
         assert bool(unresolved_findings(empty, apply_revision(empty, append), [omission], audit, append)) == (
             location == 'report')

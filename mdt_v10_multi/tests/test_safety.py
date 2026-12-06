@@ -2,7 +2,9 @@ import pytest
 
 from mdt_v10.llm import LLMCallError
 from mdt_v10_multi.budget import INITIAL_STAGES
+from mdt_v10_multi.models import PatientFinding
 from mdt_v10_multi.pipeline import digest, run_mdt
+from mdt_v10_multi.safety import observations_have_instruction, source_observations
 from mdt_v10_multi.validation import molecular_result_problems
 
 from test_evidence import PlannedProvider, action, candidate, manifest
@@ -289,6 +291,20 @@ def test_unverified_instructions_hidden_in_observations_do_not_appear_in_default
     assert instruction in (result.run_dir / 'drafts/research_review.md').read_text()
 
 
+def test_grouped_verbatim_record_remains_observation_without_exempting_other_fields():
+    patient = {'P0001': 'Synthetic historical record.', 'P0002': 'Do not apply 137 Gy immediately.'}
+    item = PatientFinding(statement='\n'.join(patient.values()), p_refs=list(patient))
+    assert source_observations([item], patient) == [item]
+    assert not observations_have_instruction([item], patient)
+
+    changed = item.model_copy(update={'statement': item.statement.replace('Do not ', 'Immediately ')})
+    assert not source_observations([changed], patient)
+    assert observations_have_instruction([changed], patient)
+
+    extra = item.model_copy(update={'comparison_target': 'Apply 137 Gy immediately.'})
+    assert observations_have_instruction([extra], patient)
+
+
 def test_re_review_cannot_clear_unchanged_action_by_reprioritizing(tmp_path):
     option = {'action': 'Consider repeat imaging.', 'rationale': 'Synthetic concern.', 'kind': 'followup',
               'intent': 'conditional', 'p_refs': ['P0001'], 'prerequisites': ['Synthetic prerequisite.'],
@@ -363,11 +379,12 @@ def test_delta_retries_contribute_to_the_global_limit(tmp_path):
     assert execution['delta_budget_used'][0] == 2
 
 
-def test_observe_allows_24_requests_only_when_all_one_time_stages_need_retries(tmp_path):
+def test_observe_reaches_re_review_with_structured_recovery_and_later_delta(tmp_path):
     stages = (*INITIAL_STAGES[:8], 'pharmacy_delta', 'evidence_auditor', 'revise', 're_review')
     provider = DeltaProvider({stage: [{'unexpected_field': 1}] for stage in stages})
     result = run_mdt(PATIENT, config(budget_mode='observe'), output_root=tmp_path, provider=provider)
-    assert result.model_requests == 24
     calls = read(result, 'execution.json')['model_calls']
-    assert [row['stage'] for row in calls] == [stage for stage in stages for _ in range(2)]
-    assert [row['status'] for row in calls] == ['failed', 'completed'] * 12
+    assert result.model_requests == len(calls) == 25
+    expected = [(stage, status) for stage in stages for status in ('failed', 'completed')]
+    expected.insert(-2, ('pharmacy_delta', 'completed'))
+    assert [(row['stage'], row['status']) for row in calls] == expected

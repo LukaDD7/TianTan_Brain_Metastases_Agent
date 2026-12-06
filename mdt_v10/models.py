@@ -446,3 +446,6 @@ class ProviderResponse(StrictModel):
     usage: TokenUsage | None = None
     model_name: str | None = None
     invalid_reason: str | None = None
+    stop_recovery: bool = False
+    malformed_tool_name: bool = False
+    unusable_patch_arguments: object | None = None

@@ -402,6 +402,33 @@ def test_no_effect_disposition_is_explicit_and_covers_an_independent_opinion():
     assert rec.submit(wire, last=True).specialist_dispositions[0].disposition == 'no_effect'
 
 
+def test_verbatim_timeline_is_checked_as_patient_text_even_if_the_report_repeats_labels():
+    from mdt_v10_multi.content import chair_task_adequacy, stage_content_problems
+    from mdt_v10_multi.validation import validate_refs
+
+    statement = 'Original specimen E1234. Marker one is reported. Marker one is reported.'
+    patient = {'P0001': statement}
+    draft = MDTDraft.model_validate({'current_status': [{'statement': 'Synthetic status', 'p_refs': ['P0001']}],
+                                   'no_action_reason': 'The record gives no reason to change care.',
+                                   'timeline': [{'statement': statement, 'p_refs': ['P0001']}]})
+    validate_refs(draft, set(patient), set(), patient_text=patient)
+    validate_draft_structure(draft, patient_text=patient)
+    assert chair_task_adequacy(draft, [], patient_text=patient)['content_adequate']
+
+    edit = {'timeline': [{'replacement': draft.timeline[0].model_dump(),
+                          'reason': 'Preserve the complete report with the corrected timing.'}]}
+    assert not stage_content_problems(edit, 'revise', patient_text=patient)
+    edit['timeline'][0]['replacement']['statement'] += ' Added text.'
+    assert {problem.path for problem in stage_content_problems(edit, 'revise', patient_text=patient)} == {
+        ('timeline', 0, 'replacement', 'statement')}
+    for change in ({'statement': statement + ' Added text.'}, {'p_refs': ['P9999']}):
+        invalid = draft.model_copy(update={'timeline': [draft.timeline[0].model_copy(update=change)]})
+        with pytest.raises(LocalError, match='timeline/0/statement.*repetition loop'):
+            validate_draft_structure(invalid, patient_text=patient)
+        with pytest.raises(OutputValidationError, match='outside the visible source view'):
+            validate_refs(invalid, set(patient), set(), patient_text=patient)
+
+
 def test_only_completed_independent_judgments_require_chair_dispositions():
     from mdt_v10_multi.decision import independent_judgment_targets
 

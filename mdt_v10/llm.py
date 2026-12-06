@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import logging
 import json
+from itertools import count
 from typing import Generic, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -29,7 +30,7 @@ class LLMCallError(RuntimeError):
 
 
 class OutputValidationError(ValueError):
-    """Reference/shape failure eligible for the one shared structure retry."""
+    """Reference or shape failure at the structured intake boundary."""
 
 
 class BudgetExhausted(LLMCallError):
@@ -38,6 +39,14 @@ class BudgetExhausted(LLMCallError):
 
 class ReceiptWriteError(OSError):
     """A dispatch cannot proceed without its execution ledger."""
+
+
+def _invalid_fields(problems):
+    fields = set()
+    for issue in problems:
+        paths = [(*issue.path, row) for row in issue.dependent_rows] if issue.dependent_rows else issue.fields
+        fields.update(paths)
+    return frozenset(fields)
 
 
 class RequestBudget:
@@ -149,23 +158,28 @@ class StructuredLLM(Generic[T]):
         self.budget = RequestBudget(config)
         self.config = config
         self.candidates = []
+        self.revalidation_candidate = None
 
     def generate(self, *, stage: str, response_model: type[T], prompt: str, validate_output=None, recovery=None,
-                 allow_structure_retry: bool = True):
+                 allow_structure_retry: bool = True, recover_while_progressing: bool = False, refresh_prompt=None):
+        self.revalidation_candidate = None
         validator = getattr(self.provider, "validate_configuration", None)
         if validator:
             validator()
         prepare_request_prompt = getattr(self.provider, "prepare_request_prompt", None)
         validation_error = None
-        for attempt in range(2 if allow_structure_retry else 1):
+        progressive = recover_while_progressing and allow_structure_retry
+        diagnosed = set()
+        attempts = count() if progressive else range(2 if allow_structure_retry else 1)
+        for attempt in attempts:
             repair = recovery.repair if recovery is not None and attempt else None
             request_model = repair.schema if repair else response_model
-            current_prompt = prompt
+            current_prompt = refresh_prompt() if refresh_prompt is not None else prompt
             if repair:
-                current_prompt = repair.prompt(prompt)
+                current_prompt = repair.prompt(current_prompt)
             elif validation_error is not None:
                 current_prompt = (
-                    f"{prompt}\n\n上一次输出未通过结构校验：{validation_error}。"
+                    f"{current_prompt}\n\n上一次输出未完成：{validation_error}。"
                     "只返回符合指定 schema 的完整结果，不要解释错误。"
                 )
             if prepare_request_prompt is not None:
@@ -211,7 +225,7 @@ class StructuredLLM(Generic[T]):
                     if validate_output is not None:
                         validated = validate_output(validated)
                 else:
-                    validated = recovery.submit(response.value, repair=repair, last=attempt == 1)
+                    validated = recovery.submit(response.value, repair=repair, last=not progressive and attempt == 1)
                     if recovery.isolated:
                         candidate_record["isolated_locations"] = [item.location for item in recovery.isolated]
             except (BudgetExhausted, ReceiptWriteError):
@@ -219,6 +233,9 @@ class StructuredLLM(Generic[T]):
             except (ValidationError, OutputValidationError) as exc:
                 if candidate_record is not None:
                     candidate_record["error"] = str(exc)
+                problems = getattr(exc, 'problems', ())
+                if problems and recovery is not None and recovery.merged is not None:
+                    self.revalidation_candidate = candidate_record
                 self.budget.record(
                     stage=stage,
                     estimated=estimated,
@@ -230,7 +247,7 @@ class StructuredLLM(Generic[T]):
                 )
                 if not allow_structure_retry:
                     raise LLMCallError("structured output invalid on single submission") from exc
-                if attempt == 1:
+                if not progressive and attempt == 1:
                     raise LLMCallError(f"structured output invalid after one retry: {exc}") from exc
                 if isinstance(exc, ValidationError):
                     validation_error = "; ".join(
@@ -239,6 +256,44 @@ class StructuredLLM(Generic[T]):
                     )
                 else:
                     validation_error = str(exc)
+                if progressive:
+                    if response and (response.stop_recovery or response.finish_reason == 'content_filter'):
+                        raise LLMCallError(f'structured recovery stopped: {validation_error}') from exc
+                    if repair and response and response.malformed_tool_name:
+                        signature = ('malformed_tool_name', _invalid_fields(repair.issues))
+                        if signature not in diagnosed:
+                            try:
+                                recovery.check_unusable_patch_boundary(response.unusable_patch_arguments)
+                            except OutputValidationError as conflict:
+                                raise LLMCallError(f'unusable patch violates its request boundary: {conflict}') from conflict
+                            diagnosed.add(signature)
+                            candidate_record['retry_decision'] = 'resubmit_repair'
+                            continue
+                    if problems:
+                        # A different error at the same field leaves that field invalid.
+                        signature = _invalid_fields(problems)
+                        removed = repair and _invalid_fields(repair.issues) - signature
+                        advancing = signature not in diagnosed and (not repair or bool(removed and repair.applied_fields))
+                    else:
+                        last = recovery.attempts[-1] if recovery and recovery.attempts else {}
+                        # A finite source view expansion is genuine progress. Other full
+                        # regens stop when they repeat the same failure mechanism.
+                        context = tuple(last.get('added_context', ())) if last.get('mode') == 'context_expansion' else ()
+                        if not response or response.invalid_reason:
+                            context = ()
+                        signature = ('submission', response.finish_reason if response and response.invalid_reason else
+                                     type(exc), context, bool(response and response.invalid_reason))
+                        advancing = signature not in diagnosed and not repair
+                    if not advancing:
+                        retained = recovery.retain_valid_candidate('no_progress') if recovery and problems else None
+                        if retained is not None:
+                            candidate_record.update(status='partial', accepted_after='structure_no_progress',
+                                                    isolated_locations=[item.location for item in recovery.isolated])
+                            return retained
+                        raise LLMCallError(f'structured recovery made no progress: {validation_error}') from exc
+                    diagnosed.add(signature)
+                    if not problems and recovery is not None:
+                        recovery.repair = None
             except Exception as exc:
                 if candidate_record is not None:
                     candidate_record["error"] = f"{type(exc).__name__}: {exc}"
@@ -267,7 +322,8 @@ class StructuredLLM(Generic[T]):
                 )
                 self.budget.check_input_usage()
                 if patch_error:
-                    candidate_record.update(status="rejected", error=patch_error, retained_from_attempt=1,
+                    candidate_record.update(status="rejected", error=patch_error,
+                                            retained_from_attempt=self.revalidation_candidate['attempt'],
                                             applied_fields=repair.applied_fields)
                 else:
                     candidate_record["status"] = "partial" if recovery is not None and recovery.isolated else "accepted"

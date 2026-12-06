@@ -381,7 +381,7 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
 
 @pytest.mark.parametrize(('mode', 'options', 'expected_caps', 'truncated_tokens'), [
     ('bounded', {}, [5000, 10000], 5000),
-    ('observe', {}, [None, 65_536], 32_768),
+    ('observe', {}, [None, None], 32_768),
     ('observe', {'max_output_tokens': 6000}, [6000, 6000], 6000),
 ])
 def test_actual_wire_retry_after_truncation(tmp_path, monkeypatch, mode, options, expected_caps, truncated_tokens):

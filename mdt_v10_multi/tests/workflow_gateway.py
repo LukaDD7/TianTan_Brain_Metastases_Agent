@@ -109,6 +109,7 @@ class WorkflowGateway:
         self.bodies = []
         self.counts = Counter()
         self.prompts = {(PROMPTS / filename).read_text().rstrip(): stage for stage, filename in ROLES.items()}
+        self.prompts[(PROMPTS / 'roles/molecular_pathology_grouped.md').read_text().rstrip()] = 'molecular_pathology'
         monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(self.handle))
 
     async def handle(self, request):
@@ -121,6 +122,11 @@ class WorkflowGateway:
         self.bodies.append((stage, body, context))
         self.counts[stage] += 1
         value = reply(stage, context)
+        if stage == 'molecular_pathology':
+            properties = body['tools'][0]['function']['parameters']['properties']
+            if 'specialty_details' not in properties and 'patient_findings' in properties:
+                value.pop('specialty_details')
+                value['patient_findings'] = [{'p_refs': ['P0002']}]
         if self.inject:
             changed = self.inject(stage, self.counts[stage], body, context, value)
             if isinstance(changed, httpx.Response):

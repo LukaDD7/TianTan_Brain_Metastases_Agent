@@ -1,10 +1,12 @@
 """Synthetic gateway faults. These tests never contact a provider or clinical service."""
+import asyncio
 import errno
 import json
 import socket
 import ssl
 from datetime import datetime, timezone
 from email.utils import format_datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +15,7 @@ import httpx
 from mdt_v10 import http
 from mdt_v10_multi import transport
 from mdt_v10_multi.budget import MultiConfig, StageBoyue
+from mdt_v10_multi.evidence import HTTPBudget
 from mdt_v10_multi.pipeline import Run
 from mdt_v10_multi.models import ImagingAssessment, Preparation
 
@@ -141,6 +144,176 @@ def test_observe_uncapped_retry_counts_usage_only_for_possible_posts(tmp_path, m
     usage = run.budget.observed_usage()
     assert usage['physical_posts'] == 1 + possible_post
     assert usage['provider_usage_unknown_posts'] == int(possible_post)
+
+
+def test_observe_recovers_after_repeated_total_deadlines(tmp_path, monkeypatch):
+    run = fixture_run(tmp_path, budget_mode='observe', max_output_tokens=None, request_timeout_seconds=0.05)
+    bodies, delays = [], []
+
+    async def handle(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) <= 4:
+            await asyncio.sleep(10)  # The real HTTP adapter cancels the individual request.
+        return returned(bodies[-1])
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    monkeypatch.setattr(transport.time, 'sleep', delays.append)
+    output, record = imaging(run)
+    call, = run.budget.calls
+    assert output and record.transport_status == 'COMPLETED'
+    assert len(bodies) == 5 and bodies == [bodies[0]] * 5 and len(delays) == 4
+    failed = call.transport_attempts[:-1]
+    assert all(row.failure_kind == 'total_timeout' and row.outcome_unknown for row in failed)
+    assert all(row.retry_decision == 'retry' and row.timeouts['total'] == 0.05 for row in failed)
+    assert call.transport_attempts[-1].duplicate_possible
+    assert len({row.attempt_id for row in call.transport_attempts}) == 5
+    assert len(run.llm.candidates) == len(run.provider.responses) == 1
+
+
+def test_retry_phases_refresh_active_send_without_extending_retry_window(monkeypatch):
+    now = 0
+    monkeypatch.setattr(transport, 'time', SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', 10)
+    progress = transport.RetryProgress()
+    progress.reached('REQUEST_SENT')
+    now = 8
+    progress.start_attempt()
+    progress.reached('CONNECTING')
+    now = 9
+    progress.reached('REQUEST_SENT')
+    assert progress.remaining(active=True) == 10
+    assert progress.remaining() == 1
+    progress.reached('RESPONSE_HEADERS_RECEIVED')
+    assert progress.remaining() == 10
+
+
+@pytest.mark.parametrize('remaining_invalid_value', ['1234', 'Review'])
+def test_observe_stops_repair_when_the_same_fields_remain_invalid(tmp_path, monkeypatch, remaining_invalid_value):
+    run = fixture_run(tmp_path, budget_mode='observe', max_output_tokens=None, request_timeout_seconds=None)
+
+    def handle(_request, body, number):
+        if number == 1:
+            candidate = {'assessment': [{'statement': 'TBD', 'p_refs': ['P0001']} for _ in range(2)],
+                         'specialty_details': {}}
+        elif number == 2:
+            candidate = {'edit_1': remaining_invalid_value, 'edit_2': 'TBD'}
+        else:
+            pytest.fail('The same invalid fields should stop structured recovery')
+        return returned(body, candidate)
+
+    gateway = Gateway(monkeypatch, handle)
+    output, record = imaging(run)
+    recovery = json.loads((run.run_dir / 'roles/imaging/recovery.json').read_bytes())
+    original, repair = [row for row in recovery['validation_attempts'] if row['mode'] in {'submission', 'repair'}]
+    assert output is None and record.execution_status == 'failed' and len(gateway.requests) == 2
+    assert original['detected_problems'][0]['reason'] != repair['detected_problems'][0]['reason']
+    assert repair['applied_fields'] == [['assessment', 0, 'statement']]
+    assert all({tuple(p['path']) for p in attempt['detected_problems']}
+               == {('assessment', i, 'statement') for i in range(2)}
+               for attempt in (original, repair))
+
+
+@pytest.mark.parametrize('operation', ['model', 'evidence'])
+def test_observe_does_not_resend_after_a_full_quiet_window(tmp_path, monkeypatch, operation):
+    run = fixture_run(tmp_path, budget_mode='observe', request_timeout_seconds=None)
+    sent = []
+
+    async def handle(request):
+        sent.append(request.method)
+        trace = request.extensions['trace']
+        for event in ('connection.connect_tcp.complete', 'http11.send_request_body.complete'):
+            await trace(event, {})
+        await asyncio.sleep(2)
+        raise AssertionError('The inactive HTTP request should have been cancelled')
+
+    monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', 0.1)
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    if operation == 'model':
+        output, record = imaging(run)
+        assert output is None and record.transport_status == 'OUTCOME_UNKNOWN'
+        attempt, = run.budget.calls[0].transport_attempts
+        assert sent == ['POST']
+    else:
+        with pytest.raises(http.HTTPInactivityError):
+            HTTPBudget(run.budget, 'prepare').run_tool('synthetic_read', lambda timeout: http.request(
+                'GET', 'https://synthetic.invalid/evidence', timeout_seconds=timeout))
+        attempt = run.budget.tool_details[0]['transport']
+        assert sent == ['GET']
+    assert attempt.failure_kind == 'transport_inactivity' and attempt.retry_decision == 'no_transport_progress'
+    assert attempt.phase == 'REQUEST_SENT' and attempt.outcome_unknown
+    assert attempt.timeouts['total'] is None
+
+
+def test_observe_active_reply_can_exceed_the_idle_window(tmp_path, monkeypatch):
+    run = fixture_run(tmp_path, budget_mode='observe', request_timeout_seconds=None)
+    idle = 0.25
+
+    class ActiveResponse(httpx.AsyncByteStream):
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def __aiter__(self):
+            for i in range(0, len(self.payload), 80):
+                await asyncio.sleep(0.08)
+                yield self.payload[i:i + 80]
+
+    def handle(_request, body, _number):
+        return httpx.Response(200, stream=ActiveResponse(returned(body).content))
+
+    monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', idle)
+    gateway = Gateway(monkeypatch, handle)
+    output, record = imaging(run)
+    attempt, = run.budget.calls[0].transport_attempts
+    assert output and record.transport_status == 'COMPLETED'
+    assert attempt.elapsed_ms > idle * 1000 and attempt.response_received
+    assert len(gateway.requests) == 1 and not gateway.delays
+
+
+@pytest.mark.parametrize('operation', ['model', 'evidence'])
+def test_retry_can_finish_with_a_shorter_active_response(tmp_path, monkeypatch, operation):
+    run = fixture_run(tmp_path, budget_mode='observe', request_timeout_seconds=None)
+    attempts, delays = [], []
+    idle = 0.4
+
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b' ' * 10000
+            raise httpx.ReadError('synthetic interruption')
+
+    class RetryResponse(httpx.AsyncByteStream):
+        def __init__(self, content):
+            self.content = content
+
+        async def __aiter__(self):
+            for byte in self.content[:5]:
+                await asyncio.sleep(0.1)
+                yield bytes([byte])
+            yield self.content[5:]
+
+    def handle(request):
+        attempts.append(request.method)
+        if len(attempts) == 1:
+            return httpx.Response(200, stream=Interrupted())
+        content = returned(json.loads(request.content)).content if operation == 'model' else b'{"ok":true}'
+        return httpx.Response(200, stream=RetryResponse(content))
+
+    monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', idle)
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    monkeypatch.setattr(transport, 'backoff', lambda *_: 0.0)
+    monkeypatch.setattr(transport.time, 'sleep', delays.append)
+    if operation == 'model':
+        output, record = imaging(run)
+        assert output and record.transport_status == 'COMPLETED'
+        first, second = run.budget.calls[0].transport_attempts
+        assert attempts == ['POST', 'POST'] and first.retry_decision == 'retry'
+        assert second.elapsed_ms > idle * 1000 and second.response_received
+    else:
+        response = HTTPBudget(run.budget, 'prepare').run_tool('synthetic_read', lambda timeout: http.request(
+            'GET', 'https://synthetic.invalid/evidence', timeout_seconds=timeout))
+        first, second = [row['transport'] for row in run.budget.tool_details]
+        assert response.json() == {'ok': True} and attempts == ['GET', 'GET']
+        assert first.retry_decision == 'retry' and second.elapsed_ms > idle * 1000 and second.response_received
+    assert delays == [0.0]
 
 
 @pytest.mark.parametrize('code,expected', [(408, 2), (429, 2), (500, 2), (502, 2), (503, 2),
@@ -469,6 +642,21 @@ def test_diagnostic_ids_cannot_echo_credential(tmp_path, monkeypatch):
     assert run.provider.api_key not in (run.run_dir / 'execution.json').read_text()
 
 
+def test_http_observation_omits_echoed_form_api_key(monkeypatch):
+    def respond(_request):
+        return httpx.Response(200, headers={'x-request-id': 'synthetic-form-secret', 'cf-ray': 'trace-fixture'})
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(respond))
+    attempt = transport.TransportAttempt(number=1, timeouts=http.timeout_settings(None))
+    token = http.observation.set((attempt, None, None, None))
+    try:
+        http.request('POST', 'https://synthetic.invalid', timeout_seconds=None, data={'api_key': 'synthetic-form-secret'})
+    finally:
+        http.observation.reset(token)
+    assert attempt.response_headers == {'cf-ray': 'trace-fixture'}
+    assert attempt.provider_request_id is None
+
+
 def test_freeze_keeps_answered_roles_next_to_failed_requests(tmp_path, monkeypatch):
     from scripts.v10_1_freeze_candidates import entries, matches_completion
     run = fixture_run(tmp_path)
@@ -481,6 +669,29 @@ def test_freeze_keeps_answered_roles_next_to_failed_requests(tmp_path, monkeypat
     assert matches_completion({'provider_request_id':'completion-synthetic'}, wire)
     assert not matches_completion({'provider_request_id':'completion-synthetic', 'completion_id':None}, wire)
     assert not matches_completion({'provider_request_id':'completion-synthetic', 'completion_id':'other'}, wire)
+
+
+def test_freeze_pairs_legacy_transport_receipts_by_function_name(tmp_path, monkeypatch):
+    from scripts.v10_1_freeze_candidates import matches_completion
+
+    run = fixture_run(tmp_path)
+    Gateway(monkeypatch, lambda _request, body, _number: returned(body))
+    assert imaging(run)[0]
+    call = json.loads((run.run_dir / 'execution.json').read_text())['model_calls'][0]
+    wire, = run.provider.responses
+    assert matches_completion(call, wire)
+
+    old_wire = {key: value for key, value in wire.items() if key != 'logical_request_id'}
+    assert not matches_completion(call, old_wire)
+
+    old_call = {key: value for key, value in call.items() if key != 'provider_envelope_sha256'}
+    assert matches_completion(old_call, old_wire)
+    assert not matches_completion(old_call, old_wire | {'expected_function': 'wrong_dispatch'})
+    assert not matches_completion(old_call, old_wire | {'logical_request_id': 'wrong_dispatch'})
+    assert not matches_completion(old_call, old_wire | {
+        'provider_envelope': old_wire['provider_envelope'] | {'id': 'wrong_completion'}})
+    old_call['transport_attempts'][-1]['finish_reason'] = 'length'
+    assert not matches_completion(old_call, old_wire)
 
 
 def test_concurrent_runs_with_shared_initial_adapter_are_isolated(tmp_path, monkeypatch):

@@ -501,7 +501,8 @@ def evaluate(condition, reply, body, recovery, context, runtime):
                            and getattr(recovery, 'repair', None) is None)
     observed_statuses = runtime.get('candidate_statuses', [])
     observed_accepted = observed_statuses == ['accepted']
-    task = chair_task_adequacy(output, context.get('specialists', [])) if output is not None else None
+    task = chair_task_adequacy(output, context.get('specialists', []),
+                               patient_text=recovery.patient) if output is not None else None
     missing, missing_records_ok = _missing_state(context['payload'])
     absent_targets = []
     if output is not None:

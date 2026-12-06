@@ -36,6 +36,10 @@ INCOMPLETE_PROCEDURE = re.compile(
 )
 PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
 EPISODE_CLAUSE = re.compile(r'[。；;！!？?\n]|\.(?=\s|$)')
+REPORTED_DOSE = r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g|ml|iu|u|毫克|微克|克|毫升)(?![a-z])'
+REGIMEN_ADMINISTRATION = re.compile(
+    rf'^{REPORTED_DOSE}(?:\s*(?:ivgtt|iv|po|im|sc|静脉滴注|静滴|口服)(?![a-z]))?'
+    r'(?:\s*d\s*\d+(?:\s*[-–]\s*d?\s*\d+)?)?\s*')
 REGIMEN_LINK = re.compile(r'\+|联合(?:使用)?|合用|联用|plus|(?:was |were )?(?:combined with|co-administered with)|in combination with')
 REGIMEN_LIST_SEPARATOR = re.compile(r',|、|和|与|及|and')
 REGIMEN_LIST_END = re.compile(r'\s*(?:联合(?:使用|给药|治疗|方案)|联用|合用|(?:were |was )?(?:administered|given) together\b)')
@@ -257,7 +261,11 @@ def _reported_component_pattern(name):
     base, _, alias = name.partition('(')
     if not base.strip() or alias and not alias.endswith(')'):
         return re.compile(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])')
-    base = r'(?<![a-z0-9])' + re.escape(base.rstrip()) + r'(?![a-z0-9])'
+    base = base.rstrip()
+    # In records a Chinese drug name can abut its dose. Retain the token
+    # boundary for Latin medication names and for other suffixes.
+    suffix = r'(?![a-z0-9])' if base[-1].isascii() else rf'(?:(?![a-z0-9])|(?={REPORTED_DOSE}))'
+    base = r'(?<![a-z0-9])' + re.escape(base) + suffix
     if alias:
         return re.compile(base + r'\s*\(\s*' + re.escape(alias[:-1].strip()) + r'\s*(?:,[^()]*)?\)')
     return re.compile(base + r'(?:\s*\([^()]*\))?')
@@ -273,7 +281,8 @@ def _records_combination(clause, matches):
         adjacent = occurrences[i:i + size]
         if len({row[2] for row in adjacent}) != size:
             continue
-        links = [clause[left[1]:right[0]].strip() for left, right in zip(adjacent, adjacent[1:])]
+        links = [REGIMEN_ADMINISTRATION.sub('', clause[left[1]:right[0]].strip())
+                 for left, right in zip(adjacent, adjacent[1:])]
         if (all(REGIMEN_LINK.fullmatch(link) for link in links)
                 or all(REGIMEN_LIST_SEPARATOR.fullmatch(link) for link in links)
                 and REGIMEN_LIST_END.match(clause, adjacent[-1][1])):

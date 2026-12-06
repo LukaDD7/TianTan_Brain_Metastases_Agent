@@ -142,6 +142,7 @@ def test_freeze_binds_all_primary_and_conditional_bodies_and_detects_drift(tmp_p
 class FakeRecovery:
     def __init__(self, output):
         self.output = output
+        self.patient = {}
         self.attempts = []
         self.isolated = []
         self.repair = None
@@ -196,7 +197,7 @@ def test_l1_to_l8_are_independent_and_http_200_does_not_repair_schema_failure(mo
     from mdt_v10_multi import content, semantic
     monkeypatch.setattr(semantic, 'validate_semantics', lambda *args, **kwargs: {
         'status': 'PASS', 'findings': [], 'clinical_correctness': 'REQUIRES CLINICAL REVIEW'})
-    monkeypatch.setattr(content, 'chair_task_adequacy', lambda *args: {
+    monkeypatch.setattr(content, 'chair_task_adequacy', lambda *args, **kwargs: {
         'content_adequate': True, 'specialist_integration_complete': True})
     request_body = body()
     request_body['tools'][0]['function']['parameters'] = {'type': 'object', 'required': ['actions']}
@@ -217,7 +218,7 @@ def test_provisional_absences_cannot_gain_dispositions(monkeypatch):
     from mdt_v10_multi import content, semantic
     monkeypatch.setattr(semantic, 'validate_semantics', lambda *args, **kwargs: {
         'status': 'PASS', 'findings': [], 'clinical_correctness': 'REQUIRES CLINICAL REVIEW'})
-    monkeypatch.setattr(content, 'chair_task_adequacy', lambda *args: {
+    monkeypatch.setattr(content, 'chair_task_adequacy', lambda *args, **kwargs: {
         'content_adequate': True, 'specialist_integration_complete': True})
     output = SimpleNamespace(specialist_dispositions=[
         SimpleNamespace(target='specialists/molecular_pathology/assessment/0')])

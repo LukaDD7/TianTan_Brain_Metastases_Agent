@@ -1,15 +1,17 @@
 import json
 
+import httpx
 import pytest
 
 from mdt_v10_multi import development
-from mdt_v10_multi.budget import MultiConfig
+from mdt_v10_multi.budget import MultiConfig, StageBoyue
 from mdt_v10_multi.development import RunArchive, run_target
 from mdt_v10_multi.evidence import EvidenceRegistry
-from mdt_v10_multi.pipeline import PROMPTS
+from mdt_v10_multi.pipeline import PROMPTS, digest
 from mdt_v10.models import EvidenceCandidate
 
-from workflow_gateway import FIXTURES, PAPERFOLD, WorkflowGateway, run_fixture
+import workflow_gateway
+from workflow_gateway import FIXTURES, PAPERFOLD, WorkflowGateway, add_chair_target, envelope, run_fixture
 
 
 @pytest.mark.parametrize(('prepared_coverage', 'review_status', 'expected_verified'), [
@@ -80,6 +82,244 @@ def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_p
     call['transport_attempts'][-1].update(status='OUTCOME_UNKNOWN', response_received=False, outcome_unknown=True)
     with pytest.raises(ValueError, match='completed transport receipt'):
         archive.first_reply('imaging')
+
+
+@pytest.mark.parametrize(('failure', 'detail'), [
+    ('missing_message', 'did not complete the expected tool call'),
+    ('unknown_finish', 'did not complete the expected tool call'),
+    ('ambiguous_choices', 'did not complete the expected tool call'),
+    ('repeated_references', 'repeated source references at scale'),
+])
+def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failure, detail):
+    def reply(stage, number, body, _context, value):
+        if stage != 'imaging' or number != 1:
+            return None
+        if failure == 'repeated_references':
+            value['assessment'][0]['p_refs'] *= 40
+        response = json.loads(envelope(body, value, len(gateway.bodies)).content)
+        first = response['choices'][0]
+        if failure == 'missing_message':
+            first['message'] = None
+        elif failure == 'unknown_finish':
+            first['finish_reason'] = 'unrecognized'
+        elif failure == 'ambiguous_choices':
+            response['choices'].append(first)
+        return httpx.Response(200, json=response)
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    original = run_fixture(tmp_path / 'original')
+    archive = RunArchive(original.run_dir)
+    source = (FIXTURES / 'patient.txt').read_bytes()
+    settings = MultiConfig.model_validate(archive.execution['configuration'])
+    dispatched = len(gateway.bodies)
+    monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
+    directory, replay = run_target(source, settings, out=tmp_path / 'replay', stage='imaging', archive=archive, replay=True)
+
+    assert len(gateway.bodies) == dispatched
+    assert replay.execution_status == 'failed' and replay.output_sha256 is None
+    assert detail in replay.detail
+    wire, = json.loads((directory / 'roles/imaging/provider_outputs.json').read_bytes())
+    assert wire == archive.read('roles/imaging/provider_outputs.json')[0]
+
+
+@pytest.mark.parametrize('grouped', [False, True])
+def test_focused_molecular_replay_uses_the_archived_interface(tmp_path, monkeypatch, grouped):
+    gateway = WorkflowGateway(monkeypatch)
+    settings = MultiConfig(api_base='https://workflow.invalid/v1', external_tools=[],
+                           guideline_manifest=str(FIXTURES / 'manifest.json'))
+    source = (FIXTURES / 'patient.txt').read_bytes()
+    initialize = development.Run.__init__
+
+    def initialize_archive(run, *args, **kwargs):
+        initialize(run, *args, **kwargs)
+        run.grouped_molecular = grouped
+
+    stage = 'molecular_pathology'
+    with monkeypatch.context() as origin:
+        origin.setattr(development.Run, '__init__', initialize_archive)
+        origin.setattr(development, 'StageBoyue', lambda config: StageBoyue(config, api_key='offline-placeholder'))
+        original, recorded = run_target(source, settings, out=tmp_path / 'original', stage=stage)
+    assert recorded.candidate_integrity == 'full'
+
+    archive = RunArchive(original)
+    monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
+    directory, replay = run_target(source, settings, out=tmp_path / 'replay', stage=stage, archive=archive, replay=True)
+    assert gateway.counts[stage] == 1
+    assert replay.candidate_integrity == 'full' and replay.output_sha256 == recorded.output_sha256
+    path = f'roles/{stage}'
+    receipt = json.loads((directory / path / 'recovery.json').read_bytes())
+    assert receipt['wire_schema_matches'] and receipt['execution_kind'] == 'offline_replay'
+    request = json.loads((directory / path / 'request_1.json').read_bytes())
+    assert request == archive.read(f'{path}/request_1.json')
+    output = json.loads((directory / path / 'output.json').read_bytes())
+    if grouped:
+        report_group, = output['patient_findings']
+        line = next(row['text'] for row in archive.source('sources/patient.json') if row['id'] == 'P0002')
+        assert report_group['statement'] == line and report_group['p_refs'] == ['P0002']
+        assert output['specialty_details']['results'] == []
+    else:
+        result, = output['specialty_details']['results']
+        assert result['specimen'] == '虚构肺腺癌组织标本' and result['result_status'] == 'positive'
+
+
+@pytest.mark.parametrize(('interface', 'rounds', 'fail_later_review'), [
+    ('local', 1, False), ('local', 2, False), ('local', 2, True), ('replacement', 1, False),
+])
+def test_replay_revision_uses_the_first_rounds_own_request_snapshot(
+        tmp_path, monkeypatch, interface, rounds, fail_later_review):
+    ordinary_reply = workflow_gateway.reply
+
+    def reply(stage, context):
+        if stage != 'revise' or 'items' not in context:
+            return ordinary_reply(stage, context)
+        finding, = context['findings']
+        item = next(row for row in context['items'] if row['target_id'] == finding['target'])
+        ref = 'P0006' if item['section'] == 'current_status' else 'P0005'
+        source = next(row['text'] for row in context['patient_spans'] if row['id'] == ref)
+        return {'edits': [{'target': item['target_id'], 'finding_ids': [finding['finding_id']],
+                           'reason': '补入本项审阅所要求的病历观察。',
+                           'changes': {'statement': source, 'p_refs': [ref]}}]}
+
+    def inject(stage, number, _body, context, value):
+        if stage == 're_review' and number == 2 and fail_later_review:
+            return httpx.Response(401)
+        if stage == 're_review' and number < rounds:
+            value['findings'] = [{'severity': 'major', 'category': 'omission',
+                                  'target': context['draft']['timeline'][0]['target_id'],
+                                  'description': '时序遗漏影像观察。',
+                                  'required_change': '补入病历已有的影像观察。',
+                                  'p_refs': ['P0005'], 'repairable_with_current_sources': True}]
+        return value
+
+    monkeypatch.setattr(workflow_gateway, 'reply', reply)
+    gateway = WorkflowGateway(monkeypatch, inject)
+    gateway.prompts[(PROMPTS / 'prepare_focused.md').read_text().rstrip()] = 'prepare'
+    gateway.prompts[(PROMPTS / 'revise_local.md').read_text().rstrip()] = 'revise'
+    for role in ('neurosurgery', 'radiation', 'oncology_pharmacy'):
+        gateway.prompts[(PROMPTS / 'roles' / f'{role}_focused.md').read_text().rstrip()] = role
+    settings = MultiConfig(api_base='https://workflow.invalid/v1', external_tools=[],
+                           guideline_manifest=str(FIXTURES / 'manifest.json'), chair_interface='legacy',
+                           revision_interface=interface)
+    original = run_fixture(tmp_path / 'original', settings=settings)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == rounds
+    archive = RunArchive(original.run_dir)
+    selected_round = rounds - int(fail_later_review)
+    selected = f'drafts/revisions/round_{selected_round:03d}'
+    selected_review = archive.read(f'{selected}/review.json')
+    assert archive.read('drafts/revision_review.json') == selected_review
+    assert archive.read('drafts/revision_edits.json') == archive.read(f'{selected}/edits.json')
+    assert archive.read('drafts/revision.json') == archive.read(f'{selected}/draft.json')
+    assert digest(archive.read(f'{selected}/draft.json')) == original.report.selected_draft_sha256
+    summaries = archive.execution['review_sha256']
+    call_index = selected_review['execution']['call_indices'][0]
+    assert summaries['re_review'] == summaries[f're_review/{call_index}'] == digest(selected_review)
+    if fail_later_review:
+        failed = archive.read('drafts/revisions/round_002/review.json')
+        assert failed['execution']['execution_status'] == 'failed' and failed['findings'] is None
+        assert failed['draft_sha256'] != original.report.selected_draft_sha256
+        failed_index = failed['execution']['call_indices'][0]
+        assert f're_review/{failed_index}' not in summaries
+        assert original.report.review_status == 'major_findings' and original.report.decision is None
+    revisions = [record for record in archive.execution['stages'] if record['stage'] == 'revise']
+    for number, record in enumerate(revisions, 1):
+        path = 'roles/revise' if number == 1 else f'roles/revise/round_{number:03d}'
+        requests = archive.read(f'{path}/provider_requests.json')
+        expected = [archive.execution['model_calls'][index - 1]['logical_request_id'] for index in record['call_indices']]
+        assert [row['logical_request_id'] for row in requests] == expected
+    first = archive.read('roles/revise/record.json')
+    if interface == 'replacement':
+        archive.execution['configuration'].pop('revision_interface')
+        settings = MultiConfig.model_validate(archive.execution['configuration'])
+    calls = len(gateway.bodies)
+    monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
+    directory, replay = run_target((FIXTURES / 'patient.txt').read_bytes(), settings, out=tmp_path / 'replay',
+                                   stage='revise', archive=archive, replay=True)
+    assert len(gateway.bodies) == calls
+    assert replay.candidate_integrity == 'full' and replay.output_sha256 == first['output_sha256']
+    assert replay.draft_sha256 == first['draft_sha256']
+    assert replay.p_refs == first['p_refs'] and replay.e_refs == first['e_refs']
+    receipt = json.loads((directory / 'roles/revise/recovery.json').read_bytes())
+    assert receipt['wire_schema_matches'] and receipt['execution_kind'] == 'offline_replay'
+    if rounds > 1:
+        other_request = archive.read('roles/revise/round_002/request_1.json')
+        (archive.path / 'roles/revise/request_1.json').write_text(json.dumps(other_request))
+        with pytest.raises(ValueError, match='does not match the first call'):
+            archive.first_reply('revise')
+
+
+@pytest.mark.parametrize('missing_initial_checks', [False, True])
+def test_continued_review_replays_with_reused_initial_delta(tmp_path, monkeypatch, missing_initial_checks):
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+
+    def reply(stage, number, body, context, value):
+        if stage == 'pharmacy_delta':
+            if missing_initial_checks and number == 1:
+                return {'checks': []}
+            for check in value['checks']:
+                check['e_refs'] = [context['evidence'][0]['id']]
+        return add_chair_target(stage, number, body, context, value)
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    original = run_fixture(tmp_path / 'original')
+    archive = RunArchive(original.run_dir)
+    settings = MultiConfig.model_validate({**archive.execution['configuration'], 'api_base': 'https://workflow.invalid/v1'})
+    patient = FIXTURES / 'patient.txt'
+    monkeypatch.setattr(development, 'StageBoyue', lambda config: StageBoyue(config, api_key='offline-placeholder'))
+    folder, _ = run_target(patient.read_bytes(), settings, out=tmp_path / 'continued',
+                           stage='evidence_auditor', archive=archive, continuation=True)
+    continued = RunArchive(folder)
+    delta = continued.first_role_record('pharmacy_delta')
+    assert delta['call_indices'] == []
+    assert gateway.counts['pharmacy_delta'] == (3 if missing_initial_checks else 1)
+    receipt = 'roles/oncology_pharmacy/reconciliation.json'
+    base = continued.read(receipt)
+    assert {check['target'] for check in base['checks']} == {target['id'] for target in base['targets']}
+
+    frozen = list(entries(folder, {'re_review'}))
+    assert len(frozen) == 1
+    restored, prepared = load_run(folder, patient, tmp_path / 'replay', live=False)
+    calls = len(gateway.bodies)
+    replays(restored, prepared, folder, frozen)
+    result = json.loads((restored.run_dir / 'replay.private.json').read_bytes())
+    assert result['provider_requests'] == 0 and len(gateway.bodies) == calls
+    assert result['candidates'][0]['result'] == 'accepted'
+
+    legacy_delta = continued.read('roles/pharmacy_delta/output.json')['checks']
+    _, initial_replay = run_target(patient.read_bytes(), settings, out=tmp_path / 'initial_replay',
+                                   stage='evidence_auditor', archive=continued, replay=True)
+    assert initial_replay.candidate_integrity == 'full'
+    delta_directory = (folder / 'roles/pharmacy_delta/round_002' if missing_initial_checks
+                       else archive.path / 'roles/pharmacy_delta')
+    raw_reply = delta_directory / 'provider_outputs.json'
+    raw = raw_reply.read_bytes()
+    raw_reply.unlink()
+    with pytest.raises(FileNotFoundError, match='provider_outputs.json'):
+        run_target(patient.read_bytes(), settings, out=tmp_path / 'unpaired_replay', stage='evidence_auditor',
+                   archive=continued if missing_initial_checks else archive, replay=True)
+    raw_reply.write_bytes(raw)
+    if missing_initial_checks:
+        assert legacy_delta == []
+        assert continued.read('roles/pharmacy_delta/round_002/output.json')['checks']
+        _, revision_replay = run_target(patient.read_bytes(), settings, out=tmp_path / 'revision_replay',
+                                        stage='revise', archive=continued, replay=True)
+        assert revision_replay.candidate_integrity == 'full'
+        frozen = list(entries(folder, {'pharmacy_delta', 're_review'}))
+        assert [entry['stage'] for entry in frozen] == ['pharmacy_delta', 're_review']
+        replays(restored, prepared, folder, frozen)
+        result = json.loads((restored.run_dir / 'replay.private.json').read_bytes())
+        assert [row['result'] for row in result['candidates']] == ['accepted', 'accepted']
+        assert len(gateway.bodies) == calls
+        return
+    assert legacy_delta[0]['e_refs'] == ['E0001']
+    (folder / receipt).write_text(json.dumps({**base, 'checks': [*base['checks'], *legacy_delta]}))
+    replays(restored, prepared, folder, frozen)
+    assert json.loads((restored.run_dir / 'replay.private.json').read_bytes()) == result
+
+    legacy_delta[0]['assessment'] = '另一稿件的核对'
+    (folder / receipt).write_text(json.dumps({**base, 'checks': [*base['checks'], *legacy_delta]}))
+    with pytest.raises(ValueError, match='outside the base pharmacy scope'):
+        replays(restored, prepared, folder, frozen)
 
 
 def test_sparse_evidence_retains_identity_across_continuation():

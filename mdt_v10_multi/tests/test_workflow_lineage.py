@@ -103,6 +103,273 @@ def test_failed_second_review_preserves_attempt_but_excludes_unselected_edits(tm
     assert '初审' in (run.run_dir / 'report.md').read_text()
 
 
+def test_whitespace_change_does_not_close_an_open_major_finding(tmp_path, monkeypatch):
+    def inject(stage, _, _body, context, value):
+        if stage == 'revise':
+            original, = context['draft_to_revise']['current_status']
+            value['current_status'][0]['replacement'] = {
+                'statement': original['statement'] + '\u3000\n',
+                'p_refs': original['p_refs'],
+            }
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['re_review'] == 1
+    review = read(run, 'drafts/revisions/round_001/review.json')
+    assert review['resolved_prior_findings'] == []
+    assert [row['target'] for row in review['unresolved_prior_findings']] == ['current_status/0']
+    assert run.report.status == 'restricted' and run.report.decision is None
+
+
+@pytest.mark.parametrize('remove_preceding_row', [False, True])
+def test_unresolved_assessment_does_not_move_to_an_unrelated_sibling(tmp_path, monkeypatch, remove_preceding_row):
+    def item(statement, reference):
+        return {'statement': statement, 'p_refs': [reference]}
+
+    def finding(target, name, reference):
+        return {'severity': 'major', 'category': 'patient_fact', 'target': target,
+                'description': f'Correct the synthetic assessment for {name}.',
+                'required_change': f'Correct only assessment {name}.',
+                'p_refs': [reference], 'repairable_with_current_sources': True}
+
+    def edit(target, statement, reference, finding_id):
+        return {'target_id': target, 'finding_ids': [finding_id], 'reason': 'Update synthetic assessment.',
+                'replacement': item(statement, reference)}
+
+    def inject(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['current_status'] = [item('Assessment A before.', 'P0005'),
+                                       item('Assessment B before.', 'P0006'),
+                                       item('Assessment C before.', 'P0007')]
+            if remove_preceding_row:
+                value['current_status'].insert(0, item('Redundant observation.', 'P0008'))
+        elif stage == 'evidence_auditor':
+            first, _, third = context['draft']['current_status'][-3:]
+            return {'findings': [finding(first['target_id'], 'A', 'P0005'),
+                                 finding(third['target_id'], 'C', 'P0007')]}
+        elif stage == 'revise':
+            rows = context['draft_to_revise']['current_status']
+            first, second, third = rows[-3:]
+            ids = [row['finding_id'] for row in context['findings']]
+            if number == 1:
+                edits = [edit(first['target_id'], 'Assessment A remains erroneous.', 'P0005', ids[0]),
+                         edit(third['target_id'], 'Assessment C corrected.', 'P0007', ids[1])]
+                if remove_preceding_row:
+                    edits.insert(0, {'target_id': rows[0]['target_id'], 'replacement': None,
+                                     'reason': 'Withdraw the redundant observation.'})
+                return {'current_status': edits}
+            return {'current_status': [edit(second['target_id'], 'Only assessment B changes.', 'P0006', ids[0])]}
+        elif stage == 're_review':
+            prior = context['prior_findings'][1 if number == 1 else 0]
+            return {'findings': [], 'resolved_finding_ids': [prior['finding_id']]}
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    result = run_fixture(tmp_path)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    for index in (1, 2):
+        review = read(result, f'drafts/revisions/round_{index:03d}/review.json')
+        assert [row['target'] for row in review['unresolved_prior_findings']] == ['current_status/0']
+    assert result.report.status == 'restricted' and result.report.decision is None
+
+
+def test_unresolved_finding_tracks_retained_action_into_the_next_revision(tmp_path, monkeypatch):
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+
+    def independent_review(stage, number, body, context, value):
+        if stage == 'orchestrator':
+            value['actions'].append({'action_key': 'record', 'action': '调阅既往记录',
+                                     'rationale': '核对合成记录。', 'kind': 'testing',
+                                     'intent': 'consider', 'p_refs': ['P0006']})
+        if stage == 'evidence_auditor':
+            target = context['draft']['actions'][1]['target_id']
+            assert target == 'A2'
+            return {'findings': [
+                {'target': target, 'severity': 'major', 'category': 'evidence',
+                 'description': '核对理由缺少病例事实。', 'required_change': '纳入已记录的手功能观察。',
+                 'p_refs': ['P0006'], 'repairable_with_current_sources': True},
+                {'target': target, 'severity': 'major', 'category': 'clinical_safety',
+                 'description': '未写明复核前提。', 'required_change': '写明行动前核对原始记录。',
+                 'p_refs': ['P0006'], 'repairable_with_current_sources': True},
+            ]}
+        if stage == 'revise':
+            draft = context['draft_to_revise']
+            if number == 1:
+                removed, action = draft['actions']
+                additional_actions = [{'target_id': removed['target_id'], 'replacement': None,
+                                       'reason': '不再单列该核对。'}]
+                sequence = [{'target_id': draft['sequence'][0]['target_id'], 'replacement': None,
+                             'reason': '移除撤回行动的时序条目。'}]
+                changes = {'rationale': '右手功能变化需要与既往记录核对。'}
+            else:
+                action, = draft['actions']
+                additional_actions, sequence = [], []
+                changes = {'prerequisites': ['先核对原始手功能记录。']}
+            target = action['target_id']
+            assert target.endswith('.A2')
+            finding = context['findings'][0]
+            assert finding['target'] == target
+            replacement = {key: action[key] for key in ('action', 'rationale', 'kind', 'intent', 'p_refs')}
+            return {'actions': [*additional_actions,
+                                {'target_id': target, 'reason': '补足审阅问题。',
+                                 'finding_ids': [finding['finding_id']], 'replacement': replacement | changes}],
+                    'sequence': sequence}
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, independent_review)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    first_review = read(run, 'drafts/revisions/round_001/review.json')
+    finding, = first_review['unresolved_prior_findings']
+    assert finding['category'] == 'clinical_safety' and finding['target'] == 'actions/0'
+    final = read(run, 'drafts/revision.json')
+    action, = final['actions']
+    assert action['action_id'] == 'A2' and action['prerequisites'] == ['先核对原始手功能记录。']
+    assert action['rationale'] == '右手功能变化需要与既往记录核对。'
+    assert run.report.status == 'complete' and run.report.selected_draft_sha256 == digest(final)
+
+    frozen = list(entries(run.run_dir, {'re_review'}))
+    assert [row['attempt'] for row in frozen] == [1, 1]
+    assert frozen[0]['call_number'] != frozen[1]['call_number']
+    assert frozen[0]['call']['draft_sha256'] != frozen[1]['call']['draft_sha256']
+    restored, prepared = load_run(run.run_dir, FIXTURES / 'patient.txt', tmp_path / 'replay', live=False)
+    replays(restored, prepared, run.run_dir, frozen)
+    replayed = read(restored, 'replay.private.json')
+    assert replayed['provider_requests'] == 0
+    assert [(row['call_number'], row['result']) for row in replayed['candidates']] == [
+        (row['call_number'], 'accepted') for row in frozen
+    ]
+    prior = run.run_dir / 'drafts/revisions/round_002/prior_review.json'
+    prior.write_text((run.run_dir / 'drafts/initial_review.json').read_text())
+    with pytest.raises(ValueError, match='round'):
+        replays(restored, prepared, run.run_dir, frozen)
+
+
+def test_revision_progress_tracks_distinct_rows_and_stops_a_recurring_issue(tmp_path, monkeypatch):
+    def note(statement, ref):
+        return {'statement': statement, 'p_refs': [ref]}
+
+    def omission(target):
+        return {'severity': 'major', 'category': 'omission', 'target': target,
+                'description': '合成观察缺少时间背景。', 'required_change': '补充本条观察的来源。',
+                'repairable_with_current_sources': True}
+
+    def reply(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['current_status'] = [note('合成记录中重复列出的观察。', 'P0008'),
+                                       note('合成记录的影像观察。', 'P0005'),
+                                       note('合成记录的手功能观察。', 'P0006')]
+        elif stage == 'evidence_auditor':
+            return {'findings': [omission(context['draft']['current_status'][1]['target_id'])]}
+        elif stage == 'revise':
+            rows = context['draft_to_revise']['current_status']
+            finding, = context['findings']
+            assert finding['target'] == rows[1]['target_id']
+            value['current_status'] = [{'target_id': rows[1]['target_id'], 'reason': '核对合成观察。',
+                'finding_ids': [finding['finding_id']],
+                'replacement': note('补充合成观察的时间背景。', 'P0005' if number == 1 else 'P0006')}]
+            if number == 1:
+                value['current_status'].append({'target_id': rows[0]['target_id'], 'replacement': None,
+                                                'reason': '移除重复观察。'})
+        elif stage == 're_review':
+            rows = context['draft']['current_status']
+            value['findings'] = [omission(rows[1 if number == 1 else 0]['target_id'])]
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    rounds = read(run, 'drafts/revision_rounds.json')
+    assert [row['status'] for row in rounds] == ['reviewed', 'reviewed_without_progress']
+    assert rounds[-1]['draft_sha256'] == run.report.selected_draft_sha256
+    assert run.report.status == 'restricted' and run.report.decision is None
+
+
+@pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation'])
+def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, monkeypatch, kind):
+    recurs = kind != 'new_issue'
+
+    def finding(target, issue):
+        return {'severity': 'major', 'category': 'patient_fact', 'target': target,
+                'description': f'合成记录的{issue}有误。', 'required_change': f'核对{issue}。',
+                'p_refs': ['P0005'], 'repairable_with_current_sources': True}
+
+    def reply(stage, number, _body, context, value):
+        if stage == 'evidence_auditor':
+            target = context['draft']['current_status'][0]['target_id']
+            return {'findings': [finding(target, '症状日期')]}
+        if stage == 'revise':
+            target = context['draft_to_revise']['current_status'][0]['target_id']
+            label = context['findings'][0]['finding_id']
+            statement = '已核对合成症状日期。' if number == 1 else '已核对合成症状与扫描日期。'
+            return {'current_status': [{'target_id': target, 'finding_ids': [label],
+                                        'reason': '核对日期来源。',
+                                        'replacement': {'statement': statement, 'p_refs': ['P0005']}}]}
+        if stage == 're_review' and number == 1:
+            target = context['draft']['current_status'][0]['target_id']
+            issue = finding(target, '症状日期' if recurs else '扫描日期')
+            if kind == 'same_correction':
+                issue['description'] = '合成记录仍缺准确的症状日期。'
+                issue['p_refs'] = ['P0005', 'P0006']
+            if kind == 'same_observation':
+                issue['required_change'] = '查对病历中的症状日期。'
+            value['findings'] = [issue]
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    run = run_fixture(tmp_path)
+    review = read(run, 'drafts/revisions/round_001/review.json')
+    assert review['resolved_prior_findings'] == ([] if recurs else [0])
+    assert gateway.counts['re_review'] == (1 if recurs else 2)
+    assert run.report.status == ('restricted' if recurs else 'complete')
+
+
+def test_later_action_with_same_id_cannot_close_withdrawn_safety_finding(tmp_path, monkeypatch):
+    def finding(kind, target):
+        return {'severity': 'major', 'category': kind, 'target': target, 'description': '核对合成病例的安全前提。',
+                'required_change': '补回相应条目的前提条件。', 'repairable_with_current_sources': True}
+
+    def reply(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['actions'].append({'action_key': 'schedule', 'action': '安排合成病例检查',
+                                     'rationale': '核对检查前提。', 'kind': 'testing', 'intent': 'consider',
+                                     'p_refs': ['P0006']})
+        elif stage == 'evidence_auditor':
+            value['findings'].append(finding('clinical_safety', context['draft']['actions'][1]['target_id']))
+        elif stage == 'revise' and number == 1:
+            value['actions'] = [{'target_id': context['draft_to_revise']['actions'][1]['target_id'], 'replacement': None,
+                                 'reason': '撤回这个合成行动。', 'finding_ids': [context['findings'][1]['finding_id']]}]
+        elif stage == 'revise':
+            timeline, = context['draft_to_revise']['timeline']
+            timeline_finding, withdrawn = context['findings']
+            assert withdrawn['repairable_with_current_sources'] is False
+            return {'timeline': [{'target_id': timeline['target_id'], 'reason': '补齐合成时间线。',
+                                  'finding_ids': [timeline_finding['finding_id']], 'replacement': {
+                                      'statement': '已核对合成病例记录中的手功能变化。', 'p_refs': ['P0006']}}],
+                    'actions': [{'target_id': None, 'reason': '另列独立的合成行动。', 'finding_ids': [withdrawn['finding_id']],
+                                 'replacement': {'action_key': 'separate', 'action': '归档合成资料',
+                                                 'rationale': '归档审核所用的资料。', 'kind': 'testing',
+                                                 'intent': 'consider', 'p_refs': ['P0006']}}]}
+        elif stage == 're_review':
+            value['resolved_finding_ids'] = [row['finding_id'] for row in context['prior_findings']]
+            if number == 1:
+                value['findings'] = [finding('omission', context['draft']['timeline'][0]['target_id'])]
+            else:
+                assert context['draft']['actions'][1]['target_id'] == 'A2'
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    review = read(run, 'drafts/revisions/round_002/review.json')
+    assert review['resolved_prior_findings'] == [0]
+    assert [item['target'] for item in review['unresolved_prior_findings']] == ['withdrawn/actions/A2']
+    assert run.report.selected_draft_sha256 == review['draft_sha256']
+    assert run.report.status == 'restricted' and run.report.decision is None
+
+
 def test_delta_context_resolves_prior_rx_without_accepting_them_as_new_targets(tmp_path, monkeypatch):
     from jsonschema import Draft202012Validator
     gateway = WorkflowGateway(monkeypatch, add_chair_target)
@@ -145,7 +412,7 @@ def test_research_delta_checks_identify_selected_component(tmp_path, monkeypatch
         elif stage == 'pharmacy_delta':
             source = next(e for e in ctx['evidence'] if 'Paperfold' in e['excerpt'])
             value['checks'][0].update(status='unsafe' if edit == 'unsafe_new' else 'reviewed',
-                                      assessment='核对本次作用范围。', e_refs=[source['id']])
+                                      assessment=f'核对第 {number} 份稿件的作用范围。', e_refs=[source['id']])
         elif stage == 'revise' and edit != 'unchanged':
             original = ctx['draft_to_revise']['actions'][1]
             replacement = {'action': '核对改后组分', 'rationale': '核对合成组分变更后的安全范围。', 'kind': 'supportive',
@@ -161,26 +428,150 @@ def test_research_delta_checks_identify_selected_component(tmp_path, monkeypatch
         elif stage == 're_review' and edit in ('reword', 'new_action'):
             value['confirmed_pharmacy_actions'] = ctx['eligible_pharmacy_action_ids']
         return value
-    WorkflowGateway(monkeypatch, change)
+    gateway = WorkflowGateway(monkeypatch, change)
     result = run_fixture(tmp_path)
-    checks = read(result, 'roles/pharmacy_delta/output.json')['checks']
-    assert [item['status'] for item in checks] == ['unsafe' if edit == 'unsafe_new' else 'reviewed']
     research = read(result, 'drafts/research_review.json')
     assert research['selected_review_stage'] == 're_review'
     action = research['decision']['actions'][1]
     expected_id = 'A3' if edit in ('new_action', 'unconfirmed_new', 'unsafe_new') else 'A2'
     assert action['action_id'] == expected_id
     assert action['components'][0]['name'] == ('Lakewing' if edit == 'replace_component' else 'Paperfold')
-    include_check = edit in ('unchanged', 'reword', 'new_action', 'unsafe_new')
-    assert research['pharmacy_delta_checks'] == (checks if include_check else [])
+    revised = read(result, 'drafts/revision.json')
+    assert digest(revised) == result.report.selected_draft_sha256
+    assert read(result, 'drafts/revision_review.json')['draft_sha256'] == digest(revised)
+
+    delta_contexts = [context for stage, _, context in gateway.bodies if stage == 'pharmacy_delta']
+    assert len(delta_contexts) == (1 if edit == 'unchanged' else 2)
+    checks_by_review = []
+    for number, context in enumerate(delta_contexts, 1):
+        directory = 'roles/pharmacy_delta' if number == 1 else 'roles/pharmacy_delta/round_002'
+        draft_action = read(result, 'drafts/initial.json')['actions'][1] if number == 1 else revised['actions'][1]
+        target, = context['pharmacy_targets']
+        assert target['action_ref'] == draft_action['action_id']
+        assert target['components'] == target['regimen'] == draft_action['components']
+        assert target['context'] == draft_action['action'] and target['p_refs'] == draft_action['p_refs']
+        assert [row['kind'] for row in context['prior_pharmacy_targets']] == ['actual_medication'] * 2
+        binding = read(result, f'{directory}/references.json')
+        record = read(result, f'{directory}/record.json')
+        assert binding['draft_sha256'] == record['draft_sha256']
+        check, = read(result, f'{directory}/output.json')['checks']
+        assert check['target'] == binding['targets'][target['id']]
+        assert check['target'] == f'chair_delta/actions/{draft_action["action_id"]}/components/0'
+        checks_by_review.append(check)
+
+    check = checks_by_review[-1]
+    assert research['pharmacy_delta_checks'] == [check]
+    second_review = next(context for stage, _, context in gateway.bodies if stage == 're_review')
+    previous_action = second_review['prior_draft']['actions'][1]
+    previous_ref, = previous_action['pharmacy_match']['check_targets']
+    previous_target, = [row for row in second_review['prior_pharmacy_targets'] if row['id'] == previous_ref]
+    previous_check, = [row for row in second_review['prior_pharmacy_checks'] if row['target'] == previous_ref]
+    assert previous_ref.startswith('prior.RX') and previous_target['action_ref'] == previous_action['target_id']
+    assert previous_target['components'][0]['name'] == 'Paperfold'
+    assert previous_check['assessment'] == checks_by_review[0]['assessment']
+    assert previous_ref not in {row['id'] for row in second_review['pharmacy_targets']}
+    targets = read(result, 'roles/re_review/references.json')['targets']
+    observed, = [row for row in second_review['pharmacy_checks'] if targets[row['target']] == check['target']]
+    assert observed['assessment'] == check['assessment'] and observed['status'] == check['status']
+    if edit != 'unchanged':
+        assert observed['assessment'] != checks_by_review[0]['assessment']
+    expected_status = {'replace_component': 'unreviewed', 'unsafe_new': 'unsafe'}.get(edit, 'reviewed')
+    assert check['status'] == expected_status
     rendered = (result.run_dir / 'drafts/research_review.md').read_text()
-    assert ('### 药学变更复核' in rendered) == include_check
+    assert '### 药学变更复核' in rendered
     if edit in ('reword', 'new_action'):
         assert result.report.status == 'complete' and action['pharmacy_review_status'] == 'reviewed'
-        assert checks[0]['target'] in action['pharmacy_match']['check_targets']
+        assert check['target'] in action['pharmacy_match']['check_targets']
         assert f'本稿行动 {expected_id}（已核对）' in rendered
+    if edit in ('replace_component', 'unconfirmed_new'):
+        assert result.report.status == 'restricted'
+        assert [a.action_id for a in result.report.decision.actions] == ['A1']
+        assert action['pharmacy_review_status'] == 'unreviewed'
     if edit == 'unsafe_new':
         assert result.report.status == 'restricted'
         assert [a.action_id for a in result.report.decision.actions] == ['A1']
         assert action['pharmacy_review_status'] == 'unsafe'
         assert '本稿行动 A3（发现安全或适用性问题）' in rendered
+
+
+def test_indexed_replay_uses_each_delta_scope_and_the_re_review_snapshot(tmp_path, monkeypatch):
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+
+    def change_component(stage, number, body, context, value):
+        if stage == 'orchestrator':
+            return add_chair_target(stage, number, body, context, value)
+        if stage == 'revise':
+            action = context['draft_to_revise']['actions'][1]
+            original = {key: action[key] for key in ('action', 'rationale', 'kind', 'intent', 'p_refs')}
+            value['actions'] = [{'target_id': action['target_id'], 'reason': '改核对本稿所列组分。',
+                                 'replacement': {**original, 'components': [{'name': 'Lakewing'}]}}]
+        if stage == 'pharmacy_delta':
+            target, = context['pharmacy_targets']
+            value['checks'][0]['assessment'] = '核对合成组分 ' + target['components'][0]['name']
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, change_component)
+    result = run_fixture(tmp_path)
+    folder = result.run_dir
+    frozen = list(entries(folder, {'pharmacy_delta', 're_review'}))
+    assert [row['stage'] for row in frozen] == ['pharmacy_delta', 'pharmacy_delta', 're_review']
+    restored, prepared = load_run(folder, FIXTURES / 'patient.txt', tmp_path / 'replay', live=False)
+    replays(restored, prepared, folder, frozen)
+    replayed = read(restored, 'replay.private.json')
+    assert replayed['provider_requests'] == 0
+    assert [row['result'] for row in replayed['candidates']] == ['accepted'] * 3
+    assert len(gateway.bodies) == result.model_requests
+    changed = folder / 'roles/pharmacy_delta/round_002/output.json'
+    changed.write_bytes((folder / 'roles/pharmacy_delta/output.json').read_bytes())
+    assert read(result, 'roles/pharmacy_delta/round_002/record.json')['draft_sha256'] == frozen[1]['call']['draft_sha256']
+    with pytest.raises(ValueError, match='pharmacy_delta output'):
+        replays(restored, prepared, folder, frozen)
+
+
+@pytest.mark.parametrize('regenerate', [False, True])
+def test_indexed_replay_preserves_each_progressing_field_repair(tmp_path, monkeypatch, regenerate):
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+
+    def reply_with_errors(stage, number, body, context, value):
+        if stage != 'prepare':
+            return value
+        if regenerate and number == 1:
+            return {**value, 'unexpected_field': 'force regeneration'}
+
+        submission = number - int(regenerate)
+        if submission == 1:
+            task, = value['evidence_tasks']
+            value['evidence_tasks'].extend([
+                dict(task, query='Orbit anatomy comparison', corpus_ids=['unavailable_first']),
+                dict(task, query='Orbit clinical comparison', corpus_ids=['unavailable_second']),
+            ])
+            return value
+
+        parameters = body['tools'][0]['function']['parameters']['properties']
+        if submission == 2:
+            assert set(parameters) == {'edit_1', 'edit_2'}
+            return {'edit_1': ['synthetic_orbit'], 'edit_2': ['unavailable_second']}
+        assert submission == 3 and set(parameters) == {'edit_1'}
+        return {'edit_1': ['synthetic_orbit']}
+
+    gateway = WorkflowGateway(monkeypatch, reply_with_errors)
+    original = run_fixture(tmp_path)
+    folder = original.run_dir
+    archived = list(entries(folder, {'prepare'}))
+    modes = ['initial', 'regenerate'] if regenerate else ['initial']
+    assert [row['call']['operation'] for row in archived] == [*modes, 'field_repair', 'field_repair']
+    assert [row['original_status'] for row in archived] == ['rejected'] * (len(modes) + 1) + ['accepted']
+    approved = read(original, 'roles/prepare/output.json')
+    assert [task['corpus_ids'] for task in approved['evidence_tasks']] == [['synthetic_orbit']] * 3
+    requests = len(gateway.bodies)
+
+    restored, prepared = load_run(folder, FIXTURES / 'patient.txt', tmp_path / 'replay', live=False)
+    replays(restored, prepared, folder, archived)
+    replayed = read(restored, 'replay.private.json')
+    assert replayed['provider_requests'] == 0 and len(gateway.bodies) == requests
+    assert [row['result'] for row in replayed['candidates']] == [row['original_status'] for row in archived]
+    assert replayed['candidates'][-1]['output'] == digest(approved)
+    with pytest.raises(ValueError, match='no paired preceding attempt'):
+        replays(restored, prepared, folder, [*archived[:-2], archived[-1]])

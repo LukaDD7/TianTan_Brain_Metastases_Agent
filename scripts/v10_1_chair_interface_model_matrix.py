@@ -643,7 +643,8 @@ def evaluate(condition, reply, context, original_payload):
     repetition_loop = bool(repetition['repeated_char_24gram_ratio'] >= 0.2
                            or repetition['maximum_sentence_repetitions'] >= 3)
     content_warnings = semantic_content_warnings(parsed)
-    task_adequacy = chair_task_adequacy(output, context.get('specialists', [])) if output is not None else None
+    task_adequacy = chair_task_adequacy(output, context.get('specialists', []),
+                                       patient_text=recovery.patient) if output is not None else None
     return {'function_name_paired': body_schema, 'function_call_completed': bool(
                 reply.get('expected_function') == reply.get('returned_function')
                 and reply.get('finish_reason') in {'stop', 'tool_calls'} and raw is not None),
