@@ -24,7 +24,7 @@ def main(argv=None):
     archive = parser.add_mutually_exclusive_group()
     archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
     archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的原始首答')
-    parser.add_argument('--model', default='deepseek-v4.1-flash')
+    parser.add_argument('--model', default='deepseek-v4-pro-0813')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))

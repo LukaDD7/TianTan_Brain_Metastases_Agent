@@ -49,8 +49,8 @@ def main():
         "--thread", args.thread_id, "--trace-dir", str(run_dir / "traces"),
         "--pharmacy-review-v1", "--evidence-reliability", "v1",
         "--evidence-profile", "doctor-full-v1", "--knowledge-cutoff", "2026-10-20",
-        "--brain-model", "boyue/deepseek-v4.1-flash",
-        "--sa-model", "boyue/deepseek-v4.1-flash",
+        "--brain-model", "boyue/deepseek-v4-pro-0813",
+        "--sa-model", "boyue/deepseek-v4-pro-0813",
     ]
     receipt["command"] = command
     (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")

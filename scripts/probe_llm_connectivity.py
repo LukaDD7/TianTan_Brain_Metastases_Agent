@@ -6,7 +6,7 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="boyue/deepseek-v4.1-flash")
+    parser.add_argument("--model", default="boyue/deepseek-v4-pro-0813")
     args, remaining = parser.parse_known_args()
     sys.argv = [sys.argv[0], "--brain-model", args.model, "--sa-model", args.model, *remaining]
     import config

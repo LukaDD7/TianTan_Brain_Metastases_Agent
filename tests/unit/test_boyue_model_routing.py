@@ -22,7 +22,9 @@ def explicit_boyue_route(monkeypatch):
 
 
 @pytest.mark.parametrize(('args', 'brain', 'specialist'), [
-    ([], 'deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+    ([], 'deepseek-v4-pro-0813', 'deepseek-v4-pro-0813'),
+    (['--brain-model', 'boyue/qwen3.8-max', '--sa-model', 'boyue/qwen3.8-max'],
+     'qwen3.8-max', 'qwen3.8-max'),
     (['--brain-model', 'boyue/fixture-brain', '--sa-model', 'boyue/fixture-specialist'],
      'fixture-brain', 'fixture-specialist'),
 ])
@@ -59,12 +61,13 @@ class RawResponse:
         return self._completion
 
 
-def test_boyue_structured_output_uses_function_tools_not_json_schema():
+@pytest.mark.parametrize('model', ['deepseek-v4-pro-0813', 'qwen3.8-max'])
+def test_boyue_structured_output_uses_function_tools_not_json_schema(model):
     class Output(BaseModel):
         ok: bool
 
     client = llm_factory.BoyueChatOpenAI(
-        model="deepseek-v4.1-flash", api_key="synthetic-key",
+        model=model, api_key="synthetic-key",
         base_url="https://synthetic-boyue.example/v1")
     captured = {}
 
@@ -72,7 +75,7 @@ def test_boyue_structured_output_uses_function_tools_not_json_schema():
         captured.update(kwargs)
         captured.pop("extra_headers", None)
         return RawResponse(ChatCompletion(
-            id="chat-1", created=1, model="deepseek-v4.1-flash", object="chat.completion",
+            id="chat-1", created=1, model=model, object="chat.completion",
             choices=[{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None,
                 "tool_calls": [{"id": "call-1", "type": "function", "function": {
@@ -84,6 +87,7 @@ def test_boyue_structured_output_uses_function_tools_not_json_schema():
     with patch.object(client.root_client.chat.completions, "create", side_effect=capture):
         result = client.with_structured_output(Output).invoke("Return Output")
     assert result.ok is True
+    assert captured["model"] == model
     assert "response_format" not in captured
     assert captured["tools"][0]["function"]["name"] == "Output"
 

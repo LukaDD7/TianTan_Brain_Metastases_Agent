@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from mdt_v10 import http
 from mdt_v10.boyue import BoyueProvider
+from mdt_v10.cli import build_parser
 from mdt_v10.evidence import retrieve_once
 from mdt_v10.fakes import FakeLLMProvider
 from mdt_v10.llm import BudgetExhausted, RequestBudget, StructuredLLM
@@ -124,26 +125,33 @@ def test_knowledge_cutoff_excludes_late_or_undated_sources(tmp_path):
     assert all(item.kind == "time_boundary" for item in result.failures)
 
 
-def test_boyue_real_envelope_and_usage_are_preserved_for_malformed_structure_retry(monkeypatch):
+@pytest.mark.parametrize(("model_args", "model"), [
+    ([], "deepseek-v4-pro-0813"),
+    (["--model", "qwen3.8-max"], "qwen3.8-max"),
+])
+def test_boyue_real_envelope_and_usage_are_preserved_for_malformed_structure_retry(monkeypatch, model_args, model):
     bodies = []
     def respond(method, url, **kwargs):
         bodies.append(kwargs["json"])
         value = '{"invalid":true}' if len(bodies) == 1 else '{"findings":[]}'
         return httpx.Response(200, json={
-            "model": "deepseek-v4.1-flash",
+            "model": kwargs["json"]["model"],
             "usage": {"prompt_tokens": 99, "completion_tokens": 12},
             "choices": [{"message": {"tool_calls": [{"function": {
                 "name": "ReviewerOutput", "arguments": value,
             }}]}}],
         })
     monkeypatch.setattr(http, "request", respond)
-    config = RunConfig(api_base="https://synthetic.example/v1")
+    args = build_parser().parse_args(["-f", "synthetic.txt", "--out", "out", *model_args])
+    config = RunConfig(model_name=args.model, api_base="https://synthetic.example/v1")
     provider = BoyueProvider(config, api_key="synthetic-key")
     llm = StructuredLLM(provider, config)
     assert llm.generate(stage="review", response_model=ReviewerOutput, prompt="中文病例").findings == []
     assert len(bodies) == len(llm.budget.calls) == 2
+    assert RunConfig().model_name == "deepseek-v4-pro-0813"
+    assert all(body["model"] == model for body in bodies)
     assert all(call.input_tokens == 99 for call in llm.budget.calls)
-    assert all(call.model_name == "deepseek-v4.1-flash" for call in llm.budget.calls)
+    assert all(call.model_name == model for call in llm.budget.calls)
     assert "response_format" not in bodies[0]
     assert bodies[0]["tool_choice"]["function"]["name"] == "ReviewerOutput"
     assert provider.estimate_input_tokens(response_model=ReviewerOutput, prompt="中文病例") > len("中文病例".encode())

@@ -2,6 +2,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
+| [V10.1 最小可靠性修复验证](MINIMAL_RELIABILITY_CN.md) | Case 19、21、38 定点复验、同稿发布复演及回归结果 |
 | [V10.1 临床可靠性迭代](CLINICAL_RELIABILITY_CN.md) | 证据与药学修复、真实病例结果、同稿闭环及科研稿索引 |
 | [V10.1 开发运行与真实复验](DEVELOPMENT_LOOP_CN.md) | 接口诊断、合成交接、修复和验收状态 |
 | [实施契约](../../TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md) | 医院要求、独立阶段、专科职责、最小数据契约、失败与安全出口 |
@@ -26,7 +27,11 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
   -f "$case_path" --out workspace/traces/dev
 ```
 
-将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认模型为 `deepseek-v4.1-flash`，可用 `--model` 切换到已获准的可用模型。观察模式默认采用 Provider 的输出设置，单次请求总时限默认不设。`--max-output-tokens`、`--request-timeout-seconds` 和 `--max-transport-retries` 可显式指定单次输出、单次发送总时长和同一逻辑请求的重试轮数。外部取证通过 `--external-tools pubmed label oncokb` 显式选择，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
+将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认文本模型为 `deepseek-v4-pro-0813`。使用备用模型时，在 V10.1 或 V10.0 的命令中添加 `--model qwen3.8-max`。V9 主入口和普通批次可通过 `--brain-model boyue/qwen3.8-max --sa-model boyue/qwen3.8-max` 选择备用模型。同一请求的传输重试沿用已选模型。两个 ID 均已通过认证模型列表和 V10.1 合成 Function Calling 探测。
+
+V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已有尝试记录或运行产物，但缺少模型记录，派发待跑病例前须用 `--brain-model` 和 `--sa-model` 提供原先使用的两条路由。已有有效报告的病例可以直接跳过。尚未派发的批次可以使用当前默认值。
+
+观察模式默认采用 Provider 的输出设置，单次请求总时限默认不设。`--max-output-tokens`、`--request-timeout-seconds` 和 `--max-transport-retries` 可显式指定单次输出、单次发送总时长和同一逻辑请求的重试轮数。外部取证通过 `--external-tools pubmed label oncokb` 显式选择，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
 
 在同一条命令后添加以下选项即可定点运行。
 
@@ -35,7 +40,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
 | `--stage neurosurgery` | 单独调用神外，以本次原始 P 和本地取证为依据。 |
 | `--stage neurosurgery --reuse "$run_dir"` | 复用同一病例的前序记录，重新调用神外。把 `run_dir` 指向包含 `execution.json` 的运行目录。 |
 | `--from-stage radiation --reuse "$run_dir"` | 从放疗开始完成后续阶段，标记为 `continued`。 |
-| `--stage primary_oncology --replay "$run_dir"` | 将保存的原始首答交给当前校验器，记录 Schema 是否相同。离线回放产生零次 Provider 调用。 |
+| `--stage primary_oncology --replay "$run_dir"` | 将保存的原始首答交给当前校验器，记录 Schema 是否相同。离线回放产生零次 Provider 调用。原回复的模型以归档的 Provider 回执为准。 |
 | `--stage evidence_auditor --reuse "$run_dir"` | 对已有运行的已接纳稿件发起独立审核。 |
 | `--stage revise --reuse "$run_dir"` | 对已有运行中配对的初稿和初审进行修订调试。 |
 | `--revision-interface replacement` | 在受控对照中使用整条替换对象。默认 `local` 用字段改动表达。 |

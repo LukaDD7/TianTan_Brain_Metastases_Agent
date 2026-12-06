@@ -22,8 +22,8 @@ def test_every_case_has_new_db_thread_trace_and_fixed_evidence_contract(tmp_path
     text = " ".join(cmd)
     for option in ("--pharmacy-review-v1", "--evidence-profile doctor-full-v1",
                    "--evidence-reliability v1", "--knowledge-cutoff 2026-10-20",
-                   "--brain-model boyue/deepseek-v4.1-flash",
-                   "--sa-model boyue/deepseek-v4.1-flash"):
+                   "--brain-model boyue/deepseek-v4-pro-0813",
+                   "--sa-model boyue/deepseek-v4-pro-0813"):
         assert option in text
     assert str(tmp_path / "case20/session.db") in cmd
     assert str(tmp_path / "case20/traces") in cmd

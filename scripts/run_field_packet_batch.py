@@ -25,6 +25,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACE_ROOT = REPO_ROOT / "workspace" / "traces" / "batch_runs"
+DEFAULT_TEXT_MODEL = "boyue/deepseek-v4-pro-0813"
 COMPLETED_CASE_STATUSES = {
     "gates_passed",
     "completed_with_warnings",
@@ -511,6 +512,8 @@ def main() -> int:
         default=sys.executable,
         help="Python interpreter to call core/v9_orchestrator_graph.py.",
     )
+    parser.add_argument("--brain-model", help="Chair provider/model for the batch.")
+    parser.add_argument("--sa-model", help="Specialist provider/model for the batch.")
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -557,6 +560,8 @@ def main() -> int:
         help="Output directory for logs/summary. Defaults to workspace/traces/batch_runs/<timestamp>.",
     )
     args = parser.parse_args()
+    if any(model is not None and not model.strip() for model in (args.brain_model, args.sa_model)):
+        parser.error("--brain-model and --sa-model must be nonempty when supplied")
 
     input_dir = (REPO_ROOT / args.input_dir).resolve()
     cases = _collect_cases(input_dir, args.case, args.limit)
@@ -625,28 +630,46 @@ def _execute_batch(args, input_dir, cases, run_dir) -> int:
         for item in summary.get("cases") or []:
             _refresh_case_metadata_from_log(item)
     extra_graph_args = ["--pharmacy-review-v1"] if args.pharmacy_review_v1 else []
-    if args.resume:
-        prior_args = summary.get("extra_graph_args")
-        if prior_args is not None and prior_args != extra_graph_args:
-            # A resume always implies --execute; refuse before any case starts
-            # so the batch cannot silently switch audit contracts mid-run.
-            print(
-                f"ERROR: --resume cannot change the graph contract flags. "
-                f"This run dir previously used extra_graph_args={prior_args}; "
-                f"the current invocation would use {extra_graph_args}. Mixed "
-                f"contracts inside one summary would corrupt the evaluation "
-                f"record; either repeat the original flags or start a new "
-                f"--run-dir."
-            )
+    prior_args = summary.get("extra_graph_args")
+    saved_models = prior_args[-4:] if isinstance(prior_args, list) else []
+    if (len(saved_models) == 4 and saved_models[::2] == ["--brain-model", "--sa-model"]
+            and all(isinstance(model, str) and model.strip() for model in saved_models[1::2])):
+        prior_args = prior_args[:-4]
+    else:
+        saved_models = []
+    if prior_args is not None and prior_args != extra_graph_args:
+        print(
+            f"ERROR: --resume cannot change the graph contract flags. "
+            f"Previously saved {prior_args}; requested {extra_graph_args}. "
+            "Repeat the original flags or start a new --run-dir."
+        )
+        return 2
+    requested_models = (args.brain_model, args.sa_model)
+    if saved_models:
+        if any(requested is not None and requested != saved
+               for requested, saved in zip(requested_models, saved_models[1::2])):
+            print("ERROR: --resume cannot change the saved text models. Start a new --run-dir.")
             return 2
+    else:
+        # Legacy batches can have artifacts from attempts missing in the ledger.
+        has_prior_attempts = bool(summary["cases"]) or any(
+            path.name not in {"summary.json", ".batch.lock"} for path in run_dir.iterdir()
+        )
+        if not has_prior_attempts or all(requested_models):
+            saved_models = [
+                "--brain-model", args.brain_model or DEFAULT_TEXT_MODEL,
+                "--sa-model", args.sa_model or DEFAULT_TEXT_MODEL,
+            ]
+    extra_graph_args.extend(saved_models)
     summary.update({
         "input_dir": input_dir_record,
         "python": args.python,
         "run_dir": _recorded_path(run_dir),
-        "extra_graph_args": extra_graph_args,
     })
     latest = _latest_case_results(summary)
-    _save_summary(run_dir, summary)
+    if not args.resume:
+        summary["extra_graph_args"] = extra_graph_args
+        _save_summary(run_dir, summary)
     summary_path = run_dir / "summary.json"
 
     for idx, case_path in enumerate(cases, start=1):
@@ -659,6 +682,11 @@ def _execute_batch(args, input_dir, cases, run_dir) -> int:
             )
             continue
 
+        if not saved_models:
+            print("ERROR: This batch did not record its text models. Supply the original "
+                  "--brain-model and --sa-model before running remaining cases.")
+            return 2
+        summary["extra_graph_args"] = extra_graph_args
         action = "Resuming" if args.resume and prior else "Running"
         print(f"\n[{idx}/{len(cases)}] {action} {case_path.name}")
         result = _run_case_with_retries(

@@ -194,7 +194,8 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
     assert body['tool_choice']['function']['name'] == 'RadiationAssessment'
 
 
-@pytest.mark.parametrize(('args', 'expected'), [([], 'deepseek-v4.1-flash'),
+@pytest.mark.parametrize(('args', 'expected'), [([], 'deepseek-v4-pro-0813'),
+                                               (['--model', 'qwen3.8-max'], 'qwen3.8-max'),
                                                (['--model', 'fixture-override'], 'fixture-override')])
 def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected):
     from mdt_v10_multi import __main__ as cli
@@ -210,7 +211,7 @@ def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeyp
     input_path.write_bytes(PATIENT)
     monkeypatch.setattr(cli, 'run_mdt', capture)
     assert cli.main(['-f', str(input_path), '--out', str(tmp_path), *args]) == 0
-    assert MultiConfig().model_name == 'deepseek-v4.1-flash'
+    assert MultiConfig().model_name == 'deepseek-v4-pro-0813'
 
 
 def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):

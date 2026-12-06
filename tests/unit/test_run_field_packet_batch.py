@@ -4,6 +4,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -474,3 +476,101 @@ def test_external_run_dir_uses_absolute_recoverable_paths(tmp_path):
     assert "already saved:" not in resumed.stdout
     refreshed = json.loads((run_dir / "summary.json").read_text())
     assert [row["attempt"] for row in refreshed["cases"]] == [1, 2]
+
+
+@pytest.fixture
+def synthetic_batch(tmp_path, monkeypatch):
+    from scripts import run_field_packet_batch as batch
+
+    monkeypatch.setattr(batch, "REPO_ROOT", tmp_path)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    case = inputs / "case_Case1_patient_synthetic_input.txt"
+    case.write_text("Synthetic test case")
+    graph = tmp_path / "core" / "v9_orchestrator_graph.py"
+    graph.parent.mkdir()
+    graph.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    run_dir = tmp_path / "batch"
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["run_field_packet_batch.py", "--execute",
+                                         "--input-dir", "inputs", "--run-dir", str(run_dir), *args])
+        return batch.main()
+
+    return invoke, run_dir, str(case.relative_to(tmp_path))
+
+
+@pytest.mark.parametrize("explicit_model,expected_model", [
+    (None, "boyue/deepseek-v4-pro-0813"),
+    ("boyue/qwen3.8-max", "boyue/qwen3.8-max"),
+])
+def test_new_batch_persists_model_args_and_resume_reuses_them(synthetic_batch, capsys,
+                                                            explicit_model, expected_model):
+    invoke, run_dir, _ = synthetic_batch
+    models = ["--brain-model", expected_model, "--sa-model", expected_model]
+    options = ["--pharmacy-review-v1"]
+    assert invoke(*options, *(models if explicit_model else [])) == 0
+    summary_path = run_dir / "summary.json"
+    original = summary_path.read_bytes()
+    assert json.loads(original)["extra_graph_args"] == options + models
+
+    assert invoke(*options, "--resume", "--sa-model", "boyue/other-model") == 2
+    assert "cannot change the saved text models" in capsys.readouterr().out
+    assert summary_path.read_bytes() == original
+
+    assert invoke(*options, "--resume") == 0
+    assert json.loads(summary_path.read_text())["extra_graph_args"] == options + models
+    logs = sorted(run_dir.glob("*.log"))
+    assert len(logs) == 2
+    assert all(json.loads(log.read_text())[-5:] == options + models for log in logs)
+
+
+@pytest.mark.parametrize("orphaned_attempt", [False, True])
+def test_legacy_resume_requires_both_model_args_before_dispatch(synthetic_batch, capsys, orphaned_attempt):
+    invoke, run_dir, case = synthetic_batch
+    run_dir.mkdir()
+    if orphaned_attempt:
+        (run_dir / "graph" / f"{Path(case).stem}.attempt1").mkdir(parents=True)
+    cases = [] if orphaned_attempt else [{"case_file": case, "returncode": 1}]
+    summary_path = run_dir / "summary.json"
+    summary_path.write_text(json.dumps({
+        "cases": cases, "extra_graph_args": [],
+    }))
+    original = summary_path.read_bytes()
+    models = ["--brain-model", "azure/fixture-brain", "--sa-model", "azure/fixture-specialist"]
+    for model_args in ([], models[:2]):
+        assert invoke("--resume", *model_args) == 2
+        assert "Supply the original --brain-model and --sa-model" in capsys.readouterr().out
+        assert summary_path.read_bytes() == original
+        assert not list(run_dir.glob("*.log"))
+
+    assert invoke("--resume", *models) == 0
+    saved = json.loads(summary_path.read_text())
+    assert saved["extra_graph_args"] == models
+    assert saved["cases"][-1]["attempt"] == 2
+    assert json.loads(next(run_dir.glob("*.log")).read_text())[-4:] == models
+
+
+def test_completed_legacy_batch_can_resume_without_claiming_a_model(synthetic_batch, capsys):
+    invoke, run_dir, case = synthetic_batch
+    run_dir.mkdir()
+    report = run_dir / "report.json"
+    _write_pass_artifacts(report)
+    summary_path = run_dir / "summary.json"
+    summary_path.write_text(json.dumps({"cases": [{
+        "case_file": case, "returncode": 0, "report_json_path": str(report),
+    }]}))
+
+    assert invoke("--resume") == 0
+    assert "already saved" in capsys.readouterr().out
+    assert "extra_graph_args" not in json.loads(summary_path.read_text())
+    assert not list(run_dir.glob("*.log"))
+
+
+@pytest.mark.parametrize("option,value", [("--brain-model", ""), ("--sa-model", " ")])
+def test_blank_model_is_rejected_before_creating_a_batch(synthetic_batch, option, value):
+    invoke, run_dir, _ = synthetic_batch
+    with pytest.raises(SystemExit) as exc:
+        invoke(option, value)
+    assert exc.value.code == 2
+    assert not run_dir.exists()

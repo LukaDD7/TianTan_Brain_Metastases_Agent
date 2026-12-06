@@ -29,8 +29,8 @@ RUN_ARGUMENTS = (
     "--evidence-reliability", "v1",
     "--evidence-profile", "doctor-full-v1",
     "--knowledge-cutoff", "2026-10-20",
-    "--brain-model", "boyue/deepseek-v4.1-flash",
-    "--sa-model", "boyue/deepseek-v4.1-flash",
+    "--brain-model", "boyue/deepseek-v4-pro-0813",
+    "--sa-model", "boyue/deepseek-v4-pro-0813",
 )
 
 
