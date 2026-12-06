@@ -314,6 +314,24 @@ def test_matching_missing_identity_cannot_supply_a_pharmacy_review(placeholder):
     assert action_statuses([option], targets, [check])[0].pharmacy_match is None
 
 
+def test_pending_delta_trace_requires_a_unique_exact_current_scope():
+    option = MDTAction.model_validate({**action(candidate(), action_id='A1'),
+                                       'alternatives': ['Consider a corticosteroid alternative.']})
+    target, = action_targets([option], 'chair_delta')
+    check = PharmacyCheck(target=target.id, status='unreviewed', assessment='Synthetic', p_refs=['P0001'])
+    pending, = action_statuses([option], [target], [check])
+    assert pending.pharmacy_match.check_targets == [target.id]
+    assert audited_actions([pending], ['A1'])[0].pharmacy_review_status == 'unreviewed'
+
+    changed = option.model_copy(update={'prerequisites': ['A new safety prerequisite.']})
+    assert action_statuses([changed], [target], [check])[0].pharmacy_match is None
+    assert action_statuses([option], [target], [check], fresh_ids=['A1'])[0].pharmacy_match is None
+    assert action_statuses([option], [target, target], [check])[0].pharmacy_match is None
+    assert action_statuses([option], [target], [check, check])[0].pharmacy_match is None
+    another = option.model_copy(update={'action_id': 'A2'})
+    assert action_statuses([another], [target], [check])[0].pharmacy_match is None
+
+
 @pytest.mark.parametrize('quoted', [False, True])
 def test_corrected_source_assertion_in_effective_decision(tmp_path, quoted):
     source_text = 'The synthetic lesion was on the left.'

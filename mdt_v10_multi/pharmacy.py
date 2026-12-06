@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Literal
 
 from pydantic import Field
@@ -367,6 +368,8 @@ def undefined_regimen(action):
 
 def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
     by_id = {check.target: check for check in checks}
+    check_counts = Counter(check.target for check in checks)
+    target_counts = Counter(target.id for target in targets)
     statuses = []
     for required_action in actions:
         required = action_targets([required_action], owner)
@@ -401,6 +404,15 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
                 updates['pharmacy_review_status'] = best_match.status
             if is_chair:
                 updates['pharmacy_match'] = best_match
+        elif is_chair and required_action.action_id and status == 'unreviewed':
+            # Incomplete scope cannot clear an action, but exact pending checks and safety objections still apply.
+            exact = [by_id[target.id] for target in action_targets([required_action], 'chair_delta')
+                     if target_counts[target.id] == check_counts[target.id] == 1 and target in compatible
+                     and by_id[target.id].status in {'unreviewed', 'unsafe'}]
+            if exact:
+                status = 'unsafe' if any(check.status == 'unsafe' for check in exact) else status
+                updates['pharmacy_match'] = PharmacyMatch(check_targets=[check.target for check in exact], status=status)
+                updates['pharmacy_review_status'] = status
 
         statuses.append(required_action.model_copy(update=updates))
     return statuses

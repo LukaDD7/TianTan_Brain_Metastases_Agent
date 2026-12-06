@@ -494,6 +494,53 @@ def test_research_delta_checks_identify_selected_component(tmp_path, monkeypatch
         assert '本稿行动 A3（发现安全或适用性问题）' in rendered
 
 
+@pytest.mark.parametrize('change_alternative', [False, True])
+@pytest.mark.parametrize('first_status', ['unreviewed', 'unsafe'])
+def test_unconfirmed_delta_checks_follow_the_selected_action(tmp_path, monkeypatch, change_alternative, first_status):
+    def change(stage, number, body, context, value):
+        if stage == 'orchestrator':
+            add_chair_target(stage, number, body, context, value)
+            value['actions'][-1].update(alternatives=['Consider a corticosteroid as an alternative.'],
+                                        procedure={'name': 'Contrast-enhanced MRI', 'pharmacy_risk': 'contrast'})
+        if stage == 'revise' and change_alternative:
+            action = context['draft_to_revise']['actions'][1]
+            replacement = {key: action[key] for key in ('action', 'rationale', 'kind', 'intent', 'p_refs',
+                                                         'components', 'procedure')}
+            replacement['alternatives'] = ['Consider an anticonvulsant as an alternative.']
+            value['actions'] = [{'target_id': action['target_id'], 'reason': 'Update the fixture alternative.',
+                                 'replacement': replacement}]
+        if stage == 'pharmacy_delta':
+            for check in value['checks']:
+                check['assessment'] = f'待核合成药学范围 {number}'
+            value['checks'][0]['status'] = first_status
+        if stage in ('evidence_auditor', 're_review'):
+            action = context['draft']['actions'][1]
+            bound = {row['target'] for row in context['pharmacy_checks'] if row['status'] in ('unreviewed', first_status)}
+            assert set(action['pharmacy_match']['check_targets']) <= bound
+            assert action['pharmacy_match']['status'] == first_status
+            assert 'A2' not in context['eligible_pharmacy_action_ids']
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, change)
+    run = run_fixture(tmp_path)
+    revised = read(run, 'drafts/revision.json')
+    research = read(run, 'drafts/research_review.json')
+    action = revised['actions'][1]
+    targets = ['chair_delta/actions/A2/components/0', 'chair_delta/actions/A2/procedure']
+    assert action['pharmacy_match'] == {'check_targets': targets, 'status': first_status}
+    assert research['decision']['actions'][1] == action
+    assert [(row['target'], row['status']) for row in research['pharmacy_delta_checks']] == [
+        (targets[0], first_status), (targets[1], 'unreviewed')]
+    rounds = 2 if change_alternative else 1
+    assert gateway.counts['pharmacy_delta'] == rounds
+    assert {row['assessment'] for row in research['pharmacy_delta_checks']} == {f'待核合成药学范围 {rounds}'}
+    assert digest(revised) == research['selected_draft_sha256'] == read(run, 'drafts/revision_review.json')['draft_sha256']
+    assert run.report.status == 'restricted' and [a.action_id for a in run.report.decision.actions] == ['A1']
+    rendered = (run.run_dir / 'drafts/research_review.md').read_text()
+    status = '来源或适用性待核实' if first_status == 'unreviewed' else '发现安全或适用性问题'
+    assert rendered.count(f'本稿行动 A2（{status}）') == 2
+
+
 def test_indexed_replay_uses_each_delta_scope_and_the_re_review_snapshot(tmp_path, monkeypatch):
     from scripts.v10_1_freeze_candidates import entries
     from scripts.v10_1_replay_interface import load_run, replays

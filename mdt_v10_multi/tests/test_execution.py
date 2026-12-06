@@ -1,12 +1,13 @@
 import json
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
 from mdt_v10.llm import LLMCallError
 from mdt_v10.models import ProviderResponse, TokenUsage
 from mdt_v10_multi.budget import INITIAL_STAGES, MultiConfig, StageBoyue
-from mdt_v10_multi.models import ClinicalRoles
+from mdt_v10_multi.models import ClinicalRoles, Preparation
 from mdt_v10_multi.pipeline import INPUT_SEPARATOR, digest, run_mdt
 
 PATIENT = ('SYNTHETIC. 2026-01-03: one test marker grew and another shrank.\r\n'
@@ -193,6 +194,25 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
     assert body['tool_choice']['function']['name'] == 'RadiationAssessment'
 
 
+@pytest.mark.parametrize(('args', 'expected'), [([], 'deepseek-v4.1-flash'),
+                                               (['--model', 'fixture-override'], 'fixture-override')])
+def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected):
+    from mdt_v10_multi import __main__ as cli
+
+    def capture(input_bytes, settings, *, output_root, **_):
+        assert input_bytes == PATIENT and settings.provider == 'boyue'
+        provider = StageBoyue(settings.model_copy(update={'api_base': 'https://example.invalid/v1'}), api_key='fixture')
+        assert provider._body(Preparation, 'role rules' + INPUT_SEPARATOR + '{}')['model'] == expected
+        return SimpleNamespace(report=SimpleNamespace(status='complete'), model_requests=0, tool_calls=0,
+                               run_dir=output_root, exit_code=0)
+
+    input_path = tmp_path / 'fixture.txt'
+    input_path.write_bytes(PATIENT)
+    monkeypatch.setattr(cli, 'run_mdt', capture)
+    assert cli.main(['-f', str(input_path), '--out', str(tmp_path), *args]) == 0
+    assert MultiConfig().model_name == 'deepseek-v4.1-flash'
+
+
 def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):
     provider = ScriptedProvider({'prepare': [ProviderResponse(
         value={'patient_findings': [ScriptedProvider.fact()]},
@@ -274,7 +294,8 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
                 reply['choices'][0]['finish_reason'] = 'content_filter'
         return httpx.Response(200, json=reply)
 
-    settings = config(api_base='https://example.invalid/v1')
+    # Exercise response validation without a subsecond wall-clock race in the HTTP fixture.
+    settings = config(api_base='https://example.invalid/v1').model_copy(update={'request_timeout_seconds': 10})
     adapter = StageBoyue(settings, api_key='fixture')
     monkeypatch.setattr(http, 'request', request)
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=adapter)

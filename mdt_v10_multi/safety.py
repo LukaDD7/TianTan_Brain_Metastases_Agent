@@ -38,8 +38,10 @@ EXEC_PARAMETER = re.compile(
     r'(?![A-Za-z])|(?:停药|暂停|恢复|hold)\s*(?:前|后|for\s*)?\s*\d+\s*(?:天|小时|周|hours?|days?|weeks?)'
     r'|\d+\s*(?:天|小时|周)\s*(?:前|后)\s*(?:暂停|停药|恢复)', re.IGNORECASE,
 )
-DIRECTIVE = re.compile(r'\b(?:administer|apply|prescribe|give|start|hold|resume|take|deliver|execute)\b|'
+DIRECTIVE = re.compile(r'^\s*(?:please\s+)?(?:repeat|recheck)\b|'
+                       r'\b(?:administer|apply|prescribe|give|start|hold|resume|take|deliver|execute)\b|'
                        r'应予|建议|给予|予以|口服|静滴|注射|开立|开始|维持|暂停|恢复|实施|安排|照射|给药')
+HISTORICAL_ADMINISTRATION = re.compile(r'((?:既往|曾(?:经)?)(?:持续|长期|规律|间断|\s)*)(?:口服|静滴|注射)')
 DECISION_QUANTITY = re.compile(
     rf'(?:[<>≤≥≈]=?\s*{NUMBER}|(?<![a-z0-9.]){NUMBER}(?:{RANGE_SEPARATOR}{NUMBER})?\s*'
     r'(?:mg|mcg|[μu]g|g(?!\s*/\s*l(?![a-z]))|ml|gy|cgy|iu|mm|cm|%|fractions?|'
@@ -74,28 +76,63 @@ def has_unstructured_instruction(value):
     return False
 
 
-def draft_has_unstructured_instruction(draft, patient):
-    prose = draft.model_dump(exclude={'timeline', 'actions', 'sequence'})
-    return (has_unstructured_instruction(prose)
-            or observations_have_instruction(draft.timeline, patient)
-            or any(_operational_quantity(row.statement, _patient_text(row.p_refs or list(patient), patient),
-                                         contextual_fact=True) for row in draft.current_status)
-            or any(_operational_quantity(step.statement, _patient_text(step.p_refs, patient))
-                   for step in draft.sequence))
+def draft_instruction_locations(draft, patient):
+    prose = draft.model_dump(include={'specialist_differences', 'specialist_dispositions', 'decision_gaps',
+                                      'uncertainties'})
+    locations = {(field, index) for field, rows in prose.items() for index, row in enumerate(rows)
+                 if has_unstructured_instruction(row)}
+    for index, row in enumerate(draft.current_status):
+        sourced = source_matches(row, patient)
+        # A verbatim record can use an administration verb as part of the documented history.
+        statement = HISTORICAL_ADMINISTRATION.sub(r'\1用药', row.statement) if sourced else row.statement
+        if (has_unstructured_instruction(statement)
+                or _operational_quantity(statement, _patient_text(row.p_refs, patient), contextual_fact=sourced)):
+            locations.add(('current_status', index))
+    locations.update(('timeline', index) for index, row in enumerate(draft.timeline)
+                     if history_has_instruction(row.model_dump(), patient)
+                     or (not source_matches(row, patient)
+                         and _operational_quantity(row.statement, _patient_text(row.p_refs, patient))))
+    locations.update(('sequence', index) for index, step in enumerate(draft.sequence)
+                     if any(sequence_quantity_problems(step, ('sequence', index), patient)))
+    locations.update(('decision_gaps', index) for index, gap in enumerate(draft.decision_gaps)
+                     if any(_operational_quantity(value, ()) for value in gap.model_dump(exclude={'action_ids'}).values()))
+    locations.update(('uncertainties', index) for index, item in enumerate(draft.uncertainties)
+                     if _operational_quantity(item, ()))
+    if _operational_quantity(draft.no_action_reason, ()):
+        locations.add(('no_action_reason', None))
+    return locations
 
 
 def retain_linked_actions(draft, actions):
     """Retain complete coordination groups when some of their actions are withheld."""
     links = [set(step.action_ids) for step in [*draft.sequence, *draft.decision_gaps]]
-    remaining = {action.action_id for action in actions}
-    withheld = {action.action_id for action in draft.actions} - remaining
-    while True:
+    original = {action.action_id: action for action in draft.actions}
+    withheld = original.keys() - {action.action_id for action in actions}
+    while withheld:
+        labels = _withheld_action_labels(original[key] for key in withheld)
         affected = set().union(*(group for group in links if group & withheld))
+        affected.update(action.action_id for action in actions if action.action_id not in withheld
+                        and _repeats_withheld_action((getattr(action, field) for field in ACTION_PROSE), labels))
         if affected <= withheld:
             break
         withheld.update(affected)
-    remaining -= withheld
-    return [action for action in actions if action.action_id in remaining]
+    return [action for action in actions if action.action_id not in withheld]
+
+
+def _withheld_action_labels(actions):
+    return {normalized_text(action.action).strip().rstrip('.。') for action in actions} - {''}
+
+
+def _repeats_withheld_action(values, labels):
+    return any(label in normalized_text(text) for value in values
+               for text in (value if isinstance(value, list) else (value,)) if isinstance(text, str)
+               for label in labels)
+
+
+def retain_linked_prose(rows, withheld_actions):
+    labels = _withheld_action_labels(withheld_actions)
+    # A surviving ID does not make an explicit repetition of a withheld action publishable.
+    return [row for row in rows if row.action_ids and not _repeats_withheld_action(row.model_dump().values(), labels)]
 
 
 def _parameter_has_numeric_support(parameter, evidence, *, require_unit):

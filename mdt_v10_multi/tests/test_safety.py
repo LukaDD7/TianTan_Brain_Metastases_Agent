@@ -343,6 +343,74 @@ def test_unstructured_action_in_gap_and_specialist_prose_stays_in_research(tmp_p
     assert instruction in (result.run_dir / 'drafts/research_review.md').read_text()
 
 
+@pytest.mark.parametrize('deadline', ['Repeat testing after 17 days.', 'Recheck the fixture marker in 17 days.'])
+def test_chair_publication_withholds_only_unsafe_rows_and_linked_actions(tmp_path, deadline):
+    historical = {'statement': '2026-01-01: past fixture exposure was 21 mg.', 'p_refs': ['P0003']}
+    directive = 'Apply 137 Gy immediately.'
+    withheld_proposal = 'Start the withheld fixture intervention.'
+    gap = {'missing_information': 'Test report unavailable.', 'why_it_matters': 'Result needs interpretation.',
+           'how_to_obtain': 'Retrieve the recorded report.', 'responsible_specialty': 'Fixture service',
+           'decision_branch': 'Decide after reviewing the report.'}
+    actions = [{'action_key': key, 'action': label, 'rationale': 'Review the available fixture records.',
+                'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}
+               for key, label in [('safe', 'Review original images'), ('first', withheld_proposal),
+                                  ('related', 'Review retrieved report'), ('another', 'Reconcile archived notes')]]
+    actions.append({**actions[0], 'action_key': 'repetition', 'action': 'Review laboratory documentation',
+                    'rationale': 'Review the report to decide the next step. ' + withheld_proposal})
+    unsafe = {'statement': directive, 'p_refs': ['P0001']}
+    repeated = {'statement': withheld_proposal, 'p_refs': ['P0001']}
+    unsupported_timing = {'statement': deadline, 'p_refs': ['P0004']}
+    draft = {'current_status': [historical, unsafe, repeated, unsupported_timing],
+             'timeline': [historical, unsafe, repeated, unsupported_timing],
+             'actions': actions, 'no_action_reason': None,
+             'sequence': [{'statement': 'Review original images first.', 'action_refs': ['safe'], 'p_refs': ['P0001']},
+                          {'statement': deadline, 'action_refs': ['first'], 'p_refs': ['P0001']},
+                          {'statement': 'Read the retrieved report.', 'action_refs': ['first', 'related'], 'p_refs': ['P0001']}],
+             'decision_gaps': [{**gap, 'action_refs': ['safe']},
+                               {**gap, 'why_it_matters': deadline, 'action_refs': ['another']},
+                               {**gap, 'decision_branch': withheld_proposal, 'action_refs': ['safe']},
+                               {**gap, 'decision_branch': withheld_proposal}],
+             'uncertainties': [withheld_proposal]}
+    patient = PATIENT + (historical['statement'] + '\r\nThe past observation lasted 17 days.\r\n').encode()
+    result = run_mdt(patient, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
+    selected = read(result, 'drafts/initial.json')
+    research = read(result, 'drafts/research_review.json')
+    assert result.report.status == 'restricted' and result.report.review_status == 'reviewed'
+    assert result.report.selected_draft_sha256 == digest(selected) == read(result, 'drafts/initial_review.json')['draft_sha256']
+    assert research['decision'] == selected
+    decision = result.report.decision
+    assert [row.action_id for row in decision.actions] == ['A1']
+    assert [row.action_ids for row in decision.sequence] == [['A1']]
+    assert [row.statement for row in decision.current_status] == [historical['statement']]
+    assert [row.statement for row in result.report.timeline] == [historical['statement']]
+    assert [row.missing_information for row in decision.decision_gaps] == [gap['missing_information']]
+    rendered = (result.run_dir / 'report.md').read_text()
+    assert all(item not in rendered for item in (directive, deadline, withheld_proposal))
+    assert all(any(path in item for item in result.report.limitations)
+               for path in ('current_status/1', 'current_status/3', 'timeline/1', 'timeline/3',
+                            'sequence/1', 'decision_gaps/1'))
+
+
+def test_a_local_prose_issue_leaves_the_unrelated_linked_action_and_history(tmp_path):
+    status = {'statement': 'Past exposure is documented as 21 mg.', 'p_refs': ['P0003']}
+    history = {'statement': '2026-01-01: 既往持续口服试验品21 mg。', 'p_refs': ['P0003']}
+    future = {'statement': '口服试验品21 mg。', 'p_refs': ['P0003']}
+    unsupported = {'statement': 'Reported historical fixture exposure is 92 mg.', 'p_refs': ['P0001']}
+    draft = {'current_status': [status, history, future],
+             'timeline': [history, unsupported],
+             'actions': [{'action_key': 'safe', 'action': 'Review original images',
+                          'rationale': 'Review the available fixture records.', 'kind': 'testing',
+                          'intent': 'consider', 'p_refs': ['P0001']}],
+             'uncertainties': ['Apply 137 Gy immediately.'], 'no_action_reason': None}
+    patient = PATIENT + (history['statement'] + '\r\n').encode()
+    result = run_mdt(patient, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
+    assert result.report.status == 'restricted'
+    assert [row.action_id for row in result.report.decision.actions] == ['A1']
+    assert [row.statement for row in result.report.decision.current_status] == [status['statement'], history['statement']]
+    assert [row.statement for row in result.report.timeline] == [history['statement']]
+    assert not result.report.decision.uncertainties
+
+
 @pytest.mark.parametrize('intent', ['defer', 'avoid', 'conditional'])
 def test_pharmacy_limit_applies_on_nonpreferred_or_repeated_actions(tmp_path, intent):
     statement = 'Order the synthetic intervention immediately.'

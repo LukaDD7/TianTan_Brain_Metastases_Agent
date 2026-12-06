@@ -32,9 +32,9 @@ from .pharmacy import (action_statuses, action_targets, audited_actions, bind_de
 from .render import ROLE_NAMES, render_markdown
 from .scoped_revision import revision_focus
 from .safety import (
-    action_quantity_problems, assess_chair_readiness, draft_has_unstructured_instruction, has_unstructured_instruction, publish_specialist,
-    retain_linked_actions, sequence_quantity_problems, unresolved_draft_sources,
-    restrict_actions, source_observations, validate_draft_structure,
+    action_quantity_problems, assess_chair_readiness, draft_instruction_locations, has_unstructured_instruction, publish_specialist,
+    retain_linked_actions, retain_linked_prose, sequence_quantity_problems, unresolved_draft_sources,
+    restrict_actions, source_matches, source_observations, validate_draft_structure,
 )
 from .transport import TransportFailure
 from .models import (
@@ -654,6 +654,8 @@ class Run:
     def chair_validator(self, specialists, targets, checks, *, original=None, findings=()):
         patient = {span.id: span.text for span in self.spans}
         evidence = {item.id: item for item in self.evidence}
+        revision_base = original.model_copy(update={'actions': action_statuses(original.actions, targets, checks)}) \
+            if original is not None else None
 
         def check(value):
             if original is not None:
@@ -662,7 +664,7 @@ class Run:
                     raise OutputValidationError('edit finding_indices must refer to the supplied initial findings')
                 if value.no_action_reason_finding_indices and not value.no_action_reason:
                     raise OutputValidationError('link findings to the actual replacement no_action_reason')
-            draft = apply_revision(original, value) if original is not None else value
+            draft = apply_revision(revision_base, value) if revision_base is not None else value
             problems = []
             for validator in (lambda d: validate_dispositions(d, specialists),
                               lambda d: validate_draft_structure(d, patient_text=patient)):
@@ -678,8 +680,13 @@ class Run:
             if problems:
                 raise LocalError(*(revision_problems(original, value, problems) if original is not None else problems))
             validate_refs(handoff_dump(draft), set(patient), set(evidence), patient_text=patient)
-            fresh_ids = {edit.replacement.action_id for edit in value.actions
-                         if edit.replacement and edit.replacement.pharmacy_change} if original is not None else set()
+            fresh_ids = set()
+            if original is not None:
+                prior_changes = {action.action_id: action.pharmacy_change for action in original.actions}
+                fresh_ids.update(action.action_id for action in draft.actions
+                                 if action.pharmacy_change and action.pharmacy_change != prior_changes.get(action.action_id))
+                fresh_ids.update(edit.replacement.action_id for edit in value.actions
+                                 if edit.replacement and edit.replacement.pharmacy_change)
             draft.actions = action_statuses(draft.actions, targets, checks, fresh_ids=fresh_ids)
             return draft
 
@@ -1044,19 +1051,39 @@ class Run:
         decision = None
         if safe:
             actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of, patient)
-            unsafe_prose = draft_has_unstructured_instruction(draft, patient)
-            withheld = len(actions) != len(draft.actions) or unsafe_prose
+            unsafe_prose = draft_instruction_locations(draft, patient)
+            unsafe_links = {action_id for field, index in unsafe_prose if field in ('sequence', 'decision_gaps')
+                            for action_id in getattr(draft, field)[index].action_ids}
+            actions = retain_linked_actions(draft, [action for action in actions if action.action_id not in unsafe_links])
+            actions_withheld = len(actions) != len(draft.actions)
+            withheld = actions_withheld or bool(unsafe_prose)
             if withheld:
                 limitations.append('部分决策的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动及其依赖。')
-                timeline = source_observations(draft.timeline, patient)
-                actions = [] if unsafe_prose else retain_linked_actions(draft, actions)
-                if actions:
-                    ids = {action.action_id for action in actions}
-                    summary = AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])
-                    decision = MDTDraft(current_status=[summary], timeline=timeline, actions=actions,
-                                        sequence=[step for step in draft.sequence if set(step.action_ids) <= ids],
-                                        decision_gaps=[gap for gap in draft.decision_gaps
-                                                       if gap.action_ids and set(gap.action_ids) <= ids])
+                if unsafe_prose:
+                    paths = '、'.join(field if index is None else f'{field}/{index}' for field, index in sorted(unsafe_prose))
+                    limitations.append(f'以下条目含需核实的执行参数正文，见授权科研稿。{paths}')
+                ids = {action.action_id for action in actions}
+                visible = {field: [row for index, row in enumerate(getattr(draft, field))
+                                   if (field, index) not in unsafe_prose and set(getattr(row, 'action_ids', ())) <= ids]
+                           for field in ('current_status', 'timeline', 'sequence', 'decision_gaps', 'uncertainties',
+                                         'specialist_differences', 'specialist_dispositions')}
+                if actions_withheld:
+                    # Only cited source observations and linked decision prose can be
+                    # preserved without republishing an unlinked withheld action.
+                    withheld_actions = [action for action in draft.actions if action.action_id not in ids]
+                    visible.update(
+                        current_status=[row for row in visible['current_status'] if source_matches(row, patient)],
+                        timeline=source_observations(visible['timeline'], patient),
+                        sequence=retain_linked_prose(visible['sequence'], withheld_actions),
+                        decision_gaps=retain_linked_prose(visible['decision_gaps'], withheld_actions),
+                        uncertainties=[], specialist_differences=[], specialist_dispositions=[],
+                    )
+                timeline = visible['timeline']
+                reason = None if ('no_action_reason', None) in unsafe_prose else draft.no_action_reason
+                if actions or (not draft.actions and reason):
+                    if not visible['current_status']:
+                        visible['current_status'] = [AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]
+                    decision = reviewed_draft.model_copy(update={**visible, 'actions': actions, 'no_action_reason': reason})
             else:
                 decision = reviewed_draft
                 limitations.extend(msg for msg in prepared.limitations if msg not in held_limits)
@@ -1082,7 +1109,7 @@ class Run:
             knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans, timeline=timeline,
             last_observation_date=max(dates, default=None), evidence=self.evidence, specialists=specialists,
             limitations=limitations, review_status=review_status, decision=decision,
-            specialist_dispositions=draft.specialist_dispositions if safe and not withheld else [],
+            specialist_dispositions=decision.specialist_dispositions if decision else [],
             selected_draft_sha256=digest(draft) if draft else None,
             selected_review_stage=review.execution.stage if reviewed else None,
             chair_readiness=self.chair_readiness, synthesis_mode=self.synthesis_mode,

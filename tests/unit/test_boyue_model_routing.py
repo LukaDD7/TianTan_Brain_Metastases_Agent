@@ -21,14 +21,20 @@ def explicit_boyue_route(monkeypatch):
     monkeypatch.setenv("BOYU_API_BASE", "https://synthetic-boyue.example/v1/")
 
 
-def test_boyue_is_the_default_brain_and_specialist_route(monkeypatch):
+@pytest.mark.parametrize(('args', 'brain', 'specialist'), [
+    ([], 'deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+    (['--brain-model', 'boyue/fixture-brain', '--sa-model', 'boyue/fixture-specialist'],
+     'fixture-brain', 'fixture-specialist'),
+])
+def test_boyue_brain_and_specialist_default_and_override(monkeypatch, args, brain, specialist):
     import dotenv
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(sys, 'argv', ['mdt', *args])
     old_config = sys.modules.pop("config")
     try:
         fresh = importlib.import_module("config")
-        assert fresh.BRAIN_MODEL_NAME == "deepseek-v4.1-flash"
-        assert fresh.SUBAGENT_MODEL_NAME == "deepseek-v4.1-flash"
+        assert fresh.BRAIN_MODEL_NAME == brain
+        assert fresh.SUBAGENT_MODEL_NAME == specialist
         assert fresh.BRAIN_BASE_URL == "https://synthetic-boyue.example/v1"
         assert fresh.VLM_MODEL_NAME == "gpt-4o-mini"
     finally:

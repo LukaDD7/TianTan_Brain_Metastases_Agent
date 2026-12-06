@@ -177,6 +177,15 @@ def revision_view(draft):
 
 
 def _carry_pharmacy_scope(previous, replacement, reason):
+    if (previous.pharmacy_match and previous.pharmacy_match.status in {'unreviewed', 'unsafe'}
+            and any(target.startswith('chair_delta/') for target in previous.pharmacy_match.check_targets)
+            and previous.alternatives != replacement.alternatives):
+        alternatives = '；'.join(replacement.alternatives) or '无'
+        change = f'备选方案变更，需药学核对当前备选（{alternatives}）。'
+        if replacement.pharmacy_change:
+            change = f'{replacement.pharmacy_change} {change}'
+        return replacement.model_copy(update={'pharmacy_change': change,
+                                              'pharmacy_conditions': replacement.pharmacy_conditions or previous.pharmacy_conditions})
     if replacement.pharmacy_change:
         return replacement
     conditions = replacement.pharmacy_conditions or previous.pharmacy_conditions
