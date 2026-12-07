@@ -4,4 +4,4 @@
 
 交付患者观察、实际用药、资料缺口、取证任务和局限。每个集合均提交，核对后无条目时用空数组。用 `medication_coverage` 记录实际用药核对结果：`extracted` 表示已提取可识别的实际暴露，`no_relevant_exposure` 表示逐段核对后没有相关暴露，`insufficient_information` 表示原始资料不足并需在局限指出缺哪项资料。逐条记录当前、近期、暂停或状态不明的用药，附原始用药 P。记录中的计划用药与实际暴露分开。若有明确药名但状态相冲突，用 `unknown`，在实际使用叙述中保留冲突。既往用药只在影响当前决策并有记录时进入实际用药，说明其相关性。缺少明确成分、给药途径、剂量、适应证或日期时按资料实际精度记录。
 
-为会改变决策的问题填写取证主题。共用指南用 `shared`，目录 ID 按输入所列选择。OncoKB 查询由 P 支持癌种及变异。PubMed 针对癌种、区室和具体决策提问。只有初始检索可能过窄且有另一种检索思路时，才同时提交重拟的 `fallback_terms` 和说明临床目的的 `fallback_purpose`。其余任务省略这两个字段。归并重复主题。无适用资料时说明局限。
+为会改变决策的问题合并取证主题。`provider=guideline` 取本地指南，从可用目录选 `corpus_ids`。`role=shared` 表示供多科共用。`provider=pubmed` 用 `external_terms` 针对癌种、区室和决策检索，确有另一种检索思路时同时填 `fallback_terms` 和 `fallback_purpose`。`provider=oncokb` 用 P 支持的癌种和变异填写 `molecular`。每项按对应来源填写参数。用本次提供的输出工具一次交接。
