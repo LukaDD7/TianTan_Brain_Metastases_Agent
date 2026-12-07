@@ -6,6 +6,8 @@
 
 拟改条目的来源尚未绑定时，分别核对修改和保留内容的依据。修改患者状态、时间线或行动时，用 `p_refs` 绑定直接支持的原文。来源只支持一部分时限缩范围或补上成立条件。保留会影响决策的历史暴露和有出处的研究终点，派生量注明依据。未来给药单独核对剂量含义、途径和当前实施条件。`changes.parameters` 是执行量值列表，每项用 `name`、`value`、`e_refs`，按需填写 `unit` 和 `conditions`。保留有直接适用证据的原量值、单位及区间。缺少依据的条目从列表移除，全部待核时提交 `"parameters": []`。在行动前提及协调条目写清待核条件和临床触发事件。
 
-先修订会改变患者解释、选择或安全的条目。优先修订原行动。缺口已有获取方式、责任及相关分支时，可以独立保留。确需新增时，复制 `additions` 里以 `new_` 开头的键。例如新增行动的外层字段是 `"target": "new_actions"`。`additions`、`additions.new_actions` 和新行动的 `action_key` 都不是可用的 `target`。新行动的临床字段和 `action_key` 写在 `changes` 内。时序和缺口的 `action_refs` 使用已有行动的 `target_id` 或本次新增的 `action_key`。只在关系到本行动拟议给药时修改 `components`。纯用药重整把核对对象写在前提中。药学状态和绑定由程序生成。只有改动专科处置所指的判断时才填 `changes.target`，取该判断的 S 引用。
+先修订会改变患者解释、选择或安全的条目。优先修订原行动。缺口已有获取方式、责任及相关分支时，可以独立保留。确需新增时，复制 `additions` 里以 `new_` 开头的键。例如新增行动的外层字段是 `"target": "new_actions"`。`additions`、`additions.new_actions` 和新行动的 `action_key` 都不是可用的 `target`。新行动的临床字段和 `action_key` 写在 `changes` 内。时序和缺口的 `action_refs` 使用已有行动的 `target_id` 或本次新增的 `action_key`。只有改动专科处置所指的判断时才填 `changes.target`，取该判断的 S 引用。
+
+`components` 只列本行动确实拟用的药物。纯用药重整把核对对象写在前提中，若原条目把核对对象误填为拟用药物，用 `"components": []` 清除该行动的成分。药学状态和绑定由程序生成。
 
 当可见条目或来源不足以裁决时，先用 `context_request` 选取所需的 `available_context`，此时将 `edits` 留空。收到补充后再提交改动。
