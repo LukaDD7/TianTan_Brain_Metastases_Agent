@@ -196,8 +196,11 @@ class RevisionScope:
             replacement = None
             if changes is not None:
                 allowed = self.fields_for(section, full_wire)
-                if changes.keys() - allowed:
-                    errors.append(f'{target}: allowed fields are {", ".join(sorted(allowed))}')
+                if extra_fields := changes.keys() - allowed:
+                    keys = sorted({key if key.isascii() and key.isidentifier() and len(key) <= 48
+                                   else '<non-field key>' for key in extra_fields})
+                    errors.append(f'{target}: remove {", ".join(keys)} from changes. '
+                                  f'Use only editable_fields for {section}.')
                     continue
                 if ('target' in changes and (not isinstance(changes['target'], str) or changes['target'] not in sources)
                         or isinstance(changes.get('action_refs'), list) and any(

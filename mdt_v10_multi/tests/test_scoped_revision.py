@@ -76,6 +76,17 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
     with pytest.raises(OutputValidationError, match='visible item'):
         recovery().submit(answer)
 
+    illegal_key = 'Synthetic sentence accidentally supplied as a field name.'
+    invalid = {'edits': [answer['edits'][0], {
+        'target': 'new_actions', 'finding_ids': ['F001'], 'reason': 'Address the synthetic prerequisite.',
+        'changes': {'pharmacy_review_status': 'reviewed', illegal_key: 'Value'},
+    }]}
+    with pytest.raises(OutputValidationError, match='new_actions: remove .*pharmacy_review_status') as rejected:
+        rec.submit(invalid)
+    assert '<non-field key>' in str(rejected.value)
+    assert illegal_key not in str(rejected.value)
+    assert rec.accepted_input is None
+
     with pytest.raises(OutputValidationError, match='placeholder'):
         rec.submit(answer)
     corrections = {('actions', 0, 'replacement', 'rationale'): 'The planned sampling requires pharmacy review.',

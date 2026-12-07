@@ -17,7 +17,7 @@ from mdt_v10.models import StrictModel
 from .fields import FOCUSED_JUDGMENT_ROLES, NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
-from .chair_schema import ChairSynthesis
+from .chair_schema import ChairNarrative, ChairSynthesis
 from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
@@ -258,6 +258,11 @@ class Repair:
             for path in issue.fields:
                 parent, name = at(candidate, path[:-1]), path[-1]
                 replacement = value[name] if issue.members else value
+                if issue.category == 'adopted_action_quantity':
+                    # The rewrite changes the proposal. The identity and valid coordination belong to the existing links.
+                    preserved = {field: parent[name][field] for field in ('action_key', 'depends_on', 'coordination')
+                                 if field in parent[name] and field not in replacement}
+                    replacement = {**preserved, **replacement}
                 if issue.dependent_rows or issue.append_only:
                     destination = parent.setdefault(name, [])
                     for replacement_edit in replacement:
@@ -1301,6 +1306,7 @@ class SemanticChairRecovery(CandidateRecovery):
             try:
                 final = self.validate(assembled.draft.model_copy(deep=True)) if self.validate else assembled.draft
             except LocalError as exc:
+                adopted_rewrites = set()
                 for problem in exc.problems:
                     path = self._canonical_path(problem.path, semantic)
                     if path not in slots:
@@ -1310,7 +1316,32 @@ class SemanticChairRecovery(CandidateRecovery):
                             ) from exc
                         raise RuntimeError(f'canonical repair target outside semantic Chair contract: {problem.path}')
                     isolate = path[:2] if problem.isolate and path[0] == 'actions' else None
+                    if (isolate and path[-1] == 'adopt_judgment_key'
+                            and problem.category in {'operational_quantity', 'quantity_source'}):
+                        adopted_rewrites.add(isolate)
+                        problem = replace(problem, reason=(
+                            f'The adopted proposal has an executable quantity in {location(problem.path[2:])} '
+                            'that cannot be carried into this action.'
+                        ))
                     issues.append(replace(problem, path=path, annotation=slots[path][0], isolate=isolate))
+                for path in sorted(adopted_rewrites):
+                    affected = [p for p in issues if p.path[:2] == path]
+                    issues = [p for p in issues if p.path[:2] != path]
+                    action = model_type(slots[path][0], {})
+                    fields = {name: (field.annotation, field) for name, field in action.model_fields.items()
+                              if name not in {'action_key', 'depends_on', 'coordination'}}
+                    if any(p.path[-1] == 'coordination' for p in affected):
+                        fields['coordination'] = (ChairNarrative, ...)
+                    correction = create_model(
+                        f'IndependentActionCorrection{path[1] + 1}', __base__=WireModel, **fields,
+                    )
+                    reasons = ' | '.join(dict.fromkeys(p.reason for p in affected))
+                    isolate = path if all(p.isolate == path for p in affected) else None
+                    issues.append(Problem(
+                        path, 'Rewrite this adopted proposal as an independent action. The existing action key and '
+                        'dependencies are retained. Use qualitative clinical triggers and prerequisites. ' + reasons,
+                        correction, isolate, category='adopted_action_quantity',
+                    ))
             else:
                 self.accepted_input = typed
                 return final
