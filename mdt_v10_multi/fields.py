@@ -204,6 +204,8 @@ def evidence_handoff(item):
     if item.source_type == 'guideline' and (PurePosixPath(locator).is_absolute() or PureWindowsPath(locator).is_absolute()):
         # Keep the registered document and exact read window visible. The filesystem
         # location belongs to the canonical evidence receipt on the research host.
-        window = re.search(r'#L\d+-L\d+(?:;(?:chars|matched_chars|paragraph_chars)=\d+:\d+|;paragraph_coverage=(?:complete|partial)|;excerpt_chars=\d+:\d+/\d+)*\Z', locator)
+        window = re.search(
+            r'#L\d+-L\d+(?:;(?:chars|matched_chars|paragraph_chars)=\d+:\d+|;paragraph_coverage=(?:complete|partial)'
+            r'|;pdf_page=\d+|;excerpt_chars=\d+:\d+/\d+)*\Z', locator)
         row['locator'] = item.id + (window.group() if window else '')
     return row

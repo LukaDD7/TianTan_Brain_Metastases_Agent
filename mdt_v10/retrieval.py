@@ -179,9 +179,10 @@ class LocalGuidelines:
         start_line = text.count("\n", 0, hit.start) + 1
         end_line = text.count("\n", 0, max(hit.start, hit.end - 1)) + 1
         coverage = "complete" if hit.start <= hit.source_paragraph_start and hit.end >= hit.source_paragraph_end else "partial"
+        pdf_page = f';pdf_page={metadata["pdf_page"]}' if metadata.get("pdf_page") else ""
         return EvidenceCandidate(
             source_type="guideline", title=(metadata.get("title") or hit.corpus_id) + " — " + hit.heading,
-            locator=f'{metadata["path"]}#L{start_line}-L{end_line};chars={hit.start}:{hit.end};matched_chars={hit.paragraph_start}:{hit.paragraph_end};paragraph_chars={hit.source_paragraph_start}:{hit.source_paragraph_end};paragraph_coverage={coverage}',
+            locator=f'{metadata["path"]}#L{start_line}-L{end_line};chars={hit.start}:{hit.end};matched_chars={hit.paragraph_start}:{hit.paragraph_end};paragraph_chars={hit.source_paragraph_start}:{hit.source_paragraph_end};paragraph_coverage={coverage}{pdf_page}',
             excerpt=text[hit.start:hit.end], publication_date=metadata.get("published_at"),
         )
 

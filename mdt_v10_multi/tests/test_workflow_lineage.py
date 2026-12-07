@@ -16,6 +16,8 @@ def read(run, name):
 @pytest.mark.parametrize(('locator', 'shown'), [
     ('/sealed/corpus.txt#L3-L5;matched_chars=10:26;excerpt_chars=5:35/100',
      'E0001#L3-L5;matched_chars=10:26;excerpt_chars=5:35/100'),
+    ('/sealed/corpus.txt#L3-L5;chars=10:30;pdf_page=6;excerpt_chars=5:20/20',
+     'E0001#L3-L5;chars=10:30;pdf_page=6;excerpt_chars=5:20/20'),
     (r'C:\sealed\corpus.txt#L3-L5;chars=1:11', 'E0001#L3-L5;chars=1:11'),
     (r'\\fileserver\share\corpus.txt#L3-L5;private=/sealed/', 'E0001'),
     ('/sealed/corpus.txt', 'E0001'),

@@ -10,13 +10,14 @@ from .helpers import run_case
 from .test_adversarial_regressions import material_review, LimitationOnlyRevisionProvider
 
 
-def local_source(tmp_path, text):
+def local_source(tmp_path, text, **metadata):
     path = tmp_path / "source.md"
     path.write_text(text)
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"corpora": [{
         "corpus_id": "synthetic", "text_path": "source.md", "title": "Synthetic guideline",
         "tier": "practice", "text_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        **metadata,
     }]}))
     return LocalGuidelines(manifest)
 
@@ -47,6 +48,15 @@ def test_matching_text_after_long_physical_line_is_not_lost_by_prefix_truncation
     start, end = map(int, re.search(r";chars=(\d+):(\d+)", candidate.locator).groups())
     assert start > 0
     assert candidate.excerpt == text[start:end]
+
+
+def test_page_block_citation_retains_pdf_page_and_exact_text_window(tmp_path):
+    text = "# Source\n\nSpectral procedure: conditional on a confirmed prerequisite.\n"
+    local = local_source(tmp_path, text, pdf_page=6)
+    hit = local.search("spectral procedure", timeout_seconds=1)[0]
+    candidate = local.read(hit, timeout_seconds=1)
+    assert candidate.locator.endswith(";pdf_page=6")
+    assert candidate.excerpt == text[hit.start:hit.end]
 
 
 def test_mixed_source_findings_get_one_revision_and_unresolved_re_review_stays_restricted(tmp_path):

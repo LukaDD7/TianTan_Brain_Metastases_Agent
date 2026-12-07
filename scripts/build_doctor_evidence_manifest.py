@@ -29,6 +29,21 @@ AUDITED_PAGES = {
     "C04_ABC67.pdf": ([7, 8, 9], ["breast"], "ABC6/7 advanced breast cancer consensus", "2024"),
 }
 
+# These prose pages have been checked against their rendered left and right columns.
+COLUMN_ORDER_PAGES = {"2025_Chinese_Lung_Leptomeningeal_Consensus_EN.pdf": {5, 6}}
+
+
+def column_order_text(pdf: Path, page_number: int) -> str:
+    import fitz
+
+    with fitz.open(pdf) as document:
+        page = document[page_number - 1]
+        middle = (page.rect.x0 + page.rect.x1) / 2
+        blocks = [block for block in page.get_text("blocks") if block[6] == 0]
+    # The reviewed pages contain two columns of prose and a footer below them.
+    blocks.sort(key=lambda block: (2 if block[0] < middle < block[2] else int(block[0] >= middle), block[1]))
+    return f"===== PDF PAGE {page_number} =====\n\n" + "\n\n".join(block[4].strip() for block in blocks) + "\n"
+
 
 def build(source: Path, output: Path, dry_run: bool = False) -> dict:
     if not dry_run and output.exists():
@@ -54,9 +69,14 @@ def build(source: Path, output: Path, dry_run: bool = False) -> dict:
             ocr = filename == "C04_ABC67.pdf"
             if ocr:
                 text = (source / "ocr" / pdf.stem / f"p{page:03d}.txt").read_text()
+                extraction_version = "vision-local-1-reviewed-page"
+            elif page in COLUMN_ORDER_PAGES.get(filename, ()):
+                text = column_order_text(pdf, page)
+                extraction_version = "pymupdf-column-order-1-reviewed-page"
             else:
                 info = doc["pages"][page - 1]
                 text = "\n".join(original_lines[info["start_line"] - 1:info["end_line"]]) + "\n"
+                extraction_version = "pdftotext-layout-1"
             text_hash = hashlib.sha256(text.encode()).hexdigest()
             block_id = f"doctor_{pdf_hash[:12]}_p{page:03d}_{text_hash[:8]}"
             target = output.parent / "runtime_blocks" / (block_id + ".md")
@@ -80,7 +100,7 @@ def build(source: Path, output: Path, dry_run: bool = False) -> dict:
                             "published_at": version, "acquired_at": "2026-10-17", "language": "zh" if filename in {"1772159602805038441.pdf", "20240715151738_keekfeuwiu.pdf"} else "en",
                             "source_file_name": filename, "full_text_status": "selected_page_block",
                             "original_image_locator": f"{os.path.relpath(pdf, output.parent)}#page={page}",
-                            "extraction_version": "vision-local-1-reviewed-page" if ocr else "pdftotext-layout-1",
+                            "extraction_version": extraction_version,
                             "tumor_scope": scopes, "tier": "practice", "quality_status": "accepted_block",
                             "quality_flags": flags})
     result = {"manifest_version": "1.0.0", "manifest_id": "doctor_bm_20261007_audited_v1",
