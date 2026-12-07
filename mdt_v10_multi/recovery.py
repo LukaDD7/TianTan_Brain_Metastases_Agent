@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import replace
-from typing import Annotated, get_args, get_origin
+from types import UnionType
+from typing import Annotated, Union, get_args, get_origin
 
 from annotated_types import MinLen
 from jiter import from_json
@@ -130,6 +131,8 @@ def model_type(annotation, raw=None):
         return model_type(get_args(annotation)[0], raw)
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return annotation
+    if get_origin(annotation) not in (Union, UnionType):
+        return None
     choices = [m for m in get_args(annotation) if isinstance(m, type) and issubclass(m, BaseModel)]
     if len(choices) == 1:
         return choices[0]
@@ -245,7 +248,8 @@ class Repair:
         candidate = deepcopy(self.original)
         if raw.keys() - self.schema.model_fields.keys():
             raise OutputValidationError('repair contains fields outside its authorized scope')
-        for _ in typed_locations(self.schema, raw, check_shape=True):
+        # Validate source presence per edit so an incomplete replacement cannot discard valid sibling edits.
+        for _ in typed_locations(self.schema, raw, check_shape=True, repair_sources=True):
             pass
         if not partial:
             self.schema.model_validate(raw)

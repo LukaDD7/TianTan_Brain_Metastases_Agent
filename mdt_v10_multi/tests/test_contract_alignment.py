@@ -152,6 +152,42 @@ def test_episode_repair_reuses_the_frozen_vocabulary_and_preserves_the_other_epi
     assert rec.submitted == raw
 
 
+def test_missing_source_in_scoped_replacement_preserves_a_valid_sibling_edit():
+    rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(), {
+        'patient_spans': [{'id': 'P0001', 'text': 'FixtureA was administered.'},
+                          {'id': 'P0002', 'text': 'FixtureB was administered.'}],
+        'evidence': [],
+    }, focused=True)
+    preserved = {'components': [{'name': 'FixtureA'}], 'p_refs': ['P0001']}
+    unrelated = {'components': [{'name': 'FixtureB'}], 'p_refs': ['P0001']}
+    assessment = {'statement': 'FixtureA was administered in a documented course.', 'p_refs': ['P0001']}
+    raw = oncology_answer(preserved, unrelated, unrelated) | {'assessment': [assessment]}
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    repair = rec.repair
+    valid = {'components': [{'name': 'FixtureB'}], 'p_refs': ['P0002']}
+    patch = {'edit_1': valid, 'edit_2': {}}
+    validator = Draft202012Validator(StageBoyue(MultiConfig(), api_key='offline-test')._parameters(repair.schema))
+    assert not validator.is_valid(patch)
+    assert validator.is_valid({'edit_1': valid, 'edit_2': preserved})
+    for bad, message in (
+        (patch | {'edit_3': preserved}, 'outside its authorized scope'),
+        (patch | {'edit_2': preserved | {'components': [{'unknown': 'FixtureA'}]}}, 'unexpected object or fields'),
+        (patch | {'edit_2': preserved | {'responses': {'statement': 'Reported response.'}}}, 'unexpected object or fields'),
+        (patch | {'edit_2': {'p_refs': ['P9999']}}, 'outside the visible source view'),
+    ):
+        with pytest.raises(OutputValidationError, match=message):
+            rec.submit(bad, repair=repair, last=True)
+        assert not rec.attempts[-1]['applied_fields']
+
+    accepted = rec.submit(patch, repair=repair, last=True)
+    assert [row.model_dump(exclude_defaults=True) for row in accepted.specialty_details.episodes] == [preserved, valid]
+    assert accepted.assessment[0].model_dump(exclude_defaults=True) == assessment
+    assert rec.attempts[-1]['applied_fields'] == [['specialty_details', 'episodes', 1]]
+    assert rec.submitted == raw
+    assert [item.location for item in rec.isolated] == ['specialty_details/episodes/2']
+
+
 @pytest.mark.parametrize('evidence', [(), ('E0001', 'E0007')])
 def test_wire_and_runtime_agree_on_empty_and_populated_evidence_domains(evidence):
     rec = oncology_boundary(evidence)
