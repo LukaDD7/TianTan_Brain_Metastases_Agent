@@ -328,25 +328,36 @@ def treatment_episode_problems(value, patient_spans, *, require_reported_line=Fa
         scope = path if require_reported_line else None
         dates = episode.get('administration_dates_as_reported', [])
         dates = dates if isinstance(dates, list) else []
-        if any(isinstance(text, str) and _missing_episode_value(text)
-               for text in (episode.get('treatment_line'), episode.get('stop_reason'), *dates)):
-            yield Problem(path, 'Omit unrecorded line, dates or stop reason and explain material gaps separately.',
-                          isolate=scope, category='episode_source')
         refs = episode.get('p_refs')
         source_texts = [sources[ref] for ref in refs if isinstance(ref, str) and ref in sources] if isinstance(refs, list) else []
         line = episode.get('treatment_line')
-        if (require_reported_line and source_texts and isinstance(line, str) and not _missing_episode_value(line)
-                and not any(_normalized(line) in _normalized(source) for source in source_texts)):
-            yield Problem((*path, 'treatment_line'), 'Quote the documented treatment line from this course’s P source or omit the field.',
-                          isolate=scope, category='episode_source')
+        if isinstance(line, str) and (_missing_episode_value(line) or (
+                require_reported_line and source_texts
+                and not any(_normalized(line) in _normalized(source) for source in source_texts))):
+            yield Problem((*path, 'treatment_line'),
+                          'Quote the documented line for this course or return JSON null without quotes.',
+                          str | None, isolate=scope, category='episode_source')
+        stop_reason = episode.get('stop_reason')
+        if isinstance(stop_reason, str) and _missing_episode_value(stop_reason):
+            yield Problem((*path, 'stop_reason'),
+                          'Quote the documented stop reason or return JSON null without quotes.',
+                          str | None, isolate=scope, category='episode_source')
+        date_problem = Problem((*path, 'administration_dates_as_reported'),
+                               'Copy administration dates as written for this medication course. '
+                               'Return [] when no documented dates can be kept.',
+                               list[str], isolate=scope, category='episode_source')
+        date_strings = [date for date in dates if isinstance(date, str)]
+        reported_dates = [date for date in date_strings if not _missing_episode_value(date)]
         components = episode.get('components')
-        if not isinstance(components, list) or not components:
-            if require_reported_line and dates:
-                yield Problem((*path, 'administration_dates_as_reported'),
-                              'Copy administration dates as written for identified medications, or omit the dates.',
-                              list[str], isolate=scope, category='episode_source')
-            continue
-        if not all(isinstance(row, dict) and isinstance(row.get('name'), str) for row in components):
+        valid_components = isinstance(components, list) and all(
+            isinstance(row, dict) and isinstance(row.get('name'), str) for row in components)
+        if require_reported_line and dates and not components:
+            yield Problem(date_problem.path, 'This entry has no medication component. Return [] for '
+                          'administration_dates_as_reported. Keep the separately sourced historical observations.',
+                          list[str], isolate=scope, category='episode_source')
+        elif reported_dates != date_strings and (not require_reported_line or not source_texts or not valid_components):
+            yield date_problem
+        if not components or not valid_components:
             continue  # The wire validator identifies missing or wrongly typed component fields.
         if any(_missing_episode_value(row['name']) for row in components):
             yield Problem(path, 'Use only identified, documented components. Put missing information in limitations or decision gaps.',
@@ -368,15 +379,16 @@ def treatment_episode_problems(value, patient_spans, *, require_reported_line=Fa
         elif not course_clauses:
             yield Problem(path, 'Group components only when a cited original passage explicitly records one combination regimen.',
                           isolate=scope, category='episode_source')
-        elif require_reported_line and any(
-            isinstance(date, str) and not _missing_episode_value(date)
-            and not any(re.search(r'(?<!\d)(?<!\d[-./])' + re.escape(_normalized(date)) + r'(?!\d|[-./]\d)', clause)
-                        for clause in course_clauses)
-            for date in dates
-        ):
-            yield Problem((*path, 'administration_dates_as_reported'),
-                          'Copy administration dates as written in the cited course, or omit undocumented dates.',
-                          list[str], isolate=scope, category='episode_source')
+        elif require_reported_line and dates:
+            supported_dates = [date for date in reported_dates if any(
+                re.search(r'(?<!\d)(?<!\d[-./])' + re.escape(_normalized(date)) + r'(?!\d|[-./]\d)', clause)
+                for clause in course_clauses)]
+            if supported_dates != dates:
+                supported = json.dumps(supported_dates, ensure_ascii=False)
+                yield Problem(date_problem.path, f'Copy administration dates as written for this medication course. '
+                              f'Of the submitted dates only {supported} are matched to this course. '
+                              'Keep those dates and clear the unsupported values.',
+                              list[str], isolate=scope, category='episode_source')
 
 
 def _duplicate_actions(value, findings):

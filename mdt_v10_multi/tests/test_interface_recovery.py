@@ -93,7 +93,10 @@ def test_one_invalid_disposition_keeps_draft_review_bound_and_default_restricted
     review=read(result,'drafts/initial_review.json')
     assert digest(draft)==review['draft_sha256']==result.report.selected_draft_sha256
     assert review['execution']['execution_status']=='completed' and result.report.decision is None
-    assert 'Unbound fixture' in (result.run_dir/'drafts/research_review.md').read_text()
+    research = (result.run_dir/'drafts/research_review.md').read_text()
+    assert r'specialist\_dispositions/1' in research and '(research_review.json)' in research
+    assert research.index('## 未解决问题和安全限制') < research.index('## 重要证据及来源')
+    assert 'Unbound fixture' in read(result, 'drafts/research_review.json')['isolated_items'][0]['submitted_json']
     assert 'Unbound fixture' not in (result.run_dir/'report.md').read_text()
 
 

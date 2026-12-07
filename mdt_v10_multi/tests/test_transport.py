@@ -493,7 +493,8 @@ def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, m
     assessment = {'statement': 'Synthetic source observation.', 'p_refs': ['P0001']}
 
     def handle(_request, body, number):
-        assert 'single function provided for this request' in body['messages'][0]['content']
+        assert body['messages'][0]['content'].startswith('调用本次提供的唯一工具一次。')
+        assert body['tool_choice'] == 'auto' and len(body['tools']) == 1
         if number == 1:
             action = {'action': '安排虚构影像复查。', 'rationale': '建议每6周复查。',
                       'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}

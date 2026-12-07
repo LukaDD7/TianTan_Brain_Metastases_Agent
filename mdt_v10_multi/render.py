@@ -291,6 +291,9 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     else:
         _section(lines, '### 药学变更复核', _delta_check_lines(report))
 
+    uncertainties = report.decision.uncertainties if report.decision else []
+    _section(lines, '## 未解决问题和安全限制', map(_entry, [*report.limitations, *uncertainties]))
+
     for run in report.specialists:
         record, opinion = run.record, run.opinion
         lines.extend(['', f'## {ROLE_NAMES[record.role]}独立评估', '', f'评估状态 {STATUS_NAMES[record.execution_status]}'])
@@ -316,8 +319,10 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
 
     if research:
         _section(lines, '## 已隔离且未核实的提交', (
-            _entry(f'{item.stage} · {item.location} · {item.reason}。提交原文 {item.submitted_json}')
+            _entry(f'{ROLE_NAMES.get(item.stage, item.stage)} · {item.location} · {item.reason}')
             for item in report.isolated_items))
+        if report.isolated_items:
+            lines.extend(['', '原始提交见[科研稿存档](research_review.json)的隔离条目。'])
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
             lines.extend(['', '逐项修改见[本稿修订记录](revision_edits.json)。'])
@@ -347,8 +352,4 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         lines.append('本次未登记可用的外部证据。')
     _section(lines, '### 病历来源', (
         f'- <a id="{span.id.lower()}"></a> **{span.id}** · {text(span.text)}' for span in report.patient_sources))
-    lines.extend(['', '## 未解决问题和安全限制', ''])
-    lines.extend(_entry(item) for item in report.limitations)
-    if report.decision:
-        lines.extend(_entry(item) for item in report.decision.uncertainties)
     return '\n'.join(lines) + '\n'

@@ -880,11 +880,10 @@ class Run:
             unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
                                              repeated=repeated, verified=verified,
                                              prior_unresolved=prior.unresolved_prior_findings) if prior else []
-            unverified = sorted(i for i in submitted_resolutions - verified
-                                if prior_findings[i].severity != 'minor' or prior_findings[i].category == 'evidence')
+            unverified = sorted(submitted_resolutions - verified)
             if unverified:
-                notes.append('重审申报关闭但稿件变化或复核发现仍不足以关闭的初审问题：'
-                             + '、'.join(finding_id(i) for i in unverified))
+                notes.append('重审申报关闭、仍待核对闭合情况的问题编号 '
+                             + '、'.join(finding_id(i) for i in unverified) + '。')
         findings = None
         if result is not None:
             # Keep the original unresolved source issue even if the auditor repeats it.

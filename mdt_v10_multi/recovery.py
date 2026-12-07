@@ -206,6 +206,7 @@ class Repair:
 
     def prompt(self, original_prompt):
         instruction = ('\n\n本次按工具 Schema 和任务允许值直接填写 edit_*。'
+                       '对标出的被拒值按诊断改写，保留同一条目中已有效的关联内容。'
                        '替换列表时提交修改后的完整列表，补充缺失项时只提交新增条目。'
                        '临床文本直接写正文，引用、枚举、null 和对象按各字段的契约填写。'
                        '其余内容由程序保留。\n')
@@ -584,6 +585,10 @@ class CandidateRecovery:
         return None
 
     def _scope(self, path):
+        if (self.stage == 'primary_oncology' and self.contract.focused and len(path) == 4
+                and path[:2] == ('specialty_details', 'episodes')
+                and path[3] in {'treatment_line', 'stop_reason', 'administration_dates_as_reported'}):
+            return path[:3]
         if self.stage != 'revise' and not {'p_refs', 'e_refs'}.intersection(path):
             for i, part in enumerate(path[:-1]):
                 if part in ('evidence_tasks', 'proposed_actions', 'specialist_dispositions', 'checks') and isinstance(path[i+1], int):

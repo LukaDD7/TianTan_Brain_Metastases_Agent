@@ -29,8 +29,7 @@ RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
 KIMI_PRO = 'kimi-k3.1-pro'
 KIMI_TOOL_INSTRUCTION = (
-    'Submit your result through the single function provided for this request. '
-    'For a field correction, return the requested edits as that function’s arguments.\n\n'
+    '调用本次提供的唯一工具一次。完整结果或修复字段写入工具参数，消息正文留空。\n\n'
 )
 
 @dataclass(frozen=True)

@@ -1,4 +1,5 @@
 """Synthetic boundary invariants. All cases and source texts in this module are invented."""
+import json
 from copy import deepcopy
 
 import pytest
@@ -273,20 +274,71 @@ def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
     assert rec.attempts[-1]['status'] == 'partial'
 
 
-@pytest.mark.parametrize('invalid_date', ['2026-02-03', '2026-01', '2026-02-04', '2026-02-05'])
-def test_focused_episode_date_requires_the_reported_value_in_its_sources(invalid_date):
+@pytest.mark.parametrize('invalid_dates', [
+    ['2026-02-03'], ['2026-01'], ['2026-02-04'], ['2026-02-05'], ['2026-02-05', '未记载', 2026],
+])
+def test_focused_episode_date_requires_the_reported_value_in_its_sources(invalid_dates):
     spans = [{'id': 'P0001', 'text': '2026-01-03使用虚构甲药。2026-02-05复查影像。'},
              {'id': 'P0002', 'text': '2026-02-04使用虚构乙药。'}]
     rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
                             {'patient_spans': spans, 'evidence': []}, focused=True)
     course = {'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}]}
     raw = {'assessment': [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
-           'specialty_details': {'episodes': [{**course, 'administration_dates_as_reported': [invalid_date]}]}}
+           'specialty_details': {'episodes': [{**course, 'administration_dates_as_reported': [
+               '2026-01-03', *invalid_dates]}]}}
     with pytest.raises(LocalError, match='Copy administration dates as written'):
         rec.submit(raw)
+    assert 'only ["2026-01-03"] are matched' in rec.repair.issues[0].reason
     correct = rec.submit({'edit_1': ['2026-01-03']}, repair=rec.repair, last=True)
     assert correct.specialty_details.episodes[0].administration_dates_as_reported == ['2026-01-03']
     assert correct.assessment[0].statement == raw['assessment'][0]['statement']
+
+
+def test_unrepaired_episode_metadata_preserves_sourced_siblings():
+    spans = [{'id': 'P0001', 'text': '2026-01-03使用虚构甲药。2026-02-05复查影像。'},
+             {'id': 'P0002', 'text': '2026-02-04使用虚构乙药。'}]
+    recovery = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                                 {'patient_spans': spans, 'evidence': []}, focused=True)
+    good = {'p_refs': ['P0002'], 'components': [{'name': '虚构乙药'}],
+            'administration_dates_as_reported': ['2026-02-04']}
+    bad = {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}],
+           'administration_dates_as_reported': ['2026-01-03', '2026-02-05', '未记载', 2026]}
+    assessment = [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}]
+    raw = {'assessment': assessment, 'specialty_details': {'episodes': [bad, good]}}
+    with pytest.raises(OutputValidationError, match='reference outside the visible source view'):
+        recovery.submit({**raw, 'specialty_details': {'episodes': [{**bad, 'p_refs': ['P9999']}, good]}})
+    with pytest.raises(LocalError, match='Copy administration dates as written'):
+        recovery.submit(raw)
+    result = recovery.retain_valid_candidate('no_progress')
+    assert result is not None
+    assert [row.model_dump(exclude_defaults=True) for row in result.specialty_details.episodes] == [good]
+    assert result.assessment[0].statement == assessment[0]['statement']
+    isolated, = recovery.isolated
+    assert isolated.location == 'specialty_details/episodes/0'
+    assert json.loads(isolated.submitted_json) == bad
+
+
+def test_episode_repairs_clear_unrecorded_metadata_without_replacing_the_course():
+    spans = [{'id': 'P0001', 'text': '2026-01-03使用虚构甲药。'},
+             {'id': 'P0002', 'text': '使用虚构乙药。2026-02-05复查影像。'}]
+    rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                            {'patient_spans': spans, 'evidence': []}, focused=True)
+    good = {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}],
+            'administration_dates_as_reported': ['2026-01-03']}
+    course = {'p_refs': ['P0002'], 'components': [{'name': '虚构乙药'}]}
+    raw = {'assessment': [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
+           'specialty_details': {'episodes': [good, {**course, 'treatment_line': '一线',
+               'stop_reason': '未记载', 'administration_dates_as_reported': ['2026-02-05', '未记载']}]}}
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    repair = rec.repair
+    fields = {'treatment_line': None, 'stop_reason': None, 'administration_dates_as_reported': []}
+    assert {issue.path for issue in repair.issues} == {('specialty_details', 'episodes', 1, f) for f in fields}
+    edits = {f'edit_{i}': fields[issue.path[-1]] for i, issue in enumerate(repair.issues, 1)}
+    result = rec.submit(edits, repair=repair)
+    assert [row.model_dump(exclude_defaults=True) for row in result.specialty_details.episodes] == [good, course]
+    assert result.assessment[0].statement == raw['assessment'][0]['statement']
+    assert rec.submitted == raw and not rec.isolated
 
 
 def test_pharmacy_reconciliation_requires_an_explicit_semantic_entry_kind():
