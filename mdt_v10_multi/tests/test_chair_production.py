@@ -86,6 +86,60 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert not result.report.clinical_approval
 
 
+def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path):
+    class DisputedObservationProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            output = super().reply(stage, context)
+            wrong = {**self.fact(), 'anatomical_compartment': 'Right', 'comparison_target': 'prior scan'}
+            if stage == 'imaging':
+                left = {**wrong, 'anatomical_compartment': 'Left'}
+                output['patient_findings'] = [wrong, left]
+                wrong_lesion = {**wrong, 'location': 'Right marker', 'imaging_appearance': 'Synthetic marker'}
+                output['specialty_details']['lesions'] = [wrong_lesion,
+                    {**wrong_lesion, 'observation_date': '2026-01-02'},
+                    {**left, 'location': 'Left marker', 'imaging_appearance': 'Synthetic marker'}]
+            elif stage == 'primary_oncology':
+                extra_source = {**wrong, 'p_refs': ['P0002']}
+                valid_response = {**extra_source, 'comparison_target': 'baseline scan'}
+                output['patient_findings'] = [extra_source]
+                output['specialty_details']['cancer_type'] = extra_source
+                output['specialty_details']['episodes'] = [
+                    {'p_refs': ['P0002'], 'administration_dates_as_reported': ['2026-01-02'],
+                     'responses': [extra_source, valid_response]},
+                    {'p_refs': ['P0002'], 'responses': [extra_source]},
+                ]
+            elif stage == 'evidence_auditor':
+                row = context['draft']['timeline'][0]
+                assert row['p_refs'] == ['P0001', 'P0002']
+                output['findings'] = [{
+                    'severity': 'major', 'category': 'patient_fact', 'target': row['target_id'],
+                    'description': 'The right-sided observation has an incorrect comparison target.',
+                    'required_change': 'Verify the comparison study in the fixture.',
+                    'p_refs': ['P0001'], 'repairable_with_current_sources': False,
+                }]
+            return output
+
+    result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path,
+                     provider=DisputedObservationProvider())
+    assert result.report.review_status == 'major_findings'
+    assert result.report.decision is None
+    imaging, oncology = [section.opinion for section in result.report.specialists[:2]]
+    assert [row.anatomical_compartment for row in imaging.patient_findings] == ['Left']
+    assert [(row.location, row.observation_date) for row in imaging.specialty_details.lesions] == [
+        ('Right marker', '2026-01-02'), ('Left marker', '2026-01-03')]
+    assert not oncology.patient_findings
+    assert oncology.specialty_details.cancer_type is None
+    episode, = oncology.specialty_details.episodes
+    assert episode.administration_dates_as_reported == ['2026-01-02']
+    assert [row.comparison_target for row in episode.responses] == ['baseline scan']
+    assert imaging.assessment and oncology.assessment
+    research = read(result, 'drafts/research_review.json')
+    assert [len(section['opinion']['patient_findings']) for section in research['specialists'][:2]] == [2, 1]
+    report_lines = (result.run_dir / 'drafts/research_review.md').read_text().splitlines()
+    assert any('独审提示事实待核' in line and 'Right marker' in line and '2026-01-03' in line for line in report_lines)
+    assert all('独审提示事实待核' not in line for line in report_lines if 'Right marker' in line and '2026-01-02' in line)
+
+
 def test_minor_source_binding_can_trigger_revision_and_same_draft_review(tmp_path):
     class BindingProvider(SemanticChairProvider):
         def reply(self, stage, context):

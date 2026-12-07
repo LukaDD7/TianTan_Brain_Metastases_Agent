@@ -239,6 +239,20 @@ def isolate_actions(actions: Iterable[CoordinatedAction], isolated_keys):
     return retained
 
 
+def observation_signature(finding):
+    # Specialty rows may add detail to the shared patient observation.
+    fields = PatientFinding.model_fields.keys() - {'p_refs'}
+    return json.dumps(finding.model_dump(mode='json', include=fields), ensure_ascii=False,
+                      sort_keys=True, separators=(',', ':'))
+
+
+def disputed_observation(finding, observations):
+    if not observations or not isinstance(finding, PatientFinding):
+        return False
+    signature = observation_signature(finding)
+    return any(signature == key and set(finding.p_refs) <= refs for key, refs in observations)
+
+
 def _inherited_timeline(payload, visible_sources):
     findings = []
     positions = {}
@@ -255,8 +269,7 @@ def _inherited_timeline(payload, visible_sources):
                 continue
             values = {key: value for key, value in raw.items() if key != 'source_id'}
             finding = PatientFinding.model_validate(values)
-            signature = json.dumps(finding.model_dump(mode='json', exclude={'p_refs'}),
-                                   ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            signature = observation_signature(finding)
             if signature in positions:
                 index = positions[signature]
                 retained = findings[index]

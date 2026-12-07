@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
+from .chair_assembly import disputed_observation
 from .content import chair_content_problems
 from .contract import specialist_object
 from .evidence import FORMULATION_ALIASES, LABEL_ALIASES, label_identity
@@ -537,7 +538,8 @@ def source_observations(findings, patient):
     return observations
 
 
-def publish_specialist(run, *, allow_interpretations, patient, affected_targets, withheld_actions):
+def publish_specialist(run, *, allow_interpretations, patient, affected_targets, withheld_actions,
+                       disputed_observations=()):
     opinion = run.opinion
     record = SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status)
     if opinion is None:
@@ -577,6 +579,7 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
         affected = any(path == target or path.startswith(target + '/') or target.startswith(path + '/')
                        for target in targets)
         affected |= assertion_key(row) in held_assertions
+        affected |= disputed_observation(row, disputed_observations)
         if path.startswith((f'{root}/assessment/', f'{root}/patient_findings/')):
             # Keep nonverbatim claims sharing a disputed history source in the research draft.
             affected |= (bool(isolated_history_sources.intersection(raw['p_refs']))
@@ -604,8 +607,22 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
             path = f'{root}/specialty_details/{field}'
             value = getattr(details, field)
             if isinstance(value, list):
-                specialty[field] = [row for index, row in enumerate(value)
-                                    if retain(f'{path}/{index}', row, history=field in historical)]
+                retained = []
+                for index, row in enumerate(value):
+                    location = f'{path}/{index}'
+                    if field == 'episodes' and disputed_observations:
+                        responses = [response for response in row.responses
+                                     if not disputed_observation(response, disputed_observations)]
+                        if len(responses) != len(row.responses):
+                            held = True
+                            row = row.model_copy(update={'responses': responses})
+                            try:
+                                row.require_episode_content()
+                            except ValueError:
+                                continue
+                    if retain(location, row, history=field in historical):
+                        retained.append(row)
+                specialty[field] = retained
             elif value is not None:
                 specialty[field] = value if retain(path, value) else None
         if isinstance(details, RadiationDetails):

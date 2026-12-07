@@ -4,12 +4,15 @@ import re
 import unicodedata
 from collections import Counter
 
+from mdt_v10.dates import latest_date
+
 from .validation import Problem, is_verbatim_patient_statement
 
 
 PLACEHOLDERS = {'n/a', 'na', 'none', 'null', 'unknown', 'tbd', 'todo', 'no action', 'no further action',
                 'not applicable', '无', '暂无', '待定', '未知', '略', '同上', '无行动', '无需处理'}
 SHORT_REVIEW = {'观察', '禁食', '停药', '转诊', '左侧'}
+OBSERVATION_LABELS = ('anatomical_compartment', 'comparison_target')
 WORD = re.compile(r'[a-z0-9\u3400-\u9fff]', re.IGNORECASE)
 ENGLISH_TOKEN = re.compile(r'[a-z]+(?:[-_][a-z]+)?', re.IGNORECASE)
 TRAILING_FRAGMENT = re.compile(r'(?:[,，:：;；]|\b(?:and|or|with|because|for|to)|[的和与及在为将需并])$', re.IGNORECASE)
@@ -51,15 +54,21 @@ def _repetition(text):
     return False
 
 
-def assess_content(value, *, review_short_chinese=True, review_single_english=True):
+def assess_content(value, *, review_short_chinese=True, review_single_english=True, observation_label=None):
     if not isinstance(value, str):
         return 'degenerate', 'content must be a string'
-    text = unicodedata.normalize('NFKC', value).strip()
+    text = unicodedata.normalize('NFKC', value)
+    if observation_label and text != ''.join(text.splitlines()):
+        return 'degenerate', 'the observation label must fit on one line'
+    text = text.strip()
     semantic = text.rstrip('。.!！?？').strip()
     compact = re.sub(r'\s+', '', semantic)
     if not compact or not WORD.search(compact):
         return 'degenerate', 'content is blank or contains only punctuation'
     if not re.search(r'[a-z\u3400-\u9fff]', compact, re.IGNORECASE):
+        if (observation_label == 'comparison_target' and re.fullmatch(r'\d{4}(?:-\d{2}){0,2}', semantic)
+                and latest_date(semantic)):
+            return 'adequate', None
         return 'degenerate', 'a number or symbol alone does not complete this narrative field'
     normalized = re.sub(r'\s+', ' ', semantic).casefold()
     wrapped_placeholder = re.fullmatch(
@@ -78,7 +87,7 @@ def assess_content(value, *, review_short_chinese=True, review_single_english=Tr
         return 'degenerate', 'content contains a repetition loop'
     if TRAILING_FRAGMENT.search(semantic):
         return 'degenerate', 'content ends as an incomplete fragment'
-    if len(compact) == 1 and re.fullmatch(r'[\u3400-\u9fff]', compact):
+    if observation_label != 'anatomical_compartment' and len(compact) == 1 and re.fullmatch(r'[\u3400-\u9fff]', compact):
         return 'degenerate', 'one isolated Chinese character does not express a comprehensible decision'
     if review_short_chinese and compact in SHORT_REVIEW:
         return 'needs_review', 'a plausible short clinical expression still needs its target, condition or rationale reviewed'
@@ -91,7 +100,8 @@ def assess_content(value, *, review_short_chinese=True, review_single_english=Tr
 
 def content_problem(path, value, *, isolate=None, review_short_chinese=True, review_single_english=True):
     status, reason = assess_content(value, review_short_chinese=review_short_chinese,
-                                    review_single_english=review_single_english)
+                                    review_single_english=review_single_english,
+                                    observation_label=path[-1] if path[-1] in OBSERVATION_LABELS else None)
     if status == 'adequate':
         return None
     label = 'DEGENERATE' if status == 'degenerate' else 'NEEDS_REVIEW'
@@ -169,9 +179,9 @@ def chair_content_problems(value, *, patient_text=None):
     return problems
 
 
-# These paths identify generated prose and clinical labels. Source references, dates,
-# measurements and evidence excerpts have their own validation boundaries.
-_FACT_FIELDS = ('statement', 'anatomical_compartment', 'comparison_target')
+# Source references, observation dates, measurements and evidence excerpts have
+# their own validation boundaries.
+_FACT_FIELDS = ('statement', *OBSERVATION_LABELS)
 _GAP_FIELDS = ('missing_information', 'why_it_matters', 'how_to_obtain',
                'decision_branch', 'responsible_specialty')
 _ACTION_LISTS = ('prerequisites', 'risks', 'alternatives', 'pharmacy_conditions')

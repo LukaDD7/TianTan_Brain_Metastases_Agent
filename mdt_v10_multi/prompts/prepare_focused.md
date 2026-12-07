@@ -6,4 +6,4 @@
 
 逐条记录当前、近期、暂停或状态不明的用药。每项用 `component` 标明药物，以 `status` 和一句 `actual_use` 交代病历明确的使用情况与时点，附对应 `p_refs`。药物成分、途径、剂量、适应证和日期按病历的已知精度记录。仅记启动而无后续记录时，用 `status=unknown`，在 `actual_use` 保留启动事实和当前状态待核。记录相互冲突时用 `unknown`，并写明各记录的说法。计划用药留在有来源的病历观察中。只纳入影响当前决策的既往用药，说明相关性。
 
-为会改变决策的问题合并取证主题。`provider=guideline` 取本地指南，从可用目录选 `corpus_ids`。`role=shared` 表示供多科共用。`provider=pubmed` 用 `external_terms` 针对癌种、区室和决策检索，确有另一种检索思路时同时填 `fallback_terms` 和 `fallback_purpose`。`provider=oncokb` 用 P 支持的癌种和变异填写 `molecular`。每项按对应来源填写参数。用本次提供的输出工具一次交接。
+合并会改变决策的取证主题。指南任务从 `corpus_ids` 选择可用目录。PubMed 的首选和备选检索词都从工具给出的允许值选择，兼顾癌种、区室和决策问题。有明确备选主题时同时填写备选检索词和目的。OncoKB 的癌种和变异使用 P 中能核对的记录。多科共同使用的主题标为 `role=shared`。用本次提供的输出工具一次交接。

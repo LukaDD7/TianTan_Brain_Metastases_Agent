@@ -43,6 +43,33 @@ def recovery(stage, *, refs=None, **context):
     return CandidateRecovery(stage, STAGES[stage], refs or LocalReferences(), payload)
 
 
+def test_observation_keeps_documented_site_and_comparison_date_through_narrative_repair():
+    fact = {'statement': '影', 'p_refs': ['P0001'], 'anatomical_compartment': '肺',
+            'observation_date': '2025-03-01', 'date_precision': 'day', 'comparison_target': '2025-02-01'}
+    rec = recovery('prepare', patient_spans=[{
+        'id': 'P0001', 'text': '合成肺部检查于2025-03-01进行，较2025-02-01病灶稳定。',
+    }])
+    with pytest.raises(LocalError) as rejected:
+        rec.submit({'patient_findings': [fact]})
+    assert [issue.path for issue in rejected.value.problems] == [('patient_findings', 0, 'statement')]
+    statement = '合成检查显示肺部病灶较前稳定。'
+    result = rec.submit({'edit_1': statement}, repair=rec.repair, last=True)
+    assert result.patient_findings[0].model_dump(exclude={'certainty'}) == {**fact, 'statement': statement}
+    assert not rec.isolated
+
+
+def test_observation_labels_reject_placeholder_and_invalid_comparison_date():
+    fact = {'statement': '合成检查显示肺部病灶较前稳定。', 'p_refs': ['P0001'],
+            'anatomical_compartment': 'unknown', 'comparison_target': '2025-02-31'}
+    rec = recovery('prepare')
+    with pytest.raises(LocalError) as rejected:
+        rec.submit({'patient_findings': [fact]})
+    assert {issue.path for issue in rejected.value.problems} == {
+        ('patient_findings', 0, 'anatomical_compartment'),
+        ('patient_findings', 0, 'comparison_target'),
+    }
+
+
 def radiation_answer():
     return {
         'patient_findings': [

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from .chair_assembly import disputed_observation
 from .decision import DRAFT_SECTIONS
 from .pharmacy import missing_procedure_target, undefined_regimen
 from .models import (
@@ -48,14 +49,15 @@ def _section(lines, heading, entries):
         lines.extend(['', heading, '', *entries])
 
 
-def _patient_line(item):
+def _patient_line(item, *, statement=None, disputed=False):
     context = [part for part in (CERTAINTY[item.certainty], item.observation_date, item.anatomical_compartment,
                                  f'对照 {item.comparison_target}' if item.comparison_target else None) if part]
     suffix = '（' + '，'.join(context) + '）' if context else ''
-    return _entry(item.statement + suffix, item.p_refs)
+    prefix = '独审提示事实待核 · ' if disputed else ''
+    return _entry(prefix + (item.statement if statement is None else statement) + suffix, item.p_refs)
 
 
-def _timeline_lines(report, timeline):
+def _timeline_lines(report, timeline, patient_line):
     patient = {span.id: span.text for span in report.patient_sources}
     # A grouped molecular report is a source document, also rendered in its specialty section.
     report_groups = [item for run in report.specialists
@@ -65,7 +67,7 @@ def _timeline_lines(report, timeline):
                      and item.statement == '\n'.join(patient[ref] for ref in item.p_refs)]
     for item in sorted(timeline, key=lambda row: (row.observation_date is None, row.observation_date or '')):
         if item not in report_groups:
-            yield _patient_line(item)
+            yield patient_line(item)
 
 
 def _assessment_line(item):
@@ -77,8 +79,11 @@ def _source_note(item):
 
 
 def _gap_line(gap):
-    return _entry(f'{gap.missing_information}。影响 {gap.why_it_matters}。由 {gap.responsible_specialty} 获取，'
-                  f'{gap.how_to_obtain}。决策分支 {gap.decision_branch}' + _action_refs(gap))
+    missing, impact, owner, obtain, branch = (
+        value.strip().rstrip('。.') for value in (gap.missing_information, gap.why_it_matters,
+                                                  gap.responsible_specialty, gap.how_to_obtain, gap.decision_branch)
+    )
+    return _entry(f'{missing}。影响 {impact}。由 {owner} 获取，{obtain}。决策分支 {branch}' + _action_refs(gap))
 
 
 def _action_refs(item):
@@ -192,32 +197,32 @@ def _findings(findings):
                      f'{finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
 
 
-def _specialty_lines(details):
+def _specialty_lines(details, patient_line):
     if isinstance(details, ImagingDetails):
         for item in details.lesions:
             parts = (item.location, item.size_as_reported, item.imaging_appearance, item.statement)
             statement = ' · '.join(dict.fromkeys(part for part in parts if part))
-            yield _patient_line(item.model_copy(update={'statement': statement}))
+            yield patient_line(item, statement=statement)
     elif isinstance(details, OncologyDetails):
         if details.cancer_type:
-            yield _patient_line(details.cancer_type)
+            yield patient_line(details.cancer_type)
         for episode in details.episodes:
             components = '、'.join(_component(component) for component in episode.components)
             parts = [episode.treatment_line, components, '、'.join(episode.administration_dates_as_reported), episode.stop_reason]
             if any(parts):
                 yield _entry(' · '.join(part for part in parts if part), episode.p_refs)
-            yield from map(_patient_line, episode.responses)
+            yield from map(patient_line, episode.responses)
         yield from map(_medication_line, details.actual_medications)
     elif isinstance(details, MolecularDetails):
         for row in details.results:
             display = ' · '.join(part for part in (row.alteration, row.specimen, row.assay, row.result_status) if part)
-            yield _patient_line(row.model_copy(update={'statement': f'{row.statement}（{display}）'}))
+            yield patient_line(row, statement=f'{row.statement}（{display}）')
     elif isinstance(details, NeurosurgeryDetails):
         if details.urgency:
             yield _assessment_line(details.urgency)
         yield from map(_assessment_line, details.procedure_goals + details.operative_conditions_and_risks)
     elif isinstance(details, RadiationDetails):
-        yield from map(_patient_line, details.prior_irradiation)
+        yield from map(patient_line, details.prior_irradiation)
         for plan in details.plans:
             yield _entry(f'{plan.technique} · 靶区 {plan.target}', plan.p_refs, plan.e_refs)
             for parameter in (plan.total_dose, plan.dose_per_fraction, plan.fractions):
@@ -235,7 +240,11 @@ def _evidence_line(use):
     return _entry(' · '.join(part for part in parts if part), e_refs=use.e_refs)
 
 
-def render_markdown(report, *, research=False, initial=None, revision_edits=None):
+def render_markdown(report, *, research=False, initial=None, revision_edits=None, disputed_observations=()):
+    def patient_line(item, *, statement=None):
+        return _patient_line(item, statement=statement,
+                             disputed=disputed_observation(item, disputed_observations))
+
     title = '# 脑转移多专科 MDT 授权研究稿' if research else '# 脑转移多专科 MDT 报告'
     lines = [title, '', report.research_notice, '',
              f'报告完整性 **{REPORT_STATES[report.status]}**']
@@ -263,10 +272,10 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     lines.extend(['', '## 患者当前状态及关键时间线', ''])
     if report.decision:
         lines.extend(map(_assessment_line, report.decision.current_status))
-        lines.extend(_timeline_lines(report, report.decision.timeline))
+        lines.extend(_timeline_lines(report, report.decision.timeline, patient_line))
     else:
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
-        lines.extend(_timeline_lines(report, report.timeline))
+        lines.extend(_timeline_lines(report, report.timeline, patient_line))
 
     if research:
         _section(lines, '## 当前稿重点待核', _findings(
@@ -309,8 +318,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             dispositions = [item for item in report.specialist_dispositions if item.target.split('/')[1] == record.role]
             _section(lines, '### 主席对原始意见的处置',
                      (line for item in dispositions for line in _source_disposition(item, opinion)))
-        _section(lines, '### 病历观察', map(_patient_line, opinion.patient_findings))
-        details = _specialty_lines(opinion.specialty_details)
+        _section(lines, '### 病历观察', map(patient_line, opinion.patient_findings))
+        details = _specialty_lines(opinion.specialty_details, patient_line)
         _section(lines, '### 专科结果', [*map(_assessment_line, opinion.assessment), *details])
         _section(lines, '### 证据适用性', map(_evidence_line, opinion.evidence_uses))
         _section(lines, '### 讨论方案', (line for action in opinion.proposed_actions for line in _action_lines(action, research=research)))

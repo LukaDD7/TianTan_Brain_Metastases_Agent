@@ -16,6 +16,7 @@ from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
+from .chair_assembly import observation_signature
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, material_issue_keys, repeated_source_assertions,
                        revision_problems, revision_row_keys, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
@@ -217,6 +218,7 @@ class Run:
         self.reconciliation_checks = None
         self.review_digests = {}
         self.review_history = []
+        self.disputed_observations = set()
         self.revision_edits = None
         self.revision_original = None
         self.last_submission = None
@@ -898,8 +900,21 @@ class Run:
                             resolved_prior_findings=sorted(verified))
         if result is not None and record.call_indices:
             self.review_digests[self.review_key(record)] = digest(review)
+            if self.audit_matches(draft, review):
+                self.record_disputed_observations(draft, review)
         self.review_history.append(review.model_copy(deep=True))
         return review
+
+    def record_disputed_observations(self, draft, review):
+        # Resolve indices against the draft actually audited. Specialist
+        # observations are frozen even when the Chair revises its timeline.
+        targets = {finding.target for finding in review.findings
+                   if finding.scope == 'decision' and finding.severity in {'critical', 'major'}
+                   and finding.category in {'patient_fact', 'contradiction'}
+                   and finding.target.startswith('timeline/')}
+        self.disputed_observations.update(
+            (observation_signature(row), frozenset(row.p_refs)) for index, row in enumerate(draft.timeline)
+            if f'timeline/{index}' in targets)
 
     @staticmethod
     def review_key(record):
@@ -1144,7 +1159,8 @@ class Run:
         specialist_reviewed = (reviewed and self.execution_kind != 'continued'
                                and not any(finding.target == 'report' for finding in material))
         published = [publish_specialist(run, allow_interpretations=specialist_reviewed, patient=patient,
-                                       affected_targets=affected_targets, withheld_actions=withheld_actions)
+                                       affected_targets=affected_targets, withheld_actions=withheld_actions,
+                                       disputed_observations=self.disputed_observations)
                      for run in self.specialists]
         if any(held_instruction for _, held_instruction in published):
             if status == 'complete':
@@ -1184,7 +1200,8 @@ class Run:
             self.write('drafts/research_review.json', research)
             atomic_write_text(self.run_dir / 'drafts/research_review.md',
                               render_markdown(research, research=True, initial=self.revision_original,
-                                              revision_edits=research.revision_edits))
+                                              revision_edits=research.revision_edits,
+                                              disputed_observations=self.disputed_observations))
         self.write('report.json', report)
         atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
         review_digests = dict(self.review_digests)
