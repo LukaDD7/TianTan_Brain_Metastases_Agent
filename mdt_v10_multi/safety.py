@@ -336,9 +336,9 @@ def action_quantity_problems(row, path, evidence, patient):
         texts = value if isinstance(value, list) else [value]
         if any(isinstance(item, str) and _operational_quantity(item, patient_text, contextual_fact=field == 'rationale')
                for item in texts):
-            yield Problem((*path, field), 'Remove prospective intervals, thresholds, doses or other executable numbers '
-                          'from this prose field, including numbers in cited recommendations. Keep the clinical reason '
-                          'and qualitative conditions. Use a structured quantity only with direct E support.',
+            yield Problem((*path, field), 'Rewrite this field in its original JSON type. Express the clinical reason '
+                          'and conditions without executable quantities. Refer to the documented observation or '
+                          'applicable evidence in words if a number is unnecessary in this field.',
                           isolate=path, category='operational_quantity')
     if not isinstance(row.get('parameters'), list):
         return
@@ -349,9 +349,9 @@ def action_quantity_problems(row, path, evidence, patient):
             continue  # Type and source-reference errors are collected by the wire validator.
         if (not _parameter_has_numeric_support(parameter, evidence, require_unit=True)
                 or any(_operational_quantity(text, ()) for text in [parameter.name, *parameter.conditions])):
-            yield Problem((*path, 'parameters'), 'Use only a decision-relevant numeric value or range with its unit '
-                          'explicitly in a cited E passage. Keep qualitative conditions in prerequisites. Remove '
-                          'unsupported quantities from the entire action and keep the source or safety gap visible.',
+            yield Problem((*path, 'parameters'), 'Return the complete list of parameters supported by the cited '
+                          'E passages, preserving their values or ranges and units. Use an empty list when none are '
+                          'needed or supported.',
                           list[EvidenceParameter], path, category='quantity_source')
             break
 

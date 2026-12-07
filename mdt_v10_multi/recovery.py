@@ -202,9 +202,13 @@ class Repair:
         self.schema = create_model('FieldCorrections', __base__=WireModel, **fields)
 
     def prompt(self, original_prompt):
+        instruction = ('\n\n本次按工具 Schema 和任务允许值直接填写 edit_*。'
+                       '替换列表时提交修改后的完整列表，补充缺失项时只提交新增条目。'
+                       '临床文本直接写正文，引用、枚举、null 和对象按各字段的契约填写。'
+                       '其余内容由程序保留。\n')
         if self.revision_scope is not None:
             repairs = self.revision_scope.repair_view(self.original, self.issues)
-            return (original_prompt + '\n\n仅提交本次标出的字段修正，其余临床编辑由程序保留。\n'
+            return (original_prompt + instruction
                     + json.dumps(repairs, ensure_ascii=False, separators=(',', ':')))
         marked = deepcopy(self.original)
         tasks = {}
@@ -222,7 +226,7 @@ class Repair:
             if issue.append_only:
                 tasks[key]['operation'] = 'append'
         request = {'previous_candidate': marked, 'allowed_fields': tasks}
-        return (original_prompt + '\n\n仅提交所列修复项。请根据本次来源填写替换值，其余内容由程序保留。\n'
+        return (original_prompt + instruction
                 + json.dumps(request, ensure_ascii=False, separators=(',', ':')))
 
     def note_attempt(self, raw):

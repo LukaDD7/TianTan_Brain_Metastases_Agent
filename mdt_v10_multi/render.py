@@ -55,6 +55,19 @@ def _patient_line(item):
     return _entry(item.statement + suffix, item.p_refs)
 
 
+def _timeline_lines(report, timeline):
+    patient = {span.id: span.text for span in report.patient_sources}
+    # A grouped molecular report is a source document, also rendered in its specialty section.
+    report_groups = [item for run in report.specialists
+                     if run.record.role == 'molecular_pathology' and run.opinion
+                     for item in run.opinion.patient_findings
+                     if item.observation_date is None and all(ref in patient for ref in item.p_refs)
+                     and item.statement == '\n'.join(patient[ref] for ref in item.p_refs)]
+    for item in sorted(timeline, key=lambda row: (row.observation_date is None, row.observation_date or '')):
+        if item not in report_groups:
+            yield _patient_line(item)
+
+
 def _assessment_line(item):
     return _entry(item.statement + _source_note(item), item.p_refs, item.e_refs)
 
@@ -250,10 +263,10 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     lines.extend(['', '## 患者当前状态及关键时间线', ''])
     if report.decision:
         lines.extend(map(_assessment_line, report.decision.current_status))
-        lines.extend(map(_patient_line, report.decision.timeline))
+        lines.extend(_timeline_lines(report, report.decision.timeline))
     else:
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
-        lines.extend(map(_patient_line, report.timeline))
+        lines.extend(_timeline_lines(report, report.timeline))
 
     if research:
         _section(lines, '## 当前稿重点待核', _findings(
