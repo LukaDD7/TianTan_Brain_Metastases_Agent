@@ -455,7 +455,7 @@ def test_nontransport_errors_use_structural_budget(tmp_path, monkeypatch, bad, m
         assert result.patient_findings[0].statement == 'same text' and b.schema_sha256 != a.schema_sha256
 
 
-@pytest.mark.parametrize('defect', ['plain_text', 'stale_name', 'multiple_calls'])
+@pytest.mark.parametrize('defect', ['plain_text', 'stale_name', 'multiple_calls', 'empty_refusal'])
 def test_kimi_auto_rejects_unbound_field_repair(tmp_path, monkeypatch, defect):
     run = fixture_run(tmp_path, model_name='kimi-k3.1-pro', temperature=0)
 
@@ -469,15 +469,67 @@ def test_kimi_auto_rejects_unbound_field_repair(tmp_path, monkeypatch, defect):
             choice.update(finish_reason='stop', message={'content': 'Not a submission.'})
         elif defect == 'stale_name':
             choice['message']['tool_calls'][0]['function']['name'] = gateway.requests[0]['tools'][0]['function']['name']
-        else:
+        elif defect == 'multiple_calls':
             choice['message']['tool_calls'] *= 2
+        else:
+            choice['message'].update(role='assistant', refusal='')
         return httpx.Response(200, json={'id': 'synthetic', 'choices': [choice]})
 
     gateway = Gateway(monkeypatch, handle)
     result, record = imaging(run)
-    assert result is None and record.execution_status == 'failed'
     assert [call.operation for call in run.budget.calls] == ['initial', 'field_repair']
-    assert all(row['status'] == 'rejected' for row in run.llm.candidates)
+    if defect == 'empty_refusal':
+        assert result.patient_findings[0].date_precision == 'month'
+        assert record.candidate_integrity == 'full'
+    else:
+        assert result is None and record.execution_status == 'failed'
+        assert all(row['status'] == 'rejected' for row in run.llm.candidates)
+
+
+@pytest.mark.parametrize('reply_kind', ['plain_text', 'stale_name', 'legacy_call', 'multiple_calls',
+                                        'non_assistant', 'refusal'])
+def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, monkeypatch, reply_kind):
+    run = fixture_run(tmp_path, model_name='kimi-k3.1-pro', budget_mode='observe')
+    assessment = {'statement': 'Synthetic source observation.', 'p_refs': ['P0001']}
+
+    def handle(_request, body, number):
+        assert 'single function provided for this request' in body['messages'][0]['content']
+        if number == 1:
+            action = {'action': '安排虚构影像复查。', 'rationale': '建议每6周复查。',
+                      'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}
+            return returned(body, {'assessment': [assessment], 'proposed_actions': [action], 'specialty_details': {}})
+        patch = {'edit_1': '根据临床变化决定复查时机。'}
+        answer = returned(body, patch).json()
+        choice, = answer['choices']
+        choice['finish_reason'] = 'stop'
+        if reply_kind == 'plain_text':
+            choice['message'] = {'content': json.dumps(patch, ensure_ascii=False)}
+        elif reply_kind == 'stale_name':
+            choice['message']['tool_calls'][0]['function']['name'] = gateway.requests[0]['tools'][0]['function']['name']
+        elif reply_kind == 'legacy_call':
+            choice['message']['function_call'] = choice['message'].pop('tool_calls')[0]['function']
+        elif reply_kind == 'multiple_calls':
+            choice['message']['tool_calls'] *= 2
+        elif reply_kind == 'non_assistant':
+            choice['message'] = {'role': 'user', 'content': 'Synthetic content.'}
+        else:
+            choice['message'] = {'role': 'assistant', 'content': 'Synthetic refusal.', 'refusal': 'Synthetic refusal.'}
+        return httpx.Response(200, json=answer)
+
+    gateway = Gateway(monkeypatch, handle)
+    output, record = imaging(run)
+    assert len(gateway.requests) == 2
+    assert run.budget.calls[-1].status == 'failed'
+    assert run.llm.candidates[-1]['status'] == 'rejected'
+    if reply_kind == 'plain_text':
+        assert output.assessment[0].statement == assessment['statement']
+        assert output.proposed_actions == []
+        assert record.candidate_integrity == 'partial'
+        assert [item.location for item in record.isolated_items] == ['proposed_actions/0']
+        assert run.llm.candidates[0]['accepted_after'] == 'missing_tool_patch'
+    else:
+        assert output is None
+        assert record.execution_status == 'failed'
 
 
 @pytest.mark.parametrize('fault_stage', ['imaging', 'orchestrator', 'evidence_auditor'])

@@ -120,11 +120,15 @@ def unavailable_patch_reason(exc, call, replies):
         return 'truncated_patch' if call.provider != 'boyue' and call.finish_reason == 'length' else None
     reply = replies[-1]
     expected, returned = reply['expected_function'], reply['returned_function']
-    if (reply.get('unexpected_tool_call') or reply['stage'] != call.stage
+    if (reply.get('unexpected_tool_call') or reply.get('invalid_envelope') or reply['stage'] != call.stage
+            or reply['logical_request_id'] != call.logical_request_id
+            or reply['finish_reason'] != call.finish_reason
             or not expected.endswith('_' + call.logical_request_id)):
         return None
     if call.finish_reason == 'length' and returned in (None, expected):
         return 'truncated_patch'
+    if returned is None and call.finish_reason == 'stop' and isinstance(reply.get('assistant_text'), str):
+        return 'missing_tool_patch'
     if returned == expected and call.finish_reason in {'stop', 'tool_calls'} and reply.get('invalid_arguments'):
         return 'malformed_patch'
     return None
@@ -458,6 +462,8 @@ class Run:
                 if reason == 'undispatched_patch':
                     suppressed_patch = str(exc)
                     detail = '定点补丁未派发，已重验最近完整稿并保留独立有效条目。'
+                elif reason == 'missing_tool_patch':
+                    detail = '定点修复未返回工具结果。已重验前一份候选并保留有效条目。'
                 retained_candidate.update(status='partial', accepted_after=reason,
                     isolated_locations=[item.location for item in recovery.isolated])
             self.last_submission = recovery.accepted_input

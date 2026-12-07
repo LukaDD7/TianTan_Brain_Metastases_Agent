@@ -28,7 +28,7 @@ from mdt_v10_multi.recovery import LocalError, at
 from scripts.v10_1_freeze_candidates import argument_sha, matches_completion, role_directories, verify_arguments
 
 
-EXTERNAL_PATCH_CLOSURES = {'unavailable_patch', 'undispatched_patch', 'malformed_patch', 'truncated_patch'}
+EXTERNAL_PATCH_CLOSURES = {'unavailable_patch', 'undispatched_patch', 'malformed_patch', 'truncated_patch', 'missing_tool_patch'}
 
 
 def read(path):

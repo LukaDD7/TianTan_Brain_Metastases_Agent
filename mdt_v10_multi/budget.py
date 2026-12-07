@@ -28,6 +28,10 @@ FLASH_OUTPUT_SETTING = 32_768
 RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
 KIMI_PRO = 'kimi-k3.1-pro'
+KIMI_TOOL_INSTRUCTION = (
+    'Submit your result through the single function provided for this request. '
+    'For a field correction, return the requested edits as that function’s arguments.\n\n'
+)
 
 @dataclass(frozen=True)
 class Limits:
@@ -229,6 +233,8 @@ class StageBoyue(BoyueProvider):
         self.execution_id = uuid4().hex
         if self.ledger is not None:
             self.ledger.next_request_id = self.execution_id
+        if self.config.model_name == KIMI_PRO:
+            return KIMI_TOOL_INSTRUCTION + prompt
         return prompt
 
     def _parameters(self, response_model):

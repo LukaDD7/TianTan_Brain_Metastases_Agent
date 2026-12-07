@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 
-from mdt_v10_multi.budget import MultiConfig, StageBoyue
+from mdt_v10_multi.budget import KIMI_TOOL_INSTRUCTION, MultiConfig, StageBoyue
 from mdt_v10_multi.models import ClinicalRoles
 from mdt_v10_multi.pipeline import PROMPTS, SOURCE_FACTS, run_mdt
 
@@ -116,7 +116,8 @@ class WorkflowGateway:
         assert request.method == 'POST' and request.url.host == 'workflow.invalid'
         body = json.loads(request.content)
         context = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
-        stage = self.prompts[body['messages'][0]['content'].removesuffix('\n\n' + SOURCE_FACTS).rstrip()]
+        instruction = body['messages'][0]['content'].removeprefix(KIMI_TOOL_INSTRUCTION)
+        stage = self.prompts[instruction.removesuffix('\n\n' + SOURCE_FACTS).rstrip()]
         if stage == 'evidence_auditor' and 'prior_findings' in context:
             stage = 're_review'
         self.bodies.append((stage, body, context))

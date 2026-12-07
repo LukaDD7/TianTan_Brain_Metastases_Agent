@@ -61,7 +61,12 @@ def tool_reply_fields(envelope):
     function = tool.get('function')
     if not isinstance(function, dict):
         function = {}
-    ambiguous = (isinstance(choices, list) and len(choices) > 1) or message.get('function_call') is not None
+    ambiguous = (
+        (isinstance(choices, list) and len(choices) > 1)
+        or message.get('function_call') is not None
+        or message.get('role') not in (None, 'assistant')
+        or message.get('refusal') not in (None, '')
+    )
     finish = first.get('finish_reason')
     if finish not in (None, 'stop', 'tool_calls', 'length', 'content_filter', 'function_call'):
         finish = 'other'
