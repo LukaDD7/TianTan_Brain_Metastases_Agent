@@ -182,6 +182,10 @@ class RevisionScope:
                 continue
             original = self.items[target] if target in visible else None
             section = self.refs.by_id[target].split('/')[0] if original else self.additions.get(target)
+            if target in self.items and target not in visible:
+                self.extra.add('draft')
+                errors.append(f'{target}: draft context is now included. Check the item before resubmitting the edits.')
+                continue
             if section is None or (changes is None and original is None) or changes == {}:
                 errors.append(f'{target}: identify a visible item or addition and supply its changes')
                 continue

@@ -162,6 +162,7 @@ class RequestContract:
                                 else self.actions.keys() & self.revision_targets)
         editable_findings = (self.findings if revision_view is None
                              else {row['finding_id'] for row in visible['findings']})
+        self.eligible_pharmacy_actions = payload.get('eligible_pharmacy_action_ids', [])
         self.domains = {field: vocabulary(name, values) for field, name, values in (
             ('p_refs', 'PatientSource', self.patient), ('e_refs', 'ExternalSource', self.evidence),
             ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', editable_findings),
@@ -171,7 +172,7 @@ class RequestContract:
             ('adoptable_judgment', 'AdoptableProposal', self.adoptable_judgments),
             ('status_adoption', 'StatusAdoption', self.adoptions['current_status']),
             ('timeline_adoption', 'TimelineAdoption', self.adoptions['timeline']),
-            ('confirmed_pharmacy_actions', 'ReviewedAction', payload.get('eligible_pharmacy_action_ids', [])))}
+            ('confirmed_pharmacy_actions', 'ReviewedAction', self.eligible_pharmacy_actions))}
         self._models = {}
         self.schema = self.action_revision.wire_model(self) if self.action_revision else self._model(schema)
 
@@ -309,6 +310,9 @@ class RequestContract:
                     definition.description = 'Complete patient lines from one report group, including linked qualifiers and headings.'
                 if name == 'e_refs' and not self.evidence and not field.is_required():
                     annotation = Annotated[annotation, Field(max_length=0)]
+                elif name == 'confirmed_pharmacy_actions' and not self.eligible_pharmacy_actions:
+                    annotation = Annotated[annotation, Field(max_length=0)]
+                    definition.description = 'This draft has no eligible pharmacy actions. Omit this field or return [].'
                 elif name in ('p_refs', 'e_refs') and (
                         self.stage == 'revise' or self.focused and self.stage in ClinicalRoles):
                     size = len(self.patient if name == 'p_refs' else self.evidence)

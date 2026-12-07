@@ -36,17 +36,20 @@ INCOMPLETE_PROCEDURE = re.compile(
 )
 PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
 EPISODE_CLAUSE = re.compile(r'[。；;！!？?\n]|\.(?=\s|$)')
+EPISODE_DATE = r'\d{4}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?|年\d{1,2}月(?:\d{1,2}日)?)(?!\d)'
+DATED_EPISODE_BOUNDARY = re.compile(rf',\s*(?=(?:随后)?(?:于)?\s*{EPISODE_DATE})')
+EPISODE_DATE_END = re.compile(rf'{EPISODE_DATE}\s*$')
 REPORTED_DOSE = r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g|ml|iu|u|毫克|微克|克|毫升)(?![a-z])'
 REGIMEN_ADMINISTRATION = re.compile(
     rf'^{REPORTED_DOSE}(?:\s*(?:ivgtt|iv|po|im|sc|静脉滴注|静滴|口服)(?![a-z]))?'
-    r'(?:\s*d(?:\s*\d+(?:\s*[-–]\s*d?\s*\d+)?|(?=\s*\+)))?\s*')
+    r'(?:\s*d(?:\s*\d+(?:\s*[-–]\s*d?\s*\d+)?|(?=\s*\+)))?\s*(?:\+(?=\+$))?')
 REGIMEN_LINK = re.compile(r'\+|联合(?:使用)?|合用|联用|plus|(?:was |were )?(?:combined with|co-administered with)|in combination with')
 REGIMEN_LIST_SEPARATOR = re.compile(r',|、|和|与|及|and')
 REGIMEN_LIST_END = re.compile(r'\s*(?:联合(?:使用|给药|治疗|方案)|联用|合用|(?:were |was )?(?:administered|given) together\b)')
 SEPARATE_COURSES = re.compile(r'先后|改用|另行|\b(?:instead|followed by|separate courses?)\b')
+HELD_REGIMEN_PREFIX = re.compile(r'(?<!未)(?:暂缓|暂停)(?:使用|服用|给药|联合)?\s*$')
 EPISODE_NON_ADMINISTRATION = re.compile(
-    r'(?:未曾|尚未|从未|未实际|未)(?:使用|服用|接受|给药|开始|启动|联合|合用|联用)|并非联合|'
-    r'(?:拟|计划|建议)(?:使用|服用|接受|给药|开始|启动|联合|合用|联用)|'
+    r'(?:未曾|尚未|从未|未实际|未|拟|计划|建议)(?:使用|服用|接受|给药|开始|启动|联合|合用|联用)|并非联合|'
     r'\b(?:never|not(?: yet)?) (?:used|taken|given|administered|started|received|combined)\b|'
     r'\b(?:proposed|planned) (?:use|treatment|regimen|only|but (?:deferred|withheld))\b')
 UNRECORDED_EPISODE_VALUE = re.compile(r'(?:未记录|未记载|无记录|未记录的(?:用药|药物)|not (?:recorded|documented))(?:[(:].*)?')
@@ -273,14 +276,15 @@ def _reported_component_pattern(name):
 
 
 def _records_combination(clause, matches):
-    if SEPARATE_COURSES.search(clause):
-        return False
     occurrences = sorted((match.start(), match.end(), index)
                          for index, group in enumerate(matches) for match in group)
     size = len(matches)
     for i in range(len(occurrences) - size + 1):
         adjacent = occurrences[i:i + size]
         if len({row[2] for row in adjacent}) != size:
+            continue
+        end = adjacent[-1][1]
+        if SEPARATE_COURSES.search(clause[:end] + clause[end:].partition(',')[0]):
             continue
         links = [REGIMEN_ADMINISTRATION.sub('', clause[left[1]:right[0]].strip())
                  for left, right in zip(adjacent, adjacent[1:])]
@@ -289,6 +293,19 @@ def _records_combination(clause, matches):
                 and REGIMEN_LIST_END.match(clause, adjacent[-1][1])):
             return True
     return False
+
+
+def _episode_clauses(source):
+    for text in EPISODE_CLAUSE.split(source):
+        clause, *following = DATED_EPISODE_BOUNDARY.split(_normalized(text))
+        for later in following:
+            if EPISODE_DATE_END.search(clause):
+                # A list of dates can belong to the same administration sentence.
+                clause += ', ' + later
+            else:
+                yield clause
+                clause = later
+        yield clause
 
 
 def _missing_episode_value(value):
@@ -338,8 +355,10 @@ def treatment_episode_problems(value, patient_spans, *, require_reported_line=Fa
         patterns = [_reported_component_pattern(_normalized(row['name'])) for row in components]
         if not source_texts:
             continue  # Request-local reference validation handles missing/invalid P.
-        clauses = [_normalized(clause) for source in source_texts for clause in EPISODE_CLAUSE.split(source)]
-        matched = [(clause, [list(pattern.finditer(clause)) for pattern in patterns])
+        clauses = (clause for source in source_texts for clause in _episode_clauses(source))
+        matched = [(clause, [[match for match in pattern.finditer(clause)
+                              if not HELD_REGIMEN_PREFIX.search(clause[:match.start()])]
+                             for pattern in patterns])
                    for clause in clauses if not EPISODE_NON_ADMINISTRATION.search(clause)]
         course_clauses = [clause for clause, groups in matched if all(groups)
                           and (len(patterns) == 1 or _records_combination(clause, groups))]

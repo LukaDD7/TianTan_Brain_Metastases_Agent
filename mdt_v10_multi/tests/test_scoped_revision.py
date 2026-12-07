@@ -197,6 +197,64 @@ def test_local_revision_loads_hidden_dependents_before_withdrawal():
     assert revised.current_status == initial.current_status
 
 
+def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_answer():
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Preserve the synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{'action_id': 'A1', 'action': 'Review the observation.', 'kind': 'testing',
+                     'intent': 'consider', 'rationale': 'Verify the observation.', 'p_refs': ['P0001']}],
+        'uncertainties': ['Preserve the remaining uncertainty.'],
+    })
+    audit_refs = LocalReferences(draft=initial)
+    audit_label = audit_refs.by_path['current_status/0']
+    refs = LocalReferences(draft=initial, revision=True)
+    target = refs.by_path['current_status/0']
+    findings = refs.findings_view([AuditFinding(
+        target='actions/0', category='evidence', severity='major',
+        description='Clarify the scope of the synthetic observation.',
+        required_change=f'Clarify the action and also revise {audit_label}.',
+        repairable_with_current_sources=True,
+    )])
+    draft = refs.draft_view(initial)
+    payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
+               'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
+               'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
+    payload['revision_focus'] = revision_focus(draft, findings, payload)
+
+    def validate(edits):
+        revised = apply_revision(initial, edits)
+        validate_draft_structure(revised)
+        return revised
+
+    recovery = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True, validate=validate)
+    reply = {'edits': [
+        {'target': refs.by_path['actions/0'], 'finding_ids': ['F001'], 'reason': 'Clarify the action.',
+         'changes': {'rationale': 'Verify the observation against the original record.'}},
+        {'target': target, 'finding_ids': ['F001'], 'reason': 'Clarify the status.',
+         'changes': {'statement': 'The synthetic record includes an observation to verify.'}},
+    ]}
+    assert target not in recovery.contract.revision_targets
+    foreign_target = LocalReferences(draft=initial, revision=True).by_path['current_status/0']
+    for rejected_target in (audit_label, foreign_target):
+        foreign_reply = deepcopy(reply)
+        foreign_reply['edits'][1]['target'] = rejected_target
+        with pytest.raises(OutputValidationError, match='identify a visible item'):
+            recovery.submit(foreign_reply)
+    assert not recovery.revision_scope.extra
+    assert recovery.accepted_input is None
+
+    with pytest.raises(OutputValidationError, match='draft context is now included'):
+        recovery.submit(reply)
+    assert recovery.attempts[-1]['added_context'] == ['draft']
+    assert recovery.accepted_input is None
+    view = recovery.revision_scope.request_view(recovery.contract.schema)
+    assert next(item for item in view['items'] if item['target_id'] == target)['statement'] == initial.current_status[0].statement
+
+    revised = recovery.submit(reply)
+    assert revised.actions == [initial.actions[0].model_copy(update=reply['edits'][0]['changes'])]
+    assert revised.current_status == [initial.current_status[0].model_copy(update=reply['edits'][1]['changes'])]
+    assert revised.uncertainties == initial.uncertainties
+
+
 def action_replacements():
     return {'actions': {binding.action_id: {
         'prerequisites': [name for name, _ in binding.prerequisites],

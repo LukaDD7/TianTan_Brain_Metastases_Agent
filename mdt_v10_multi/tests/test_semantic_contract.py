@@ -205,6 +205,18 @@ def test_empty_treatment_episode_is_isolated_without_removing_documented_sibling
 
 @pytest.mark.parametrize('text,names,accept', [
     ('使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
+    ('暂停虚构丁药，具体：虚构甲药80mg ivgtt d1++虚构乙药50mg d1+虚构丙药。',
+     ('虚构甲药', '虚构乙药', '虚构丙药'), True),
+    ('尚未使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('暂缓使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('暂停使用虚构丁药，实际使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), True),
+    ('昨日已使用虚构甲药80mg ivgtt d1+虚构乙药，今日暂停使用。', ('虚构甲药', '虚构乙药'), True),
+    ('已使用虚构甲药+虚构乙药，随后另行使用虚构丙药。', ('虚构甲药', '虚构乙药'), True),
+    ('记录虚构甲药+虚构乙药先后给药。', ('虚构甲药', '虚构乙药'), False),
+    ('暂停虚构甲药，开始使用虚构乙药。', ('虚构甲药',), False),
+    ('未暂停使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
+    ('过敏史记录虚构甲药++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('使用虚构甲药80mg ivgtt d1++随后另行虚构乙药。', ('虚构甲药', '虚构乙药'), False),
     ('使用虚构甲药80mg d+虚构乙药4周期。', ('虚构甲药', '虚构乙药'), True),
     ('使用虚构甲药80mg d，随后另行虚构乙药4周期。', ('虚构甲药', '虚构乙药'), False),
     ('使用虚构甲药80mg ivgtt d1，随后改用虚构乙药。', ('虚构甲药', '虚构乙药'), False),
@@ -216,6 +228,27 @@ def test_episode_combination_respects_documented_dose_and_regimen_boundary(text,
     value = {'specialty_details': {'episodes': [
         {'p_refs': ['P0001'], 'components': [{'name': name} for name in names]}]}}
     problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}]))
+    assert bool(problems) is not accept
+
+
+@pytest.mark.parametrize('text,names,dates,accept', [
+    ('2026-01-03已使用虚构甲药80mg ivgtt d1+虚构乙药，2026-02-05暂停使用。',
+     ('虚构甲药', '虚构乙药'), ['2026-02-05'], False),
+    ('2026-01-03已使用虚构甲药+虚构乙药，随后于2026-02-05暂停使用。',
+     ('虚构甲药', '虚构乙药'), ['2026-02-05'], False),
+    ('2026-01-03已使用虚构甲药，2026-02复查。',
+     ('虚构甲药',), ['2026-02'], False),
+    ('2026-01-03尚未使用虚构甲药，2026-02-05已使用虚构乙药。',
+     ('虚构乙药',), ['2026-02-05'], True),
+    ('分别于2026-01-03，2026-02-05使用虚构甲药。',
+     ('虚构甲药',), ['2026-01-03', '2026-02-05'], True),
+])
+def test_episode_dates_stay_with_the_reported_course(text, names, dates, accept):
+    value = {'specialty_details': {'episodes': [{
+        'p_refs': ['P0001'], 'components': [{'name': name} for name in names],
+        'administration_dates_as_reported': dates,
+    }]}}
+    problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}], require_reported_line=True))
     assert bool(problems) is not accept
 
 

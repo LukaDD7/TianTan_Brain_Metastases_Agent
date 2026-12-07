@@ -638,6 +638,8 @@ class CandidateRecovery:
                 raise OutputValidationError('required source is missing from submitted content') from exc
             if wire and path[-1] in ('target','target_id'):
                 reason = 'use the exact reference attached to the applicable item in this request'
+            if wire and path == ('confirmed_pharmacy_actions',) and not self.contract.eligible_pharmacy_actions:
+                reason = 'This draft has no eligible pharmacy actions. Replace the list with [].'
             if (NARRATIVE_SCHEMA in get_args(nodes[path][0])
                     or issubclass(self.schema, ChairSynthesis)) and (
                     error['type'] == 'string_pattern_mismatch' and error.get('ctx', {}).get('pattern') == r'\S'
