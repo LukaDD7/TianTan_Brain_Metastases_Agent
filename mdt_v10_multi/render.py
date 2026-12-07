@@ -138,34 +138,19 @@ def _disposition_line(item):
                   item.p_refs, item.e_refs)
 
 
-def _item_lines(field, value):
-    if field == 'actions':
-        return _action_lines(value, research=True)
-    if field == 'timeline':
-        return [_patient_line(value)]
-    if field == 'decision_gaps':
-        return [_gap_line(value)]
-    if field == 'specialist_dispositions':
-        return [_disposition_line(value)]
-    if field == 'uncertainties':
-        return [_entry(value)]
-    return [_entry(value.statement + _action_refs(value), value.p_refs, value.e_refs)]
-
-
 def _revision_lines(edits, initial):
     for field in DRAFT_SECTIONS:
         for edit in getattr(edits, field):
             name = DRAFT_SECTION_NAMES[field]
             prior = getattr(initial, field)[edit.index] if edit.index is not None else None
             operation = '补充' if prior is None else '撤回' if edit.replacement is None else '修订'
+            action_id = getattr(edit.replacement or prior, 'action_id', None)
             location = f'（原稿第 {edit.index + 1} 项）' if prior is not None else ''
+            if action_id:
+                location = f'（{action_id}）'
             addressed = (' · 上一轮待处理问题 ' + '、'.join(str(i + 1) for i in edit.finding_indices)
                          if edit.finding_indices else '')
             yield _entry(f'{operation}{name}{location}。{edit.reason}{addressed}')
-            for label, value in [('原文', prior), ('改为', edit.replacement)]:
-                if value is not None:
-                    yield f'  - {label}'
-                    yield from ('    ' + line for line in _item_lines(field, value))
     if edits.no_action_reason:
         yield _entry('无法形成行动的临床理由 · ' + edits.no_action_reason)
 
@@ -270,6 +255,9 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
         lines.extend(map(_patient_line, report.timeline))
 
+    if research:
+        _section(lines, '## 当前稿重点待核', _findings(
+            item for item in report.audit_findings or () if item.scope == 'decision' and item.severity in {'critical', 'major'}))
     lines.extend(['', '## MDT 综合决策', ''])
     if report.decision:
         decision = report.decision
@@ -289,8 +277,6 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         _section(lines, '### 专科意见处置', map(_disposition_line, report.specialist_dispositions))
     else:
         _section(lines, '### 药学变更复核', _delta_check_lines(report))
-        _section(lines, '### 当前稿重点待核', _findings(
-            item for item in report.audit_findings or () if item.scope == 'decision' and item.severity in {'critical', 'major'}))
 
     for run in report.specialists:
         record, opinion = run.record, run.opinion
@@ -299,6 +285,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             lines.extend(['', '该专业意见缺席，涉及该科的判断仍需临床核查。'])
             continue
         if research:
+            if any(item.stage == record.role for item in report.isolated_items):
+                lines.extend(['', '本科部分交接。待核条目见已隔离的提交。'])
             scope = f'specialists/{record.role}'
             _section(lines, '### 有待核对的专科条目', _findings(item for item in report.audit_findings or ()
                      if item.target == scope or item.target.startswith(scope + '/')))
@@ -319,6 +307,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             for item in report.isolated_items))
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
+            lines.extend(['', '逐项修改见[本稿修订记录](revision_edits.json)。'])
         for review in report.review_history:
             label = '初审' if review.execution.stage == 'evidence_auditor' else '重审'
             lines.extend(['', f'## 独立{label}', '', f'{STATUS_NAMES[review.execution.execution_status]} · 稿名指纹 `{review.draft_sha256}`'])
