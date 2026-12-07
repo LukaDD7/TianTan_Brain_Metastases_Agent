@@ -33,7 +33,8 @@ def valid_probe_result(body):
         return {'evidence_tasks':[{'role':'shared','query':'colour','provider':'guideline','corpus_ids':['swatch-index'],
                                      'p_refs':['P0001']}]}
     if name == 'FieldCorrections':
-        return {'edit_1':'RX001'}
+        return {'edit_1': {'target': 'RX001', 'status': 'unreviewed',
+                           'assessment': 'The mint token needs review.', 'p_refs': ['P0003']}}
     details = {}
     if name == 'PharmacyAssessment':
         details = {'checks':[{'target':'RX001','status':'unreviewed','assessment':'Assess the imaginary token reconciliation.','p_refs':['P0003']}]}

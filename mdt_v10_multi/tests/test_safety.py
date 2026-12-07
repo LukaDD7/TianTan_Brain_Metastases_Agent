@@ -2,9 +2,9 @@ import pytest
 
 from mdt_v10.llm import LLMCallError
 from mdt_v10_multi.budget import INITIAL_STAGES
-from mdt_v10_multi.models import PatientFinding
+from mdt_v10_multi.models import IsolatedItem, OncologyAssessment, PatientFinding, RoleExecutionRecord, SpecialistRun
 from mdt_v10_multi.pipeline import digest, run_mdt
-from mdt_v10_multi.safety import observations_have_instruction, source_observations
+from mdt_v10_multi.safety import observations_have_instruction, publish_specialist, source_observations
 from mdt_v10_multi.validation import molecular_result_problems
 
 from test_evidence import PlannedProvider, action, candidate, manifest
@@ -138,6 +138,20 @@ def test_unsupported_specific_radiation_parameter_does_not_render(tmp_path):
     assert '8 Gy' not in (result.run_dir / 'report.md').read_text()
 
 
+def test_withheld_only_radiation_plan_still_finalizes_both_reports(tmp_path):
+    plan = {'technique': 'SRS 8 Gy', 'target': 'fixture marker', 'p_refs': ['P0001']}
+    provider = ScriptedProvider({'radiation': [{
+        'role': 'radiation', 'execution_status': 'completed', 'specialty_details': {'plans': [plan]},
+    }]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
+    published = read(result, 'report.json')['specialists'][4]['opinion']
+    research = read(result, 'drafts/research_review.json')['specialists'][4]['opinion']
+    assert published['specialty_details']['plans'] == []
+    assert published['limitations']
+    assert research['specialty_details']['plans'][0]['technique'] == plan['technique']
+    assert plan['technique'] not in (result.run_dir / 'report.md').read_text()
+
+
 def test_default_actions_require_the_correct_number_and_complete_unit():
     from mdt_v10_multi.models import ActionProposal
     from mdt_v10_multi.safety import action_needs_limitation
@@ -160,6 +174,38 @@ def test_default_actions_require_the_correct_number_and_complete_unit():
     followup = proposal.model_copy(update={'kind': 'followup', 'parameters': [proposal.parameters[0].model_copy(
         update={'value': '2-3', 'unit': '个月'})]})
     assert not action_needs_limitation(followup, evidence, None)
+
+
+@pytest.mark.parametrize(('excerpt', 'value', 'unit', 'supported'), [
+    ('The source gives 2,750 mg.', '750', 'mg', False),
+    ('The source gives 2,750 mg.', '2750', 'mg', True),
+    ('The source gives 2750 mg.', '2,750', 'mg', True),
+    ('The source gives 2\u202f750 mg.', '750', 'mg', False),
+    ('The source gives 2\u00a0750 mg.', '2\u2009750', 'mg', True),
+    ('The source gives 20 Gy to 25 Gy.', '20–25', 'Gy', True),
+    ('The source gives 20–25 Gy.', '20–25', 'Gy', True),
+    ('The source gives 20 Gy to 25 Gy.', '20', 'Gy', False),
+    ('The source gives 20 Gy to 25 Gy.', '25', 'Gy', False),
+    ('The source gives 20 Gy to 25 cGy.', '20–25', 'Gy', False),
+    ('The source gives 20 Gy / 5 fractions.', '20', 'Gy', True),
+    ('The source gives 20 mg per kilogram.', '20', 'mg', False),
+    ('The source gives 20 mg per kilogram.', '20', 'mg per kilogram', True),
+    ('The source gives 20 mg·kg−1.', '20', 'mg', False),
+    ('The source gives 20 mg·kg−1.', '20', 'mg·kg−1', True),
+    ('The source gives 20 mg/5 mL.', '20', 'mg', False),
+])
+def test_execution_quantity_preserves_the_whole_value_and_unit(excerpt, value, unit, supported):
+    from types import SimpleNamespace
+
+    from mdt_v10_multi.models import ActionProposal
+    from mdt_v10_multi.safety import action_needs_limitation, action_quantity_problems
+
+    evidence = {'E0001': SimpleNamespace(excerpt=excerpt, publication_date=None)}
+    parameter = {'name': 'fixture quantity', 'value': value, 'unit': unit, 'e_refs': ['E0001']}
+    proposed = ActionProposal.model_validate({**action(candidate()), 'kind': 'supportive', 'e_refs': ['E0001'],
+                                             'parameters': [parameter], 'pharmacy_review_status': 'reviewed'})
+    assert action_needs_limitation(proposed, evidence, None, {}) is (not supported)
+    assert bool(list(action_quantity_problems(proposed.model_dump(), (), evidence, {}))) is (not supported)
 
 
 @pytest.mark.parametrize('target', ['specialists/primary_oncology', 'report'])
@@ -343,7 +389,9 @@ def test_unstructured_action_in_gap_and_specialist_prose_stays_in_research(tmp_p
     assert instruction in (result.run_dir / 'drafts/research_review.md').read_text()
 
 
-@pytest.mark.parametrize('deadline', ['Repeat testing after 17 days.', 'Recheck the fixture marker in 17 days.'])
+@pytest.mark.parametrize('deadline', ['Repeat testing after 17 days.', 'Recheck the fixture marker in 17 days.',
+                                     'Follow-up imaging is planned in 17 days.', 'Plan for follow-up MRI in 17 days.',
+                                     'Follow up with MRI in 17 days.', '建议17天后复查影像。'])
 def test_chair_publication_withholds_only_unsafe_rows_and_linked_actions(tmp_path, deadline):
     historical = {'statement': '2026-01-01: past fixture exposure was 21 mg.', 'p_refs': ['P0003']}
     directive = 'Apply 137 Gy immediately.'
@@ -372,7 +420,11 @@ def test_chair_publication_withholds_only_unsafe_rows_and_linked_actions(tmp_pat
                                {**gap, 'decision_branch': withheld_proposal}],
              'uncertainties': [withheld_proposal]}
     patient = PATIENT + (historical['statement'] + '\r\nThe past observation lasted 17 days.\r\n').encode()
-    result = run_mdt(patient, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
+    imaging = ScriptedProvider().reply('imaging', {})
+    imaging['patient_findings'] = [repeated, historical]
+    imaging['assessment'].extend((repeated, unsupported_timing))
+    provider = ScriptedProvider({'orchestrator': [draft], 'imaging': [imaging]})
+    result = run_mdt(patient, config(), output_root=tmp_path, provider=provider)
     selected = read(result, 'drafts/initial.json')
     research = read(result, 'drafts/research_review.json')
     assert result.report.status == 'restricted' and result.report.review_status == 'reviewed'
@@ -386,6 +438,9 @@ def test_chair_publication_withholds_only_unsafe_rows_and_linked_actions(tmp_pat
     assert [row.missing_information for row in decision.decision_gaps] == [gap['missing_information']]
     rendered = (result.run_dir / 'report.md').read_text()
     assert all(item not in rendered for item in (directive, deadline, withheld_proposal))
+    assert [row.statement for row in result.report.specialists[0].opinion.patient_findings] == [historical['statement']]
+    assert [row['statement'] for row in research['specialists'][0]['opinion']['assessment']] == [
+        'imaging fixture opinion', withheld_proposal, deadline]
     assert all(any(path in item for item in result.report.limitations)
                for path in ('current_status/1', 'current_status/3', 'timeline/1', 'timeline/3',
                             'sequence/1', 'decision_gaps/1'))
@@ -396,19 +451,170 @@ def test_a_local_prose_issue_leaves_the_unrelated_linked_action_and_history(tmp_
     history = {'statement': '2026-01-01: 既往持续口服试验品21 mg。', 'p_refs': ['P0003']}
     future = {'statement': '口服试验品21 mg。', 'p_refs': ['P0003']}
     unsupported = {'statement': 'Reported historical fixture exposure is 92 mg.', 'p_refs': ['P0001']}
+    bare_order = 'Please prescribe the fictional drug immediately.'
     draft = {'current_status': [status, history, future],
              'timeline': [history, unsupported],
              'actions': [{'action_key': 'safe', 'action': 'Review original images',
                           'rationale': 'Review the available fixture records.', 'kind': 'testing',
-                          'intent': 'consider', 'p_refs': ['P0001']}],
+                          'intent': 'consider', 'p_refs': ['P0001']},
+                         {'action_key': 'orders', 'action': 'Review the archived visit', 'rationale': bare_order,
+                          'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}],
+             'sequence': [{'statement': bare_order, 'action_refs': ['safe'], 'p_refs': ['P0001']}],
              'uncertainties': ['Apply 137 Gy immediately.'], 'no_action_reason': None}
     patient = PATIENT + (history['statement'] + '\r\n').encode()
-    result = run_mdt(patient, config(), output_root=tmp_path, provider=ScriptedProvider({'orchestrator': [draft]}))
+    imaging = ScriptedProvider().reply('imaging', {})
+    imaging['assessment'].extend({'statement': text, 'p_refs': ['P0001']}
+                                 for text in ('Apply 137 Gy immediately.', bare_order))
+    provider = ScriptedProvider({'orchestrator': [draft], 'imaging': [imaging]})
+    result = run_mdt(patient, config(), output_root=tmp_path, provider=provider)
     assert result.report.status == 'restricted'
     assert [row.action_id for row in result.report.decision.actions] == ['A1']
+    assert not result.report.decision.sequence
+    assert bare_order not in (result.run_dir / 'report.md').read_text()
+    assert bare_order in (result.run_dir / 'drafts/research_review.md').read_text()
     assert [row.statement for row in result.report.decision.current_status] == [status['statement'], history['statement']]
     assert [row.statement for row in result.report.timeline] == [history['statement']]
     assert not result.report.decision.uncertainties
+    assert [row.statement for row in result.report.specialists[0].opinion.assessment] == ['imaging fixture opinion']
+    assert result.report.specialists[3].opinion.assessment[0].statement == 'neurosurgery fixture opinion'
+
+
+def test_scoped_audit_issue_preserves_other_specialty_interpretations(tmp_path):
+    provider = RevisingProvider({'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S002',
+                                'repairable_with_current_sources': False}]}]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
+    assert result.report.status == 'restricted' and result.report.decision is None
+    assert result.report.review_status == 'major_findings'
+    assert result.report.specialists[0].opinion.assessment == []
+    assert result.report.specialists[3].opinion.assessment[0].statement == 'neurosurgery fixture opinion'
+    assert read(result, 'drafts/research_review.json')['specialists'][0]['opinion']['assessment']
+
+
+def test_withheld_medication_does_not_reappear_as_a_prose_instruction(tmp_path):
+    instruction = 'Start FictionalDrug now.'
+    recommendation = 'FictionalDrug is recommended.'
+    continuation = '虚构胶囊可继续使用。'
+    passive = ('FictionalDrug may be continued.', 'FictionalDrug 可以继续使用。',
+               'FictionalDrug can safely be continued.', 'Avoid discontinuation of FictionalDrug.',
+               'Continue the established regimen, including FictionalDrug.')
+    followup = 'MRI follow-up in 17 days.'
+    history = '既往持续使用虚构胶囊（FictionalDrug，口服胶囊）。另有折纸口服胶囊（FictionalDrug，口服胶囊）。'
+    independent = '建议使用已有记录查对其他口服胶囊。'
+    avoid = '避免按照旧记录恢复 FictionalDrug'
+    imaging = ScriptedProvider().reply('imaging', {})
+    imaging['patient_findings'] = [{'statement': row, 'p_refs': ['P0003']} for row in (instruction, history)]
+    imaging['assessment'].extend({'statement': row, 'p_refs': ['P0001']}
+                                 for row in (instruction, recommendation, continuation, followup))
+    draft = ScriptedProvider().reply('orchestrator', {})
+    draft['current_status'].append({'statement': continuation, 'p_refs': ['P0001']})
+    draft['uncertainties'] = [recommendation, followup, 'Clarify the documented comparison scan.']
+    draft['no_action_reason'] = None
+    draft['actions'] = [
+        {'action_key': 'retained', 'action': 'Review original images', 'kind': 'testing',
+         'intent': 'consider', 'rationale': independent, 'p_refs': ['P0001']},
+        {'action_key': 'unreviewed', 'action': 'Propose unreviewed systemic treatment', 'kind': 'systemic',
+         'intent': 'consider', 'rationale': 'Fixture drug proposal.', 'p_refs': ['P0001'],
+         'components': [{'name': 'FictionalDrug'}]},
+        {'action_key': 'echo', 'action': 'Review laboratory documentation', 'kind': 'testing',
+         'intent': 'consider', 'rationale': continuation, 'p_refs': ['P0001']},
+        {'action_key': 'avoid', 'action': avoid, 'kind': 'testing', 'intent': 'avoid',
+         'rationale': '核对既往用药资料。', 'p_refs': ['P0001']},
+        {'action_key': 'contradictory', 'action': 'Avoid resuming FictionalDrug, then start FictionalDrug',
+         'kind': 'testing', 'intent': 'avoid', 'rationale': 'Review the chart.', 'p_refs': ['P0001']},
+        *[{'action_key': f'passive_{i}', 'action': f'Review clinical record {i}', 'kind': 'testing',
+           'intent': 'consider', 'rationale': text, 'p_refs': ['P0001']} for i, text in enumerate(passive)],
+    ]
+    def unreviewed_delta(context):
+        target, = context['pharmacy_targets']
+        return {'checks': [{'target': target['id'], 'status': 'unreviewed',
+                            'assessment': 'The fixture has no applicable medication evidence.',
+                            'p_refs': target['p_refs']}]}
+
+    result = run_mdt(PATIENT + history.encode(), config(), output_root=tmp_path,
+                     provider=ScriptedProvider({'orchestrator': [draft], 'imaging': [imaging],
+                                                'pharmacy_delta': [unreviewed_delta]}))
+    assert result.report.status == 'restricted'
+    assert [row.action_id for row in result.report.decision.actions] == ['A1', 'A4']
+    assert result.report.decision.uncertainties == ['Clarify the documented comparison scan.']
+    assert [row.statement for row in result.report.specialists[0].opinion.patient_findings] == [history]
+    for name in ('report.md', 'report.json'):
+        rendered = (result.run_dir / name).read_text()
+        assert not any(item in rendered for item in (instruction, recommendation, continuation, followup, *passive))
+        assert avoid in rendered and independent in rendered
+    research = (result.run_dir / 'drafts/research_review.md').read_text()
+    assert all(item in research for item in (instruction, recommendation, continuation, history, followup))
+
+
+@pytest.mark.parametrize('represented', [True, False])
+def test_contrast_exposure_awaiting_review_is_not_published_as_prose(tmp_path, represented):
+    recommendations = ('MRI with contrast is recommended.', 'Repeat MRI with contrast is recommended.',
+                       '建议行增强头颅 MRI。', 'Perform a brain MRI with contrast.', 'MRI with contrast should be obtained.',
+                       'MRI with intravenous contrast is recommended.', 'Brain MRI with and without contrast is recommended.',
+                       'MRI w/ contrast is recommended.', 'Postcontrast MRI is recommended.',
+                       'MRI with contrast, after verification, should be obtained.')
+    record_review = 'Review the archived Contrast-enhanced MRI record.'
+    draft = ScriptedProvider().reply('orchestrator', {})
+    draft['no_action_reason'] = None
+    draft['actions'] = [
+        *[{'action_key': f'echo_{i}', 'action': f'Check fixture result {i}', 'kind': 'testing',
+           'intent': 'consider', 'rationale': statement, 'p_refs': ['P0001']}
+          for i, statement in enumerate(recommendations)],
+        {'action_key': 'record', 'action': record_review, 'kind': 'testing', 'intent': 'consider',
+         'rationale': 'Verify the existing record date.', 'p_refs': ['P0001']},
+    ]
+    if represented:
+        draft['actions'].insert(0, {
+            'action_key': 'withheld', 'action': 'Perform the fixture scan', 'kind': 'testing', 'intent': 'consider',
+            'rationale': 'Fixture safety check.', 'p_refs': ['P0001'],
+            'procedure': {'name': 'Contrast-enhanced MRI', 'pharmacy_risk': 'contrast'},
+        })
+    draft['uncertainties'] = [recommendations[0], 'Confirm the date of the separate CT.']
+    imaging = ScriptedProvider().reply('imaging', {})
+    imaging['assessment'] = [{'statement': statement, 'p_refs': ['P0001']} for statement in (*recommendations, record_review)]
+
+    def unsafe_delta(context):
+        target, = context['pharmacy_targets']
+        return {'checks': [{'target': target['id'], 'status': 'unsafe',
+                            'assessment': 'A synthetic safety prerequisite failed.',
+                            'p_refs': target['p_refs']}]}
+
+    provider = ScriptedProvider({'orchestrator': [draft], 'imaging': [imaging], 'pharmacy_delta': [unsafe_delta]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
+    assert ('pharmacy_delta' in [stage for stage, *_ in provider.requests]) == represented
+    assert result.report.status == 'restricted'
+    assert [row.action for row in result.report.decision.actions] == [record_review]
+    assert result.report.decision.uncertainties == ['Confirm the date of the separate CT.']
+    for name in ('report.md', 'report.json'):
+        rendered = (result.run_dir / name).read_text()
+        assert record_review in rendered
+        assert all(statement not in rendered for statement in recommendations)
+    research = (result.run_dir / 'drafts/research_review.md').read_text()
+    assert all(statement in research for statement in recommendations)
+
+
+def test_isolated_treatment_history_does_not_reappear_in_specialist_prose():
+    planned = '拟使用虚构药物。'
+    received = '患者已接受虚构药物。'
+    independent = '胸部和颅内需要分别评估。'
+    patient = {'P0001': planned, 'P0002': '合成胸部随访。'}
+    role = 'primary_oncology'
+    opinion = OncologyAssessment(role=role, execution_status='completed', specialty_details={}, assessment=[
+        {'statement': received, 'p_refs': ['P0001']},
+        {'statement': independent, 'p_refs': ['P0002']},
+    ], patient_findings=[
+        {'statement': received, 'p_refs': ['P0001']},
+        {'statement': planned, 'p_refs': ['P0001']},
+        {'statement': independent, 'p_refs': ['P0002']},
+    ])
+    record = RoleExecutionRecord(role=role, stage=role, execution_status='completed', elapsed_seconds=0,
+        candidate_integrity='partial', isolated_items=[IsolatedItem(stage=role, location='specialty_details/episodes/0',
+            reason='The cited material records a planned treatment.', submitted_json='{"p_refs":["P0001"]}')])
+    published, _ = publish_specialist(SpecialistRun(record=record, opinion=opinion), allow_interpretations=True,
+                                     patient=patient, affected_targets=(), withheld_actions=())
+    assert [row.statement for row in published.opinion.assessment] == [independent]
+    assert [row.statement for row in published.opinion.patient_findings] == [planned, independent]
+    assert [row.statement for row in opinion.assessment] == [received, independent]
+    assert [row.statement for row in opinion.patient_findings] == [received, planned, independent]
 
 
 @pytest.mark.parametrize('intent', ['defer', 'avoid', 'conditional'])

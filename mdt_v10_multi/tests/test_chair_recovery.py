@@ -98,8 +98,14 @@ def synthesis():
     }
 
 
-def recovery(validate=None, *, proposal_key='radiation_proposal'):
+def recovery(validate=None, *, proposal_key='radiation_proposal', evidence=True):
     binding = payload()
+    if not evidence:
+        binding['evidence'] = []
+        for upstream in binding['upstream_opinions']:
+            for judgment in upstream['opinion']['assessment'] + upstream['opinion']['proposed_actions']:
+                judgment['e_refs'] = []
+                judgment.pop('parameters', None)
     binding['independent_judgments'][2]['judgment_key'] = proposal_key
     refs = LocalReferences()
     refs.add('specialists/radiation/proposed_actions/0', 'S005')
@@ -141,7 +147,7 @@ def test_canonical_inheritance_uses_visible_accepted_sources_with_original_paths
         assemble_chair_draft(synthesis(), binding)
 
 
-def test_dynamic_schema_limits_only_judgment_keys_and_preserves_local_action_keys():
+def test_dynamic_schema_limits_sources_and_judgment_keys_and_preserves_local_action_keys():
     assert STAGES['orchestrator'] is ChairSynthesis
     assert 'independent_judgments' in CHAIR_INPUT
     rec = recovery()
@@ -156,7 +162,9 @@ def test_dynamic_schema_limits_only_judgment_keys_and_preserves_local_action_key
     action = schema['$defs']['ChairAction']['properties']
     assert 'enum' not in json.dumps(action['depends_on'])
     assert 'enum' not in json.dumps(schema['$defs']['UnresolvedIssue']['properties']['action_keys'])
-    for private_field in ('basis_refs', 'p_refs', 'e_refs', 'action_id', 'parameters',
+    assert set(schema['$defs']['OverallAssessment']['properties']) == {'statement', 'p_refs', 'e_refs'}
+    assert {'p_refs', 'e_refs'}.isdisjoint(action)
+    for private_field in ('basis_refs', 'action_id', 'parameters',
                           'pharmacy_conditions', 'pharmacy_change', 'pharmacy_match'):
         assert f'"{private_field}"' not in json.dumps(schema)
 
@@ -195,6 +203,50 @@ def test_valid_chair_returns_canonical_draft_and_serializable_assembly_receipt()
     assert rec.attempts[-1]['semantic_validation']['status'] == 'PASS'
     json.dumps(rec.assembly_result.model_dump(mode='json'), ensure_ascii=False)
     assert raw == original
+
+
+def test_chair_overview_binds_only_visible_patient_and_evidence_references():
+    raw = synthesis()
+    overview = dict(raw['overall_assessment'], p_refs=['P0001'], e_refs=['E0001'])
+    raw['overall_assessment'] = overview
+    rec = recovery()
+    status = rec.submit(raw).current_status[0]
+    assert status.source_status is None
+    assert status.p_refs == ['P0001'] and status.e_refs == ['E0001']
+    assert rec.provenance['current_status/0'] == 'direct'
+
+    for field, invalid in [('p_refs', 'P9999'), ('e_refs', 'E9999'), ('e_refs', 'P0001')]:
+        invalid_row = {**raw, 'overall_assessment': {**overview, field: [invalid]}}
+        with pytest.raises(ValidationError):
+            rec.contract.schema.model_validate(invalid_row)
+
+
+@pytest.mark.parametrize('evidence,patient_refs,evidence_refs,fixed_evidence', [
+    (False, ['P0001', 'P0001'], ['E0001'], []),
+    (True, ['P9999'], ['E9999'], ['E0001']),
+    (True, ['P0001', 'P0001'], ['E0001', 'E0001'], ['E0001']),
+])
+def test_chair_repairs_references_without_reopening_unrelated_fields(evidence, patient_refs, evidence_refs, fixed_evidence):
+    raw = synthesis()
+    overview = raw['overall_assessment']
+    overview.update(p_refs=patient_refs, e_refs=evidence_refs)
+    original = deepcopy(raw)
+    rec = recovery(evidence=evidence)
+    patient_path = ('overall_assessment', 'p_refs')
+    evidence_path = ('overall_assessment', 'e_refs')
+
+    with pytest.raises(LocalError) as caught:
+        rec.submit(raw)
+    assert paths(caught) == {patient_path, evidence_path}
+    edits = {problem.path: f'edit_{i}' for i, problem in enumerate(rec.repair.issues, 1)}
+    result = rec.submit({edits[patient_path]: ['P0001'], edits[evidence_path]: fixed_evidence},
+                        repair=rec.repair, last=True)
+
+    expected = deepcopy(original)
+    expected['overall_assessment'].update(p_refs=['P0001'], e_refs=fixed_evidence)
+    assert rec.merged == expected and raw == original
+    assert result.current_status[0].p_refs == ['P0001']
+    assert result.current_status[0].e_refs == fixed_evidence
 
 
 def test_simultaneous_dynamic_dag_and_degenerate_errors_are_all_located():
@@ -324,6 +376,33 @@ def test_last_resort_isolation_removes_unknown_dependency_and_its_descendants():
     assert [json.loads(item.submitted_json) for item in rec.isolated] == original['actions'][1:]
     assert rec.attempts[-1]['status'] == 'partial'
     assert raw == original
+
+
+def test_chair_isolation_preserves_issue_links_across_validation_passes():
+    raw = synthesis()
+    raw['actions'][1].update(depends_on=[], coordination=None)
+    raw['actions'].extend([
+        {**raw['actions'][0], 'action': '核对记录中报告的照射范围'},
+        {**raw['actions'][0], 'action_key': 'comparison', 'action': '调取对照影像'},
+    ])
+    raw['unresolved_issues'][0]['action_keys'] = ['collect', 'review', 'comparison']
+
+    def validate(draft):
+        for index, row in enumerate(draft.actions):
+            if row.action == '评估立体定向放射治疗':
+                raise LocalError(Problem(('actions', index, 'parameters'), 'Additional source check failed.',
+                                         isolate=('actions', index)))
+        return draft
+
+    rec = recovery(validate)
+    result = rec.submit(raw, last=True)
+
+    assert rec.action_mapping == {'comparison': 'A1'}
+    assert result.decision_gaps[0].action_ids == ['A1']
+    assert {item.location for item in rec.isolated} == {'actions/0', 'actions/1', 'actions/2'}
+    assert [path for path in rec.final_fields if path[:3] == ['unresolved_issues', 0, 'action_keys']] == [
+        ['unresolved_issues', 0, 'action_keys', 2],
+    ]
 
 
 def test_isolating_every_action_never_invents_a_no_action_decision():

@@ -25,7 +25,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACE_ROOT = REPO_ROOT / "workspace" / "traces" / "batch_runs"
-DEFAULT_TEXT_MODEL = "boyue/deepseek-v4-pro-0813"
+DEFAULT_TEXT_MODEL = "boyue/deepseek-v4-pro"
 COMPLETED_CASE_STATUSES = {
     "gates_passed",
     "completed_with_warnings",

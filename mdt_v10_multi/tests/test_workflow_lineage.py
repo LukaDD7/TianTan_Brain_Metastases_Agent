@@ -388,6 +388,64 @@ def test_delta_context_resolves_prior_rx_without_accepting_them_as_new_targets(t
     assert not wire.is_valid(arguments)
 
 
+@pytest.mark.parametrize('correction', ['unavailable', 'target_only', 'new_check', 'canonical_collision'])
+def test_revised_delta_checks_cannot_be_rebound_by_editing_the_target(tmp_path, monkeypatch, correction):
+    from jsonschema import Draft202012Validator
+
+    old_checks = {}
+    current_check = {}
+    fresh_assessment = '已按本稿核对；安全前提仍缺原始依据。'
+
+    def reply_with_stale_target(stage, number, body, context, value):
+        if stage == 'orchestrator':
+            add_chair_target(stage, number, body, context, value)
+            value['actions'][-1]['prerequisites'] = ['既有安全前提。']
+        elif stage == 'pharmacy_delta' and number == 1:
+            old_checks.update(value)
+        elif stage == 'pharmacy_delta' and number == 2:
+            schema = body['tools'][0]['function']['parameters']
+            assert not Draft202012Validator(schema).is_valid(old_checks)
+            assert context['pharmacy_targets'][0]['prerequisites'] == ['修订后不同的安全前提。']
+            current_check.update(value['checks'][0], assessment=fresh_assessment)
+            if correction == 'canonical_collision':
+                stale = {**old_checks['checks'][0], 'target': 'chair_delta/actions/A2/components/0'}
+                return {'checks': [stale, current_check]}
+            return old_checks
+        elif stage == 'pharmacy_delta':
+            parameters = body['tools'][0]['function']['parameters']
+            repair = Draft202012Validator(parameters)
+            field, = parameters['properties']
+            assert repair.is_valid({field: current_check})
+            assert not repair.is_valid({field: current_check['target']})
+            if correction == 'new_check':
+                return {field: current_check}
+            if correction == 'target_only':
+                return {field: current_check['target']}
+            return httpx.Response(401)
+        elif stage == 'revise':
+            action = context['draft_to_revise']['actions'][1]
+            replacement = {key: action[key] for key in ('action', 'rationale', 'kind', 'intent', 'p_refs', 'components')}
+            value['actions'] = [{'target_id': action['target_id'], 'reason': '修正合成条件。',
+                'replacement': {**replacement, 'prerequisites': ['修订后不同的安全前提。']}}]
+        elif stage == 're_review':
+            assert 'A2' not in context['eligible_pharmacy_action_ids']
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply_with_stale_target)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['pharmacy_delta'] == 3
+    receipt = read(run, 'roles/pharmacy_delta/round_002/record.json')
+    assert (receipt['candidate_integrity'] == 'full') == (correction == 'new_check')
+    if correction != 'new_check':
+        assert [row['location'] for row in receipt['isolated_items']] == ['checks/0']
+    assert run.report.selected_review_stage == 're_review'
+    research = read(run, 'drafts/research_review.json')
+    assert run.report.selected_draft_sha256 == read(run, 'drafts/revision_review.json')['draft_sha256']
+    assert research['decision']['actions'][1]['pharmacy_review_status'] == 'unreviewed'
+    assert [row['assessment'] for row in research['pharmacy_delta_checks']] == (
+        [fresh_assessment] if correction in {'new_check', 'canonical_collision'} else [])
+
+
 def test_tool_receipts_order_work_on_both_sides_of_prepare(complete_run):
     run, _ = complete_run
     execution = read(run, 'execution.json')

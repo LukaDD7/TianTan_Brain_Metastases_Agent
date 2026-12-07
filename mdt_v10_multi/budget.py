@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import time
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
@@ -338,21 +338,29 @@ class StageBoyue(BoyueProvider):
             repeated_references = repeating_reference_list(value)
             if repeated_references:
                 receipt['repeating_reference_list'] = repeated_references
-                invalid_reason = 'provider repeated source references at scale; use a smaller structured submission'
+                if usable and not invalid_reason:
+                    # Completed replies can preserve the distinct references exactly.
+                    # Keep the provider envelope intact and validate the resulting candidate normally.
+                    value = deepcopy(value)
+                    repeating_reference_list(value, collapse=True)
+                    receipt['source_references_collapsed'] = True
+                else:
+                    invalid_reason = 'provider repeated source references at scale; use a smaller structured submission'
         model = envelope.get('model')
         return ProviderResponse(value=value if usable and not invalid_reason else None, usage=usage,
                                 model_name=transport.safe_id(model, self.api_key), finish_reason=finish_reason,
-                                invalid_reason=invalid_reason, stop_recovery=repeated_references is not None,
+                                invalid_reason=invalid_reason, stop_recovery=bool(repeated_references and invalid_reason),
                                 malformed_tool_name=malformed_tool_name,
                                 unusable_patch_arguments=arguments if malformed_tool_name else None)
 
 
-def repeating_reference_list(value):
+def repeating_reference_list(value, *, collapse=False):
     if isinstance(value, str):
         try:
             value = from_json(value, allow_partial=True)
         except (ValueError, RecursionError):
             return None
+    first = None
     remaining = [value]
     while remaining:
         node = remaining.pop()
@@ -360,13 +368,16 @@ def repeating_reference_list(value):
             for field in ('p_refs', 'e_refs'):
                 refs = node.get(field)
                 if isinstance(refs, list) and len(refs) >= 32 and all(isinstance(ref, str) for ref in refs):
-                    distinct = len(set(refs))
-                    if len(refs) >= 3 * distinct:
-                        return {'field': field, 'items': len(refs), 'distinct': distinct}
+                    distinct = list(dict.fromkeys(refs))
+                    if len(refs) >= 3 * len(distinct):
+                        first = first or {'field': field, 'items': len(refs), 'distinct': len(distinct)}
+                        if not collapse:
+                            return first
+                        node[field] = distinct
             remaining.extend(node.values())
         elif isinstance(node, list):
             remaining.extend(node)
-    return None
+    return first
 
 
 def _compact_schema(schema):

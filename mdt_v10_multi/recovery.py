@@ -55,8 +55,8 @@ def check_submission_identity(value):
             check_submission_identity(child)
 
 
-def check_error_shape(exc):
-    for error in exc.errors(include_url=False):
+def check_error_shape(exc, errors=None):
+    for error in exc.errors(include_url=False) if errors is None else errors:
         kind = error['type']
         if kind == 'extra_forbidden' or (kind.endswith('_type') or kind in ('literal_error', 'enum')) and contains_object(error.get('input')):
             raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema') from exc
@@ -264,7 +264,8 @@ class Repair:
                         self.applied_fields.append([*path, len(destination)])
                         destination.append(deepcopy(replacement_edit))
                 # Preserve JSON types in the merge and receipt (Python considers 1 and True equal).
-                elif name not in parent or json.dumps(parent[name], sort_keys=True) != json.dumps(replacement, sort_keys=True):
+                elif ((isinstance(parent, dict) and name not in parent)
+                      or json.dumps(parent[name], sort_keys=True) != json.dumps(replacement, sort_keys=True)):
                     parent[name] = deepcopy(replacement)
                     self.applied_fields.append(list(path))
         return candidate
@@ -501,6 +502,10 @@ class CandidateRecovery:
                 token = check.get('target') if isinstance(check, dict) else None
                 if isinstance(token, str) and token in contract.rx:
                     check['target'] = contract.paths[token]
+                elif self.stage == 'pharmacy_delta' and isinstance(check, dict):
+                    # Validate identities on the wire before comparing canonical targets.
+                    # An invalid wire label cannot collide with a valid sibling's bound ID.
+                    check['target'] = None
         if self.stage == 'orchestrator':
             self._hydrate_adoptions(value, problems)
         if self.stage in ('orchestrator', 'revise'):
@@ -572,10 +577,11 @@ class CandidateRecovery:
                     return path[:i+2]
         return None
 
-    def _field_errors(self, exc, nodes, *, wire):
-        check_error_shape(exc)
+    def _field_errors(self, exc, nodes, *, wire, errors=None):
+        errors = exc.errors(include_url=False) if errors is None else errors
+        check_error_shape(exc, errors)
         issues = []
-        for error in exc.errors(include_input=False, include_url=False):
+        for error in errors:
             path, reason = error['loc'], error['msg']
             if not path:
                 raise OutputValidationError(reason) from exc
@@ -813,9 +819,24 @@ class CandidateRecovery:
             # Never apply an edit with a failed target binding to a different original item.
             if not issues or self.stage != 'revise':
                 try:
-                    self.contract.validate_sources(typed)
+                    self.contract.validate_sources(typed, check_duplicates=not issues)
                     if self.contract.focused and not issues:
                         self._check_focused_coverage(typed)
+                    if self.contract.grouped_molecular:
+                        # Overlapping selections cannot be presented as distinct original reports.
+                        groups = []
+                        for report in typed.patient_findings:
+                            refs = set(report.p_refs)
+                            overlapping = [group for group in groups if refs & group]
+                            if overlapping:
+                                refs.update(*overlapping)
+                                groups = [group for group in groups if group not in overlapping]
+                            groups.append(refs)
+                        order = {ref: index for index, ref in enumerate(self.patient)}
+                        selections = [sorted(group, key=order.__getitem__) for group in groups]
+                        typed.patient_findings = [PatientFinding(p_refs=refs, certainty='reported',
+                                                  statement='\n'.join(self.patient[ref] for ref in refs))
+                                                  for refs in sorted(selections, key=lambda refs: order[refs[0]])]
                     final = self.validate(typed.model_copy(deep=True)) if self.validate else typed
                 except LocalError as exc:
                     issues.extend(exc.problems)
@@ -844,6 +865,13 @@ class CandidateRecovery:
         pending_keys = any(issue.path[-1] == 'action_key' for issue in issues)
         for issue in issues:
             path = issue.path
+            if self.stage == 'pharmacy_delta' and len(path) == 3 and path[0] == 'checks' and path[-1] == 'target':
+                row = path[:-1]
+                # Both an invalid wire label and a duplicate bound target require a new assessment.
+                result.append(Problem(row, 'Reassess this entire check against a distinct target in this request. '
+                                      'Supply the target, status, assessment and supporting sources together.',
+                                      slots[row][0], isolate=row, category='target_binding'))
+                continue
             # Canonical validation runs after source-only adoptions are hydrated. Map any
             # resulting finding back to the model-visible adoption instead of a hidden field.
             if (path not in slots and len(path) >= 3 and path[0] in {'current_status', 'timeline'}
@@ -915,7 +943,9 @@ class CandidateRecovery:
                         record['added_context'] = sorted(self.revision_scope.extra - extra)
             if not repair and not expanded:
                 self.original_candidate = deepcopy(raw) if self.revision_scope is not None else self.submitted
-            self.contract.validate_sources(raw)
+            semantic_chair = issubclass(self.schema, ChairSynthesis)
+            if not semantic_chair or repair is not None:
+                self.contract.validate_sources(raw, check_duplicates=repair is not None)
             if self.guard:
                 self.guard(raw)
             candidate = raw
@@ -926,7 +956,8 @@ class CandidateRecovery:
                     self.patch_error = ' | '.join(f"{location(e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False))
                     candidate = repair.valid_edits(raw)
             if repair:
-                self.contract.validate_sources(candidate)
+                if not semantic_chair:
+                    self.contract.validate_sources(candidate, check_duplicates=False)
                 if self.guard:
                     self.guard(candidate)
                 self.applied_repair_paths.update(tuple(path) for path in repair.applied_fields)
@@ -1145,7 +1176,9 @@ class SemanticChairRecovery(CandidateRecovery):
             ('empty actions requires an explicit no_action_reason', ('no_action_reason',)),
         )
         target = next((path for text, path in targets if text in message), None)
-        if target is None or target not in slots:
+        if target is None:
+            return None
+        if target not in slots:
             raise OutputValidationError(f'unmapped semantic Chair rule rejection: {message}')
         isolate = target[:2] if len(target) >= 2 and target[0] == 'actions' and isinstance(target[1], int) else None
         return Problem(target, message, slots[target][0], isolate, category='business_rule')
@@ -1203,17 +1236,16 @@ class SemanticChairRecovery(CandidateRecovery):
             wire.model_validate(semantic)
         except ValidationError as exc:
             remaining = []
-            for error in exc.errors(include_input=False, include_url=False):
+            for error in exc.errors(include_url=False):
                 error = self._action_branch_error(error, slots)
                 if error is None:
                     continue
-                if error['type'] == 'value_error':
-                    issues.append(self._schema_rule_problem(error, slots))
+                if error['type'] == 'value_error' and (rule := self._schema_rule_problem(error, slots)):
+                    issues.append(rule)
                 else:
                     remaining.append(error)
             if remaining:
-                issues.extend(self._field_errors(
-                    ValidationError.from_exception_data(wire.__name__, remaining), slots, wire=True))
+                issues.extend(self._field_errors(exc, slots, wire=True, errors=remaining))
         for finding in self.semantic_report['findings']:
             if finding['status'] != 'REJECT':
                 continue
@@ -1252,8 +1284,13 @@ class SemanticChairRecovery(CandidateRecovery):
             for error in exc.errors(include_input=False, include_url=False):
                 error = self._action_branch_error(error, slots)
                 if error and error['type'] == 'value_error':
-                    issues.append(self._schema_rule_problem(error, slots))
+                    if (rule := self._schema_rule_problem(error, slots)) is None:
+                        raise OutputValidationError(error['msg']) from exc
+                    issues.append(rule)
         if typed is not None and not issues:
+            # The dynamic wire schema localizes invalid or duplicate P/E lists.
+            # Also check inline references before assembly can persist the answer.
+            self.contract.validate_sources(semantic)
             try:
                 assembled = assemble_chair_draft(typed, self.binding)
             except ValueError as exc:
@@ -1281,10 +1318,16 @@ class SemanticChairRecovery(CandidateRecovery):
 
     def _isolate(self, candidate, problems):
         removed = {}
+        roots = set()
+        actions = candidate.get('actions', [])
+        graph = {}
+        for action in actions:
+            if isinstance(action, dict) and isinstance(key := action.get('action_key'), str):
+                dependencies = graph.setdefault(key, set())
+                if isinstance(action.get('depends_on'), list):
+                    dependencies.update(ref for ref in action['depends_on'] if isinstance(ref, str))
         while True:
-            actions = candidate.get('actions', [])
             available = [i for i in range(len(actions)) if ('actions', i) not in removed]
-            roots = set()
             for problem in problems:
                 if problem.isolate is None or problem.isolate[:1] != ('actions',):
                     raise LocalError(*problems)
@@ -1296,9 +1339,6 @@ class SemanticChairRecovery(CandidateRecovery):
                 if isinstance(row, dict) and isinstance(row.get('action_key'), str):
                     roots.add(row['action_key'])
                 removed.setdefault(('actions', original), []).append(problem.reason)
-            graph = {row['action_key']: [key for key in row['depends_on'] if isinstance(key, str)]
-                     if isinstance(row.get('depends_on'), list) else []
-                     for row in actions if isinstance(row, dict) and isinstance(row.get('action_key'), str)}
             closure = dependency_isolation_closure(graph, roots)
             for index, row in enumerate(actions):
                 if isinstance(row, dict) and row.get('action_key') in closure:
@@ -1306,9 +1346,14 @@ class SemanticChairRecovery(CandidateRecovery):
             remaining = deepcopy(candidate)
             for path in sorted(removed, reverse=True):
                 at(remaining, path[:-1]).pop(path[-1])
-            for issue in remaining.get('unresolved_issues', []):
+            removed_links = set()
+            for index, issue in enumerate(remaining.get('unresolved_issues', [])):
                 if isinstance(issue, dict) and isinstance(issue.get('action_keys'), list):
-                    issue['action_keys'] = [key for key in issue['action_keys'] if key not in closure]
+                    refs = issue['action_keys']
+                    removed_links.update(('unresolved_issues', index, 'action_keys', offset)
+                                         for offset, key in enumerate(refs) if isinstance(key, str) and key in closure)
+                    issue['action_keys'] = [key for offset, key in enumerate(refs)
+                                            if ('unresolved_issues', index, 'action_keys', offset) not in removed_links]
             try:
                 result = self._validated(remaining)
             except LocalError as exc:
@@ -1317,7 +1362,7 @@ class SemanticChairRecovery(CandidateRecovery):
                 problems = exc.problems
                 continue
             self.final_fields = [p for p in leaf_paths(candidate)
-                                 if not any(tuple(p[:len(row)]) == row for row in removed)]
+                                 if tuple(p) not in removed_links and not any(tuple(p[:len(row)]) == row for row in removed)]
             self.isolated = [IsolatedItem(stage=self.stage, location=location(path),
                 reason=' | '.join(dict.fromkeys(reasons)),
                 submitted_json=json.dumps(at(candidate, path), ensure_ascii=False), original_json=None)

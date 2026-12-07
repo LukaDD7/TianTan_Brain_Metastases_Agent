@@ -24,7 +24,7 @@ from .validation import Problem
 class AssemblyResult(StrictModel):
     draft: MDTDraft
     action_mapping: dict[str, str]
-    provenance: dict[str, Literal['inherited', 'unresolved']]
+    provenance: dict[str, Literal['inherited', 'direct', 'unresolved']]
     adopted_from: dict[str, str]
 
 
@@ -275,9 +275,14 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
         raise ValueError(problem.reason)
     dependencies = _action_graph(synthesis.actions)
     action_mapping = {action.action_key: f'A{index}' for index, action in enumerate(synthesis.actions, 1)}
-    provenance = {'current_status/0': 'unresolved'}
     adopted_from = {}
-    current_status = [DraftAssessment(statement=synthesis.overall_assessment.statement, source_status='unresolved')]
+    overview = synthesis.overall_assessment
+    has_patient_source = bool(overview.p_refs)
+    provenance = {'current_status/0': 'direct' if has_patient_source else 'unresolved'}
+    current_status = [DraftAssessment(
+        statement=overview.statement, p_refs=overview.p_refs, e_refs=overview.e_refs if has_patient_source else [],
+        source_status=None if has_patient_source else 'unresolved',
+    )]
 
     actions = []
     for index, action in enumerate(synthesis.actions):

@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, WithJsonSchema, model_validator
 
-from .models import NonEmpty, StrictModel
+from .models import ERef, NonEmpty, PRef, StrictModel
 
 SemanticKey = Annotated[str, Field(pattern=r'^[a-z\u3400-\u9fff][a-z0-9_\-\u3400-\u9fff]{0,47}$')]
 JudgmentKey = Annotated[str, Field(pattern=r'^(?:J[0-9]{3,}|[a-z][a-z0-9_\-]{0,47})$')]
@@ -15,6 +15,8 @@ ChairNarrative = Annotated[NonEmpty, WithJsonSchema({'type': 'string'})]
 
 class OverallAssessment(StrictModel):
     statement: ChairNarrative = Field(description='综合当前病例状态和影响决策的主要依据。')
+    p_refs: list[PRef] = Field(default_factory=list, description='直接支持本段病例综合的原始病历资料。')
+    e_refs: list[ERef] = Field(default_factory=list, description='本段确有外部证据解释时，引用直接支持的证据。')
 
 
 class ChairDisposition(StrictModel):

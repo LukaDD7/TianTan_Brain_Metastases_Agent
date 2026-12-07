@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 
@@ -9,15 +10,17 @@ from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
 from .content import chair_content_problems
+from .evidence import FORMULATION_ALIASES, LABEL_ALIASES, label_identity
 from .models import (
     ChairReadiness, ClinicalRoles, EvidenceParameter, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
 )
-from .pharmacy import missing_procedure_target, needs_pharmacy_review, undefined_regimen
+from .pharmacy import NEW_EXPOSURE, explicit_procedure_scope, missing_procedure_target, needs_pharmacy_review, undefined_regimen
 from .validation import LocalError, Problem, action_reason_problem, decision_content_problem, is_verbatim_patient_statement
 
 
 TREATMENT = {'systemic', 'surgery', 'radiation', 'perioperative'}
 NUMBER = r'[+\-−]?[0-9]+(?:\.[0-9]+)?'
+THOUSANDS = re.compile(r'(?<![0-9.,])[1-9][0-9]{0,2}(?:,[0-9]{3})+(?![0-9]|,[0-9])')
 RANGE_SEPARATOR = r'(?:\s*[-–—~～至]\s*|\s+to\s+)'
 QUANTITY = re.compile(rf'([<>≤≥≈]=?)?\s*({NUMBER})(?:{RANGE_SEPARATOR}({NUMBER}))?')
 COMPARATORS = {
@@ -38,14 +41,29 @@ EXEC_PARAMETER = re.compile(
     r'(?![A-Za-z])|(?:停药|暂停|恢复|hold)\s*(?:前|后|for\s*)?\s*\d+\s*(?:天|小时|周|hours?|days?|weeks?)'
     r'|\d+\s*(?:天|小时|周)\s*(?:前|后)\s*(?:暂停|停药|恢复)', re.IGNORECASE,
 )
-DIRECTIVE = re.compile(r'^\s*(?:please\s+)?(?:repeat|recheck)\b|'
-                       r'\b(?:administer|apply|prescribe|give|start|hold|resume|take|deliver|execute)\b|'
-                       r'应予|建议|给予|予以|口服|静滴|注射|开立|开始|维持|暂停|恢复|实施|安排|照射|给药')
+REASSESSMENT = re.compile(r'\b(?:repeat|recheck)\b|\bfollow up\b|\bfollow-up (?:in|within)\b|'
+                          r'\bfollow-up\b[^。；;\n]*\bis (?:planned|scheduled)\b|'
+                          r'\bplan(?: for)?\s+(?:a\s+)?follow[- ]up\b|'
+                          r'(?:安排|拟|计划|建议)[^。；;\n]*(?:复查|复诊|随访)')
+DIRECTIVE = re.compile(REASSESSMENT.pattern + r'|'
+                       r'\b(?:administer|apply|prescribe|give|start|hold|resume|continue|take|deliver|execute|recommend(?:s|ed)?)\b|'
+                       r'\b(?:may|can|could|should) be (?:continued|resumed|started|administered|prescribed|obtained|performed)\b|'
+                       r'应予|建议|给予|予以|口服|静滴|注射|开立|开始|维持|暂停|恢复|实施|安排|照射|给药|'
+                       r'(?:可以|可|应|需|宜)\s*(?:继续|重启|使用)')
+NON_EXPOSURE = re.compile(
+    r'^(?:(?:避免|暂缓|不宜|不建议|不要|勿)(?:按照旧记录)?\s*(?:启用|开始|恢复|重启|使用|给药)\s*'
+    r'|(?:avoid|defer)\s+(?:restarting|resuming|starting|using|administering)\s+'
+    r'|do not\s+(?:restart|resume|start|use|administer)\s+)'
+)
+DOCUMENTED_FORM_ALIAS = re.compile(r'([\u3400-\u9fff]{4,})\s*\(([^(),]+),\s*([^(),]+)(?=[,)])')
+DIRECT_ORDER = re.compile(r'^(?:(?:please\s+)?(?:(?:administer|prescribe|give|hold|resume|take)\b|'
+                          r'start\s+(?!date\b)|schedule\s+(?!(?:is|was|of)\b))|'
+                          r'(?:(?:建议|请|应予)?立即|请)(?:给予|开始|口服|静滴|注射|开立|照射|给药|暂停|停用|停药|恢复))')
 HISTORICAL_ADMINISTRATION = re.compile(r'((?:既往|曾(?:经)?)(?:持续|长期|规律|间断|\s)*)(?:口服|静滴|注射)')
 DECISION_QUANTITY = re.compile(
     rf'(?:[<>≤≥≈]=?\s*{NUMBER}|(?<![a-z0-9.]){NUMBER}(?:{RANGE_SEPARATOR}{NUMBER})?\s*'
     r'(?:mg|mcg|[μu]g|g(?!\s*/\s*l(?![a-z]))|ml|gy|cgy|iu|mm|cm|%|fractions?|'
-    r'months?|weeks?|days?|hours?|毫克|微克|克|毫升|戈瑞|毫米|厘米|分次|次(?!要|数)|周|天|小时|个月))(?![a-z\d])'
+    r'months?|weeks?|days?|hours?|cycles?|毫克|微克|克|毫升|戈瑞|毫米|厘米|分次|次(?!要|数)|周期|周|天|小时|个月))(?![a-z\d])'
 )
 HISTORICAL_QUANTITY = re.compile(
     r'既往|曾|病历|原文|已记录|已照射|旧计划|影像显示|测得|现测|目前|现有|由.*(?:至|增|缩)|'
@@ -53,8 +71,10 @@ HISTORICAL_QUANTITY = re.compile(
 THRESHOLD_OR_PLAN = re.compile(
     r'阈值|安全间距|达到|低于|高于|不少于|不超过|间隔|疗程|分次|分割|必要时|若|一旦|'
     r'\b(?:threshold|cutoff|clearance|limit|within|at least|if|every|after|above|below)\b')
-CLINICAL_CLAUSE = re.compile(r'[。；;，,\n]|(?<!\d)\.|\.(?!\d)')
+CLINICAL_SENTENCE = re.compile(r'[。；;\n]|(?<!\d)\.|\.(?!\d)')
+CLINICAL_CLAUSE = re.compile(CLINICAL_SENTENCE.pattern + r'|[，,]')
 ACTION_PROSE = ('action', 'procedure', 'rationale', 'prerequisites', 'alternatives', 'pharmacy_conditions', 'risks')
+IMAGING_MODALITY = re.compile(r'\b(?:mri?|ct)\b|磁共振', re.ASCII)
 
 
 def normalized_text(value):
@@ -65,10 +85,23 @@ def contains_exec_parameter(value):
     return bool(EXEC_PARAMETER.search(normalized_text(value)))
 
 
+def _has_direct_order(prose):
+    return any(DIRECT_ORDER.match(part.lstrip()) for part in CLINICAL_CLAUSE.split(prose))
+
+
+def _contrast_instructions(prose, labels=()):
+    return (clause for sentence in CLINICAL_SENTENCE.split(prose)
+            if DIRECTIVE.search(sentence) or NEW_EXPOSURE.search(sentence) or any(label in sentence for label in labels)
+            for clause in re.split(r'[，,]', sentence) if explicit_procedure_scope(clause))
+
+
 def has_unstructured_instruction(value):
     if isinstance(value, str):
-        return any(DIRECTIVE.search(part) and contains_exec_parameter(part)
-                   for part in re.split(r'[。；;\n]', normalized_text(value)))
+        prose = normalized_text(value)
+        return (_has_direct_order(prose) or any(_contrast_instructions(prose))
+                or any(DIRECTIVE.search(part) and (contains_exec_parameter(part)
+                       or (REASSESSMENT.search(part) and DECISION_QUANTITY.search(part)))
+                       for part in re.split(r'[。；;\n]', prose)))
     if isinstance(value, dict):
         return any(map(has_unstructured_instruction, value.values()))
     if isinstance(value, list):
@@ -76,7 +109,8 @@ def has_unstructured_instruction(value):
     return False
 
 
-def draft_instruction_locations(draft, patient):
+def draft_instruction_locations(draft, patient, evidence):
+    """Locate misplaced instructions and numeric conditions that affect linked actions."""
     prose = draft.model_dump(include={'specialist_differences', 'specialist_dispositions', 'decision_gaps',
                                       'uncertainties'})
     locations = {(field, index) for field, rows in prose.items() for index, row in enumerate(rows)
@@ -85,34 +119,58 @@ def draft_instruction_locations(draft, patient):
         sourced = source_matches(row, patient)
         # A verbatim record can use an administration verb as part of the documented history.
         statement = HISTORICAL_ADMINISTRATION.sub(r'\1用药', row.statement) if sourced else row.statement
+        normalized = normalized_text(statement).strip()
+        evidence_quote = (bool(row.e_refs) and not (DIRECTIVE.search(normalized) or THRESHOLD_OR_PLAN.search(normalized))
+                          and any(ref in evidence and normalized in normalized_text(evidence[ref].excerpt)
+                                  for ref in row.e_refs))
         if (has_unstructured_instruction(statement)
-                or _operational_quantity(statement, _patient_text(row.p_refs, patient), contextual_fact=sourced)):
+                or (not evidence_quote and _operational_quantity(
+                    statement, _patient_text(row.p_refs, patient), contextual_fact=sourced))):
             locations.add(('current_status', index))
     locations.update(('timeline', index) for index, row in enumerate(draft.timeline)
                      if history_has_instruction(row.model_dump(), patient)
                      or (not source_matches(row, patient)
                          and _operational_quantity(row.statement, _patient_text(row.p_refs, patient))))
     locations.update(('sequence', index) for index, step in enumerate(draft.sequence)
-                     if any(sequence_quantity_problems(step, ('sequence', index), patient)))
-    locations.update(('decision_gaps', index) for index, gap in enumerate(draft.decision_gaps)
-                     if any(_operational_quantity(value, ()) for value in gap.model_dump(exclude={'action_ids'}).values()))
+                     if _has_direct_order(normalized_text(step.statement))
+                     or any(_contrast_instructions(normalized_text(step.statement))))
+    linked_conditions = {('sequence', index) for index, step in enumerate(draft.sequence)
+                         if any(sequence_quantity_problems(step, ('sequence', index), patient))}
+    linked_conditions.update(
+        ('decision_gaps', index) for index, gap in enumerate(draft.decision_gaps)
+        if any(_operational_quantity(value, ()) for value in gap.model_dump(exclude={'action_ids'}).values())
+    )
     locations.update(('uncertainties', index) for index, item in enumerate(draft.uncertainties)
                      if _operational_quantity(item, ()))
-    if _operational_quantity(draft.no_action_reason, ()):
+    if has_unstructured_instruction(draft.no_action_reason) or _operational_quantity(draft.no_action_reason, ()):
         locations.add(('no_action_reason', None))
-    return locations
+    action_ids = {action_id for field, index in linked_conditions for action_id in getattr(draft, field)[index].action_ids}
+    return locations | linked_conditions, action_ids
 
 
-def retain_linked_actions(draft, actions):
+def retain_linked_actions(draft, actions, patient):
     """Retain complete coordination groups when some of their actions are withheld."""
     links = [set(step.action_ids) for step in [*draft.sequence, *draft.decision_gaps]]
     original = {action.action_id: action for action in draft.actions}
     withheld = original.keys() - {action.action_id for action in actions}
     while withheld:
-        labels = _withheld_action_labels(original[key] for key in withheld)
+        withheld_rows = [original[key] for key in withheld]
+        labels = _withheld_action_labels(withheld_rows)
+        treatment_terms = _withheld_treatment_terms(withheld_rows, patient)
+        contrast_modalities = _withheld_contrast_modalities(withheld_rows)
         affected = set().union(*(group for group in links if group & withheld))
-        affected.update(action.action_id for action in actions if action.action_id not in withheld
-                        and _repeats_withheld_action((getattr(action, field) for field in ACTION_PROSE), labels))
+        for action in actions:
+            if action.action_id in withheld:
+                continue
+            content = action.model_dump(include={*ACTION_PROSE, 'components', 'parameters'})
+            # Only a standalone, typed instruction to avoid exposure can name
+            # the withheld treatment here. Other mentions are kept for review.
+            title = normalized_text(action.action).strip().rstrip('.。').strip()
+            if (action.intent in {'avoid', 'defer'} and (match := NON_EXPOSURE.match(title))
+                    and any(term.fullmatch(title[match.end():]) for term in treatment_terms)):
+                content.pop('action')
+            if _repeats_withheld_action(content.values(), labels, treatment_terms, contrast_modalities):
+                affected.add(action.action_id)
         if affected <= withheld:
             break
         withheld.update(affected)
@@ -123,20 +181,97 @@ def _withheld_action_labels(actions):
     return {normalized_text(action.action).strip().rstrip('.。') for action in actions} - {''}
 
 
-def _repeats_withheld_action(values, labels):
-    return any(label in normalized_text(text) for value in values
-               for text in (value if isinstance(value, list) else (value,)) if isinstance(text, str)
-               for label in labels)
+def _withheld_treatment_terms(actions, patient):
+    components = [component for action in actions for component in action.components]
+    identities = {label_identity(component)[0] for component in components}
+    names = identities | {normalized_text(component.name).strip() for component in components}
+    names.update(alias for alias, name in LABEL_ALIASES.items() if name in identities)
+    aliases = set()
+    if names:
+        for span in patient.values():
+            for token, name, form in DOCUMENTED_FORM_ALIAS.findall(normalized_text(span)):
+                formulation = FORMULATION_ALIASES.get(form.strip())
+                if name.strip() not in names or not formulation:
+                    continue
+                suffix = max((term for term, mapped in FORMULATION_ALIASES.items()
+                              if mapped == formulation and token.endswith(term)), key=len, default='')
+                if suffix:
+                    # Chinese prose may adjoin the drug name. A suffix match must
+                    # contain a name as well as the documented dosage form.
+                    min_length = max(4, len(suffix) + 1)
+                    aliases.update(token[i:] for i in range(len(token) - min_length + 1))
+    names.update(normalized_text(action.procedure).strip() for action in actions
+                 if action.procedure and not explicit_procedure_scope(action.procedure))
+    return [re.compile(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])')
+            for name in (names | aliases) - {''}]
 
 
-def retain_linked_prose(rows, withheld_actions):
+def _imaging_modalities(value):
+    return {'ct' if match == 'ct' else 'mr' for match in IMAGING_MODALITY.findall(normalized_text(value))}
+
+
+def _withheld_contrast_modalities(actions):
+    modalities = []
+    for action in actions:
+        for text in (action.procedure, action.action):
+            if explicit_procedure_scope(text):
+                modalities.append(_imaging_modalities(text))
+                break
+        else:
+            if action.pharmacy_procedure == 'contrast':
+                modalities.append(_imaging_modalities(action.procedure))
+    # None means no contrast exposure was withheld. Empty means the withheld modality is unspecified.
+    if not modalities:
+        return None
+    return set().union(*modalities) if all(modalities) else set()
+
+
+def _repeats_withheld_action(values, labels, treatment_terms, contrast_modalities):
+    for value in values:
+        if isinstance(value, str):
+            prose = normalized_text(value)
+            # The same treatment can be recommended without an imperative. Keep
+            # related prose in the research draft when its action is withheld.
+            if (any(term.search(prose) for term in treatment_terms)
+                    or any(label in prose and not explicit_procedure_scope(label) for label in labels)):
+                return True
+            if contrast_modalities is not None:
+                for clause in _contrast_instructions(prose, labels):
+                    mentioned = _imaging_modalities(clause)
+                    if not contrast_modalities or not mentioned or contrast_modalities & mentioned:
+                        return True
+        if isinstance(value, dict) and _repeats_withheld_action(value.values(), labels, treatment_terms, contrast_modalities):
+            return True
+        if isinstance(value, list) and _repeats_withheld_action(value, labels, treatment_terms, contrast_modalities):
+            return True
+    return False
+
+
+def retain_unrelated_prose(rows, withheld_actions, patient, *, history=False):
     labels = _withheld_action_labels(withheld_actions)
-    # A surviving ID does not make an explicit repetition of a withheld action publishable.
-    return [row for row in rows if row.action_ids and not _repeats_withheld_action(row.model_dump().values(), labels)]
+    terms = _withheld_treatment_terms(withheld_actions, patient)
+    contrast_modalities = _withheld_contrast_modalities(withheld_actions)
+    return [row for row in rows if not _repeats_withheld_action(
+        (row,) if isinstance(row, str) else (_without_verbatim_history(row.model_dump(), patient if history else None),),
+        labels, terms, contrast_modalities)]
+
+
+def _without_verbatim_history(raw, patient):
+    if patient is None or not isinstance(raw, dict):
+        return raw
+    factual_fields = {'component', 'components'}
+    if is_verbatim_patient_statement(raw, patient):
+        factual_fields.add('statement')
+    return {field: value for field, value in raw.items() if field not in factual_fields}
 
 
 def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
-    match = QUANTITY.fullmatch(normalized_text(parameter.value).strip())
+    def normalize_quantity(value):
+        # Preserve narrow digit grouping before NFKC folds these spaces into ASCII spaces.
+        value = re.sub(r'(?<=\d)[\u00a0\u2009\u202f](?=\d)', ',', value)
+        return THOUSANDS.sub(lambda match: match[0].replace(',', ''), normalized_text(value))
+
+    match = QUANTITY.fullmatch(normalize_quantity(parameter.value).strip())
     if not match:
         return False
     unit = normalized_text(parameter.unit).strip()
@@ -149,15 +284,18 @@ def _parameter_has_numeric_support(parameter, evidence, *, require_unit):
     prefix = COMPARATORS.get(comparator, re.escape(comparator or ''))
     quantity = (rf'(?:{prefix})\s*' if prefix else '') + re.escape(low)
     if high:
-        quantity += RANGE_SEPARATOR + re.escape(high)
-    # A slash before a number can separate a total dose from its fraction count.
-    unit_pattern = rf'\s*(?:{marker})(?![a-z0-9%]|\s*(?:/(?!\s*\d)|每))' if unit else ''
-    pair = re.compile(rf'(?<![\d.a-z+\-−]){quantity}(?![\d.]){unit_pattern}')
+        quantity += (rf'(?:\s*(?:{marker}))?' if unit else '') + RANGE_SEPARATOR + re.escape(high)
+    denominator = '/'
+    if unit in {'gy', '戈瑞', 'cgy', '厘戈瑞'}:
+        # A dose followed by a fraction count is distinct from a concentration or rate.
+        denominator = rf'/(?!\s*{NUMBER}\s*(?:fractions?\b|fx\b|分次|次))'
+    unit_pattern = rf'\s*(?:{marker})(?![a-z0-9%]|\s*(?:{denominator}|每|\bper\b|[·⋅]\s*[a-zμ]))' if unit else ''
+    pair = re.compile(rf'(?<![\d.a-z+\-−])(?<!\d,){quantity}(?!\d|[.,]\d){unit_pattern}')
     for ref in parameter.e_refs:
         if ref not in evidence:
             continue
         item = evidence[ref]
-        excerpt = normalized_text(item['excerpt'] if isinstance(item, dict) else item.excerpt)
+        excerpt = normalize_quantity(item['excerpt'] if isinstance(item, dict) else item.excerpt)
         for occurrence in pair.finditer(excerpt):
             before = excerpt[:occurrence.start()]
             if BOUND_PREFIX.search(before) or re.search(rf'\d\s*(?:{marker})?{RANGE_SEPARATOR}$', before):
@@ -327,6 +465,17 @@ def action_needs_limitation(action, evidence, clinical_as_of, patient=None):
         return True
     if action.kind in TREATMENT and (not action.e_refs or not action.prerequisites):
         return True
+    if _has_direct_order(normalized_text(action.rationale)):
+        return True
+    # A proposal buried in prose must be covered by this action's explicit
+    # operation before its pharmacy status can qualify the proposal.
+    procedure_modalities = (_imaging_modalities(action.procedure)
+                            if explicit_procedure_scope(action.procedure) else None)
+    if any(procedure_modalities is None or not _imaging_modalities(clause) <= procedure_modalities
+           for value in [action.rationale, *action.prerequisites, *action.alternatives,
+                         *action.risks, *action.pharmacy_conditions]
+           for clause in _contrast_instructions(normalized_text(value))):
+        return True
     high_risk = action.kind in TREATMENT | {'supportive', 'urgent'}
     if any(not _parameter_has_numeric_support(parameter, evidence, require_unit=high_risk)
            for parameter in action.parameters):
@@ -387,37 +536,81 @@ def source_observations(findings, patient):
     return observations
 
 
-def publish_specialist(run, *, withheld, patient, corrected):
+def publish_specialist(run, *, allow_interpretations, patient, affected_targets, withheld_actions):
     opinion = run.opinion
-    if opinion is not None:
-        prose = opinion.model_dump(exclude={'proposed_actions', 'patient_findings', 'specialty_details'})
-        historical = {'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results'}
-        details = opinion.specialty_details
-        withheld = (withheld or corrected or has_unstructured_instruction(prose)
-                    or has_unstructured_instruction(details.model_dump(exclude=historical))
-                    or history_has_instruction(details.model_dump(include=historical), patient)
-                    or observations_have_instruction(opinion.patient_findings, patient))
-        if withheld:
-            opinion = opinion.model_copy(update={
-                'assessment': [], 'evidence_uses': [], 'proposed_actions': [],
-                'patient_findings': source_observations(opinion.patient_findings, patient),
-                'specialty_details': type(opinion.specialty_details)(),
-                'decision_gaps': [],
-                'limitations': [
-                    '主席已处置该科部分原始意见。该科完整意见及处置记录见授权研究稿。' if corrected
-                    else '专科解释和行动须独立核查。病历原文见来源附录。'],
-            })
-        else:
+    record = SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status)
+    if opinion is None:
+        return SpecialistSection(record=record, opinion=None), False
+
+    root = f'specialists/{record.role}'
+    targets = {target for target in affected_targets if target == root or target.startswith(root + '/')}
+    labels = _withheld_action_labels(withheld_actions)
+    treatment_terms = _withheld_treatment_terms(withheld_actions, patient)
+    contrast_modalities = _withheld_contrast_modalities(withheld_actions)
+    historical = {'actual_medications', 'reconciled_medications', 'prior_irradiation', 'episodes', 'lesions', 'results'}
+    isolated_history_sources = set()
+    for item in run.record.isolated_items:
+        section, field, *_ = item.location.split('/') + ['']
+        if section != 'specialty_details' or field not in historical:
+            continue
+        original = json.loads(item.submitted_json)
+        refs = original.get('p_refs') if isinstance(original, dict) else None
+        if isinstance(refs, list):
+            isolated_history_sources.update(ref for ref in refs if isinstance(ref, str) and ref in patient)
+    held = False
+    held_instruction = False
+
+    def retain(path, row, *, history=False):
+        nonlocal held, held_instruction
+        raw = row if isinstance(row, str) else row.model_dump()
+        unsafe = history_has_instruction(raw, patient) if history else has_unstructured_instruction(raw)
+        affected = any(path == target or path.startswith(target + '/') or target.startswith(path + '/')
+                       for target in targets)
+        if path.startswith((f'{root}/assessment/', f'{root}/patient_findings/')):
+            # Keep nonverbatim claims sharing a disputed history source in the research draft.
+            affected |= (bool(isolated_history_sources.intersection(raw['p_refs']))
+                         and not is_verbatim_patient_statement(raw, patient))
+        held_instruction |= unsafe and not affected
+        visible = not (unsafe or affected or _repeats_withheld_action(
+            (_without_verbatim_history(raw, patient if history else None),), labels, treatment_terms, contrast_modalities))
+        held |= not visible
+        return visible
+
+    findings = [row for index, row in enumerate(opinion.patient_findings)
+                if retain(f'{root}/patient_findings/{index}', row, history=True)]
+    details = opinion.specialty_details
+    update = {}
+    if not allow_interpretations:
+        update = dict(assessment=[], evidence_uses=[], decision_gaps=[], specialty_details=type(details)(),
+                      patient_findings=source_observations(findings, patient),
+                      limitations=['专科解释和行动须独立核查。病历原文见来源附录。'])
+    else:
+        for field in ('assessment', 'evidence_uses', 'decision_gaps', 'limitations'):
+            update[field] = [row for index, row in enumerate(getattr(opinion, field))
+                             if retain(f'{root}/{field}/{index}', row)]
+        specialty = {}
+        for field in type(details).model_fields:
+            path = f'{root}/specialty_details/{field}'
+            value = getattr(details, field)
+            if isinstance(value, list):
+                specialty[field] = [row for index, row in enumerate(value)
+                                    if retain(f'{path}/{index}', row, history=field in historical)]
+            elif value is not None:
+                specialty[field] = value if retain(path, value) else None
+        if isinstance(details, RadiationDetails):
             # Exact radiation parameters belong to the audited Chair actions.
-            specialty = opinion.specialty_details
-            if isinstance(specialty, RadiationDetails):
-                plans = [plan.model_copy(update={'total_dose': None, 'dose_per_fraction': None, 'fractions': None})
-                         for plan in specialty.plans
-                         if not any(contains_exec_parameter(text) for text in (plan.technique, plan.target))]
-                specialty = specialty.model_copy(update={'plans': plans})
-            limits = list(opinion.limitations)
-            if opinion.proposed_actions and not (opinion.assessment or opinion.patient_findings or opinion.evidence_uses
-                                                 or opinion.decision_gaps or limits):
-                limits.append('本科候选行动见授权研究稿，主席采纳的行动见 MDT 综合决策。')
-            opinion = opinion.model_copy(update={'specialty_details': specialty, 'proposed_actions': [], 'limitations': limits})
-    return SpecialistSection(record=SpecialistStatus(role=run.record.role, execution_status=run.record.execution_status), opinion=opinion)
+            plans = specialty['plans']
+            specialty['plans'] = [
+                plan.model_copy(update={'total_dose': None, 'dose_per_fraction': None, 'fractions': None})
+                for plan in plans
+                if not any(contains_exec_parameter(value) for value in (plan.technique, plan.target))
+            ]
+            held_instruction |= len(specialty['plans']) != len(plans)
+            held |= held_instruction
+        if held or targets:
+            update['limitations'].append('部分专科条目仍待复核。原始意见和相应审核见授权科研稿。')
+        elif opinion.proposed_actions and not (findings or any(update.values()) or any(specialty.values())):
+            update['limitations'].append('本科候选行动见授权科研稿，主席采纳的行动见 MDT 综合决策。')
+        update.update(patient_findings=findings, specialty_details=details.model_copy(update=specialty))
+    published = SpecialistSection(record=record, opinion=opinion.model_copy(update={**update, 'proposed_actions': []}))
+    return published, held_instruction

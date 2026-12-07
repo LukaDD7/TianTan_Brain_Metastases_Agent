@@ -119,6 +119,17 @@ def request_view(prompt):
     return json.JSONDecoder().raw_decode(prompt.partition(INPUT_SEPARATOR)[2])[0]
 
 
+def archived_delta_prefix(directory):
+    path = directory / 'references.json'
+    if not path.is_file():
+        return None  # An explicitly skipped delta did not allocate references.
+    prefixes = {match[1] or '' for label in read(path)['targets']
+                if (match := re.fullmatch(r'(D[0-9a-f]{10}\.)?RX[0-9]+', label))}
+    if len(prefixes) != 1:
+        raise ValueError('archived pharmacy delta has inconsistent reference scope')
+    return prefixes.pop()
+
+
 def revision_base_prompt(recovery, first_prompt):
     if recovery.revision_scope is None:
         return first_prompt
@@ -223,8 +234,9 @@ def review_snapshot(run, folder, stages, *, before_delta=None):
                 raise ValueError('archived pharmacy skip does not match the recorded stage')
             consumed = True
 
+        prefix = archived_delta_prefix(expected[1]) if expected else None
         with patch.object(view, 'generate', generate), patch.object(view, 'skip', skip):
-            updated = view.review_changes(draft)
+            updated = view.review_changes(draft, pharmacy_prefix=prefix)
         if expected is not None and not consumed:
             raise ValueError('archived pharmacy stage does not match its chair scope')
         return updated
@@ -454,7 +466,9 @@ def stage_context(run, prep, folder, stage, *, source_run=None, position=None, r
         return archived_revision(run, prep, folder, ledger, position)
     if stage == 'pharmacy_delta':
         view, draft = review_snapshot(run, folder, stages[:position], before_delta=stages[position])
-        return capture(view, lambda: view.review_changes(draft))
+        _, directory = list(role_directories(folder, stages))[position]
+        prefix = archived_delta_prefix(directory)
+        return capture(view, lambda: view.review_changes(draft, pharmacy_prefix=prefix))
     if stage == 'evidence_auditor':
         initial = MDTDraft.model_validate(read(folder / 'drafts/initial.json'))
         view = review_snapshot(run, folder, stages[:position])

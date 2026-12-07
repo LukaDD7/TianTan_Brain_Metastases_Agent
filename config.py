@@ -22,13 +22,13 @@ _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument(
     "--brain-model",
     type=str,
-    default="boyue/deepseek-v4-pro-0813",
+    default="boyue/deepseek-v4-pro",
     help="Boyue provider/model_name; legacy BRAIN_MODEL_NAME is no longer a hidden runtime override",
 )
 _parser.add_argument(
     "--sa-model",
     type=str,
-    default="boyue/deepseek-v4-pro-0813",
+    default="boyue/deepseek-v4-pro",
     help="Boyue provider/model_name; legacy SUBAGENT_MODEL_NAME is no longer a hidden runtime override",
 )
 _parser.add_argument(

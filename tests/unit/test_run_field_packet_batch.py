@@ -501,7 +501,7 @@ def synthetic_batch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit_model,expected_model", [
-    (None, "boyue/deepseek-v4-pro-0813"),
+    (None, "boyue/deepseek-v4-pro"),
     ("boyue/qwen3.8-max", "boyue/qwen3.8-max"),
 ])
 def test_new_batch_persists_model_args_and_resume_reuses_them(synthetic_batch, capsys,

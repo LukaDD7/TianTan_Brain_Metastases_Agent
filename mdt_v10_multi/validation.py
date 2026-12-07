@@ -350,7 +350,7 @@ def is_verbatim_patient_statement(row, patient_text):
             and row.get('statement') == '\n'.join(patient_text[ref] for ref in refs))
 
 
-def validate_refs(value, patient_ids, evidence_ids, *, patient_text=None):
+def validate_refs(value, patient_ids, evidence_ids, *, patient_text=None, check_duplicates=True):
     visible = patient_ids | evidence_ids
 
     def visit(node):
@@ -360,7 +360,7 @@ def validate_refs(value, patient_ids, evidence_ids, *, patient_text=None):
                     allowed = patient_ids if field == 'p_refs' else evidence_ids
                     if not isinstance(child, list) or any(not isinstance(ref, str) or ref not in allowed for ref in child):
                         raise OutputValidationError(f'{field} contains a reference outside the visible source view')
-                    if len(child) != len(set(child)):
+                    if check_duplicates and len(child) != len(set(child)):
                         raise OutputValidationError(f'{field} contains a duplicate source reference')
                 if field == 'statement' and is_verbatim_patient_statement(node, patient_text):
                     continue  # A complete original record may contain literal specimen identifiers.

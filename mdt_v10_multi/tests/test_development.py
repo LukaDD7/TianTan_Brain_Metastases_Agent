@@ -88,13 +88,13 @@ def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_p
     ('missing_message', 'did not complete the expected tool call'),
     ('unknown_finish', 'did not complete the expected tool call'),
     ('ambiguous_choices', 'did not complete the expected tool call'),
-    ('repeated_references', 'repeated source references at scale'),
+    ('unfinished_references', 'did not complete the expected tool call'),
 ])
 def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failure, detail):
     def reply(stage, number, body, _context, value):
         if stage != 'imaging' or number != 1:
             return None
-        if failure == 'repeated_references':
+        if failure == 'unfinished_references':
             value['assessment'][0]['p_refs'] *= 40
         response = json.loads(envelope(body, value, len(gateway.bodies)).content)
         first = response['choices'][0]
@@ -104,6 +104,8 @@ def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failur
             first['finish_reason'] = 'unrecognized'
         elif failure == 'ambiguous_choices':
             response['choices'].append(first)
+        elif failure == 'unfinished_references':
+            first['finish_reason'] = 'length'
         return httpx.Response(200, json=response)
 
     gateway = WorkflowGateway(monkeypatch, reply)
@@ -120,6 +122,37 @@ def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failur
     assert detail in replay.detail
     wire, = json.loads((directory / 'roles/imaging/provider_outputs.json').read_bytes())
     assert wire == archive.read('roles/imaging/provider_outputs.json')[0]
+
+
+@pytest.mark.parametrize('unknown_source', [False, True])
+def test_completed_repeated_refs_keep_raw_reply_and_revalidate_sources(tmp_path, monkeypatch, unknown_source):
+    def reply(stage, number, body, _context, value):
+        if stage == 'imaging':
+            refs = value['assessment'][0]['p_refs']
+            refs[:] = (['P9999'] if unknown_source else refs) * 40
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    original = run_fixture(tmp_path / 'original')
+    archive = RunArchive(original.run_dir)
+    source = (FIXTURES / 'patient.txt').read_bytes()
+    settings = MultiConfig.model_validate(archive.execution['configuration'])
+    dispatched = len(gateway.bodies)
+    monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
+    directory, replay = run_target(source, settings, out=tmp_path / 'replay', stage='imaging', archive=archive, replay=True)
+    wire = archive.read('roles/imaging/provider_outputs.json')[0]
+    record = archive.read('roles/imaging/record.json')
+    assert len(gateway.bodies) == dispatched
+    assert wire['repeating_reference_list']['items'] == 40
+    assert wire['source_references_collapsed']
+    assert json.loads((directory / 'roles/imaging/provider_outputs.json').read_bytes())[0] == wire
+    if unknown_source:
+        assert replay.execution_status == record['execution_status'] == 'failed'
+        assert 'outside the visible source view' in replay.detail
+    else:
+        assert replay.output_sha256 == record['output_sha256']
+        refs = archive.read('roles/imaging/output.json')['assessment'][0]['p_refs']
+        assert len(refs) == 1
 
 
 @pytest.mark.parametrize('grouped', [False, True])

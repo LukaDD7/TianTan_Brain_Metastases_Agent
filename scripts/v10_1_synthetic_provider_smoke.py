@@ -110,15 +110,16 @@ def probes(run):
                 lambda r: any(f.target == 'actions/0' and 'P0001' in f.p_refs for f in r.findings),
                 validate=run.audit_inputs(archived)[2])
     patch = probe('field_repair', 'pharmacy_delta', rx, rx_view,
-                  'Correct the target of the single submitted check using the supplied pharmacy target.',
+                  'Reassess the supplied mint-token target. In the replacement check, report "The mint token needs review." '
+                  'as unreviewed and cite the token source.',
                   lambda r: len(r.checks) == 1 and r.checks[0].target == target.id
-                  and r.checks[0].assessment == 'Keep the mint observation.' and r.checks[0].p_refs == ['P0003'],
+                  and r.checks[0].status == 'unreviewed' and r.checks[0].p_refs == ['P0003'],
                   validate=validate_delta)
     bad = {'checks':[{'target':'RX999','assessment':'Keep the mint observation.','status':'unreviewed','p_refs':['P0003']}]}
     try:
         patch.recovery.submit(bad)
     except LocalError:
-        if [i.path for i in patch.recovery.repair.issues] != [('checks', 0, 'target')]:
+        if [i.path for i in patch.recovery.repair.issues] != [('checks', 0)]:
             raise ValueError('unexpected synthetic correction scope')
     else:
         raise ValueError('synthetic invalid candidate was accepted')
@@ -229,7 +230,7 @@ def execute_probe(run, p):
     if p.name == 'chair_action_sequence':
         bound = bound and recovery.action_mapping.get('read_card') == 'A1'
     if p.patch:
-        bound = bound and recovery.repair.applied_fields == [['checks',0,'target']]
+        bound = bound and recovery.repair.applied_fields == [['checks',0]]
     return {'probe':p.name, 'status':'VERIFIED' if finished and parsed and bound else 'IMPLEMENTED BUT NOT FULLY VERIFIED',
             'stage':stage, 'requests':len(attempts), 'elapsed_ms':round((time.monotonic()-started)*1000,2),
             'connection_observed':any(a.http_status is not None or 'CONNECTED' in a.phases for a in attempts),

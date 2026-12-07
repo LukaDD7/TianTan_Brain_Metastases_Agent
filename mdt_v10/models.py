@@ -348,7 +348,7 @@ class ReviewAssessment(StrictModel):
 
 class RunConfig(StrictModel):
     provider: Literal["boyue", "fake"] = "boyue"
-    model_name: str = "deepseek-v4-pro-0813"
+    model_name: str = "deepseek-v4-pro"
     reasoning_effort: Literal["low", "high", "max"] | None = None
     api_base: str | None = Field(default=None, exclude=True)
     max_output_tokens: int = Field(default=16_000, ge=256)

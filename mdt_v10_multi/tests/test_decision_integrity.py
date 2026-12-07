@@ -332,6 +332,25 @@ def test_pending_delta_trace_requires_a_unique_exact_current_scope():
     assert action_statuses([another], [target], [check])[0].pharmacy_match is None
 
 
+@pytest.mark.parametrize('second_status', ['reviewed', 'unreviewed'])
+def test_delta_checks_stay_with_action_and_prerequisites(second_status):
+    from mdt_v10_multi.pharmacy import selected_delta_checks
+
+    first = MDTAction.model_validate({**action(candidate(), action_id='A2'), 'prerequisites': ['Check the archive.']})
+    second = first.model_copy(update={'action_id': 'A3', 'p_refs': ['P0002'],
+                                     'prerequisites': ['The archived finding has been checked.']})
+    targets = action_targets([first, second], 'chair_delta')
+    checks = [PharmacyCheck(target=target.id, status=status, assessment='Synthetic', p_refs=target.p_refs)
+              for target, status in zip(targets, ('unsafe', second_status))]
+    effective = action_statuses([first, second], targets, checks)
+    assert [a.pharmacy_match.check_targets for a in effective] == [[t.id] for t in targets]
+    assert [a.pharmacy_match.status for a in effective] == ['unsafe', second_status]
+    assert [a.pharmacy_review_status for a in audited_actions(effective, ['A3'])] == ['unsafe', second_status]
+    assert selected_delta_checks(effective, targets, checks, []) == checks
+    changed = second.model_copy(update={'prerequisites': ['Continue without checking the archive.']})
+    assert action_statuses([changed], targets, checks)[0].pharmacy_match is None
+
+
 @pytest.mark.parametrize('quoted', [False, True])
 def test_corrected_source_assertion_in_effective_decision(tmp_path, quoted):
     source_text = 'The synthetic lesion was on the left.'
@@ -413,9 +432,12 @@ def test_same_delta_requires_auditor_and_new_risk_cannot_reuse_it(tmp_path, risk
     replacement = {**option, 'pharmacy_change': risk, 'rationale': 'Synthetic rephrased clinical rationale', 'p_refs': ['P0001','P0002'],
                    'pharmacy_match': {'check_targets': ['forged'], 'status': 'reviewed'}}
     prepare = {'evidence_tasks': [{'role': 'shared', 'query': 'shared', 'corpus_ids': ['shared'], 'provider': 'guideline'}]}
-    check = {'target': 'RX001', 'status': 'conditional',
-             'assessment': 'Fixture safety condition', 'p_refs': ['P0001'], 'e_refs': ['E0001']}
-    provider = RevisingProvider({'prepare': [prepare], 'orchestrator': [draft], 'pharmacy_delta': [{'checks': [check]}],
+    def delta(context):
+        target, = context['pharmacy_targets']
+        return {'checks': [{'target': target['id'], 'status': 'conditional',
+                            'assessment': 'Fixture safety condition', 'p_refs': ['P0001'], 'e_refs': ['E0001']}]}
+
+    provider = RevisingProvider({'prepare': [prepare], 'orchestrator': [draft], 'pharmacy_delta': [delta],
         'evidence_auditor': [{'findings': [MAJOR], 'confirmed_pharmacy_actions': ['A1']}], 'revise': [lambda ctx: {'actions': [
         {'target_id': ctx['draft_to_revise']['actions'][0]['target_id'], 'replacement': replacement, 'reason': 'Fixture edit'}]}]})
     result = run_mdt(PATIENT, config(guideline_manifest=str(manifest(tmp_path / 'guides', 'pemetrexed'))),

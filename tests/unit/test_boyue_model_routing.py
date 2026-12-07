@@ -22,7 +22,7 @@ def explicit_boyue_route(monkeypatch):
 
 
 @pytest.mark.parametrize(('args', 'brain', 'specialist'), [
-    ([], 'deepseek-v4-pro-0813', 'deepseek-v4-pro-0813'),
+    ([], 'deepseek-v4-pro', 'deepseek-v4-pro'),
     (['--brain-model', 'boyue/qwen3.8-max', '--sa-model', 'boyue/qwen3.8-max'],
      'qwen3.8-max', 'qwen3.8-max'),
     (['--brain-model', 'boyue/fixture-brain', '--sa-model', 'boyue/fixture-specialist'],
@@ -61,7 +61,7 @@ class RawResponse:
         return self._completion
 
 
-@pytest.mark.parametrize('model', ['deepseek-v4-pro-0813', 'qwen3.8-max'])
+@pytest.mark.parametrize('model', ['deepseek-v4-pro', 'qwen3.8-max'])
 def test_boyue_structured_output_uses_function_tools_not_json_schema(model):
     class Output(BaseModel):
         ok: bool

@@ -126,7 +126,7 @@ def test_knowledge_cutoff_excludes_late_or_undated_sources(tmp_path):
 
 
 @pytest.mark.parametrize(("model_args", "model"), [
-    ([], "deepseek-v4-pro-0813"),
+    ([], "deepseek-v4-pro"),
     (["--model", "qwen3.8-max"], "qwen3.8-max"),
 ])
 def test_boyue_real_envelope_and_usage_are_preserved_for_malformed_structure_retry(monkeypatch, model_args, model):
@@ -148,7 +148,7 @@ def test_boyue_real_envelope_and_usage_are_preserved_for_malformed_structure_ret
     llm = StructuredLLM(provider, config)
     assert llm.generate(stage="review", response_model=ReviewerOutput, prompt="中文病例").findings == []
     assert len(bodies) == len(llm.budget.calls) == 2
-    assert RunConfig().model_name == "deepseek-v4-pro-0813"
+    assert RunConfig().model_name == "deepseek-v4-pro"
     assert all(body["model"] == model for body in bodies)
     assert all(call.input_tokens == 99 for call in llm.budget.calls)
     assert all(call.model_name == model for call in llm.budget.calls)

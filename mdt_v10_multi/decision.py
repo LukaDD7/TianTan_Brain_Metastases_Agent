@@ -349,15 +349,17 @@ def _finding_observation(finding):
             frozenset(finding.p_refs), frozenset(finding.e_refs))
 
 
-def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None):
+def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None,
+                        prior_unresolved=()):
     if not audit:
         return []
     unresolved = []
     resolved = set(audit.resolved_prior_findings)
     verified = verified if verified is not None else set()
-    material = [finding for finding in audit.findings if finding.severity != 'minor' and finding.scope == 'decision']
-    corrections_reported = {(finding.target, _finding_correction(finding)) for finding in material}
-    observations_reported = {(finding.target, _finding_observation(finding)) for finding in material}
+    continuing = [finding for finding in audit.findings if finding.scope == 'decision'
+                  and (finding.severity != 'minor' or finding.category == 'evidence')]
+    corrections_reported = {(finding.target, _finding_correction(finding)) for finding in continuing}
+    observations_reported = {(finding.target, _finding_observation(finding)) for finding in continuing}
     corrections = corrective_targets(draft)
     new_corrections = {row.target for row in draft.specialist_dispositions
                        if row.target in corrections and all(
@@ -368,7 +370,12 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
     action_positions = {action.action_id: position for position, action in enumerate(draft.actions)}
     withdrawn = {action.action_id for action in initial.actions} - action_positions.keys()
     for finding_index, former in enumerate(prior_findings):
-        if former.severity == 'minor':
+        field, _, index = former.target.partition('/')
+        source_binding = (former.severity == 'minor' and former.scope == 'decision' and former.category == 'evidence'
+                          and (former in prior_unresolved or (
+                              field in DRAFT_SECTIONS and index.isdecimal()
+                              and getattr(getattr(initial, field)[int(index)], 'source_status', None) == 'unresolved')))
+        if former.severity == 'minor' and not source_binding:
             continue
         if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
             unresolved.append(former.model_copy(update={'scope': 'decision'}))
@@ -381,7 +388,6 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                     verified.add(finding_index)
                 continue
             former = former.model_copy(update={'scope': 'decision'})
-        field, _, index = former.target.partition('/')
         recurrence_target = former.target
         section_edits = getattr(edits, field, ())
         retained_position = None
@@ -394,6 +400,11 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 recurrence_target = f'{field}/{retained_position}'
             else:
                 retained_position = None
+        if source_binding and retained_position is not None:
+            current = getattr(draft, field)[retained_position]
+            if getattr(current, 'source_status', None) == 'unresolved':
+                unresolved.append(former.model_copy(update={'target': recurrence_target}))
+                continue
         action_scope = not index and field in ('report', 'actions') and former.category in {'clinical_safety', 'pharmacy'}
         allows_missing_item = former.category in {'omission', 'specialist_coverage'}
         if _withdrawal_obscures_target(initial, field, index, withdrawn):
@@ -439,7 +450,13 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 linked = any(edit.index == int(index) and finding_index in edit.finding_indices
                              and _edit_changes(field, before, after, edit, former.category)
                              for edit in section_edits)
-                if unchanged:
+                binding_already_changed = (source_binding and former in prior_unresolved and retained_position is not None
+                                           and getattr(old, 'source_status', None) != 'unresolved'
+                                           and _reviewed_value(field, old, former.category)
+                                           == _reviewed_value(field, after[retained_position], former.category))
+                if binding_already_changed and finding_index in resolved:
+                    targets = []
+                elif unchanged:
                     targets = unchanged
                 elif linked and finding_index in resolved:
                     targets = []

@@ -137,15 +137,21 @@ def test_molecular_excerpt_binding_does_not_pick_one_of_two_conflicting_statuses
 def test_grouped_molecular_report_copies_only_visible_source_lines_in_record_order():
     report = '标本甲：Q7读数28%；R2报告待核对。'
     heading = '标本甲检测报告'
-    payload = {'patient_spans': [{'id': 'P0001', 'text': heading}, {'id': 'P0002', 'text': report}],
+    detail = '标本甲补充检测记录。'
+    independent = '标本乙的独立报告。'
+    payload = {'patient_spans': [{'id': 'P0001', 'text': heading}, {'id': 'P0002', 'text': report},
+                                 {'id': 'P0003', 'text': detail}, {'id': 'P0004', 'text': independent}],
                'evidence': []}
     recovery = CandidateRecovery('molecular_pathology', MolecularAssessment, LocalReferences(), payload, focused=True,
                                  grouped_molecular=True)
     assessment = {'statement': '测量读数保留原单位，待核对报告解读。', 'p_refs': ['P0002']}
-    raw = {'patient_findings': [{'p_refs': ['P0002', 'P0001']}], 'assessment': [assessment]}
+    raw = {'patient_findings': [{'p_refs': ['P0004']}, {'p_refs': ['P0002', 'P0001']},
+                                {'p_refs': ['P0003', 'P0002']}], 'assessment': [assessment]}
     output = recovery.submit(raw)
-    assert output.patient_findings[0].p_refs == ['P0001', 'P0002']
-    assert output.patient_findings[0].statement == f'{heading}\n{report}'
+    combined, separate = output.patient_findings
+    assert combined.p_refs == ['P0001', 'P0002', 'P0003']
+    assert combined.statement == f'{heading}\n{report}\n{detail}'
+    assert separate.p_refs == ['P0004'] and separate.statement == independent
     assert output.assessment[0].statement == assessment['statement']
     assert output.specialty_details.results == []
     for invalid in ('P9999', 'P0002'):
@@ -199,8 +205,11 @@ def test_empty_treatment_episode_is_isolated_without_removing_documented_sibling
 
 @pytest.mark.parametrize('text,names,accept', [
     ('使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
+    ('使用虚构甲药80mg d+虚构乙药4周期。', ('虚构甲药', '虚构乙药'), True),
+    ('使用虚构甲药80mg d，随后另行虚构乙药4周期。', ('虚构甲药', '虚构乙药'), False),
     ('使用虚构甲药80mg ivgtt d1，随后改用虚构乙药。', ('虚构甲药', '虚构乙药'), False),
     ('尚未使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), False),
+    ('MDT拟使用虚构甲药80mg d+虚构乙药。', ('虚构甲药', '虚构乙药'), False),
     ('使用虚构甲药2联合虚构乙药。', ('虚构甲药', '虚构乙药'), False),
 ])
 def test_episode_combination_respects_documented_dose_and_regimen_boundary(text, names, accept):
@@ -208,6 +217,43 @@ def test_episode_combination_respects_documented_dose_and_regimen_boundary(text,
         {'p_refs': ['P0001'], 'components': [{'name': name} for name in names]}]}}
     problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}]))
     assert bool(problems) is not accept
+
+
+def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
+    spans = [{'id': 'P0001', 'text': '使用虚构甲药。'}, {'id': 'P0002', 'text': '另行使用虚构乙药。'}]
+    rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                            {'patient_spans': spans, 'evidence': []}, focused=True)
+    raw = {
+        'assessment': [{'statement': '病历记录先后两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
+        'specialty_details': {'episodes': [
+            {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}]},
+            {'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}, {'name': '虚构乙药'}]},
+        ]},
+    }
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    result = rec.retain_valid_candidate('no_progress')
+    assert result is not None
+    assert result.assessment[0].statement == raw['assessment'][0]['statement']
+    assert [row.components[0].name for row in result.specialty_details.episodes] == ['虚构甲药']
+    assert [row.location for row in rec.isolated] == ['specialty_details/episodes/1']
+    assert rec.attempts[-1]['status'] == 'partial'
+
+
+@pytest.mark.parametrize('invalid_date', ['2026-02-03', '2026-01', '2026-02-04', '2026-02-05'])
+def test_focused_episode_date_requires_the_reported_value_in_its_sources(invalid_date):
+    spans = [{'id': 'P0001', 'text': '2026-01-03使用虚构甲药。2026-02-05复查影像。'},
+             {'id': 'P0002', 'text': '2026-02-04使用虚构乙药。'}]
+    rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                            {'patient_spans': spans, 'evidence': []}, focused=True)
+    course = {'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}]}
+    raw = {'assessment': [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
+           'specialty_details': {'episodes': [{**course, 'administration_dates_as_reported': [invalid_date]}]}}
+    with pytest.raises(LocalError, match='Copy administration dates as written'):
+        rec.submit(raw)
+    correct = rec.submit({'edit_1': ['2026-01-03']}, repair=rec.repair, last=True)
+    assert correct.specialty_details.episodes[0].administration_dates_as_reported == ['2026-01-03']
+    assert correct.assessment[0].statement == raw['assessment'][0]['statement']
 
 
 def test_pharmacy_reconciliation_requires_an_explicit_semantic_entry_kind():
@@ -247,8 +293,8 @@ def test_rx_reference_vocabulary_matches_retry_and_preserves_separate_note():
         with pytest.raises(LocalError):
             rec.submit({'checks': [check(bad)]})
         with pytest.raises(ValidationError):
-            rec.repair.schema.model_validate({'edit_1': bad})
-    assert rec.repair.schema.model_validate({'edit_1': 'RX001'}).edit_1 == 'RX001'
+            rec.repair.schema.model_validate({'edit_1': check(bad)})
+    assert rec.repair.schema.model_validate({'edit_1': check('RX001')}).edit_1.target == 'RX001'
     answer = check('RX001 historical annotation')
     accepted = rec.submit({'checks': [answer]})
     assert (accepted.checks[0].target, accepted.checks[0].target_note) == ('internal/a', 'historical annotation')
@@ -905,10 +951,32 @@ def test_provider_receives_the_same_rx_domain_for_original_and_field_repair():
         body = provider._body(model, prompt)
         params = body['tools'][0]['function']['parameters']
         assert params['$defs']['PharmacyTargetId']['enum'] == ['RX001', 'RX002']
-        field = (params['$defs']['PharmacyCheck']['properties']['target'] if model is rec.contract.schema
-                 else params['properties']['edit_1'])
+        if model is rec.repair.schema:
+            assert params['properties']['edit_1']['$ref'] == '#/$defs/PharmacyCheck'
+        field = params['$defs']['PharmacyCheck']['properties']['target']
         assert field['$ref'] == '#/$defs/PharmacyTargetId'
-    assert rec.submit({'edit_1': 'RX002'}, repair=rec.repair, last=True).checks[0].target == targets[1].id
+    assert rec.submit({'edit_1': check('RX002')}, repair=rec.repair, last=True).checks[0].target == targets[1].id
+
+
+def test_duplicate_delta_check_cannot_be_retargeted_without_reassessment():
+    targets = [rx_target(f'internal/{name}') for name in ('alpha', 'beta', 'gamma')]
+    refs = LocalReferences(pharmacy=targets)
+    rec = boundary('pharmacy_delta', PharmacyDeltaOutput, refs, pharmacy_targets=refs.pharmacy_view(targets))
+    original = {'checks': [check('RX001'), check('RX001'), check('RX003')]}
+    with pytest.raises(LocalError):
+        rec.submit(original)
+    repair = rec.repair
+    assert [issue.path for issue in repair.issues] == [('checks', 0), ('checks', 1)]
+    result = rec.submit({'edit_1': check('RX001'), 'edit_2': 'RX002'}, repair=repair, last=True)
+    assert [(row.target, row.assessment) for row in result.checks] == [
+        (targets[2].id, original['checks'][2]['assessment'])]
+    assert [item.location for item in rec.isolated] == ['checks/0', 'checks/1']
+
+    reassessment = {**check('RX002'), 'assessment': 'Independently checked the second target.'}
+    merged = repair.apply({'edit_1': original['checks'][0], 'edit_2': reassessment})
+    assert merged['checks'] == [original['checks'][0], reassessment, original['checks'][2]]
+    assert repair.attempted_fields == [['checks', 0], ['checks', 1]]
+    assert repair.applied_fields == [['checks', 1]]
 
 
 def test_unmatched_executable_instruction_in_observations_stays_in_research_after_empty_review(tmp_path):

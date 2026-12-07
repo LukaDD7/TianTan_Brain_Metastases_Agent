@@ -27,12 +27,14 @@ NAMED_MEDICATION = re.compile(
     + r'|\b(?:' + '|'.join(re.escape(name) for name in sorted(LABEL_DRUGS | LABEL_ALIASES.keys())
                          if name.isascii()) + r')\b', re.IGNORECASE)
 CONTRAST_EXPOSURE = re.compile(
-    r'增强\s*(?:MRI|MR\b|CT)|(?:MRI|MR\b|CT)\s*增强|对比剂|造影剂|含钆|'
-    r'\b(?:contrast[- ]enhanced|gadolinium|contrast media|with contrast|DSC|DCE)\b', re.IGNORECASE)
+    r'增强\s*(?:(?:头颅|颅脑|脑部)\s*)?(?:MRI|MR\b|CT|磁共振)|(?:MRI|MR\b|CT|磁共振)\s*增强|对比剂|造影剂|含钆|'
+    r'\b(?:contrast[- ]enhanced|post[- ]?contrast|gadolinium|contrast media|'
+    r'(?:w/|with(?: (?:and without|intravenous|iv))?) contrast|DSC|DCE)\b',
+    re.IGNORECASE)
 PERFUSION_IMAGING = re.compile(r'灌注(?:成像|检查|序列|\s*(?:MRI|MR\b|CT))|(?:MRI|MR\b|CT).*灌注|'
                                r'\b(?:perfusion|PWI)\b', re.IGNORECASE)
 NONCONTRAST = re.compile(r'无增强|不增强|无(?:需)?对比剂|不使用(?:钆)?对比剂|平扫|动脉自旋标记|'
-                         r'\b(?:non[- ]?contrast|without contrast|ASL)\b', re.IGNORECASE)
+                         r'\b(?:non[- ]?contrast|(?<!with and )without contrast|ASL)\b', re.IGNORECASE)
 RECORD_REVIEW = re.compile(r'^\s*(?:(?:优先|尽快|紧急|先行?|应先)?(?:调阅|调取|查阅|复阅|阅片|复核既往)|'
                            r'(?:review|retrieve|obtain)\b.*\b(?:records?|prior|previous|archived)\b)', re.IGNORECASE)
 NEW_EXPOSURE = re.compile(r'加做|安排|行(?:头颅|颅脑|脑|增强)|复查|补做|补充检查|给予|拟用|用药|'
@@ -71,7 +73,7 @@ def pharmacy_reference(value, allowed):
         return value, None
     parts = value.split(maxsplit=1)
     if (len(parts) == 2 and parts[0] in allowed
-            and set(re.findall(r'RX[0-9]+', value, flags=re.IGNORECASE)) == {parts[0]}):
+            and not re.search(r'RX[0-9]+', parts[1], flags=re.IGNORECASE)):
         return parts[0], parts[1]
     return None, None
 
@@ -378,37 +380,51 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
 
         matches = []
         compatible = targets
+        exact_delta = set()
         is_chair = isinstance(required_action, MDTAction)
         if is_chair:
             # The provider and previous draft are never authoritative for these fields.
             updates['pharmacy_match'] = None
+            current = {target.id: target for target in action_targets([required_action], 'chair_delta')}
             if required_action.action_id in fresh_ids:
                 compatible = ()
-            elif required_action.pharmacy_change:
-                reviewed_path = f'chair_delta/actions/{required_action.action_id}'
-                compatible = [target for target in targets if target.action_path == reviewed_path]
+            else:
+                # Delta describes one action and its patient-specific premises.
+                # An older check may still apply after rewording or adding a source.
+                compatible = [
+                    target for target in targets
+                    if (not required_action.pharmacy_change and not target.id.startswith('chair_delta/'))
+                    or (target.id in current
+                        and target.pharmacy_change == current[target.id].pharmacy_change
+                        and safety_conditions(target.prerequisites) == safety_conditions(current[target.id].prerequisites)
+                        and set(target.p_refs) <= set(current[target.id].p_refs))
+                ]
+            exact_delta = {target.id for target in compatible
+                           if target == current.get(target.id) and target_counts[target.id] == check_counts[target.id] == 1}
 
         identified = not (missing_procedure_target(required_action) or undefined_regimen(required_action))
         for group in _matching_groups(required, compatible) if required and identified else ():
-            if not all(target.id in by_id for target in group):
+            if not all(target_counts[target.id] == check_counts[target.id] == 1 for target in group):
                 continue
             states = {by_id[target.id].status for target in group}
             status_for_group = next(state for state in ('unsafe', 'unreviewed', 'conditional', 'reviewed') if state in states)
             matches.append(PharmacyMatch(check_targets=[target.id for target in group], status=status_for_group))
 
         if matches:
-            # Surface a documented safety concern before an otherwise usable match.
+            # Retain applicable safety objections and prefer the current action's
+            # Delta assessment over broader historical matches.
             preference = ('unsafe', 'reviewed', 'conditional', 'unreviewed')
-            best_match = min(matches, key=lambda match: preference.index(match.status))
+            best_match = min(matches, key=lambda match: (
+                match.status != 'unsafe', not set(match.check_targets) <= exact_delta,
+                preference.index(match.status)))
             if not is_chair or best_match.status == 'unsafe':
                 updates['pharmacy_review_status'] = best_match.status
             if is_chair:
                 updates['pharmacy_match'] = best_match
         elif is_chair and required_action.action_id and status == 'unreviewed':
             # Incomplete scope cannot clear an action, but exact pending checks and safety objections still apply.
-            exact = [by_id[target.id] for target in action_targets([required_action], 'chair_delta')
-                     if target_counts[target.id] == check_counts[target.id] == 1 and target in compatible
-                     and by_id[target.id].status in {'unreviewed', 'unsafe'}]
+            exact = [check for check in checks
+                     if check.target in exact_delta and check.status in {'unreviewed', 'unsafe'}]
             if exact:
                 status = 'unsafe' if any(check.status == 'unsafe' for check in exact) else status
                 updates['pharmacy_match'] = PharmacyMatch(check_targets=[check.target for check in exact], status=status)
@@ -429,15 +445,15 @@ def selected_delta_checks(actions, targets, checks, confirmed):
     original = {target.id: target for target in targets}
     selected = set()
     for action in actions:
+        current = action_targets([action], 'chair_delta')
+        selected.update(target.id for target in current if original.get(target.id) == target)
         if not action.pharmacy_match:
             continue
-        current = action_targets([action], 'chair_delta')
         # A matched safety objection already restricts this action. Only positive
         # inheritance requires independent confirmation.
         inherited = action.pharmacy_match.status == 'unsafe' or action.action_id in confirmed
-        for key in action.pharmacy_match.check_targets:
-            if key in original and (original[key] in current or inherited):
-                selected.add(key)
+        if inherited:
+            selected.update(key for key in action.pharmacy_match.check_targets if key in original)
     return [check for check in checks if check.target in selected]
 
 

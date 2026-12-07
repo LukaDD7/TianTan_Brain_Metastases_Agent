@@ -175,17 +175,17 @@ def test_foreign_patch_with_same_rx_label_cannot_cross_requests():
     for rec in (left,right):
         with pytest.raises(LocalError):
             rec.submit({'checks':[deepcopy(check)]})
-    patch = {'edit_1':'RX001'}
+    patch = {'edit_1': {**check, 'target': 'RX001', 'assessment': 'Check the mint token.'}}
     assert left.repair.schema.model_validate(patch)
     with pytest.raises(OutputValidationError, match='does not belong'):
         right.submit(patch, repair=left.repair, last=True)
     valid = right.submit(patch, repair=right.repair, last=True)
     assert valid.checks[0].target == 'right.local'
-    assert valid.checks[0].assessment == check['assessment'] and check['target'] == 'RX999'
+    assert valid.checks[0].assessment == patch['edit_1']['assessment'] and check['target'] == 'RX999'
     wire = right.repair.schema.model_json_schema()
     assert set(wire['properties']) == {'edit_1'} and Draft202012Validator(wire).is_valid(patch)
     with pytest.raises(ValidationError):
-        right.repair.schema.model_validate({'edit_1':'RX002'})
+        right.repair.schema.model_validate({'edit_1': {**patch['edit_1'], 'target': 'RX002'}})
 
 
 def test_new_required_storage_field_fails_locally_before_model_or_repair(tmp_path, monkeypatch):

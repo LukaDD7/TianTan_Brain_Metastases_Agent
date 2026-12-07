@@ -80,7 +80,7 @@ OUTPUT = {
     m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
     m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
-    OverallAssessment: ('statement',),
+    OverallAssessment: ('statement', 'p_refs', 'e_refs'),
     ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys'),
     ChairMedicationIntent: ('name',),
     ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority',

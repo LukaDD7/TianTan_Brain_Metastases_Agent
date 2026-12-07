@@ -38,8 +38,14 @@ class DistinctItemsSchema:
 DISTINCT_ITEMS = DistinctItemsSchema()
 
 
+def reject_duplicate_items(items):
+    if len(items) != len(set(items)):
+        raise ValueError('duplicate references; use each reference once')
+    return items
+
+
 def distinct_list(item):
-    return Annotated[list[item], DISTINCT_ITEMS]
+    return Annotated[list[item], DISTINCT_ITEMS, AfterValidator(reject_duplicate_items)]
 
 
 def require_assessment_source(schema):
@@ -169,9 +175,10 @@ class RequestContract:
         self._models = {}
         self.schema = self.action_revision.wire_model(self) if self.action_revision else self._model(schema)
 
-    def validate_sources(self, value):
+    def validate_sources(self, value, *, check_duplicates=True):
         visible = handoff_dump(value) if isinstance(value, BaseModel) else value
-        validate_refs(visible, self.patient, self.evidence, patient_text=self.patient_text)
+        validate_refs(visible, self.patient, self.evidence, patient_text=self.patient_text,
+                      check_duplicates=check_duplicates)
 
     def dependent_edits(self, section, indices, action_keys, *, pending_keys):
         """Only missing edits to these original dependents may be appended to the first answer."""

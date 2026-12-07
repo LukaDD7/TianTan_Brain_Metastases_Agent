@@ -86,6 +86,69 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert not result.report.clinical_approval
 
 
+def test_minor_source_binding_can_trigger_revision_and_same_draft_review(tmp_path):
+    class BindingProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            if stage == 'evidence_auditor':
+                overview = context['draft']['current_status'][0]
+                return {'findings': [{'severity': 'minor', 'scope': 'decision', 'category': 'evidence',
+                    'target': overview['target_id'], 'description': 'The supported status lacks a bound source.',
+                    'required_change': 'Attach the source for this status.', 'p_refs': ['P0001'],
+                    'repairable_with_current_sources': True}]}
+            if stage == 'revise':
+                overview = context['draft_to_revise']['current_status'][0]
+                return {'current_status': [{'target_id': overview['target_id'], 'finding_ids': ['F001'],
+                    'replacement': {'statement': overview['statement'], 'p_refs': ['P0001']},
+                    'reason': 'Bind documented status'}]}
+            return super().reply(stage, context)
+
+    result = run_mdt(PATIENT, config(chair_interface='semantic', budget_mode='observe'), output_root=tmp_path,
+                     provider=BindingProvider())
+    revised = read(result, 'drafts/revision.json')
+    assert revised['current_status'][0]['p_refs'] == ['P0001']
+    assert 'source_status' not in revised['current_status'][0]
+    assert result.report.selected_review_stage == 're_review'
+    assert result.report.selected_draft_sha256 == digest(revised)
+    assert result.report.status == 'restricted' and result.report.decision is None
+
+
+def test_unbound_minor_finding_survives_an_omission_in_re_review(tmp_path):
+    class BindingProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            if stage == 'evidence_auditor':
+                return {'findings': [
+                    {'severity': 'minor', 'scope': 'decision', 'category': 'evidence',
+                     'target': context['draft'][field][0]['target_id'],
+                     'description': 'The supported statement lacks a bound source.',
+                     'required_change': 'Attach the supporting patient source.', 'p_refs': ['P0001'],
+                     'repairable_with_current_sources': True}
+                    for field in ('current_status', 'actions')
+                ]}
+            if stage == 'revise':
+                field = 'current_status' if not context['draft_to_revise']['current_status'][0]['p_refs'] else 'actions'
+                row = context['draft_to_revise'][field][0]
+                finding = next(f for f in context['findings'] if f['target'] == row['target_id'])
+                fields = ('statement',) if field == 'current_status' else ('action', 'rationale', 'kind', 'intent', 'priority')
+                replacement = {key: row[key] for key in fields}
+                return {field: [{'target_id': row['target_id'], 'finding_ids': [finding['finding_id']],
+                                 'replacement': {**replacement, 'p_refs': ['P0001']}, 'reason': 'Bind the source.'}]}
+            if stage == 're_review':
+                original = context['prior_draft']['current_status'][0]
+                target = context['prior_draft']['actions'][0]['target_id'] if original['p_refs'] else original['target_id']
+                return {'findings': [], 'resolved_finding_ids': [
+                    f['finding_id'] for f in context['prior_findings'] if f['target'] == target]}
+            return super().reply(stage, context)
+
+    result = run_mdt(PATIENT, config(chair_interface='semantic', budget_mode='observe'),
+                     output_root=tmp_path, provider=BindingProvider())
+    first = read(result, 'drafts/revisions/round_001/review.json')
+    assert [row['target'] for row in first['unresolved_prior_findings']] == ['actions/0']
+    final = read(result, 'drafts/revisions/round_002/draft.json')
+    final_review = read(result, 'drafts/revisions/round_002/review.json')
+    assert final['actions'][0]['p_refs'] == ['P0001']
+    assert result.report.selected_draft_sha256 == final_review['draft_sha256'] == digest(final)
+
+
 @pytest.mark.parametrize('provisional', [False, True])
 def test_failed_specialty_preserves_absence_and_blocks_final_decision(tmp_path, provisional):
     provider = SemanticChairProvider({'radiation': [None, None]})

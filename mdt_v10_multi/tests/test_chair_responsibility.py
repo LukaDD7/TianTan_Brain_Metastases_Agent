@@ -5,7 +5,7 @@ from mdt_v10_multi.contract import RequestContract
 from mdt_v10_multi.interface import LocalReferences
 
 
-def test_actual_chair_tool_parameters_exclude_evidence_and_pharmacy_workflow():
+def test_actual_chair_tool_parameters_bound_overview_sources_and_exclude_action_execution_fields():
     payload = {'patient_spans': [{'id': 'P0001'}], 'evidence': [{'id': 'E0001'}],
                'independent_judgments': [{'judgment_key': 'J001'}]}
     provider = StageBoyue(MultiConfig(), api_key='fixture')
@@ -14,6 +14,12 @@ def test_actual_chair_tool_parameters_exclude_evidence_and_pharmacy_workflow():
     contract = RequestContract('orchestrator', ChairSynthesis, LocalReferences(), payload)
     body = provider._body(contract.schema, 'Synthetic Chair request')
     schema = body['tools'][0]['function']['parameters']
+    overview = schema['$defs']['OverallAssessment']['properties']
+    assert overview['p_refs']['items']['$ref'] == '#/$defs/PatientSource'
+    assert overview['e_refs']['items']['$ref'] == '#/$defs/ExternalSource'
+    assert schema['$defs']['PatientSource']['const'] == 'P0001'
+    assert schema['$defs']['ExternalSource']['const'] == 'E0001'
+    assert {'p_refs', 'e_refs'}.isdisjoint(schema['$defs']['ChairAction']['properties'])
     properties = set()
     stack = [schema]
     while stack:
@@ -24,7 +30,7 @@ def test_actual_chair_tool_parameters_exclude_evidence_and_pharmacy_workflow():
         elif isinstance(node, list):
             stack.extend(node)
     assert not properties & {
-        'basis_refs', 'p_refs', 'e_refs', 'pharmacy_conditions', 'pharmacy_change',
+        'basis_refs', 'pharmacy_conditions', 'pharmacy_change',
         'pharmacy_risk', 'pharmacy_match', 'pharmacy_review_status', 'parameters', 'action_id',
     }
     assert {'statement', 'judgment_key', 'action_key', 'depends_on', 'procedure', 'components'} <= properties

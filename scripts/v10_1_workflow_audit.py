@@ -235,7 +235,8 @@ def trace_run(result, gateway, events, delta):
         require(allowed['action_id'] == 'A1' and allowed['pharmacy_review_status'] == 'not_applicable'
                 and withheld['action_id'] == 'A2' and withheld['pharmacy_review_status'] == 'unreviewed'
                 and report['decision']['actions'] == [allowed] and report['decision']['sequence'] == revised['sequence']
-                and not report['specialist_dispositions'], 'delta publication of verified action scope')
+                and report['specialist_dispositions'] == revised['specialist_dispositions'],
+                'delta publication of verified action scope')
     else:
         require(report['decision'] == revised, 'selected decision')
     prepared = read(run / 'roles/prepare/output.json')

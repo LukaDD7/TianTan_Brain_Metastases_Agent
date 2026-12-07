@@ -16,7 +16,7 @@ from .validation import INLINE_REF
 
 
 class RevisionEdit(WireModel):
-    target: str = Field(description='Target attached to an existing item, or an entry in additions.')
+    target: str = Field(description='Copy an item target_id or a literal new_ key, for example new_actions.')
     finding_ids: list[str] = Field(min_length=1)
     changes: dict[str, Any] | None = Field(description='Only the changed fields. Null withdraws an existing item.')
     reason: str = Field(min_length=1)

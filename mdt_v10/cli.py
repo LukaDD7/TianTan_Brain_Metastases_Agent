@@ -17,7 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--file", required=True, type=Path, help="UTF-8 authorized case input")
     parser.add_argument("--out", required=True, type=Path, help="private new-run output root")
     parser.add_argument("--test-mode", action="store_true", help="explicit synthetic fake providers; engineering tests only")
-    parser.add_argument("--model", default="deepseek-v4-pro-0813")
+    parser.add_argument("--model", default="deepseek-v4-pro")
     parser.add_argument("--reasoning-effort", choices=["low", "high", "max"], help="explicit provider thinking effort; omitted preserves provider default")
     parser.add_argument("--api-base", default=os.environ.get("BOYU_API_BASE"))
     parser.add_argument("--temperature", type=float, default=0.0)

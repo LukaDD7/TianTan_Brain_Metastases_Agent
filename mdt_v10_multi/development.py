@@ -374,8 +374,8 @@ class ReplayRun(Run):
                 raise OutputValidationError('archived first reply did not complete the expected tool call')
             raw = reply['wire_arguments']
             value = decode_json(raw) if isinstance(raw, str) else raw
-            if self.config.budget_mode == 'observe' and repeating_reference_list(value):
-                raise OutputValidationError('archived first reply repeated source references at scale')
+            if self.config.budget_mode == 'observe':
+                repeating_reference_list(value, collapse=True)
             output = recovery.submit(value, last=True)
         except (OutputValidationError, ValueError, RecursionError) as exc:
             detail = str(exc)
