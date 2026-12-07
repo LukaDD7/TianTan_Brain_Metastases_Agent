@@ -965,9 +965,8 @@ class Run:
                 self.write(f'{directory}/review.json', reassessment)
                 receipt['review_sha256'] = digest(reassessment)
                 paired = self.audit_matches(revision, reassessment)
-                # Keep the first attempt available to legacy readers. After a
-                # revision is selected, its paired files change only together.
-                if paired or len(rounds) == 1:
+                # Keep the first attempt available to legacy readers.
+                if len(rounds) == 1:
                     self.write('drafts/revision.json', revision)
                     self.write('drafts/revision_review.json', reassessment)
                 if paired:
@@ -988,15 +987,21 @@ class Run:
                     new_issues = issues - previous_issues
                     advancing = risk < old_risk or (risk == old_risk and closed_material and bool(new_issues)
                                                     and new_issues.isdisjoint(seen_issues))
-                    seen_issues.update(issues)
-                    draft, review, row_keys = revision, reassessment, revised_keys
-                    pending = revision_findings(draft, review)
-                    receipt['status'] = 'reviewed' if advancing or not observe else 'reviewed_without_progress'
-                    self.write('drafts/revision_rounds.json', rounds)
-                    if observe and advancing:
-                        continue
-                    break
-                receipt['status'] = 'review_unavailable'
+                    if risk <= old_risk:
+                        if len(rounds) > 1:
+                            self.write('drafts/revision.json', revision)
+                            self.write('drafts/revision_review.json', reassessment)
+                        seen_issues.update(issues)
+                        draft, review, row_keys = revision, reassessment, revised_keys
+                        pending = revision_findings(draft, review)
+                        receipt['status'] = 'reviewed' if advancing or not observe else 'reviewed_without_progress'
+                        self.write('drafts/revision_rounds.json', rounds)
+                        if observe and advancing:
+                            continue
+                        break
+                    receipt['status'] = 'reviewed_without_progress'
+                else:
+                    receipt['status'] = 'review_unavailable'
             self.revision_edits, self.revision_original = selected_edits
             self.delta_targets, self.delta_checks, self.delta_isolations, self.delta_missing = selected_delta
             if self.revision_edits is not None:
@@ -1128,7 +1133,13 @@ class Run:
         dates = [item.observation_date for item in timeline if item.date_precision == 'day']
         affected_targets = corrective_targets(draft) if reviewed else set()
         if reviewed:
-            affected_targets.update(finding.target for finding in [*review.findings, *review.unresolved_prior_findings]
+            # The specialist submissions are frozen across Chair revisions. A
+            # rejected Chair draft can still expose a defect in the same source.
+            source_reviews = [review, *(entry for entry in self.review_history
+                                        if entry.run_id == self.run_dir.name and entry.findings is not None
+                                        and self.review_digests.get(self.review_key(entry.execution)) == digest(entry))]
+            affected_targets.update(finding.target for entry in source_reviews
+                                    for finding in [*entry.findings, *entry.unresolved_prior_findings]
                                     if finding.target.startswith('specialists/') and finding.severity in {'critical', 'major'})
         specialist_reviewed = (reviewed and self.execution_kind != 'continued'
                                and not any(finding.target == 'report' for finding in material))

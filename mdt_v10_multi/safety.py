@@ -10,6 +10,7 @@ from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
 from .content import chair_content_problems
+from .contract import specialist_object
 from .evidence import FORMULATION_ALIASES, LABEL_ALIASES, label_identity
 from .models import (
     ChairReadiness, ClinicalRoles, EvidenceParameter, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
@@ -544,6 +545,15 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
 
     root = f'specialists/{record.role}'
     targets = {target for target in affected_targets if target == root or target.startswith(root + '/')}
+
+    def assertion_key(item):
+        statement = getattr(item, 'statement', None) or getattr(item, 'claim', None)
+        if statement:
+            return statement.strip(), frozenset(getattr(item, 'p_refs', ())), frozenset(getattr(item, 'e_refs', ()))
+
+    # A disputed assertion may recur in another part of the same opinion.
+    # Only propagate a whole-row restriction to an exact text and source match.
+    held_assertions = {key for target in targets if (key := assertion_key(specialist_object(run, target)))}
     labels = _withheld_action_labels(withheld_actions)
     treatment_terms = _withheld_treatment_terms(withheld_actions, patient)
     contrast_modalities = _withheld_contrast_modalities(withheld_actions)
@@ -566,6 +576,7 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
         unsafe = history_has_instruction(raw, patient) if history else has_unstructured_instruction(raw)
         affected = any(path == target or path.startswith(target + '/') or target.startswith(path + '/')
                        for target in targets)
+        affected |= assertion_key(row) in held_assertions
         if path.startswith((f'{root}/assessment/', f'{root}/patient_findings/')):
             # Keep nonverbatim claims sharing a disputed history source in the research draft.
             affected |= (bool(isolated_history_sources.intersection(raw['p_refs']))

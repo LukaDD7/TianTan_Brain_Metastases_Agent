@@ -289,6 +289,71 @@ def test_revision_progress_tracks_distinct_rows_and_stops_a_recurring_issue(tmp_
     assert run.report.status == 'restricted' and run.report.decision is None
 
 
+def test_worse_revision_keeps_prior_draft_review_and_pharmacy_scope(tmp_path, monkeypatch):
+    def reply(stage, number, body, context, value):
+        if stage == 'imaging':
+            disputed = value['assessment'][0]
+            disputed.pop('e_refs', None)
+            value['patient_findings'] = [disputed.copy()]
+            value['specialty_details']['lesions'].append({**disputed, 'location': '右额叶',
+                                                          'imaging_appearance': '微小强化'})
+            value['assessment'].append({'statement': '保留同科另一独立观察。', 'p_refs': ['P0005']})
+        if stage == 'evidence_auditor':
+            value['findings'].append({'severity': 'major', 'category': 'omission',
+                                      'target': context['draft']['actions'][0]['target_id'],
+                                      'description': '缺少检查前沟通。', 'required_change': '补充沟通条件。',
+                                      'p_refs': ['P0004'], 'repairable_with_current_sources': True})
+        if stage == 'revise' and number == 2:
+            action, = context['draft_to_revise']['actions']
+            finding, = context['findings']
+            replacement = {key: action[key] for key in ('action', 'rationale', 'kind', 'intent', 'p_refs')}
+            replacement.update(prerequisites=['先核对合成组分的使用条件。'],
+                               components=[{'name': 'Inkwing', 'route': 'oral', 'formulation': 'tablet'}])
+            return {'actions': [{'target_id': action['target_id'], 'reason': '补充合成检查的沟通条件。',
+                                 'finding_ids': [finding['finding_id']], 'replacement': replacement}]}
+        if stage == 're_review' and number == 2:
+            imaging = next(row['opinion'] for row in context['upstream_opinions'] if row['role'] == 'imaging')
+            value['findings'] = [{'severity': 'critical', 'category': 'clinical_safety',
+                                  'target': context['draft']['actions'][0]['target_id'],
+                                  'description': '新增组分缺少适用依据。', 'required_change': '撤回新增组分。',
+                                  'p_refs': ['P0004'], 'repairable_with_current_sources': True},
+                                 {'severity': 'major', 'category': 'patient_fact',
+                                  'target': imaging['assessment'][0]['source_id'],
+                                  'description': '原专科首条观察缺少病历支持。',
+                                  'required_change': '暂缓使用这条原始观察。', 'p_refs': ['P0005'],
+                                  'repairable_with_current_sources': False}]
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, reply)
+    run = run_fixture(tmp_path)
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    assert gateway.counts['pharmacy_delta'] == 1
+    first = 'drafts/revisions/round_001'
+    second = 'drafts/revisions/round_002'
+    selected_draft, selected_review = read(run, f'{first}/draft.json'), read(run, f'{first}/review.json')
+    worse_review = read(run, f'{second}/review.json')
+    assert worse_review['findings'][0]['severity'] == 'critical'
+    assert run.report.selected_draft_sha256 == digest(selected_draft) == selected_review['draft_sha256']
+    assert read(run, 'drafts/revision.json') == selected_draft
+    assert read(run, 'drafts/revision_review.json') == selected_review
+    assert read(run, 'drafts/revision_edits.json') == read(run, f'{first}/edits.json')
+    assert read(run, 'execution.json')['review_sha256']['re_review'] == digest(selected_review)
+    research = read(run, 'drafts/research_review.json')
+    assert research['review_history'][-1] == worse_review
+    assert research['pharmacy_delta_checks'] == []
+    assert research['decision']['actions'][0]['components'] == []
+    imaging = next(section.opinion for section in run.report.specialists if section.record.role == 'imaging')
+    assert [item.statement for item in imaging.assessment] == ['保留同科另一独立观察。']
+    private_imaging = next(section['opinion'] for section in research['specialists']
+                           if section['record']['role'] == 'imaging')
+    assert len(private_imaging['assessment']) == 2
+    withheld_statement = private_imaging['assessment'][0]['statement']
+    assert any(item['statement'] == withheld_statement for item in private_imaging['patient_findings'])
+    assert all(item.statement != withheld_statement for item in imaging.patient_findings)
+    assert [item.statement for item in imaging.specialty_details.lesions] == [LESION]
+    assert run.report.status == 'restricted' and run.report.decision is None
+
+
 @pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation'])
 def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, monkeypatch, kind):
     recurs = kind != 'new_issue'
