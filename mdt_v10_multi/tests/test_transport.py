@@ -39,7 +39,7 @@ def returned(body, arguments=None):
     return httpx.Response(200, headers={'x-request-id':'gateway-synthetic'}, json={
         'id':'completion-synthetic', 'model':'synthetic', 'usage':{'prompt_tokens':80, 'completion_tokens':15},
         'choices':[{'finish_reason':'tool_calls', 'message':{'tool_calls':[{'function':{
-            'name':body['tool_choice']['function']['name'], 'arguments':json.dumps(arguments)}}]}}]})
+            'name':body['tools'][0]['function']['name'], 'arguments':json.dumps(arguments)}}]}}]})
 
 
 def test_connect_retry_preserves_wire_identity(tmp_path, monkeypatch):
@@ -453,6 +453,31 @@ def test_nontransport_errors_use_structural_budget(tmp_path, monkeypatch, bad, m
     assert run.budget.observed_usage()[mode] == 1 and run.budget.transport_retries == 1
     if bad == 'bad_date':
         assert result.patient_findings[0].statement == 'same text' and b.schema_sha256 != a.schema_sha256
+
+
+@pytest.mark.parametrize('defect', ['plain_text', 'stale_name', 'multiple_calls'])
+def test_kimi_auto_rejects_unbound_field_repair(tmp_path, monkeypatch, defect):
+    run = fixture_run(tmp_path, model_name='kimi-k3.1-pro', temperature=0)
+
+    def handle(_request, body, number):
+        assert (body['temperature'], body['tool_choice']) == (1, 'auto')
+        if number == 1:
+            return returned(body, {'patient_findings': [{'statement': 'Synthetic observation.', 'p_refs': ['P0001'],
+                             'observation_date': '2000-04', 'date_precision': 'day'}], 'specialty_details': {}})
+        choice, = returned(body, {'edit_1': {'observation_date': '2000-04', 'date_precision': 'month'}}).json()['choices']
+        if defect == 'plain_text':
+            choice.update(finish_reason='stop', message={'content': 'Not a submission.'})
+        elif defect == 'stale_name':
+            choice['message']['tool_calls'][0]['function']['name'] = gateway.requests[0]['tools'][0]['function']['name']
+        else:
+            choice['message']['tool_calls'] *= 2
+        return httpx.Response(200, json={'id': 'synthetic', 'choices': [choice]})
+
+    gateway = Gateway(monkeypatch, handle)
+    result, record = imaging(run)
+    assert result is None and record.execution_status == 'failed'
+    assert [call.operation for call in run.budget.calls] == ['initial', 'field_repair']
+    assert all(row['status'] == 'rejected' for row in run.llm.candidates)
 
 
 @pytest.mark.parametrize('fault_stage', ['imaging', 'orchestrator', 'evidence_auditor'])

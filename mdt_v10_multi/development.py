@@ -5,12 +5,13 @@ import hashlib
 import json
 import re
 from datetime import date
+from pathlib import Path
 
 from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 
-from .budget import INITIAL_STAGES, INPUT_SEPARATOR, StageBoyue, _compact_schema, repeating_reference_list
+from .budget import INITIAL_STAGES, INPUT_SEPARATOR, KIMI_PRO, StageBoyue, _compact_schema, repeating_reference_list
 from .evidence import EvidenceAccess
 from .interface import LocalReferences
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
@@ -104,9 +105,13 @@ class RunArchive:
             raise ValueError('archived first reply is unavailable or unpaired')
         instruction, _, context = request['prompt'].partition(INPUT_SEPARATOR)
         body = sent['body']
+        tool = body['tools'][0]['function']
+        forced_choice = {'type': 'function', 'function': {'name': tool['name']}}
+        auto_choice = body['model'] == KIMI_PRO and body['tool_choice'] == 'auto'
         if (body['messages'] != [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
-                or body['tools'][0]['function']['parameters'] != request['schema']
-                or reply['expected_function'] != body['tool_choice']['function']['name']):
+                or tool['parameters'] != request['schema']
+                or not (auto_choice or body['tool_choice'] == forced_choice)
+                or reply['expected_function'] != tool['name']):
             raise ValueError('archived first request differs from the dispatched body')
         envelope = reply['provider_envelope']
         expected = call.get('provider_envelope_sha256')
@@ -317,8 +322,22 @@ class RunArchive:
         run.origin['reused_outputs'][destination.removeprefix('roles/')] = record.output_sha256
         return True
 
-    def initial_review(self, draft):
-        review = ReviewRecord.model_validate(self.read('drafts/initial_review.json'))
+    def initial_review(self, draft, *, replay=False):
+        path = 'drafts/initial_review.json'
+        if (replay and self.execution.get('execution_kind') == 'component_live'
+                and not (self.path / path).exists()):
+            # A Revision component used the parent audit as input. It did not run an audit of its own.
+            origin = self.execution.get('origin')
+            if not origin or not origin.get('path'):
+                raise ValueError('archived Revision component has no originating audit')
+            parent = RunArchive(Path(origin['path']))
+            if (parent.execution['run_id'] != origin['run_id']
+                    or parent.execution['source_sha256'] != origin['source_sha256']
+                    or any(parent.execution[key] != self.execution[key]
+                           for key in ('input_sha256', 'clinical_as_of', 'knowledge_cutoff'))):
+                raise ValueError('archived Revision component does not match its originating execution')
+            return parent.initial_review(draft)
+        review = ReviewRecord.model_validate(self.read(path))
         record = review.execution
         calls = self.execution['model_calls']
         if (review.run_id != self.execution['run_id'] or review.draft_sha256 != digest(draft)
@@ -418,7 +437,7 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
     try:
         prepared, restored = archive.restore(run, stage, replay=replay) if archive else (None, set())
         initial = archive.initial_draft(run, replay=replay) if stage in {'evidence_auditor', 'revise'} else None
-        prior = archive.initial_review(initial) if stage == 'revise' else None
+        prior = archive.initial_review(initial, replay=replay) if stage == 'revise' else None
         if stage == 'evidence_auditor' and not replay:
             targets, checks = run.pharmacy_coverage()
             initial = initial.model_copy(update={'actions': action_statuses(initial.actions, targets, checks)})

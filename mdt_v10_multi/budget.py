@@ -27,6 +27,7 @@ LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
 RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
+KIMI_PRO = 'kimi-k3.1-pro'
 
 @dataclass(frozen=True)
 class Limits:
@@ -99,11 +100,15 @@ class MultiConfig(RunConfig):
 
     @model_validator(mode='before')
     @classmethod
-    def bounded_defaults(cls, data):
-        if isinstance(data, dict) and data.get('budget_mode') == 'bounded':
+    def run_defaults(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if data.get('model_name') == KIMI_PRO:
+            data = {**data, 'temperature': 1.0}
+        if data.get('budget_mode') == 'bounded':
             return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150,
                     'tool_timeout_seconds': 12, 'max_transport_retries': 4, 'revision_interface': 'replacement', **data}
-        if isinstance(data, dict) and data.get('budget_mode') == 'governed':
+        if data.get('budget_mode') == 'governed':
             return {'upstream_interface': 'legacy', 'max_input_tokens': 1_500_000, 'max_total_output_tokens': 500_000,
                     'max_total_tokens': 1_700_000, 'max_request_input_tokens': 131_072,
                     'max_output_tokens': FLASH_OUTPUT_SETTING, 'wall_time_seconds': 3_600,
@@ -239,10 +244,13 @@ class StageBoyue(BoyueProvider):
         else:
             body['max_tokens'] = output_limit
         if self.execution_id:
-            # The forced function name binds the response to this dispatch without a clinical output field.
+            # The request-specific name binds the response without a clinical output field.
             name = f'{response_model.__name__[:30]}_{self.execution_id}'
             body['tools'][0]['function']['name'] = name
             body['tool_choice']['function']['name'] = name
+        if self.config.model_name == KIMI_PRO:
+            # Kimi thinking mode accepts only auto here. The exact tool name still binds the reply.
+            body.update(temperature=1.0, tool_choice='auto')
         instruction, separator, context = prompt.partition(INPUT_SEPARATOR)
         if separator:
             body['messages'] = [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
@@ -285,7 +293,7 @@ class StageBoyue(BoyueProvider):
                                reasoning_tokens=_token(details, 'reasoning_tokens'), text_tokens=_token(details, 'text_tokens'))
         message, function, ambiguous, finish_reason = transport.tool_reply_fields(envelope)
         arguments = function.get('arguments')
-        expected = body['tool_choice']['function']['name']
+        expected = body['tools'][0]['function']['name']
         returned_name = function.get('name')
         matched = not ambiguous and bool(self.execution_id) and returned_name == expected
         usable = matched

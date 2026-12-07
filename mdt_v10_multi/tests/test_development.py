@@ -60,9 +60,13 @@ def test_focused_pharmacy_verifies_exposure_from_original_sources(
         assert result.report.synthesis_mode == 'provisional' and result.report.decision is None
 
 
-def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize('model', ['deepseek-v4-pro', 'kimi-k3.1-pro'])
+def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_path, monkeypatch, model):
     gateway = WorkflowGateway(monkeypatch)
-    original = run_fixture(tmp_path / 'original')
+    settings = MultiConfig(model_name=model, api_base='https://workflow.invalid/v1',
+                           guideline_manifest=str(FIXTURES / 'manifest.json'),
+                           chair_interface='legacy', upstream_interface='legacy')
+    original = run_fixture(tmp_path / 'original', settings=settings)
     archive = RunArchive(original.run_dir)
     input_bytes = (FIXTURES / 'patient.txt').read_bytes()
     settings = MultiConfig.model_validate(archive.execution['configuration'])
@@ -278,6 +282,28 @@ def test_replay_revision_uses_the_first_rounds_own_request_snapshot(
         (archive.path / 'roles/revise/request_1.json').write_text(json.dumps(other_request))
         with pytest.raises(ValueError, match='does not match the first call'):
             archive.first_reply('revise')
+
+
+def test_revision_component_replays_its_paired_parent_audit(tmp_path, monkeypatch):
+    gateway = WorkflowGateway(monkeypatch)
+    settings = MultiConfig(api_base='https://workflow.invalid/v1', guideline_manifest=str(FIXTURES / 'manifest.json'),
+                           chair_interface='legacy', upstream_interface='legacy', revision_interface='replacement')
+    original = run_fixture(tmp_path / 'original', settings=settings)
+    parent = RunArchive(original.run_dir)
+    patient = (FIXTURES / 'patient.txt').read_bytes()
+    monkeypatch.setattr(development, 'StageBoyue', lambda config: StageBoyue(config, api_key='offline-placeholder'))
+    folder, live = run_target(patient, settings, out=tmp_path / 'component', stage='revise', archive=parent)
+    assert live.candidate_integrity == 'full' and not (folder / 'drafts/initial_review.json').exists()
+
+    child = RunArchive(folder)
+    calls = len(gateway.bodies)
+    monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
+    replay_dir, replay = run_target(patient, settings, out=tmp_path / 'replay', stage='revise', archive=child, replay=True)
+    assert len(gateway.bodies) == calls and replay.output_sha256 == live.output_sha256
+    assert not (replay_dir / 'report.md').exists()
+    child.execution['origin']['source_sha256'] = 'different-source'
+    with pytest.raises(ValueError, match='does not match its originating execution'):
+        run_target(patient, settings, out=tmp_path / 'unpaired', stage='revise', archive=child, replay=True)
 
 
 @pytest.mark.parametrize('missing_initial_checks', [False, True])

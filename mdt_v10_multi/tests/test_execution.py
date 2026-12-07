@@ -194,16 +194,20 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
     assert body['tool_choice']['function']['name'] == 'RadiationAssessment'
 
 
-@pytest.mark.parametrize(('args', 'expected'), [([], 'deepseek-v4-pro'),
-                                               (['--model', 'qwen3.8-max'], 'qwen3.8-max'),
-                                               (['--model', 'fixture-override'], 'fixture-override')])
-def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected):
+@pytest.mark.parametrize(('args', 'expected', 'temperature'), [
+    ([], 'deepseek-v4-pro', 0), (['--model', 'kimi-k3.1-pro'], 'kimi-k3.1-pro', 1),
+    (['--model', 'qwen3.8-max'], 'qwen3.8-max', 0), (['--model', 'fixture-override'], 'fixture-override', 0),
+])
+def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected, temperature):
     from mdt_v10_multi import __main__ as cli
 
     def capture(input_bytes, settings, *, output_root, **_):
         assert input_bytes == PATIENT and settings.provider == 'boyue'
         provider = StageBoyue(settings.model_copy(update={'api_base': 'https://example.invalid/v1'}), api_key='fixture')
-        assert provider._body(Preparation, 'role rules' + INPUT_SEPARATOR + '{}')['model'] == expected
+        body = provider._body(Preparation, 'role rules' + INPUT_SEPARATOR + '{}')
+        assert body['model'] == expected and body['temperature'] == temperature
+        assert body['tool_choice'] == ('auto' if expected == 'kimi-k3.1-pro' else
+                                       {'type': 'function', 'function': {'name': 'Preparation'}})
         return SimpleNamespace(report=SimpleNamespace(status='complete'), model_requests=0, tool_calls=0,
                                run_dir=output_root, exit_code=0)
 

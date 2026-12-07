@@ -253,7 +253,7 @@ class Run:
             request = next((row for row in self.provider_requests.get(call.stage, ())
                             if row['logical_request_id'] == call.logical_request_id), None)
             if (request is None or receipt.get('logical_request_id') != call.logical_request_id
-                    or receipt['expected_function'] != request['body']['tool_choice']['function']['name']
+                    or receipt['expected_function'] != request['body']['tools'][0]['function']['name']
                     or request['request_sha256'] != digest(request['body'])):
                 raise RuntimeError('provider receipt does not belong to the reserved request')
         self._response_start = len(raw)

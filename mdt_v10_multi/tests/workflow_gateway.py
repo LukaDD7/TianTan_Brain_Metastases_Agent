@@ -94,7 +94,7 @@ def add_chair_target(stage, number, body, ctx, value):
 
 def envelope(body, value, call_no, *, finish='tool_calls', raw=None, wrong_function=False):
     args = json.dumps(value, ensure_ascii=False) if raw is None else raw
-    name = body['tool_choice']['function']['name']
+    name = body['tools'][0]['function']['name']
     usage = {'prompt_tokens': len(json.dumps(body, ensure_ascii=False).encode()) // 4 + 1,
              'completion_tokens': len(args.encode()) // 4 + 1}
     return httpx.Response(200, headers={'x-request-id': f'offline-request-{call_no}'}, json={
