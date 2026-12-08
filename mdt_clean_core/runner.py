@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from datetime import datetime, timezone
 import json
 import os
@@ -28,6 +29,8 @@ SOURCE_LINK_DEFINITION = re.compile(
 )
 RAW_HTML_START = re.compile(r"(?<!\\)((?:\\\\)*)<(?=/?[a-zA-Z][a-zA-Z0-9-]*(?:\s|/?>)|[!?])")
 MARKDOWN = MarkdownIt("commonmark")
+JSON_FENCE = re.compile(r"[ \t\r\n]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t\r\n]*",
+                        re.DOTALL | re.IGNORECASE)
 
 
 def input_view(env, preloaded):
@@ -42,6 +45,25 @@ def input_view(env, preloaded):
                 source = passage.get("next_source")
         view["medical_evidence"] = full
     return view
+
+
+def specialist_view(env, preloaded):
+    view = input_view(env, preloaded)
+    if not preloaded:
+        return view, {}
+    parts = view["patient_sources"] + view["medical_evidence"]
+    aliases = {}
+    for part in parts:
+        source = part["source"]
+        number, suffix = source.split("-", 1)
+        # Preserve all R0 scope bits while shortening the label transcribed in prose.
+        compact = b64encode(bytes.fromhex(suffix)).decode("ascii").rstrip("=")
+        aliases[source] = f"{number}-{compact}"
+    for part in parts:
+        for key in ("source", "previous_source", "next_source"):
+            if key in part:
+                part[key] = aliases[part[key]]
+    return view, {alias: source for source, alias in aliases.items()}
 
 
 def messages_for(view, prompt, structured, sections, *, headings_phrase):
@@ -68,7 +90,8 @@ def visible_sources(messages):
     return {row["source"] for row in sources if isinstance(row.get("text"), str) and row["text"]}
 
 
-def citation_checks(env, text, visible):
+def citation_checks(env, text, visible, aliases=None):
+    aliases = aliases or {}
     checks = []
     # A handle in a Markdown link target or image metadata is not a displayed citation.
     prose = []
@@ -85,7 +108,7 @@ def citation_checks(env, text, visible):
                for match in CITATION.finditer("\n".join(prose)))
     for source in dict.fromkeys(markers):
         if source in visible:
-            checks.append({"source": source, "status": "bound", "binding": env.binding(source)})
+            checks.append({"source": source, "status": "bound", "binding": env.binding(aliases.get(source, source))})
         else:
             checks.append({"source": source, "status": "unavailable"})
     return checks
@@ -101,6 +124,34 @@ def markdown_text(text):
     text = RAW_HTML_START.sub(r"\1&lt;", text)
     # Display fences as literal text so a section cannot swallow the next one.
     return re.sub(r"^([ \t]*)(?=`{3}|~{3})", r"\1\\", text, flags=re.MULTILINE)
+
+
+def section_markdown(text):
+    """Embed model prose under a program-owned heading without loading external images."""
+    text = markdown_text(text)
+    tokens = MARKDOWN.parse(text)
+    lines = text.splitlines()
+    for index in reversed(range(len(tokens))):
+        token = tokens[index]
+        if token.type == "heading_open" and token.level == 0:
+            start, end = token.map
+            lines[start:end] = [f"**{tokens[index + 1].content}**", ""]
+    return re.sub(r"(?<!\\)((?:\\\\)*)!\[", r"\1\\![", "\n".join(lines))
+
+
+def has_section_body(text):
+    tokens = MARKDOWN.parse(SOURCE_LINK_DEFINITION.sub("", without_comments(text)))
+    for index, token in enumerate(tokens):
+        if token.type in ("fence", "code_block"):
+            body = token.content
+        elif token.type == "inline" and tokens[index - 1].type == "paragraph_open":
+            body = "".join(child.content for child in token.children if child.type in ("text", "code_inline"))
+        else:
+            continue
+        prose = "".join(character for character in CITATION.sub("", body) if character.isalnum())
+        if prose and prose.upper() not in {"TBD", "TODO", "待补", "待补充", "待填写"}:
+            return True
+    return False
 
 
 def analysis_sections(text, structured, section_labels):
@@ -122,6 +173,103 @@ def analysis_sections(text, structured, section_labels):
     sections = {key: text[heading.end():end].strip()
                 for key, heading, end in zip(section_labels, headings, limits)}
     return sections if all(sections.values()) else None
+
+
+def section_delivery(text, structured, labels):
+    """Keep independently identifiable sections and account for the rest of the reply."""
+    candidates = {}
+    issues = []
+    if structured and text:
+        wrapper = JSON_FENCE.fullmatch(text)
+        try:
+            pairs = json.loads(wrapper[1] if wrapper else text, object_pairs_hook=tuple)
+            # Keep object pairs to isolate duplicate fields. Validate the decoded
+            # text as UTF-8 JSON before allowing any field into the report.
+            wire_json(pairs).encode("utf-8")
+        except (ValueError, RecursionError):
+            pairs = None
+        if isinstance(pairs, tuple):
+            if wrapper:
+                issues.append("outer_json_fence_removed")
+            for key, value in pairs:
+                if key in candidates:
+                    candidates[key] = None
+                    issues.append("ambiguous_json_field")
+                else:
+                    candidates[key] = value
+            if candidates.keys() - labels.keys():
+                issues.append("unexpected_json_fields")
+        else:
+            issues.append("unparsed_json")
+    elif text:
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        tokens = MARKDOWN.parse(text)
+        headings = [(token, tokens[index + 1].content.strip()) for index, token in enumerate(tokens)
+                    if token.type == "heading_open" and token.level == 0 and token.tag in ("h1", "h2")]
+        keys = {label: key for key, label in labels.items()}
+        duplicates = set()
+        if headings and any(line.strip() for line in lines[:headings[0][0].map[0]]):
+            issues.append("preamble_outside_sections")
+        for index, (token, label) in enumerate(headings):
+            end = token.map[1]
+            key = keys.get(label) if token.tag == "h2" else None
+            if not key:
+                issues.append("unexpected_markdown_heading")
+                continue
+            if key in candidates:
+                duplicates.add(key)
+                issues.append("ambiguous_markdown_section")
+            stop = headings[index + 1][0].map[0] if index + 1 < len(headings) else len(lines)
+            candidates[key] = "\n".join(lines[end:stop]).strip()
+        for key in duplicates:
+            del candidates[key]
+    delivered = {key: candidates[key] for key in labels
+                 if isinstance(candidates.get(key), str) and has_section_body(candidates[key])}
+    return delivered, list(dict.fromkeys(issues))
+
+
+USAGE_FIELDS = {
+    "input_tokens": ("prompt_tokens",),
+    "output_tokens": ("completion_tokens",),
+    "cached_input_tokens": ("prompt_cache_hit_tokens", "prompt_tokens_details.cached_tokens"),
+    "uncached_input_tokens": ("prompt_cache_miss_tokens",),
+    "reasoning_tokens": ("completion_tokens_details.reasoning_tokens",),
+}
+
+
+def reported_tokens(usage, paths):
+    for path in paths:
+        value = usage
+        for key in path.split("."):
+            value = value.get(key) if isinstance(value, dict) else None
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+def trace_metrics(path):
+    metrics = {"requests": 0, "logical_requests": 0, "first_request_bytes": None,
+               "first_user_bytes": None, "first_input_tokens": None}
+    totals = {field: {"tokens": None, "reported_attempts": 0} for field in USAGE_FIELDS}
+    with path.open(encoding="utf-8") as trace:
+        for line in trace:
+            row = json.loads(line)
+            if row["event"] == "request":
+                if metrics["requests"] == 0:
+                    metrics["first_request_bytes"] = len(row["body"].encode("utf-8"))
+                    user = json.loads(row["body"])["messages"][1]["content"]
+                    metrics["first_user_bytes"] = len(user.encode("utf-8"))
+                metrics["requests"] += 1
+                metrics["logical_requests"] = row["turn"]
+            elif row["event"] == "response":
+                for field, paths in USAGE_FIELDS.items():
+                    value = reported_tokens(row.get("usage"), paths)
+                    if value is not None:
+                        totals[field]["tokens"] = (totals[field]["tokens"] or 0) + value
+                        totals[field]["reported_attempts"] += 1
+                        if field == "input_tokens" and row["turn"] == row["attempt"] == 1:
+                            metrics["first_input_tokens"] = value
+    return {**metrics, **totals}
 
 
 def safe_tool_calls(calls, previous_ids):
@@ -149,6 +297,11 @@ def tool_result(env, call, allowed_tools):
     except (ValueError, RecursionError):
         arguments = None
     return env.call_tool(function["name"], arguments)
+
+
+def wire_tool_call(call):
+    return {"id": call["id"], "type": "function", "function": {
+        key: call["function"][key] for key in ("name", "arguments")}}
 
 
 def evaluate_reply(provider, env, messages, *, model, tools, thinking, max_tokens, max_turns, record):
@@ -188,8 +341,7 @@ def evaluate_reply(provider, env, messages, *, model, tools, thinking, max_token
         if turn == max_turns:
             return "tool_turn_limit", None, visible
 
-        wire_calls = [{"id": call["id"], "type": "function", "function": {
-            key: call["function"][key] for key in ("name", "arguments")}} for call in calls]
+        wire_calls = [wire_tool_call(call) for call in calls]
         assistant = {"role": "assistant", "content": text, "tool_calls": wire_calls}
         if isinstance(message.get("reasoning_content"), str):
             assistant["reasoning_content"] = message["reasoning_content"]
@@ -206,18 +358,23 @@ def private_file(path):
     return os.fdopen(fd, "w", encoding="utf-8", buffering=1)
 
 
-def run_consultation(manifest, output: Path, *, group, prompt, sections, headings_phrase,
-                     model, thinking, max_tokens, max_turns, provider, archived_snapshot,
-                     evidence_tools=EVIDENCE_TOOLS):
+def run_consultation(manifest, output: Path, **options):
+    return run_session(Environment(manifest), output, **options)
+
+
+def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
+                model, thinking, max_tokens, max_turns, provider, archived_snapshot,
+                evidence_tools=EVIDENCE_TOOLS, opinions=None):
     if type(archived_snapshot) is not bool:
         raise ValueError("归档快照须显式使用布尔值")
     started = time.monotonic()
-    env = Environment(manifest)
     preloaded = group in ("A", "B")
     structured = group in ("B", "D")
-    view = input_view(env, preloaded)
+    view, aliases = specialist_view(env, preloaded) if opinions is not None else (input_view(env, preloaded), {})
     if not archived_snapshot and (view["clinical_as_of"] is None or view["knowledge_cutoff"] is None):
         raise ValueError("空时点清单仅用于获准归档快照")
+    if opinions is not None:
+        view["specialist_opinions"] = opinions
     output.mkdir(mode=0o700)
     with private_file(output / "trace.jsonl") as trace:
         def record(event, **data):
@@ -228,15 +385,21 @@ def run_consultation(manifest, output: Path, *, group, prompt, sections, heading
                                                tools=[] if preloaded else evidence_tools,
                                                thinking=thinking, max_tokens=max_tokens, max_turns=max_turns,
                                                record=record)
-
-    delivered = analysis_sections(text, structured, sections) if text and text.strip() else None
-    if structured and delivered:
-        rendered = "".join(f"## {sections[key]}\n\n{markdown_text(section)}\n\n"
+        if opinions is None:
+            delivered = analysis_sections(text, structured, sections) if text and text.strip() else None
+            issues = []
+        else:
+            delivered, issues = section_delivery(text, structured, sections)
+            if "outer_json_fence_removed" in issues:
+                record("normalization", operation="outer_json_fence_removed")
+    render = markdown_text if opinions is None else section_markdown
+    if delivered and (structured or opinions is not None):
+        rendered = "".join(f"## {sections[key]}\n\n{render(section)}\n\n"
                            for key, section in delivered.items())
     else:
-        rendered = markdown_text(text or "") + "\n"
+        rendered = render(text or "") + "\n"
     receipt = env.receipt()
-    citations = citation_checks(env, rendered, visible)
+    citations = citation_checks(env, rendered, visible, aliases)
     sources_checked = bool(citations) and all(cite["status"] == "bound" for cite in citations)
     sources_checked = sources_checked and any(cite["source"].startswith("P") for cite in citations)
     result = {
@@ -246,6 +409,13 @@ def run_consultation(manifest, output: Path, *, group, prompt, sections, heading
         "sections": delivered, "visible_sources": sorted(visible),
         "citations": citations, "source_check_passed": sources_checked,
     }
+    if opinions is not None:
+        result.update(
+            missing_sections=[key for key in sections if key not in delivered],
+            format_issues=issues,
+            has_reply=bool(text and text.strip()),
+            metrics=trace_metrics(output / "trace.jsonl"),
+        )
     with private_file(output / "environment.json") as file:
         file.write(wire_json(receipt) + "\n")
     if text and text.strip():

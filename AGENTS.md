@@ -1,4 +1,17 @@
-# TianTan Brain Metastases MDT Agent · V10.1 协作协议
+# TianTan Brain Metastases MDT Agent · 协作协议
+
+## Clean Core 开发
+
+`mdt/clean-core` 以 `mdt_clean_core` 为运行入口。独立专科和会诊共用 R0 授权证据环境。每个角色各用一个会话。模型判断临床事实、证据适用性、分歧和行动条件。程序负责来源权限与时点、阶段调度、按实际送达校验引用标识、原答和回执配对，以及研究报告组装。
+
+- 在真实请求和原答中定位问题，按 Prompt、上下文、模型能力、Runtime 的顺序选择最小修复。用同例复验，再用其他授权病例检查迁移。只有实际协作表明正文交接的信息不足时才扩展接口。
+- 将 P、E 与专科意见分别提供给下游。各科须能返源核对，主席须保留每项行动的必要条件与可并行工作。各科独立交付少量临床正文，程序保存有效分节与原答并标明缺失。
+- 记录实发请求、可用用量、角色结果及报告回放。引用标识绑定、临床判断和医生验收分别报告。当前研究稿标记 `REQUIRES CLINICAL REVIEW`，并显示正式 Evidence Auditor 审核状态。
+- 保持 R0 和共用执行机制简洁。复杂 Schema、Action Graph、自动修复或动态工作流须有实际需求和独立验收依据。授权真实病例、原答和审阅索引保存在本地私有目录。
+
+[Clean Core 运行说明](docs/clean-core/README.md)
+
+## V10.1 历史协作协议
 
 > **开发分支** `v10.1-development-loop`（基线 `c2fc2825`）
 > **实施契约** [`TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md`](TTBM_V10_1_MULTI_SPECIALIST_CONTRACT.md)

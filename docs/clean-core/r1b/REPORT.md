@@ -2,7 +2,7 @@
 
 **REQUIRES CLINICAL REVIEW**
 
-原发肿瘤内科已通过独立入口运行。最终候选 D 在开发病例和留出病例上交付 8/8 份五节正文，8/8 通过来源绑定，20/20 项预设医学证据目标的原文实际送达。模型能比较实际暴露、分区室反应和条件性治疗路径。证据外推和安全条件仍有实质错误，医生独立验收待完成。 [运行入口](README.md) · [最终提示](../../../mdt_clean_core/primary_oncology_prompt.md)
+原发肿瘤内科已通过独立入口运行。最终候选 D 在开发病例和留出病例上交付 8/8 份五节正文，8/8 通过来源绑定，20/20 项预设医学证据目标的原文实际送达。模型能比较实际暴露、分区室反应和条件性治疗路径。证据外推和安全条件仍有实质错误，医生独立验收待完成。 [运行入口](README.md) · [R1b 最终提示](https://github.com/LukaDD7/TianTan_Brain_Metastases_Agent/blob/d3f404c22be62eb100550598d775de73f2c1329f/mdt_clean_core/primary_oncology_prompt.md)
 
 ## 实验设计
 

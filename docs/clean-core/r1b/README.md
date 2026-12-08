@@ -1,6 +1,6 @@
 # R1b 原发肿瘤内科 Agent
 
-在 R0 授权快照内分析治疗史与实际暴露、各区室疾病状态、治疗候选路径、实施条件与关键不确定性。每次调用建立独立会话，产物标记为 `REQUIRES CLINICAL REVIEW`。 [PI 审阅报告](REPORT.md) · [运行提示](../../../mdt_clean_core/primary_oncology_prompt.md) · [合成病例实测输入与原答](synthetic-io.json)
+在 R0 授权快照内分析治疗史与实际暴露、各区室疾病状态、治疗候选路径、实施条件与关键不确定性。每次调用建立独立会话，产物标记为 `REQUIRES CLINICAL REVIEW`。复现本页实验请使用 R1b 基准提交。 [PI 审阅报告](REPORT.md) · [R1b 运行提示](https://github.com/LukaDD7/TianTan_Brain_Metastases_Agent/blob/d3f404c22be62eb100550598d775de73f2c1329f/mdt_clean_core/primary_oncology_prompt.md) · [合成病例实测输入与原答](synthetic-io.json)
 
 ## 运行合成病例
 
