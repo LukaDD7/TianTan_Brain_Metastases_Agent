@@ -108,7 +108,7 @@ def test_transient_fault_then_one_candidate(tmp_path, monkeypatch, fault, kind, 
     assert a.attempt_id != b.attempt_id and [a.number, b.number] == [1, 2]
     assert gateway.requests == [gateway.requests[0]] * 2
     assert call.request_fingerprint == transport.fingerprint(gateway.requests[0])
-    assert gateway.requests[0]['tool_choice']['function']['name'].endswith(call.logical_request_id)
+    assert gateway.requests[0]['tools'][0]['function']['name'].endswith(call.logical_request_id)
     assert call.transport_states == ['PENDING','IN_PROGRESS','RETRYING','IN_PROGRESS','COMPLETED']
     assert a.retry_decision == 'retry' and gateway.delays == [a.retry_delay]
     assert 0.25 <= a.retry_delay <= 0.5

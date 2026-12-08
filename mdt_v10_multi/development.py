@@ -11,7 +11,8 @@ from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 
-from .budget import INITIAL_STAGES, INPUT_SEPARATOR, KIMI_PRO, StageBoyue, _compact_schema, repeating_reference_list
+from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, StageBoyue,
+                     _compact_schema, repeating_reference_list, tool_choice_matches)
 from .evidence import EvidenceAccess
 from .interface import LocalReferences
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
@@ -106,11 +107,9 @@ class RunArchive:
         instruction, _, context = request['prompt'].partition(INPUT_SEPARATOR)
         body = sent['body']
         tool = body['tools'][0]['function']
-        forced_choice = {'type': 'function', 'function': {'name': tool['name']}}
-        auto_choice = body['model'] == KIMI_PRO and body['tool_choice'] == 'auto'
         if (body['messages'] != [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
                 or tool['parameters'] != request['schema']
-                or not (auto_choice or body['tool_choice'] == forced_choice)
+                or len(body['tools']) != 1 or not tool_choice_matches(body, tool['name'])
                 or reply['expected_function'] != tool['name']):
             raise ValueError('archived first request differs from the dispatched body')
         envelope = reply['provider_envelope']
@@ -372,6 +371,8 @@ class ReplayRun(Run):
         instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
         prompt = submission_prompt(instruction, payload, stage, refs, recovery,
                                    focused=self.config.upstream_interface == 'focused')
+        if request['prompt'].startswith(KIMI_TOOL_INSTRUCTION):
+            prompt = KIMI_TOOL_INSTRUCTION + prompt
         replay_context = json.loads(prompt.partition(INPUT_SEPARATOR)[2])
         if stage == 'revise':
             for context in (replay_context, archived_context):

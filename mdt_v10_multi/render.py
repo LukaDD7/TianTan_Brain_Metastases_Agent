@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from .chair_assembly import disputed_observation
+from .chair_assembly import disputed_observation, observation_signature
 from .decision import DRAFT_SECTIONS
 from .pharmacy import missing_procedure_target, undefined_regimen
 from .models import (
@@ -57,7 +57,7 @@ def _patient_line(item, *, statement=None, disputed=False):
     return _entry(prefix + (item.statement if statement is None else statement) + suffix, item.p_refs)
 
 
-def _timeline_lines(report, timeline, patient_line):
+def _timeline_items(report, timeline):
     patient = {span.id: span.text for span in report.patient_sources}
     # A grouped molecular report is a source document, also rendered in its specialty section.
     report_groups = [item for run in report.specialists
@@ -67,7 +67,7 @@ def _timeline_lines(report, timeline, patient_line):
                      and item.statement == '\n'.join(patient[ref] for ref in item.p_refs)]
     for item in sorted(timeline, key=lambda row: (row.observation_date is None, row.observation_date or '')):
         if item not in report_groups:
-            yield patient_line(item)
+            yield item
 
 
 def _assessment_line(item, *, disputed=False):
@@ -192,7 +192,7 @@ def _source_disposition(item, opinion):
 
 def _findings(findings):
     severity = {'critical': '危急', 'major': '重大', 'minor': '轻微'}
-    for i, finding in enumerate(findings, 1):
+    for i, finding in findings:
         scope = '原始专科意见' if finding.scope == 'source_opinion' else '有效决策'
         yield _entry(f'{i} · {severity[finding.severity]} · {scope} · {finding.target} · '
                      f'{finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
@@ -270,20 +270,25 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     if report.clinical_as_of:
         lines.append(f'临床时点 {text(report.clinical_as_of)}')
     if report.last_observation_date:
-        lines.append(f'最近已确认的观察日期 {text(report.last_observation_date)}')
+        lines.append(f'最近病程观察日期 {text(report.last_observation_date)}')
     if report.knowledge_cutoff:
         lines.append(f'知识截止 {text(report.knowledge_cutoff)}')
+    if research:
+        lines.extend(['', '<a id="case-timeline"></a>'])
     lines.extend(['', '## 患者当前状态及关键时间线', ''])
+    timeline = list(_timeline_items(report, report.decision.timeline if report.decision else report.timeline))
     if report.decision:
         lines.extend(map(assessment_line, report.decision.current_status))
-        lines.extend(_timeline_lines(report, report.decision.timeline, patient_line))
     else:
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
-        lines.extend(_timeline_lines(report, report.timeline, patient_line))
+    lines.extend(map(patient_line, timeline))
+    timeline_sources = {observation_signature(row): set(row.p_refs) for row in timeline
+                        if research and not disputed_observation(row, disputed_observations)}
 
     if research:
+        findings = list(enumerate(report.audit_findings or (), 1))
         _section(lines, '## 当前稿重点待核', _findings(
-            item for item in report.audit_findings or () if item.scope == 'decision' and item.severity in {'critical', 'major'}))
+            (number, item) for number, item in findings if item.scope == 'decision' and item.severity in {'critical', 'major'}))
     lines.extend(['', '## MDT 综合决策', ''])
     if report.decision:
         decision = report.decision
@@ -317,12 +322,17 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             if any(item.stage == record.role for item in report.isolated_items):
                 lines.extend(['', '本科部分交接。待核条目见已隔离的提交。'])
             scope = f'specialists/{record.role}'
-            _section(lines, '### 有待核对的专科条目', _findings(item for item in report.audit_findings or ()
+            _section(lines, '### 有待核对的专科条目', _findings((number, item) for number, item in findings
                      if item.target == scope or item.target.startswith(scope + '/')))
             dispositions = [item for item in report.specialist_dispositions if item.target.split('/')[1] == record.role]
             _section(lines, '### 主席对原始意见的处置',
                      (line for item in dispositions for line in _source_disposition(item, opinion)))
-        _section(lines, '### 病历观察', map(patient_line, opinion.patient_findings))
+        observations = [row for row in opinion.patient_findings
+                        if not research or not row.p_refs or disputed_observation(row, disputed_observations)
+                        or not set(row.p_refs) <= timeline_sources.get(observation_signature(row), set())]
+        shared = (['- 本科与病程重复的观察见[关键时间线](#case-timeline)。']
+                  if len(observations) < len(opinion.patient_findings) else [])
+        _section(lines, '### 病历观察', [*shared, *map(patient_line, observations)])
         details = _specialty_lines(opinion.specialty_details, patient_line, assessment_line)
         _section(lines, '### 专科结果', [*map(assessment_line, opinion.assessment), *details])
         _section(lines, '### 证据适用性', map(_evidence_line, opinion.evidence_uses))
@@ -338,12 +348,17 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             lines.extend(['', '原始提交见[科研稿存档](research_review.json)的隔离条目。'])
         if revision_edits and initial:
             _section(lines, '## 主席修订记录', _revision_lines(revision_edits, initial))
+            for prior, review in zip(report.review_history, report.review_history[1:]):
+                if (review.execution.stage == report.selected_review_stage
+                        and review.draft_sha256 == report.selected_draft_sha256):
+                    lines.extend(['', f'上一轮待处理问题对应稿件 `{prior.draft_sha256}`。'])
+                    break
             lines.extend(['', '逐项修改见[本稿修订记录](revision_edits.json)。'])
         for review in report.review_history:
             label = '初审' if review.execution.stage == 'evidence_auditor' else '重审'
             lines.extend(['', f'## 独立{label}', '', f'{STATUS_NAMES[review.execution.execution_status]} · 稿名指纹 `{review.draft_sha256}`'])
             if review.execution.execution_status == 'completed' and review.findings is not None:
-                _section(lines, '### 本轮发现', _findings(review.findings))
+                _section(lines, '### 本轮发现', _findings(enumerate(review.findings, 1)))
             else:
                 lines.extend(['', '本轮未取得独立审阅结果，问题数量未知。'])
             _section(lines, '### 稿件与核对记录的对应情况', (_entry(note) for note in review.verification_notes))
@@ -352,9 +367,10 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             if review.resolved_prior_findings:
                 indices = '、'.join(str(index + 1) for index in review.resolved_prior_findings)
                 lines.extend(['', f'经稿件差异核对及独立重审确认的上一轮待处理问题编号 {indices}。'])
-            _section(lines, '### 上一轮遗留的待核问题', _findings(review.unresolved_prior_findings))
+            _section(lines, '### 上一轮遗留的待核问题',
+                     _findings(enumerate(review.unresolved_prior_findings, len(review.findings or ()) + 1)))
         if not report.review_history and report.audit_findings is not None:
-            _section(lines, '## 独立审核意见', _findings(report.audit_findings))
+            _section(lines, '## 独立审核意见', _findings(findings))
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:
         lines.append(f'- <a id="{item.id.lower()}"></a> **{item.id}** · {text(item.title)} · {text(item.locator)}')

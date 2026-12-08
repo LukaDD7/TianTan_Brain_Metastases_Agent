@@ -32,6 +32,13 @@ KIMI_TOOL_INSTRUCTION = (
     '本轮通过唯一注册工具提交。阅读该工具的参数定义，调用它一次并填齐必填参数。助手消息正文留空。\n\n'
 )
 
+
+def tool_choice_matches(body, name):
+    choice = body.get('tool_choice')
+    return (choice == {'type': 'function', 'function': {'name': name}}
+            or (body.get('model') == KIMI_PRO and choice == 'auto'))
+
+
 @dataclass(frozen=True)
 class Limits:
     input: int
@@ -77,6 +84,7 @@ EXPECTED_SECONDS = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 120) | {
 
 
 class MultiConfig(RunConfig):
+    model_name: str = KIMI_PRO
     budget_mode: Literal['observe', 'bounded', 'governed'] = 'observe'
     upstream_interface: Literal['focused', 'legacy'] = 'focused'
     max_model_requests: int = Field(default=22, ge=1, le=80)
@@ -106,7 +114,7 @@ class MultiConfig(RunConfig):
     def run_defaults(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get('model_name') == KIMI_PRO:
+        if data.get('model_name', KIMI_PRO) == KIMI_PRO:
             data = {**data, 'temperature': 1.0}
         if data.get('budget_mode') == 'bounded':
             return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150,

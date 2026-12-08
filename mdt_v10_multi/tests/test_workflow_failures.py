@@ -117,7 +117,7 @@ def test_unavailable_local_patch_preserves_independent_validated_content(tmp_pat
                 'kind': 'testing', 'intent': 'consider', 'procedure': {'name': 'Sim', 'pharmacy_risk': 'BAD'},
                 'p_refs': ['P0005']}]
             return value
-        assert 'FieldCorrections' in body['tool_choice']['function']['name']
+        assert 'FieldCorrections' in body['tools'][0]['function']['name']
         if patch_outcome == 'unauthorized':
             return httpx.Response(401)
         if patch_outcome == 'response_lost':
@@ -240,7 +240,7 @@ def test_unavailable_patch_cannot_clear_identity_or_core_fact_failure(tmp_path, 
                 value['proposed_actions'] = [{'action': '未核提议', 'rationale': '合成', 'kind': 'testing',
                     'intent': 'consider', 'procedure': {'name': 'Sim', 'pharmacy_risk': 'BAD'}, 'p_refs': ['P0005']}]
             return value
-        assert 'FieldCorrections' in body['tool_choice']['function']['name']
+        assert 'FieldCorrections' in body['tools'][0]['function']['name']
         if defect == 'required_observation':
             return httpx.Response(401)
         unusable_arguments = {
@@ -332,10 +332,10 @@ def test_observe_resubmits_only_the_bound_repair_after_a_malformed_name(tmp_path
     else:
         assert unusable['retry_decision'] == 'resubmit_repair'
         second, third = (body for stage, body, _ in gateway.bodies if stage == 'imaging' and 'FieldCorrections' in
-                         body['tool_choice']['function']['name'])
+                         body['tools'][0]['function']['name'])
         assert second['messages'] == third['messages']
         assert second['tools'][0]['function']['parameters'] == third['tools'][0]['function']['parameters']
-        assert second['tool_choice'] != third['tool_choice']
+        assert second['tools'][0]['function']['name'] != third['tools'][0]['function']['name']
     if outcome != 'resolved':
         assert chair_opinion(gateway, 'imaging')['opinion'] is None
         assert result.report.status == 'incomplete' and result.report.decision is None
@@ -499,7 +499,7 @@ def test_two_runs_keep_evidence_opinions_and_audits_separate(tmp_path, monkeypat
     assert 'RUN_A_EVIDENCE' not in str(later) and 'RUN_B_EVIDENCE' in str(later)
     b_chair = next(ctx for stage, _, ctx in later if stage == 'orchestrator')
     assert next(r['opinion'] for r in b_chair['upstream_opinions'] if r['role'] == 'imaging') is None
-    assert read(b, 'roles/imaging/provider_outputs.json')[0]['returned_function'] == old_body['tool_choice']['function']['name']
+    assert read(b, 'roles/imaging/provider_outputs.json')[0]['returned_function'] == old_body['tools'][0]['function']['name']
     assert not (b.run_dir / 'roles/imaging/output.json').exists()
     old_review = ReviewRecord.model_validate(read(a, 'drafts/initial_review.json'))
     old_draft = MDTDraft.model_validate(read(a, 'drafts/initial.json'))

@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from mdt_v10_multi.budget import INITIAL_STAGES, INPUT_SEPARATOR, MultiConfig
+from mdt_v10_multi.budget import INITIAL_STAGES, INPUT_SEPARATOR, MultiConfig, tool_choice_matches
 from mdt_v10_multi.decision import DRAFT_SECTIONS
 from mdt_v10_multi.fields import handoff_dump
 from mdt_v10_multi.models import (ClinicalRoles, DraftRevision, MDTDraft, PharmacyCheck, Preparation,
@@ -259,7 +259,8 @@ def trace_run(result, gateway, events, delta):
     for call, (stage, body, ctx) in zip(calls, gateway.bodies):
         folder = run / 'roles' / stage
         request = read(folder / 'request_1.json')
-        schema = body['tools'][0]['function']['parameters']
+        registered = body['tools'][0]['function']
+        schema = registered['parameters']
         actual = read(folder / 'output.json')
         result_hash = digest(actual)
         record = read(folder / 'record.json')
@@ -269,7 +270,8 @@ def trace_run(result, gateway, events, delta):
         response, = read(folder / 'provider_outputs.json')
         candidate, = read(folder / 'candidates.json')
         parsed = json.loads(response['wire_arguments'])
-        require(stage == call['stage'] and body['tool_choice']['function']['name'] == response['returned_function']
+        require(stage == call['stage'] and len(body['tools']) == 1 and tool_choice_matches(body, registered['name'])
+                and registered['name'] == response['expected_function'] == response['returned_function']
                 and response['expected_function'].endswith(call['logical_request_id']), stage + ' function')
         require(call['request_fingerprint'] == digest(body) and call['prompt_sha256'] == hash_text(request['prompt'])
                 and schema == request['schema'] and call['schema_sha256'] == hash_text(json.dumps(schema, sort_keys=True)),

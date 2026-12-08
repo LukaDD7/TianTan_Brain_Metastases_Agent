@@ -6,7 +6,7 @@ from pathlib import Path
 
 from mdt_v10.llm import BudgetExhausted
 
-from .budget import INITIAL_STAGES, MultiConfig
+from .budget import INITIAL_STAGES, KIMI_PRO, MultiConfig
 from .development import RunArchive, run_target
 from .models import ClinicalRoles
 from .pipeline import run_mdt
@@ -24,7 +24,7 @@ def main(argv=None):
     archive = parser.add_mutually_exclusive_group()
     archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
     archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的原始首答')
-    parser.add_argument('--model', default='deepseek-v4-pro')
+    parser.add_argument('--model', help='覆盖模型。新运行默认使用 kimi-k3.1-pro，续跑沿用归档模型。')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
@@ -76,7 +76,8 @@ def main(argv=None):
             limits['chair_projection'] = archived_settings.get('chair_projection', True)
             limits.setdefault('revision_interface', archived_settings.get('revision_interface', 'replacement'))
         config = MultiConfig(
-            model_name=args.model, reasoning_effort=args.reasoning_effort,
+            model_name=args.model or archived_settings.get('model_name') or KIMI_PRO,
+            reasoning_effort=args.reasoning_effort,
             guideline_manifest=str(args.guideline_manifest or archived_settings.get('guideline_manifest')
                                    or ROOT / 'mdt_v10/guidelines.json'),
             external_tools=args.external_tools, allow_revision=not args.no_revision, budget_mode=args.budget_mode,

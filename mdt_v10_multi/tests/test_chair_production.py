@@ -83,9 +83,13 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert result.report.review_status == 'reviewed'
     assert result.report.status == 'restricted'
     assert result.report.decision is None
-    research = read(result, 'drafts/research_review.json')['decision']
-    assert research['actions'][0]['action_id'] == 'A1'
-    assert research['timeline'][0]['observation_date'] == '2026-01-03'
+    research = read(result, 'drafts/research_review.json')
+    assert research['decision']['actions'][0]['action_id'] == 'A1'
+    assert research['timeline'] == research['decision']['timeline']
+    assert research['timeline'][0]['observation_date'] == research['last_observation_date'] == '2026-01-03'
+    rendered = (result.run_dir / 'drafts/research_review.md').read_text()
+    assert '最近病程观察日期 2026-01-03' in rendered
+    assert '[关键时间线](#case-timeline)' in rendered
     assert not result.report.clinical_approval
 
 
@@ -255,7 +259,12 @@ def test_unbound_minor_finding_survives_an_omission_in_re_review(tmp_path):
             if stage == 're_review':
                 original = context['prior_draft']['current_status'][0]
                 target = context['prior_draft']['actions'][0]['target_id'] if original['p_refs'] else original['target_id']
-                return {'findings': [], 'resolved_finding_ids': [
+                findings = [] if original['p_refs'] else [{
+                    'severity': 'minor', 'category': 'omission', 'target': context['draft']['current_status'][0]['target_id'],
+                    'description': 'The summary could be clearer.', 'required_change': 'Clarify after source review.',
+                    'repairable_with_current_sources': False,
+                }]
+                return {'findings': findings, 'resolved_finding_ids': [
                     f['finding_id'] for f in context['prior_findings'] if f['target'] == target]}
             return super().reply(stage, context)
 
@@ -267,6 +276,11 @@ def test_unbound_minor_finding_survives_an_omission_in_re_review(tmp_path):
     final_review = read(result, 'drafts/revisions/round_002/review.json')
     assert final['actions'][0]['p_refs'] == ['P0001']
     assert result.report.selected_draft_sha256 == final_review['draft_sha256'] == digest(final)
+    research = (result.run_dir / 'drafts/research_review.md').read_text()
+    assert '1 · 轻微 · 有效决策 · current\\_status/0' in research
+    assert '2 · 轻微 · 有效决策 · actions/0' in research
+    assert '上一轮待处理问题 2' in research
+    assert f'上一轮待处理问题对应稿件 `{first["draft_sha256"]}`' in research
 
 
 @pytest.mark.parametrize('provisional', [False, True])

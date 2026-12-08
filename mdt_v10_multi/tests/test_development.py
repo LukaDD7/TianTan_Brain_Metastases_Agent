@@ -69,11 +69,14 @@ def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_p
     original = run_fixture(tmp_path / 'original', settings=settings)
     archive = RunArchive(original.run_dir)
     input_bytes = (FIXTURES / 'patient.txt').read_bytes()
-    settings = MultiConfig.model_validate(archive.execution['configuration'])
+    other_model = 'deepseek-v4-pro' if model == 'kimi-k3.1-pro' else 'kimi-k3.1-pro'
+    settings = MultiConfig.model_validate({**archive.execution['configuration'], 'model_name': other_model})
     old_calls = len(gateway.bodies)
     monkeypatch.setattr(development, 'StageBoyue', lambda _: pytest.fail('replay initialized a live provider'))
-    _, replay = run_target(input_bytes, settings, out=tmp_path / 'replay', stage='imaging', archive=archive, replay=True)
+    directory, replay = run_target(input_bytes, settings, out=tmp_path / 'replay', stage='imaging', archive=archive, replay=True)
     assert replay.candidate_integrity == 'full' and len(gateway.bodies) == old_calls
+    request_path = 'roles/imaging/request_1.json'
+    assert json.loads((directory / request_path).read_bytes()) == archive.read(request_path)
 
     original_retrieval = original.run_dir / 'sources/retrieval.json'
     saved = original_retrieval.read_bytes()

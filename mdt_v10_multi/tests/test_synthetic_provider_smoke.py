@@ -9,7 +9,7 @@ from test_transport import Gateway, returned
 
 
 def valid_probe_result(body):
-    name = body['tool_choice']['function']['name'].rsplit('_',1)[0]
+    name = body['tools'][0]['function']['name'].rsplit('_', 1)[0]
     ctx = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
     observation = {'statement':'The synthetic card is lilac.','p_refs':['P0001'],'e_refs':['E0001']}
     action = {'action':'Read the lilac card.','rationale':'Check the colour.','kind':'testing','intent':'consider',
@@ -110,7 +110,7 @@ def test_duplicate_audit_confirmation_fails_component_validation_and_preserves_s
     settings = smoke_settings()
     def duplicate(req, body, n):
         raw = valid_probe_result(body)
-        if body['tool_choice']['function']['name'].startswith('AuditorOutput_'):
+        if body['tools'][0]['function']['name'].startswith('AuditorOutput_'):
             raw['confirmed_pharmacy_actions'] = ['A1', 'A1']
         return returned(body, raw)
     Gateway(monkeypatch, duplicate)

@@ -27,7 +27,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
   -f "$case_path" --out workspace/traces/dev
 ```
 
-将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。默认文本模型为 `deepseek-v4-pro`。V10.1 可用 `--model kimi-k3.1-pro`，按 Boyue 思考模式要求发送 `temperature=1` 和 `tool_choice=auto`，并验证返回的唯一工具与本次请求匹配。仍可通过 `--model` 显式选择其他模型，例如 `qwen3.8-max`。同一请求的传输重试沿用已选模型。
+将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。V10.1 新运行默认使用 `kimi-k3.1-pro`，以 `temperature=1` 和 `tool_choice=auto` 发送请求，并验证返回的唯一工具与本次请求匹配。可通过 `--model deepseek-v4-pro` 显式选择另一主实验模型，也支持 `qwen3.8-max`。复用归档时默认沿用其模型记录，同一请求的传输重试沿用已选模型。
 
 V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已有尝试记录或运行产物，但缺少模型记录，派发待跑病例前须用 `--brain-model` 和 `--sa-model` 提供原先使用的两条路由。已有有效报告的病例可以直接跳过。尚未派发的批次可以使用当前默认值。
 

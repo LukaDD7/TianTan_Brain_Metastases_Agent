@@ -89,7 +89,7 @@ def test_actual_repair_keeps_prompt_snapshot_and_healthy_fields(tmp_path, monkey
     assert edit['type'] == 'string'
     assert not {'minLength', 'pattern'}.intersection(edit)
     assert r'\S' not in edit['description']
-    assert repair['tool_choice']['function']['name'] != first['tool_choice']['function']['name']
+    assert repair['tools'][0]['function']['name'] != first['tools'][0]['function']['name']
     receipt = json.loads((run.run_dir / 'roles/prepare/recovery.json').read_text())
     assert receipt['original_candidate'] == initial
     assert receipt['validation_attempts'][1]['applied_fields'] == [['patient_findings', 0, 'statement']]

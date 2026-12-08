@@ -6,7 +6,7 @@
 
 用 `p_refs` 和 `e_refs` 绑定直接支持本条的最小来源。旧条目引用为空时，修改正文须同时补上支持新陈述的引用。患者状态和行动至少关联原始 P，时序可沿用支持依赖的行动来源。仅补绑定时只填引用字段。
 
-按字段的用途改写文本。行动名称写具体处置，理由写患者依据与证据适用性，`prerequisites` 和 `pharmacy_conditions` 写实施前需核对的临床条件，时序写前置行动、触发事件和分支。确需执行且 E 直接支持的剂量、间隔或阈值只填一次，在所属行动的 `changes.parameters` 写 `name`、`value`、`unit`、`e_refs` 和相关 `conditions`，保留原区间。量值待核时用 `"parameters": []` 清除有问题的旧参数，并写明核对条件。有来源的历史量值留在病例描述，研究量值留在证据解释。
+按字段的用途改写文本。行动写具体处置和患者依据，`prerequisites` 和 `pharmacy_conditions` 写实施前需核对的临床条件。时序只写前置结果以及它如何触发下一分支，具体操作和给药留在关联行动。确需执行且 E 直接支持的剂量、间隔或阈值只填一次，在所属行动的 `changes.parameters` 写明适用条件并保留原区间。量值待核时用 `"parameters": []` 清除有问题的旧参数，并写明核对条件。有来源的历史量值留在病例描述，研究量值留在证据解释。
 
 确需新增时，将 `additions` 中对应的 `new_*` 键复制到外层 `target`，例如 `"target": "new_actions"`。新增行动也只使用 `editable_fields.actions` 的键，`action_key` 与 `action`、`rationale` 等临床字段都在 `changes` 内。撤回最后一项行动时，同时以 `no_action_reason.target_id` 为目标，在 `changes.statement` 说明没有可成立行动的理由。需核对的临床条件写入 `pharmacy_conditions`。时序和缺口的 `action_refs` 使用已有行动的 `target_id` 或本次新增的 `action_key`。修改专科处置对象时在 `changes.target` 填对应的 S 引用。
 

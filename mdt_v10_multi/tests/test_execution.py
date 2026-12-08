@@ -184,7 +184,8 @@ def test_provider_overrun_is_charged_and_stops_dispatch(tmp_path):
 
 
 def test_boyue_adapter_separates_role_instruction_and_stage_limits():
-    provider = StageBoyue(MultiConfig(api_base='https://example.invalid/v1', budget_mode='bounded'), api_key='fixture')
+    provider = StageBoyue(MultiConfig(model_name='deepseek-v4-pro', api_base='https://example.invalid/v1',
+                                     budget_mode='bounded'), api_key='fixture')
     provider.stage = 'radiation'
     from mdt_v10_multi.models import RadiationAssessment
     body = provider._body(RadiationAssessment, 'role rules' + INPUT_SEPARATOR + '{"fixture":true}')
@@ -194,11 +195,13 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
     assert body['tool_choice']['function']['name'] == 'RadiationAssessment'
 
 
-@pytest.mark.parametrize(('args', 'expected', 'temperature'), [
-    ([], 'deepseek-v4-pro', 0), (['--model', 'kimi-k3.1-pro'], 'kimi-k3.1-pro', 1),
-    (['--model', 'qwen3.8-max'], 'qwen3.8-max', 0), (['--model', 'fixture-override'], 'fixture-override', 0),
+@pytest.mark.parametrize(('args', 'expected', 'temperature', 'archived_model'), [
+    ([], 'kimi-k3.1-pro', 1, None), (['--model', 'deepseek-v4-pro'], 'deepseek-v4-pro', 0, None),
+    (['--model', 'qwen3.8-max'], 'qwen3.8-max', 0, None), (['--model', 'fixture-override'], 'fixture-override', 0, None),
+    ([], 'deepseek-v4-pro', 0, 'deepseek-v4-pro'), (['--model', 'kimi-k3.1-pro'], 'kimi-k3.1-pro', 1, 'deepseek-v4-pro'),
 ])
-def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected, temperature):
+def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected, temperature,
+                                                             archived_model):
     from mdt_v10_multi import __main__ as cli
 
     def capture(input_bytes, settings, *, output_root, **_):
@@ -214,8 +217,14 @@ def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeyp
     input_path = tmp_path / 'fixture.txt'
     input_path.write_bytes(PATIENT)
     monkeypatch.setattr(cli, 'run_mdt', capture)
+    if archived_model:
+        archived = SimpleNamespace(execution={'configuration': {'model_name': archived_model}})
+        monkeypatch.setattr(cli, 'RunArchive', lambda _: archived)
+        monkeypatch.setattr(cli, 'run_target', lambda data, settings, *, out, **_: (out, capture(
+            data, settings, output_root=out)))
+        args = ['--from-stage', 'orchestrator', '--reuse', str(tmp_path), *args]
     assert cli.main(['-f', str(input_path), '--out', str(tmp_path), *args]) == 0
-    assert MultiConfig().model_name == 'deepseek-v4-pro'
+    assert MultiConfig().model_name == 'kimi-k3.1-pro'
 
 
 def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):

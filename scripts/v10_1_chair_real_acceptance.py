@@ -7,7 +7,7 @@ import re
 
 from jsonschema import Draft202012Validator
 
-from mdt_v10_multi.budget import INPUT_SEPARATOR
+from mdt_v10_multi.budget import INPUT_SEPARATOR, tool_choice_matches
 from mdt_v10_multi.models import ClinicalRoles
 from mdt_v10_multi.pipeline import digest, stage_prompt
 from mdt_v10_multi.safety import assess_chair_readiness
@@ -111,12 +111,14 @@ def _provider_levels(body, reply, run, call):
     tools = message.get('tool_calls') if isinstance(message, dict) else None
     tool = tools[0] if isinstance(tools, list) and len(tools) == 1 and isinstance(tools[0], dict) else {}
     function = tool.get('function') or {}
-    expected = body['tool_choice']['function']['name']
-    schema = body['tools'][0]['function']['parameters']
+    registered = body['tools'][0]['function']
+    expected = registered['name']
+    schema = registered['parameters']
     raw = reply.get('wire_arguments')
     function_matches = bool(isinstance(function, dict) and isinstance(message, dict)
                             and message.get('function_call') is None and not reply.get('unexpected_tool_call')
-                            and body['tools'][0]['function']['name'] == expected == reply.get('expected_function')
+                            and len(body['tools']) == 1 and tool_choice_matches(body, expected)
+                            and expected == reply.get('expected_function')
                             == reply.get('returned_function') == function.get('name')
                             and raw is not None and raw == function.get('arguments'))
     parsed = None

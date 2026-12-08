@@ -48,12 +48,13 @@ PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
 PREPARATION_UNAVAILABLE = '自动准备不可用，后续角色以原始病历为依据。'
 SOURCE_FACTS = (
-    '区分病历明载事实、临床推断和资料缺失。只有病历明确说明某项检查未做时，才写明确未做。'
-    '阴性必须有明确的结果与适用标本。未提及的检测、方法或结果保持未知。'
-    '按病灶区室、对照时点及当时的实际治疗解释疗效，保留疾病各区室的独立演变。局部反应不足以判断整体控制。'
-    '已记录的测量、用药和照射量值写在历史事实，派生值注明记录和计算依据。研究样本量及 OS、PFS、DOR 等'
-    '写在有来源的证据解释。可提交 parameters 时，将拟执行的量值绑定原证据支持的单位和区间。'
-    '待定数值写明临床触发条件和待核资料。'
+    '区分病历事实、推断和资料缺失。阴性须有结果和适用标本，确认未做须有病历明载。'
+    '按病灶区室、对照时点和实际治疗暴露解释疗效。'
+    '历史测量、给药、照射及派生量写入有来源的观察或评估，派生值交代计算依据。'
+    '样本量及 OS、PFS、DOR 等研究结果写入证据解释。'
+    '拟议处置的标题、理由、前提、备选和时序用临床事件说明判断与触发条件。'
+    '接口提供 parameters 且确需拟执行量值时，保留适用证据支持的原单位和区间。'
+    '量值待定时写明核对资料及其影响的决策。'
 )
 
 
@@ -1204,8 +1205,13 @@ class Run:
             research_limits = [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)]
             if len(selected_checks) < len(self.delta_checks):
                 research_limits.append('本稿未采用的药学变更核对保存在 roles/pharmacy_delta/，可按原始稿件指纹追溯。')
+            research_timeline = reviewed_draft.timeline if reviewed_draft else report.timeline
+            research_dates = (row.observation_date for row in research_timeline
+                              if row.date_precision == 'day'
+                              and not disputed_observation(row, self.disputed_observations))
             research = report.model_copy(update={
                 'decision': reviewed_draft, 'specialists': full_specialists,
+                'timeline': research_timeline, 'last_observation_date': max(research_dates, default=None),
                 'limitations': research_limits,
                 'specialist_dispositions': draft.specialist_dispositions if draft else [],
                 'isolated_items': isolated,
