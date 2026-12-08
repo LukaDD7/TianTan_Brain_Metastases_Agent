@@ -29,7 +29,7 @@ RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
 KIMI_PRO = 'kimi-k3.1-pro'
 KIMI_TOOL_INSTRUCTION = (
-    '调用本次提供的唯一工具一次。完整结果或修复字段写入工具参数，消息正文留空。\n\n'
+    '本轮通过唯一注册工具提交。阅读该工具的参数定义，调用它一次并填齐必填参数。助手消息正文留空。\n\n'
 )
 
 @dataclass(frozen=True)

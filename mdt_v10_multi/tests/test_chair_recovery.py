@@ -557,6 +557,35 @@ def test_missing_summary_and_adopted_action_coordination_are_repaired_together()
     assert rec.merged == expected
 
 
+@pytest.mark.parametrize('wrapper', ['{}', '`{}。`', '```json\n{}\n```', '~~~json\n{}\n~~~', '﹛{}﹜', '{}。', None])
+def test_chair_coordination_patch_requires_prose_and_preserves_independent_action(wrapper):
+    raw = synthesis()
+    action = raw['actions'][1]
+    coordination = action.pop('coordination')
+    original = deepcopy(raw)
+    rec = recovery()
+
+    with pytest.raises(LocalError):
+        rec.submit(raw)
+    alternatives = rec.repair.schema.model_json_schema()['properties']['edit_1']['anyOf']
+    assert {item['type'] for item in alternatives} == {'string', 'null'}
+    serialized = json.dumps({**action, 'coordination': f'＂{coordination}＂'}, ensure_ascii=False)
+    if wrapper == '﹛{}﹜':
+        serialized = json.dumps({**action, 'coordination': coordination}, ensure_ascii=False)[1:-1]
+    invalid_prose = wrapper.format(serialized) if wrapper else json.dumps(serialized, ensure_ascii=False)
+    with pytest.raises(LocalError) as caught:
+        rec.submit({'edit_1': invalid_prose}, repair=rec.repair)
+    assert paths(caught) == {('actions', 1, 'coordination')}
+    assert caught.value.problems[0].category == 'non_narrative_content'
+
+    result = rec.submit({'edit_1': coordination}, repair=rec.repair, last=True)
+    assert result.sequence[0].statement == coordination
+    assert result.sequence[0].action_ids == ['A2', 'A1']
+    assert rec.merged['actions'][0] == original['actions'][0]
+    assert rec.merged['unresolved_issues'] == original['unresolved_issues']
+    assert raw == original
+
+
 def test_wrong_kind_proposal_and_invalid_dependency_are_collected_together():
     raw = synthesis()
     raw['actions'][1]['adopt_judgment_key'] = 'radiation_judgment'

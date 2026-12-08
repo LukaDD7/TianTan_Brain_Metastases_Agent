@@ -82,7 +82,7 @@ def _content_code(status, reason):
         return 'single_character_content'
     if 'incomplete fragment' in reason:
         return 'incomplete_fragment'
-    if 'number or symbol' in reason:
+    if 'number or symbol' in reason or 'serialized object or list' in reason:
         return 'non_narrative_content'
     return 'non_string_content'
 

@@ -38,12 +38,13 @@ class ChairDisposition(StrictModel):
 class CoordinatedAction(StrictModel):
     action_key: SemanticKey
     depends_on: list[SemanticKey] = Field(default_factory=list)
-    coordination: ChairNarrative | None = Field(default=None, description='存在前置行动时说明临床顺序或触发条件。')
+    coordination: ChairNarrative | None = Field(default=None, description='用一句临床正文说明前置结果如何影响下一步。')
 
     @model_validator(mode='after')
     def dependency_has_coordination(self):
         if self.depends_on and self.coordination is None:
-            raise ValueError('depends_on requires coordination')
+            raise ValueError('depends_on requires coordination. Describe in one clinical sentence how the '
+                             'prerequisite result affects the next action.')
         return self
 
 

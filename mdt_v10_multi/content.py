@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from collections import Counter
@@ -54,12 +55,30 @@ def _repetition(text):
     return False
 
 
+def _is_serialized_structure(text):
+    text = text.rstrip('。.!！?？').strip()
+    if text.startswith(('```', '~~~')) and text.endswith(text[:3]):
+        _, _, text = text[3:-3].partition('\n')
+    text = text.strip().strip('`').strip().rstrip('。.!！?？').strip()
+    if not text.startswith(('{', '[', '"')) or not text.endswith(('}', ']', '"')):
+        return False
+    try:
+        value = json.loads(text)
+        if isinstance(value, str) and value.lstrip().startswith(('{', '[')):
+            value = json.loads(value)
+        return isinstance(value, (dict, list))
+    except (ValueError, RecursionError):
+        return False
+
+
 def assess_content(value, *, review_short_chinese=True, review_single_english=True, observation_label=None):
     if not isinstance(value, str):
         return 'degenerate', 'content must be a string'
     text = unicodedata.normalize('NFKC', value)
     if observation_label and text != ''.join(text.splitlines()):
         return 'degenerate', 'the observation label must fit on one line'
+    if _is_serialized_structure(value.strip()) or (text != value and _is_serialized_structure(text.strip())):
+        return 'degenerate', 'a serialized object or list does not complete this narrative field'
     text = text.strip()
     semantic = text.rstrip('。.!！?？').strip()
     compact = re.sub(r'\s+', '', semantic)

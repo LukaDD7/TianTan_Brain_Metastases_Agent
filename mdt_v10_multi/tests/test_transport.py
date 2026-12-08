@@ -14,7 +14,7 @@ import httpx
 
 from mdt_v10 import http
 from mdt_v10_multi import transport
-from mdt_v10_multi.budget import MultiConfig, StageBoyue
+from mdt_v10_multi.budget import KIMI_TOOL_INSTRUCTION, MultiConfig, StageBoyue
 from mdt_v10_multi.evidence import HTTPBudget
 from mdt_v10_multi.pipeline import Run
 from mdt_v10_multi.models import ImagingAssessment, Preparation
@@ -493,7 +493,7 @@ def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, m
     assessment = {'statement': 'Synthetic source observation.', 'p_refs': ['P0001']}
 
     def handle(_request, body, number):
-        assert body['messages'][0]['content'].startswith('调用本次提供的唯一工具一次。')
+        assert body['messages'][0]['content'].startswith(KIMI_TOOL_INSTRUCTION)
         assert body['tool_choice'] == 'auto' and len(body['tools']) == 1
         if number == 1:
             action = {'action': '安排虚构影像复查。', 'rationale': '建议每6周复查。',

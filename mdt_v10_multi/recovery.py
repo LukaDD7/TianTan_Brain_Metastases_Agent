@@ -208,7 +208,7 @@ class Repair:
         instruction = ('\n\n本次按工具 Schema 和任务允许值直接填写 edit_*。'
                        '对标出的被拒值按诊断改写，保留同一条目中已有效的关联内容。'
                        '替换列表时提交修改后的完整列表，补充缺失项时只提交新增条目。'
-                       '临床文本直接写正文，引用、枚举、null 和对象按各字段的契约填写。'
+                       '临床正文字段直接写所标字段的内容。引用、枚举、键、null、列表和对象按工具 Schema 填写。'
                        '其余内容由程序保留。\n')
         if self.revision_scope is not None:
             repairs = self.revision_scope.repair_view(self.original, self.issues)
