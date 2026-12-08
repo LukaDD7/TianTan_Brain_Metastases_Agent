@@ -1,0 +1,25 @@
+{
+  "consultation": "synthetic-orbit-001",
+  "patient_key": "synthetic-orbit-001",
+  "clinical_as_of": "2031-04-04",
+  "knowledge_cutoff": "2031-04-04",
+  "patient_sources": [
+    {
+      "title": "SYNTHETIC_TEST_ONLY · 模拟会诊原始病历",
+      "patient_key": "synthetic-orbit-001",
+      "path": "../../../mdt_v10_multi/tests/fixtures/workflow/patient.txt",
+      "sha256": "4d71c1a3762936731c2944c95fee028b6ebbc0a10f1ff540a96eeec5894d61d5",
+      "available_at": "2031-04-04"
+    }
+  ],
+  "evidence_sources": [
+    {
+      "title": "SYNTHETIC_TEST_ONLY · Orbit rehearsal",
+      "type": "synthetic",
+      "path": "../../../mdt_v10_multi/tests/fixtures/workflow/evidence.txt",
+      "sha256": "c136e6e15a521d9cefeaddea3f03db08fff9ebc4bf0c4caf2937e585048cbfe3",
+      "available_at": "2030-01-01",
+      "published_at": "2030-01-01"
+    }
+  ]
+}
