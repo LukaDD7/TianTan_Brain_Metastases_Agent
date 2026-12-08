@@ -206,7 +206,8 @@ def test_local_revision_loads_hidden_dependents_before_withdrawal():
     assert revised.current_status == initial.current_status
 
 
-def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_answer():
+@pytest.mark.parametrize('request_context', [False, True])
+def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_answer(request_context):
     initial = MDTDraft.model_validate({
         'current_status': [{'statement': 'Preserve the synthetic status.', 'p_refs': ['P0001']}],
         'actions': [{'action_id': 'A1', 'action': 'Review the observation.', 'kind': 'testing',
@@ -251,12 +252,20 @@ def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_a
     assert not recovery.revision_scope.extra
     assert recovery.accepted_input is None
 
-    with pytest.raises(OutputValidationError, match='draft context is now included'):
-        recovery.submit(reply)
+    submission = {**reply, 'context_request': ['draft']} if request_context else reply
+    with pytest.raises(OutputValidationError, match='context is now included'):
+        recovery.submit(submission)
     assert recovery.attempts[-1]['added_context'] == ['draft']
-    assert recovery.accepted_input is None
+    assert recovery.accepted_input is recovery.merged is None
     view = recovery.revision_scope.request_view(recovery.contract.schema)
     assert next(item for item in view['items'] if item['target_id'] == target)['statement'] == initial.current_status[0].statement
+
+    with pytest.raises(OutputValidationError, match='already included'):
+        recovery.submit({**reply, 'context_request': ['draft']})
+    assert 'added_context' not in recovery.attempts[-1]
+    assert recovery.accepted_input is recovery.merged is None
+    with pytest.raises(OutputValidationError, match='identify a visible item'):
+        recovery.submit(foreign_reply)
 
     revised = recovery.submit(reply)
     assert revised.actions == [initial.actions[0].model_copy(update=reply['edits'][0]['changes'])]

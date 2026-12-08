@@ -18,7 +18,7 @@ from mdt_v10.models import StrictModel
 from .fields import FOCUSED_JUDGMENT_ROLES, NARRATIVE_SCHEMA, TIMING, WireModel, WireNarrative
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
-from .chair_schema import ChairNarrative, ChairSynthesis
+from .chair_schema import ChairDisposition, ChairNarrative, ChairSynthesis
 from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
@@ -205,11 +205,10 @@ class Repair:
         self.schema = create_model('FieldCorrections', __base__=WireModel, **fields)
 
     def prompt(self, original_prompt):
-        instruction = ('\n\n本次按工具 Schema 和任务允许值直接填写 edit_*。'
-                       '对标出的被拒值按诊断改写，保留同一条目中已有效的关联内容。'
-                       '替换列表时提交修改后的完整列表，补充缺失项时只提交新增条目。'
-                       '临床正文字段直接写所标字段的内容。引用、枚举、键、null、列表和对象按工具 Schema 填写。'
-                       '其余内容由程序保留。\n')
+        instruction = ('\n\n本次工具仅接收 edit_*。查看每个 edit_* 在工具参数中的值类型及标记的字段。'
+                       '若类型为字符串，值直接写这一字段的完整正文，例如 {"edit_1":"已取得复查影像，待核对原片。"}。'
+                       '若类型为对象，按定义填写该对象的指定字段。替换列表时提交修改后的完整列表，追加时只提交新增条目。'
+                       '引用、枚举、键和 null 按该字段允许值填写。其余内容由程序保留。\n')
         if self.revision_scope is not None:
             repairs = self.revision_scope.repair_view(self.original, self.issues)
             return (original_prompt + instruction
@@ -1197,9 +1196,19 @@ class SemanticChairRecovery(CandidateRecovery):
     def _schema_rule_problem(self, error, slots):
         loc = tuple(error.get('loc', ()))
         message = error.get('msg', '')
+        if any(reason in message for reason in ('related_judgment_keys requires difference',
+                                                'difference requires related_judgment_keys')):
+            members = ('difference', 'related_judgment_keys')
+            correction = create_model(
+                'ChairDifferenceCorrection', __base__=WireModel,
+                __validators__={'difference_has_participants': model_validator(mode='after')(
+                    ChairDisposition.difference_has_participants)},
+                **{name: (slots[(*loc, name)][0], ...) for name in members},
+            )
+            return Problem(loc, 'For a substantive disagreement, supply its clinical explanation and the applicable '
+                                'judgment keys. If there is no material disagreement, use null and [].',
+                           correction, members=members, category='related_fields')
         targets = (
-            ('difference requires related_judgment_keys', (*loc, 'related_judgment_keys')),
-            ('related_judgment_keys requires difference', (*loc, 'difference')),
             ('depends_on requires coordination', (*loc, 'coordination')),
             ('no_action_reason must be null when actions are present', ('no_action_reason',)),
             ('empty actions requires an explicit no_action_reason', ('no_action_reason',)),

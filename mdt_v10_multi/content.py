@@ -156,7 +156,8 @@ def chair_content_problems(value, *, patient_text=None):
             location = (section, index) if isolatable else None
             for field in fields:
                 problem = content_problem((section, index, field), row.get(field), isolate=location,
-                                          review_short_chinese=section not in {'current_status', 'timeline'})
+                                          review_short_chinese=section not in {'current_status', 'timeline'},
+                                          review_single_english=section != 'timeline')
                 if problem is not None:
                     problems.append(problem)
             if section == 'decision_gaps':

@@ -357,6 +357,9 @@ class ReplayRun(Run):
         self.active_stage = stage
         refs = refs if refs is not None else LocalReferences()
         archived_context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        if stage == 'orchestrator' and 'prepared' in payload and 'prepared' not in archived_context:
+            payload = {key: value for key, value in payload.items() if key != 'prepared'}
+            refs.chair_binding.pop('prepared', None)
         if stage == 'revise' and 'draft_to_revise' in archived_context and 'revision_focus' not in archived_context:
             payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
         if stage == 'molecular_pathology' and self.config.upstream_interface == 'focused':

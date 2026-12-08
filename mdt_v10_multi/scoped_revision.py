@@ -153,10 +153,11 @@ class RevisionScope:
         view = self.view()
         if submission.context_request:
             more = set(submission.context_request) - self.extra
-            if submission.edits or not more:
-                raise OutputValidationError('Request new supporting context before sending edits.')
+            if not more:
+                raise OutputValidationError('Requested context is already included. Submit edits using the current view.')
+            # Resubmit against the expanded view before any edits enter the merge.
             self.extra.update(more)
-            raise OutputValidationError('Requested context is now included. Use it to submit the clinical edits.')
+            raise OutputValidationError('Requested context is now included. Check it and resubmit the clinical edits.')
         if not submission.edits:
             raise OutputValidationError('No clinical edits submitted for the available findings.')
         visible = {row['target_id'] for row in view['items']}

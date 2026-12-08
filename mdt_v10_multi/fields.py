@@ -153,7 +153,7 @@ FOCUSED_JUDGMENT_ROLES = frozenset({'neurosurgery', 'primary_oncology', 'radiati
 
 SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
 OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
-CHAIR_INPUT = (*SOURCES, 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
+CHAIR_INPUT = (*SOURCES, 'prepared', 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
                'upstream_opinions', 'independent_judgments', 'pharmacy_checks', 'pharmacy_targets',
                'upstream_isolated_items')
 AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',

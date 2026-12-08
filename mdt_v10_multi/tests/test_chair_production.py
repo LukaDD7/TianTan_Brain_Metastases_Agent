@@ -52,6 +52,7 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert schema is not ChairSynthesis
     assert set(schema.model_fields) == set(ChairSynthesis.model_fields)
     assert context['independent_judgments']
+    assert context['prepared']['patient_findings'] == [provider.fact()]
     definitions = schema.model_json_schema()['$defs']
     fields = definitions['ChairAction']['properties']
     assert {'p_refs', 'e_refs', 'basis_refs', 'parameters', 'pharmacy_change'}.isdisjoint(fields)
@@ -62,11 +63,13 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     timeline = read(result, 'roles/orchestrator/output.json')['timeline']
     assert timeline[0]['observation_date'] == '2026-01-03'
     assert timeline[0]['date_precision'] == 'day'
+    assert any(row['statement'] == provider.fact()['statement'] for row in timeline)
     recovery = read(result, 'roles/orchestrator/recovery.json')
     assert recovery['action_bindings'] == {'review': 'A1'}
     assert recovery['provenance']['actions/0'] == 'unresolved'
     assert read(result, 'chair_handoff_audit.json')['retention_invariants']['passed']
     auditor = next(row for row in provider.requests if row[0] == 'evidence_auditor')[2]
+    assert [row['statement'] for row in auditor['draft']['timeline']] == [row['statement'] for row in timeline]
     for section in ('current_status', 'actions', 'specialist_dispositions'):
         assert auditor['draft'][section][0]['source_status'] == 'unresolved'
         assert auditor['draft'][section][0]['p_refs'] == auditor['draft'][section][0]['e_refs'] == []
@@ -84,6 +87,22 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert research['actions'][0]['action_id'] == 'A1'
     assert research['timeline'][0]['observation_date'] == '2026-01-03'
     assert not result.report.clinical_approval
+
+
+def test_inherited_timeline_accepts_the_same_short_observations_as_prepare(tmp_path):
+    class ShortObservationProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            output = super().reply(stage, context)
+            if stage == 'prepare':
+                output['patient_findings'].append({**self.fact(), 'statement': 'MRI'})
+            return output
+
+    provider = ShortObservationProvider()
+    result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path, provider=provider)
+    draft = read(result, 'drafts/initial.json')
+    timeline = next(row[2]['draft']['timeline'] for row in provider.requests if row[0] == 'evidence_auditor')
+    assert {row['statement'] for row in timeline} == {IMAGING_OBSERVATION, provider.fact()['statement'], 'MRI'}
+    assert read(result, 'drafts/initial_review.json')['draft_sha256'] == digest(draft)
 
 
 @pytest.mark.parametrize('decision_finding', [True, False])

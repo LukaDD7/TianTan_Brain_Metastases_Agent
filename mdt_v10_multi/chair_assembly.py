@@ -266,8 +266,7 @@ def disputed_observation(finding, observations):
 
 
 def _inherited_timeline(payload, visible_sources):
-    findings = []
-    positions = {}
+    rows = []
     for record in payload.get('upstream_opinions', []):
         if not isinstance(record, dict) or record.get('execution_status') != 'completed':
             continue
@@ -279,18 +278,16 @@ def _inherited_timeline(payload, visible_sources):
                 raise ValueError('upstream patient finding must be an object')
             if 'source_paths' in payload and raw.get('source_id') not in visible_sources:
                 continue
-            values = {key: value for key, value in raw.items() if key != 'source_id'}
-            finding = PatientFinding.model_validate(values)
-            signature = observation_signature(finding)
-            if signature in positions:
-                index = positions[signature]
-                retained = findings[index]
-                findings[index] = retained.model_copy(update={
-                    'p_refs': _ordered_unique([*retained.p_refs, *finding.p_refs])})
-            else:
-                positions[signature] = len(findings)
-                findings.append(finding)
-    return findings
+            rows.append({key: value for key, value in raw.items() if key != 'source_id'})
+    rows.extend(payload.get('prepared', {}).get('patient_findings', []))
+    findings = {}
+    for row in rows:
+        finding = PatientFinding.model_validate(row)
+        signature = observation_signature(finding)
+        if retained := findings.get(signature):
+            finding = finding.model_copy(update={'p_refs': _ordered_unique([*retained.p_refs, *finding.p_refs])})
+        findings[signature] = finding
+    return list(findings.values())
 
 
 def assemble_chair_draft(synthesis, payload) -> AssemblyResult:

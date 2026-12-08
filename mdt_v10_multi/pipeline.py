@@ -626,10 +626,12 @@ class Run:
         schema = ChairSynthesis if semantic else ChairDraft
         prompt = 'orchestrator.md' if semantic else 'orchestrator_legacy.md'
         if semantic:
+            payload['prepared'] = {'patient_findings': [compact(row) for row in prepared.patient_findings]}
             projection = project_chair_context(payload)
             visible = projection['context'] if self.config.chair_projection else payload
             visible_sources = set(attached_sources(visible['upstream_opinions']))
             refs.chair_binding = {
+                'prepared': visible['prepared'],
                 'upstream_opinions': opinions,
                 'independent_judgments': projection['context']['independent_judgments'],
                 'source_paths': {ref: path for ref, path in refs.by_id.items() if ref in visible_sources},

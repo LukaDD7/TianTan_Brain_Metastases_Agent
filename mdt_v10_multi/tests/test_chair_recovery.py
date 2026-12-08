@@ -503,7 +503,6 @@ def test_chair_can_rewrite_an_adopted_action_with_unsafe_inherited_quantities(un
 
 @pytest.mark.parametrize('target,invalid,replacement', [
     (('overall_assessment', 'statement'), None, '影像变化仍需结合既往治疗记录综合判断。'),
-    (('specialist_dispositions', 0, 'related_judgment_keys'), [], ['radiation_judgment']),
     (('actions', 1, 'coordination'), None, '取得既往放疗记录后评估放射治疗'),
 ])
 def test_contract_errors_have_one_shot_targeted_repairs(target, invalid, replacement):
@@ -528,6 +527,49 @@ def test_contract_errors_have_one_shot_targeted_repairs(target, invalid, replace
     for part in target[:-1]:
         parent = parent[part]
     parent[target[-1]] = replacement
+    assert rec.merged == expected
+
+
+@pytest.mark.parametrize('difference, keys', [
+    (None, []),
+    ('影像科确认病灶变化，放疗科需先复核既往受量再决定局部干预。', ['radiation_judgment']),
+])
+@pytest.mark.parametrize('missing', ['difference', 'related_judgment_keys'])
+def test_incomplete_difference_can_be_completed_or_cleared(difference, keys, missing):
+    raw = synthesis()
+    raw['overall_assessment']['statement'] = None
+    raw['specialist_dispositions'][0][missing] = None if missing == 'difference' else []
+    rec = recovery()
+    with pytest.raises(LocalError) as caught:
+        rec.submit(raw)
+    target = ('specialist_dispositions', 0)
+    assert paths(caught) == {('overall_assessment', 'statement'), target}
+    repair = rec.repair
+    edits = {p.path: f'edit_{i}' for i, p in enumerate(repair.issues, 1)}
+    summary = '影像提示病灶变化，复核照射记录后评估局部治疗。'
+    pair = {'difference': difference, 'related_judgment_keys': keys}
+    changes = {edits[('overall_assessment', 'statement')]: summary, edits[target]: pair}
+
+    with pytest.raises(OutputValidationError, match='unexpected object or fields'):
+        rec.submit({**changes, edits[target]: {**pair, 'judgment_key': 'radiation_judgment'}}, repair=repair)
+    invalid_pair = {'difference': summary, 'related_judgment_keys': []}
+    with pytest.raises(ValidationError, match='difference requires related_judgment_keys'):
+        repair.schema.model_validate({**changes, edits[target]: invalid_pair})
+    with pytest.raises(LocalError):
+        rec.submit({**changes, edits[target]: {'difference': summary,
+                   'related_judgment_keys': ['foreign_judgment']}}, repair=repair)
+    assert rec.accepted_input is None
+    assert rec.merged['overall_assessment']['statement'] == summary
+    assert rec.merged['specialist_dispositions'] == raw['specialist_dispositions']
+    assert [problem.path for problem in rec.repair.issues] == [target]
+    with pytest.raises(OutputValidationError, match='does not belong to this request'):
+        rec.submit(changes, repair=repair)
+
+    result = rec.submit({'edit_1': pair}, repair=rec.repair)
+    assert len(result.specialist_differences) == int(difference is not None)
+    expected = deepcopy(raw)
+    expected['overall_assessment']['statement'] = summary
+    expected['specialist_dispositions'][0].update(pair)
     assert rec.merged == expected
 
 
