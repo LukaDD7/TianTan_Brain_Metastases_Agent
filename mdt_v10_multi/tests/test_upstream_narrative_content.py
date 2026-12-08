@@ -32,6 +32,8 @@ def test_distinct_detached_output_markers_are_a_degenerate_terminal_loop(suffix)
     '遇到严重不良反应停止。剂量不详，既往累积剂量评估不可行。',
     '既往治疗不改写为本次方案。保留不确定。',
     '既往疗程。完成。',
+    '必要时请影像科与放疗科共同参与',
+    '复核合成影像，判断疑似异常是否仍然存在。',
     '合成报告记录GENE1 c.11G>A（42.12%，提示功能受损）、GENE2 p.Q21*（18.12%，提示功能受损）。',
 ])
 def test_medical_stop_and_uncertainty_language_is_retained(value):

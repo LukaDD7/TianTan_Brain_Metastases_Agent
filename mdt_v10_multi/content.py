@@ -16,7 +16,7 @@ SHORT_REVIEW = {'观察', '禁食', '停药', '转诊', '左侧'}
 OBSERVATION_LABELS = ('anatomical_compartment', 'comparison_target')
 WORD = re.compile(r'[a-z0-9\u3400-\u9fff]', re.IGNORECASE)
 ENGLISH_TOKEN = re.compile(r'[a-z]+(?:[-_][a-z]+)?', re.IGNORECASE)
-TRAILING_FRAGMENT = re.compile(r'(?:[,，:：;；]|\b(?:and|or|with|because|for|to)|[的和与及在为将需并])$', re.IGNORECASE)
+TRAILING_FRAGMENT = re.compile(r'(?:[,，:：;；]|\b(?:and|or|with|because|for|to))$', re.IGNORECASE)
 OUTPUT_CLOSURE_CLAUSE = re.compile(
     r'完|完成|完毕|终|止|停止|结束|eof|已足|到此为止|留空|无附注|留白保持|字数已够'
     r'|确认结束|不再(?:展开|赘述|追加|重复)|(?:本行|本条|此处|此段)(?:完|完成|结束|终止)',

@@ -101,8 +101,11 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
     assert [target.procedure_safety for target in delta_targets(patched.actions, ())] == ['invasive']
 
 
-@pytest.mark.parametrize('p_refs,e_refs', [(['P0001'], []), ([], ['E0001'])])
-def test_local_assessment_source_repair_accepts_one_sourced_list(p_refs, e_refs):
+@pytest.mark.parametrize('submitted_statement,correction', [
+    ('Review the observation before scheduling.', {'p_refs': ['P0001']}),
+    ('待定', {'e_refs': ['E0001'], 'statement': 'Review the verified observation before scheduling.'}),
+])
+def test_local_assessment_source_repair_accepts_one_sourced_list(submitted_statement, correction):
     initial = MDTDraft.model_validate({
         'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
         'actions': [{'action_id': 'A1', 'action': 'Review the synthetic record.', 'kind': 'testing',
@@ -125,7 +128,7 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(p_refs, e_refs)
                                  validate=lambda edits: apply_revision(initial, edits))
     answer = {'edits': [
         {'target': refs.by_path['sequence/0'], 'finding_ids': ['F001'], 'reason': 'Clarify the timing.',
-         'changes': {'statement': 'Review the observation before scheduling.', 'p_refs': []}},
+         'changes': {'statement': submitted_statement, 'p_refs': []}},
         {'target': refs.by_path['sequence/1'], 'finding_ids': ['F001'], 'reason': 'Clarify documentation.',
          'changes': {'statement': 'Document the observation after review.'}},
     ]}
@@ -133,13 +136,15 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(p_refs, e_refs)
         recovery.submit(answer)
     repair = recovery.repair
     assert [issue.path for issue in repair.issues] == [('sequence', 0, 'replacement')]
-    correction = {'statement': 'Review the verified observation before scheduling.',
-                  'p_refs': p_refs, 'e_refs': e_refs}
     wire = Draft202012Validator(StageBoyue(MultiConfig())._parameters(repair.schema))
+    if submitted_statement == '待定':
+        assert 'placeholder' in repair.issues[0].reason
+        assert not wire.is_valid({'edit_1': {'e_refs': ['E0001']}})
     wire.validate({'edit_1': correction})
     for invalid in ({**correction, 'p_refs': [], 'e_refs': []},
                     {**correction, 'e_refs': ['E0002']},
-                    {k: v for k, v in correction.items() if k != 'e_refs'}):
+                    {**correction, 'statement': None},
+                    {**correction, 'p_refs': ['P0001', 'P0001']}):
         assert not wire.is_valid({'edit_1': invalid})
         with pytest.raises(ValidationError):
             repair.apply({'edit_1': invalid})
@@ -147,7 +152,11 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(p_refs, e_refs)
         recovery.submit({'edit_1': {**correction, 'e_refs': ['E0002']}}, repair=repair)
 
     patched = recovery.submit({'edit_1': correction}, repair=repair)
-    assert patched.sequence[0].model_dump() == {**initial.sequence[0].model_dump(), **correction}
+    assert patched.sequence[0].model_dump() == {
+        **initial.sequence[0].model_dump(),
+        **answer['edits'][0]['changes'],
+        **correction,
+    }
     assert patched.sequence[1] == initial.sequence[1].model_copy(update={
         'statement': 'Document the observation after review.',
     })

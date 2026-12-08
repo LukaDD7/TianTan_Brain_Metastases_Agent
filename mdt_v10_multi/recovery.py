@@ -266,6 +266,8 @@ class Repair:
                     continue
             for path in issue.fields:
                 parent, name = at(candidate, path[:-1]), path[-1]
+                if issue.members and name not in value:
+                    continue
                 replacement = value[name] if issue.members else value
                 if issue.category == 'adopted_action_quantity':
                     # The rewrite changes the proposal. The identity and valid coordination belong to the existing links.
@@ -804,10 +806,17 @@ class CandidateRecovery:
                     continue
                 if self.revision_scope is not None and path[-1] == 'replacement':
                     members = ('statement', 'p_refs', 'e_refs')
+                    statement_path = (*path, 'statement')
+                    statement_errors = list(dict.fromkeys(issue.reason for issue in issues
+                                                          if issue.path == statement_path))
                     correction = create_model('RevisionAssessmentCorrection', __base__=AssessmentSourceCorrection,
-                                              **{name: (slots[(*path, name)][0], ...) for name in members})
-                    issues.append(Problem(path, 'Supply the corrected statement and the P or E references '
-                                               'that directly support it. Leave the unused source list empty.',
+                                              statement=(slots[statement_path][0], ... if statement_errors else None),
+                                              p_refs=(slots[(*path, 'p_refs')][0], Field(default_factory=list)),
+                                              e_refs=(slots[(*path, 'e_refs')][0], Field(default_factory=list)))
+                    statement_instruction = ('Correct the statement: ' + ' | '.join(statement_errors) if statement_errors
+                                             else 'Include statement only if its wording needs correction.')
+                    issues.append(Problem(path, 'Supply the visible P or E references that directly support the statement. '
+                                               + statement_instruction,
                                           correction, members=members, category='related_fields'))
                     continue
                 raise OutputValidationError('assessment requires a P or E reference')
