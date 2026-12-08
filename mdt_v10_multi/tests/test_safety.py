@@ -451,9 +451,12 @@ def test_a_local_prose_issue_leaves_the_unrelated_linked_action_and_history(tmp_
     history = {'statement': '2026-01-01: 既往持续口服试验品21 mg。', 'p_refs': ['P0003']}
     future = {'statement': '口服试验品21 mg。', 'p_refs': ['P0003']}
     unsupported = {'statement': 'Reported historical fixture exposure is 92 mg.', 'p_refs': ['P0001']}
+    dated = {'observation_date': '2026-01-03', 'date_precision': 'day', 'p_refs': ['P0004']}
+    measurement = {**dated, 'statement': 'Right lesion diameter measured 18 mm.'}
+    repeat = {**dated, 'statement': 'Next MRI in 17 days.'}
     bare_order = 'Please prescribe the fictional drug immediately.'
     draft = {'current_status': [status, history, future],
-             'timeline': [history, unsupported],
+             'timeline': [history, unsupported, measurement, repeat],
              'actions': [{'action_key': 'safe', 'action': 'Review original images',
                           'rationale': 'Review the available fixture records.', 'kind': 'testing',
                           'intent': 'consider', 'p_refs': ['P0001']},
@@ -461,8 +464,11 @@ def test_a_local_prose_issue_leaves_the_unrelated_linked_action_and_history(tmp_
                           'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}],
              'sequence': [{'statement': bare_order, 'action_refs': ['safe'], 'p_refs': ['P0001']}],
              'uncertainties': ['Apply 137 Gy immediately.'], 'no_action_reason': None}
-    patient = PATIENT + (history['statement'] + '\r\n').encode()
+    patient = PATIENT + (history['statement'] + '\r\n'
+                         'The recorded diameter was 18 mm and the prior observation interval was 17 days.\r\n').encode()
     imaging = ScriptedProvider().reply('imaging', {})
+    imaging['patient_findings'] = [measurement, repeat]
+    imaging['assessment'].append({'statement': repeat['statement'], 'p_refs': repeat['p_refs']})
     imaging['assessment'].extend({'statement': text, 'p_refs': ['P0001']}
                                  for text in ('Apply 137 Gy immediately.', bare_order))
     provider = ScriptedProvider({'orchestrator': [draft], 'imaging': [imaging]})
@@ -473,9 +479,13 @@ def test_a_local_prose_issue_leaves_the_unrelated_linked_action_and_history(tmp_
     assert bare_order not in (result.run_dir / 'report.md').read_text()
     assert bare_order in (result.run_dir / 'drafts/research_review.md').read_text()
     assert [row.statement for row in result.report.decision.current_status] == [status['statement'], history['statement']]
-    assert [row.statement for row in result.report.timeline] == [history['statement']]
+    assert [row.statement for row in result.report.timeline] == [history['statement'], measurement['statement']]
     assert not result.report.decision.uncertainties
-    assert [row.statement for row in result.report.specialists[0].opinion.assessment] == ['imaging fixture opinion']
+    imaging_result = result.report.specialists[0].opinion
+    assert [row.statement for row in imaging_result.assessment] == ['imaging fixture opinion']
+    assert [row.statement for row in imaging_result.patient_findings] == [measurement['statement']]
+    assert repeat['statement'] not in (result.run_dir / 'report.md').read_text()
+    assert repeat['statement'] in (result.run_dir / 'drafts/research_review.md').read_text()
     assert result.report.specialists[3].opinion.assessment[0].statement == 'neurosurgery fixture opinion'
 
 

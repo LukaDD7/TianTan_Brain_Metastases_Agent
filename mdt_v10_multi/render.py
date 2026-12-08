@@ -70,8 +70,9 @@ def _timeline_lines(report, timeline, patient_line):
             yield patient_line(item)
 
 
-def _assessment_line(item):
-    return _entry(item.statement + _source_note(item), item.p_refs, item.e_refs)
+def _assessment_line(item, *, disputed=False):
+    prefix = '独审提示事实待核 · ' if disputed else ''
+    return _entry(prefix + item.statement + _source_note(item), item.p_refs, item.e_refs)
 
 
 def _source_note(item):
@@ -197,7 +198,7 @@ def _findings(findings):
                      f'{finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
 
 
-def _specialty_lines(details, patient_line):
+def _specialty_lines(details, patient_line, assessment_line):
     if isinstance(details, ImagingDetails):
         for item in details.lesions:
             parts = (item.location, item.size_as_reported, item.imaging_appearance, item.statement)
@@ -219,8 +220,8 @@ def _specialty_lines(details, patient_line):
             yield patient_line(row, statement=f'{row.statement}（{display}）')
     elif isinstance(details, NeurosurgeryDetails):
         if details.urgency:
-            yield _assessment_line(details.urgency)
-        yield from map(_assessment_line, details.procedure_goals + details.operative_conditions_and_risks)
+            yield assessment_line(details.urgency)
+        yield from map(assessment_line, details.procedure_goals + details.operative_conditions_and_risks)
     elif isinstance(details, RadiationDetails):
         yield from map(patient_line, details.prior_irradiation)
         for plan in details.plans:
@@ -231,7 +232,7 @@ def _specialty_lines(details, patient_line):
     elif isinstance(details, PharmacyDetails):
         yield from map(_medication_line, details.reconciled_medications)
         yield from map(_check_line, details.checks)
-        yield from map(_assessment_line, details.interactions + details.perioperative_conditions + details.monitoring)
+        yield from map(assessment_line, details.interactions + details.perioperative_conditions + details.monitoring)
 
 
 def _evidence_line(use):
@@ -244,6 +245,9 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     def patient_line(item, *, statement=None):
         return _patient_line(item, statement=statement,
                              disputed=disputed_observation(item, disputed_observations))
+
+    def assessment_line(item):
+        return _assessment_line(item, disputed=disputed_observation(item, disputed_observations))
 
     title = '# 脑转移多专科 MDT 授权研究稿' if research else '# 脑转移多专科 MDT 报告'
     lines = [title, '', report.research_notice, '',
@@ -271,7 +275,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         lines.append(f'知识截止 {text(report.knowledge_cutoff)}')
     lines.extend(['', '## 患者当前状态及关键时间线', ''])
     if report.decision:
-        lines.extend(map(_assessment_line, report.decision.current_status))
+        lines.extend(map(assessment_line, report.decision.current_status))
         lines.extend(_timeline_lines(report, report.decision.timeline, patient_line))
     else:
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
@@ -319,8 +323,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             _section(lines, '### 主席对原始意见的处置',
                      (line for item in dispositions for line in _source_disposition(item, opinion)))
         _section(lines, '### 病历观察', map(patient_line, opinion.patient_findings))
-        details = _specialty_lines(opinion.specialty_details, patient_line)
-        _section(lines, '### 专科结果', [*map(_assessment_line, opinion.assessment), *details])
+        details = _specialty_lines(opinion.specialty_details, patient_line, assessment_line)
+        _section(lines, '### 专科结果', [*map(assessment_line, opinion.assessment), *details])
         _section(lines, '### 证据适用性', map(_evidence_line, opinion.evidence_uses))
         _section(lines, '### 讨论方案', (line for action in opinion.proposed_actions for line in _action_lines(action, research=research)))
         _section(lines, '### 决策缺口', map(_gap_line, opinion.decision_gaps))

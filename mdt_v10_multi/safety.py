@@ -45,6 +45,7 @@ EXEC_PARAMETER = re.compile(
     r'|\d+\s*(?:天|小时|周)\s*(?:前|后)\s*(?:暂停|停药|恢复)', re.IGNORECASE,
 )
 REASSESSMENT = re.compile(r'\b(?:repeat|recheck)\b|\bfollow up\b|\bfollow-up (?:in|within)\b|'
+                          r'\bnext (?:mri?|ct|scan|visit) (?:in|within)\b|\bcurrent plan\s*:|'
                           r'\bfollow-up\b[^。；;\n]*\bis (?:planned|scheduled)\b|'
                           r'\bplan(?: for)?\s+(?:a\s+)?follow[- ]up\b|'
                           r'(?:安排|拟|计划|建议)[^。；;\n]*(?:复查|复诊|随访)')
@@ -550,7 +551,8 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
     targets = {target for target in affected_targets if target == root or target.startswith(root + '/')}
 
     def assertion_key(item):
-        statement = (observation_signature(item) if isinstance(item, PatientFinding)
+        statement = (observation_signature(item, type(item).model_fields.keys() - {'p_refs'})
+                     if isinstance(item, PatientFinding)
                      else getattr(item, 'statement', None) or getattr(item, 'claim', None))
         if statement:
             return statement.strip(), frozenset(getattr(item, 'p_refs', ())), frozenset(getattr(item, 'e_refs', ()))

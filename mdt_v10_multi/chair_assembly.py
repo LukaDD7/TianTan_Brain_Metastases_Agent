@@ -7,6 +7,7 @@ from typing import Literal
 
 from .chair_schema import ChairAction, ChairAdoptedAction, ChairSynthesis, CoordinatedAction
 from .models import (
+    AssessmentItem,
     DraftAssessment,
     MDTAction,
     MDTDecisionGap,
@@ -239,18 +240,29 @@ def isolate_actions(actions: Iterable[CoordinatedAction], isolated_keys):
     return retained
 
 
-def observation_signature(finding):
+def observation_signature(finding, fields=PatientFinding.model_fields.keys() - {'p_refs'}):
     # Specialty rows may add detail to the shared patient observation.
-    fields = PatientFinding.model_fields.keys() - {'p_refs'}
     return json.dumps(finding.model_dump(mode='json', include=fields), ensure_ascii=False,
                       sort_keys=True, separators=(',', ':'))
 
 
 def disputed_observation(finding, observations):
-    if not observations or not isinstance(finding, PatientFinding):
+    if not isinstance(finding, (PatientFinding, AssessmentItem)) or not finding.p_refs:
         return False
-    signature = observation_signature(finding)
-    return any(signature == key and set(finding.p_refs) <= refs for key, refs in observations)
+    for original in observations:
+        if (finding.statement != original.statement or set(finding.p_refs).isdisjoint(original.p_refs)
+                or set(getattr(finding, 'e_refs', ())) != set(getattr(original, 'e_refs', ()))):
+            continue
+        if isinstance(finding, PatientFinding):
+            if isinstance(original, PatientFinding):
+                fields = (type(finding).model_fields.keys() & type(original).model_fields.keys()) - {'p_refs'}
+                if observation_signature(finding, fields) != observation_signature(original, fields):
+                    continue
+            elif any(value and value not in finding.statement for value in (finding.observation_date,
+                       finding.comparison_target, finding.anatomical_compartment)):
+                continue
+        return True
+    return False
 
 
 def _inherited_timeline(payload, visible_sources):

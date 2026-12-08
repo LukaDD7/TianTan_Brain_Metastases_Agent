@@ -99,6 +99,7 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
                 output['specialty_details']['lesions'] = [wrong_lesion,
                     {**wrong_lesion, 'observation_date': '2026-01-02'},
                     {**left, 'location': 'Left marker', 'imaging_appearance': 'Synthetic marker'}]
+                output['assessment'].append({'statement': wrong['statement'], 'p_refs': wrong['p_refs']})
             elif stage == 'primary_oncology':
                 refs = ['P0002'] if decision_finding else ['P0001']
                 extra_source = {**wrong, 'p_refs': refs}
@@ -107,9 +108,11 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
                 output['specialty_details']['cancer_type'] = extra_source
                 output['specialty_details']['episodes'] = [
                     {'p_refs': ['P0002'], 'administration_dates_as_reported': ['2026-01-02'],
-                     'responses': [extra_source, valid_response]},
+                     'responses': [{**extra_source, 'p_refs': ['P0001', 'P0002']}, valid_response]},
                     {'p_refs': ['P0002'], 'responses': [extra_source]},
                 ]
+                if not decision_finding:
+                    output['specialty_details']['episodes'][0]['responses'].append({**wrong, 'p_refs': ['P0002']})
             elif stage == 'evidence_auditor':
                 row = context['draft']['timeline'][0]
                 original = context['upstream_opinions'][0]['opinion']['patient_findings'][0]
@@ -136,13 +139,52 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
     assert oncology.specialty_details.cancer_type is None
     episode, = oncology.specialty_details.episodes
     assert episode.administration_dates_as_reported == ['2026-01-02']
-    assert [row.comparison_target for row in episode.responses] == ['baseline scan']
+    assert [row.comparison_target for row in episode.responses] == (
+        ['baseline scan'] if decision_finding else ['baseline scan', 'prior scan'])
     assert imaging.assessment and oncology.assessment
+    assert all(row.statement != DisputedObservationProvider.fact()['statement'] for row in imaging.assessment)
     research = read(result, 'drafts/research_review.json')
     assert [len(section['opinion']['patient_findings']) for section in research['specialists'][:2]] == [2, 1]
     report_lines = (result.run_dir / 'drafts/research_review.md').read_text().splitlines()
     assert any('独审提示事实待核' in line and 'Right marker' in line and '2026-01-03' in line for line in report_lines)
     assert all('独审提示事实待核' not in line for line in report_lines if 'Right marker' in line and '2026-01-02' in line)
+    assert any('独审提示事实待核 · ' + DisputedObservationProvider.fact()['statement'] in line
+               and '（' not in line for line in report_lines)
+
+
+def test_disputed_status_and_lesion_preserve_distinct_patient_observations(tmp_path):
+    wrong_status = {'statement': 'Both synthetic markers shrank.', 'p_refs': ['P0001']}
+    enhancement = {'statement': 'Peripheral enhancement is reported.', 'p_refs': ['P0001'],
+                   'imaging_appearance': 'Peripheral enhancement'}
+    imaging = ScriptedProvider().reply('imaging', {})
+    imaging['assessment'].append(wrong_status)
+    imaging['patient_findings'] = [wrong_status, {**wrong_status, 'observation_date': '2026-01-02',
+                                                  'date_precision': 'day', 'anatomical_compartment': 'left'}]
+    imaging['specialty_details']['lesions'] = [{**enhancement, 'location': side} for side in ('Right', 'Left')]
+
+    def review(context):
+        source = context['upstream_opinions'][0]['opinion']['specialty_details']['lesions'][0]['source_id']
+        common = {'severity': 'major', 'category': 'patient_fact', 'required_change': 'Check the original images.',
+                  'p_refs': ['P0001'], 'repairable_with_current_sources': False}
+        return {'findings': [
+            {**common, 'target': context['draft']['current_status'][0]['target_id'],
+             'description': 'The two observations were conflated.'},
+            {**common, 'scope': 'source_opinion', 'target': source, 'description': 'The right marker has no enhancement.'},
+        ]}
+
+    provider = ScriptedProvider({'imaging': [imaging], 'evidence_auditor': [review],
+                                 'orchestrator': [{'current_status': [wrong_status], 'actions': [],
+                                                   'no_action_reason': 'Fixture observation only.'}]})
+    result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
+    assert result.report.review_status == 'major_findings'
+    opinion = result.report.specialists[0].opinion
+    assert [row.statement for row in opinion.assessment] == ['imaging fixture opinion']
+    assert [row.anatomical_compartment for row in opinion.patient_findings] == ['left']
+    assert [row.location for row in opinion.specialty_details.lesions] == ['Left']
+    research = (result.run_dir / 'drafts/research_review.md').read_text()
+    assert '独审提示事实待核 · Both synthetic markers shrank.' in research
+    assert '独审提示事实待核 · Right' in research
+    assert '独审提示事实待核 · Left' not in research
 
 
 def test_minor_source_binding_can_trigger_revision_and_same_draft_review(tmp_path):

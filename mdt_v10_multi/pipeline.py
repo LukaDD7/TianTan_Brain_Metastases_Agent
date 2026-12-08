@@ -16,7 +16,7 @@ from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
-from .chair_assembly import disputed_observation, observation_signature
+from .chair_assembly import disputed_observation
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, material_issue_keys, repeated_source_assertions,
                        revision_problems, revision_row_keys, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
@@ -218,7 +218,7 @@ class Run:
         self.reconciliation_checks = None
         self.review_digests = {}
         self.review_history = []
-        self.disputed_observations = set()
+        self.disputed_observations = []
         self.revision_edits = None
         self.revision_original = None
         self.last_submission = None
@@ -911,15 +911,16 @@ class Run:
         targets = {finding.target for finding in review.findings
                    if finding.severity in {'critical', 'major'}
                    and finding.category in {'patient_fact', 'contradiction'}}
-        rows = [row for index, row in enumerate(draft.timeline) if f'timeline/{index}' in targets]
+        rows = [row for field in ('timeline', 'current_status') for index, row in enumerate(getattr(draft, field))
+                if f'{field}/{index}' in targets]
         opinions = {run.record.role: run for run in self.specialists}
         for target in targets:
             parts = target.split('/')
             if parts[0] == 'specialists' and len(parts) > 2 and parts[1] in opinions:
                 row = specialist_object(opinions[parts[1]], target)
-                if isinstance(row, PatientFinding):
+                if isinstance(row, (PatientFinding, AssessmentItem)):
                     rows.append(row)
-        self.disputed_observations.update((observation_signature(row), frozenset(row.p_refs)) for row in rows)
+        self.disputed_observations.extend(rows)
 
     @staticmethod
     def review_key(record):
@@ -1098,7 +1099,7 @@ class Run:
                 and not delta_failed and not source_gaps and not open_source_reviews
                 and self.execution_kind != 'continued')
         patient = {span.id: span.text for span in self.spans}
-        timeline = draft.timeline if safe else source_observations(prepared.patient_findings, patient)
+        timeline = draft.timeline if safe else prepared.patient_findings
         reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
         held_limits = [msg for msg in prepared.limitations if has_unstructured_instruction(msg)]
         if held_limits:
@@ -1131,8 +1132,6 @@ class Run:
                 timeline = visible['timeline']
                 reason = None if ('no_action_reason', None) in unsafe_prose else draft.no_action_reason
                 if actions or (not draft.actions and reason):
-                    if not visible['current_status']:
-                        visible['current_status'] = [AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]
                     decision = reviewed_draft.model_copy(update={**visible, 'actions': actions, 'no_action_reason': reason})
             else:
                 decision = reviewed_draft
@@ -1142,12 +1141,15 @@ class Run:
             withheld = bool(draft and draft.actions)
         # An independently disputed fact can also be present in a different, selected draft.
         retained_timeline = [row for row in timeline if not disputed_observation(row, self.disputed_observations)]
-        if len(retained_timeline) < len(timeline):
-            timeline = retained_timeline
-            if decision:
-                decision = decision.model_copy(update={'timeline': timeline})
+        current_status = decision.current_status if decision else []
+        retained_status = [row for row in current_status if not disputed_observation(row, self.disputed_observations)]
+        if len(retained_timeline) < len(timeline) or len(retained_status) < len(current_status):
             withheld = True
-            limitations.append('部分病程观察涉及独立审核指出的事实问题，见授权科研稿。')
+            limitations.append('部分患者状态或病程观察涉及独立审核指出的事实问题，见授权科研稿。')
+        timeline = retained_timeline if safe else source_observations(retained_timeline, patient)
+        if decision:
+            decision = decision.model_copy(update={'timeline': timeline, 'current_status': retained_status or [
+                AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]})
         evidence_limited = not self.evidence and bool(draft and draft.actions)
         status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited or held_limits else 'complete'
         if draft is None:
