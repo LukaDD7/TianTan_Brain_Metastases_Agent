@@ -105,7 +105,7 @@ def restore(run, out):
     run.chair_readiness = assess_chair_readiness(run.specialists, targets, checks)
     run.synthesis_mode = 'final' if run.chair_readiness.final_ready else 'provisional'
     run.write('chair_readiness.json', run.chair_readiness)
-    current_payload, current_refs, _ = run.audit_inputs(initial)
+    current_payload, current_refs, _ = run.audit_inputs(initial, include_episode_responses=False)
     if (digest(current_payload) != saved_refs['view_sha256'] or current_refs.by_id != saved_refs['targets']
             or {r.record.role: r.record.output_sha256 for r in run.specialists} != saved_refs['specialist_output_hashes']):
         raise ValueError('reconstructed review evidence or reference snapshot differs')
@@ -124,7 +124,7 @@ def preflight(out, config):
     with TemporaryDirectory(prefix='ttbm-qualified-audit-preflight-') as temp:
         run = make_run(out, Path(temp), provider, config)
         _, draft, frozen = restore(run, out)
-        request = archive.capture(run, lambda: run.audit(draft))
+        request = archive.capture(run, lambda: run.audit(draft, include_episode_responses=False))
         schema = request['recovery'].contract.schema
         provider.stage = AUDITOR
         provider.execution_id = '0' * 32
@@ -178,7 +178,7 @@ def execute(out):
     try:
         prepared, initial, _ = restore(run, out)
         run.write('drafts/initial.json', initial)
-        review = run.audit(initial)
+        review = run.audit(initial, include_episode_responses=False)
         run.write('drafts/initial_review.json', review)
         draft, final_review = run.revise_once(prepared, initial, review)
         report = run.finalize(prepared, draft, final_review).report

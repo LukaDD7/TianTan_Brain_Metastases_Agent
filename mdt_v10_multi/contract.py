@@ -14,6 +14,7 @@ from typing_extensions import TypeAliasType
 
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
                            SemanticKey, UnresolvedIssue)
+from .decision import specialist_object
 from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES,
                      WireModel, WireNarrative, fields_for, handoff_dump)
 from .interface import finding_id
@@ -53,15 +54,6 @@ def require_assessment_source(schema):
         {'required': ['p_refs'], 'properties': {'p_refs': {'minItems': 1}}},
         {'required': ['e_refs'], 'properties': {'e_refs': {'minItems': 1}}},
     ]
-
-
-def specialist_object(run, path):
-    value = run.opinion
-    for part in path.split('/')[2:]:
-        if value is None:
-            return None
-        value = value[int(part)] if isinstance(value, list) else getattr(value, part, None)
-    return value
 
 
 def reject_empty_vocabulary(value):

@@ -9,6 +9,6 @@
 
 提交前逐项查看 `draft` 中所有 `source_status=unresolved` 的状态、行动、时序、专科处置和分歧。内容有据而来源尚未绑定时，每项登记一条 `minor`、`evidence`，列最小充分 P/E。核对时序的 `action_refs`。关联行动的来源支持该触发条件和先后关系时可沿用。若来源无法支持，说明应限缩、撤回或补取什么。
 
-每条需改项用自己的 `target_id` 或原专科 `source_id`，附直接支持改动的 P/E 与 `required_change`。疗程内的 `responses` 用父疗程的 `source_id`，在描述中指明复查日期、区室和 P。缺项或全稿问题可用栏目或 `report`。能用当前材料修正、限缩、绑定或撤回时填 `repairable_with_current_sources=true`。
+每条需改项用自己的 `target_id` 或原专科 `source_id`，附直接支持改动的 P/E 与 `required_change`。疗程内的单条疗效观察用该观察自己的 `source_id`，只有整个疗程有问题时才用父疗程编号。缺项或全稿问题可用栏目或 `report`。能用当前材料修正、限缩、绑定或撤回时填 `repairable_with_current_sources=true`。
 
 重审时用新稿逐条核对 `prior_findings`。来源须支持修订后的含义。正文或实施条件改变时，复查关联动作、时序和临床前提。确认完整解决后填 `resolved_finding_ids`。再查看新稿中未被前次 Finding 覆盖的来源待核项及修订引入的问题，按影响提交新增或实质变化的 Finding。

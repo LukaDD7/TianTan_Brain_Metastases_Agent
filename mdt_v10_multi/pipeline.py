@@ -17,10 +17,11 @@ from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_sp
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
 from .chair_assembly import disputed_observation
-from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, material_issue_keys, repeated_source_assertions,
-                       revision_problems, revision_row_keys, revision_view, unresolved_findings, validate_dispositions)
+from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, episode_response_targets, material_issue_keys,
+                       repeated_source_assertions, revision_problems, revision_row_keys, revision_view, specialist_object,
+                       unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
-from .contract import attached_sources, specialist_object
+from .contract import attached_sources
 from .fields import PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery
 from .chair_schema import ChairSynthesis
@@ -41,7 +42,7 @@ from .transport import TransportFailure
 from .models import (
     AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
     PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
-    ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
+    ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun, TreatmentEpisode,
 )
 
 PROMPTS = Path(__file__).with_name('prompts')
@@ -612,8 +613,12 @@ class Run:
         stage = 'orchestrator' if previous is None else 'revise'
         targets, checks = self.pharmacy_coverage()
         original = revision_view(MDTDraft.model_validate(previous)) if previous is not None else None
+        referenced = {finding.target for finding in findings}
+        if original is not None:
+            referenced.update(item.target for item in original.specialist_dispositions)
         refs = LocalReferences(self.specialists, targets, original, revision=original is not None,
-                               revision_prefix=self.revision_reference_prefix)
+                               revision_prefix=self.revision_reference_prefix,
+                               include_episode_responses=any(path in referenced for path in episode_response_targets(self.specialists)))
         opinions = refs.specialist_view(self.specialists)
         missing = [{'role': run.record.role, 'execution_status': run.record.execution_status}
                    for run in self.specialists if run.record.execution_status != 'completed' or run.opinion is None]
@@ -781,9 +786,10 @@ class Run:
         coverage, checks = self.pharmacy_coverage()
         return draft.model_copy(update={'actions': action_statuses(draft.actions, coverage, checks)})
 
-    def audit_inputs(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None):
+    def audit_inputs(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None,
+                     include_episode_responses=True):
         """Build the visible review snapshot and its validator without dispatching or certifying a review."""
-        repeated = repeated_source_assertions(draft, self.specialists)
+        repeated = repeated_source_assertions(draft, self.specialists, include_episode_responses=include_episode_responses)
         corrected = (corrective_targets(draft) - repeated
                      - {row.target for row in draft.specialist_dispositions if row.source_status == 'unresolved'})
         action_ids = {action.action_id for action in draft.actions}
@@ -791,7 +797,7 @@ class Run:
                     and action.pharmacy_match.status in {'conditional', 'reviewed'}]
         identifier = digest(draft)
         pharmacy_targets, checks = self.pharmacy_coverage()
-        refs = LocalReferences(self.specialists, pharmacy_targets, draft)
+        refs = LocalReferences(self.specialists, pharmacy_targets, draft, include_episode_responses=include_episode_responses)
         payload = {**self.context(), 'draft': refs.draft_view(draft), 'draft_sha256': identifier,
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(draft)],
                    'upstream_opinions': refs.specialist_view(self.specialists),
@@ -806,14 +812,15 @@ class Run:
             prior_draft = MDTDraft.model_validate(initial)
             if prior_pharmacy is None:
                 # Reproduce pre-snapshot requests in the offline archive reader.
-                prior_refs = LocalReferences(self.specialists, pharmacy_targets, prior_draft, prior=True)
+                prior_refs = LocalReferences(self.specialists, pharmacy_targets, prior_draft, prior=True,
+                                             include_episode_responses=include_episode_responses)
             else:
                 targets, previous_checks = prior_pharmacy
                 used = {target for action in prior_draft.actions if action.pharmacy_match
                         for target in action.pharmacy_match.check_targets}
                 targets = [target for target in targets if target.id in used]
                 prior_refs = LocalReferences(self.specialists, targets, prior_draft, prior=True,
-                                             pharmacy_prefix='prior.')
+                                             pharmacy_prefix='prior.', include_episode_responses=include_episode_responses)
                 payload['prior_pharmacy_targets'] = prior_refs.pharmacy_view(targets)
                 payload['prior_pharmacy_checks'] = prior_refs.checks_view(
                     [check for check in previous_checks if check.target in used])
@@ -835,7 +842,7 @@ class Run:
 
         return payload, refs, check
 
-    def audit(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None):
+    def audit(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None, include_episode_responses=True):
         if (initial is None) != (prior is None) or (prior is not None and not self.audit_matches(initial, prior)):
             raise ValueError('re-review requires the independently reviewed original from this run')
         if prior is not None and prior_pharmacy is None:
@@ -846,7 +853,8 @@ class Run:
             return None
         schema = AuditorOutput if initial is None else ReReviewOutput
         payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits,
-                                                prior_pharmacy=prior_pharmacy)
+                                                prior_pharmacy=prior_pharmacy,
+                                                include_episode_responses=include_episode_responses)
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check, refs=refs)
         return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits)
 
@@ -914,7 +922,8 @@ class Run:
         targets = {finding.target for finding in review.findings
                    if finding.severity in {'critical', 'major'}
                    and finding.category in {'patient_fact', 'contradiction'}}
-        rows = [row for field in ('timeline', 'current_status') for index, row in enumerate(getattr(draft, field))
+        rows = [row for field in ('timeline', 'current_status', 'sequence', 'specialist_differences', 'specialist_dispositions')
+                for index, row in enumerate(getattr(draft, field))
                 if f'{field}/{index}' in targets]
         opinions = {run.record.role: run for run in self.specialists}
         for target in targets:
@@ -923,6 +932,8 @@ class Run:
                 row = specialist_object(opinions[parts[1]], target)
                 if isinstance(row, (PatientFinding, AssessmentItem)):
                     rows.append(row)
+                elif isinstance(row, TreatmentEpisode):
+                    rows.extend(row.responses)
         self.disputed_observations.extend(rows)
 
     @staticmethod
@@ -1144,15 +1155,21 @@ class Run:
             withheld = bool(draft and draft.actions)
         # An independently disputed fact can also be present in a different, selected draft.
         retained_timeline = [row for row in timeline if not disputed_observation(row, self.disputed_observations)]
-        current_status = decision.current_status if decision else []
-        retained_status = [row for row in current_status if not disputed_observation(row, self.disputed_observations)]
-        if len(retained_timeline) < len(timeline) or len(retained_status) < len(current_status):
+        retained_prose = {}
+        if decision:
+            retained_prose = {field: [row for row in getattr(decision, field)
+                                      if not disputed_observation(row, self.disputed_observations)]
+                              for field in ('current_status', 'sequence', 'specialist_differences', 'specialist_dispositions')}
+        if len(retained_timeline) < len(timeline) or any(
+                len(rows) < len(getattr(decision, field)) for field, rows in retained_prose.items()):
             withheld = True
             limitations.append('部分患者状态或病程观察涉及独立审核指出的事实问题，见授权科研稿。')
         timeline = retained_timeline if safe else source_observations(retained_timeline, patient)
         if decision:
-            decision = decision.model_copy(update={'timeline': timeline, 'current_status': retained_status or [
-                AssessmentItem(statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]})
+            if not retained_prose['current_status']:
+                retained_prose['current_status'] = [AssessmentItem(
+                    statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]
+            decision = decision.model_copy(update={'timeline': timeline, **retained_prose})
         evidence_limited = not self.evidence and bool(draft and draft.actions)
         status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited or held_limits else 'complete'
         if draft is None:

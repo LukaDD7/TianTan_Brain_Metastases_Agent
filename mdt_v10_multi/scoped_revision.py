@@ -7,11 +7,12 @@ from pydantic import Field, create_model
 
 from mdt_v10.llm import OutputValidationError
 
+from .chair_assembly import disputed_observation
 from .contract import attached_sources, distinct_list
 from .decision import DRAFT_SECTIONS, apply_revision
 from .fields import WireModel
-from .interface import finding_id
-from .models import DraftEdit, DraftRevision, MDTAction, MDTDraft
+from .interface import episode_response_views, finding_id
+from .models import DraftAssessment, DraftEdit, DraftRevision, MDTAction, MDTDraft, PatientFinding
 from .validation import INLINE_REF
 
 
@@ -259,6 +260,9 @@ def revision_focus(draft, findings, context):
     """Place exact targets next to their dependencies using the existing request labels."""
     rows = dict(_rows_with_label(draft, 'target_id'))
     upstream = dict(_rows_with_label(context['upstream_opinions'], 'source_id'))
+    labeled_responses = {row['source_id']: PatientFinding.model_validate(
+        {key: value for key, value in row.items() if key != 'source_id'})
+        for row in episode_response_views(context) if 'source_id' in row}
     links = [*draft['sequence'], *draft['decision_gaps']]
     actions = {row['target_id']: row for row in draft['actions']}
     focus = []
@@ -274,6 +278,16 @@ def revision_focus(draft, findings, context):
             action_refs.add(target)
         related = {row['target_id']: row for row in links if action_refs.intersection(row['action_refs'])}
         action_refs.update(ref for row in related.values() for ref in row['action_refs'])
+        if target in labeled_responses:
+            source = labeled_responses[target]
+            for section, model in (('current_status', DraftAssessment), ('timeline', PatientFinding)):
+                for row in draft[section]:
+                    observation = model.model_validate({key: value for key, value in row.items() if key != 'target_id'})
+                    if disputed_observation(observation, [source], require_shared_source=False):
+                        related[row['target_id']] = row
+            for row in draft['specialist_dispositions']:
+                if row['statement'].strip() == source.statement.strip():
+                    related[row['target_id']] = row
         for ref in sorted(action_refs):
             if ref in rows:
                 related[ref] = rows[ref]

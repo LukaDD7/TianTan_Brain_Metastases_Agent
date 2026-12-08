@@ -13,10 +13,22 @@ def finding_id(index):
     return f'F{index + 1:03d}'
 
 
+def episode_response_views(payload):
+    for record in payload.get('upstream_opinions', ()):
+        if record['role'] == 'primary_oncology':
+            episodes = (record.get('opinion') or {}).get('specialty_details', {}).get('episodes', ())
+            for episode in episodes:
+                yield from episode.get('responses', ())
+
+
+def has_episode_response_ids(payload):
+    return any('source_id' in response for response in episode_response_views(payload))
+
+
 class LocalReferences:
     """A mapping belongs to one request's source snapshot. Never search by similar text."""
     def __init__(self, specialists=(), pharmacy=(), draft=None, *, prior=False, revision=False, revision_prefix=None,
-                 pharmacy_prefix=''):
+                 pharmacy_prefix='', include_episode_responses=False):
         self.action_revision = None
         self.resolvable_findings = None
         self.by_path = {}
@@ -26,7 +38,7 @@ class LocalReferences:
         self.action_labels = {}
         self.draft_actions = {action.action_id: action for action in draft.actions} if draft is not None else {}
         self.originals = {}
-        for i, path in enumerate(specialist_targets(specialists), 1):
+        for i, path in enumerate(specialist_targets(specialists, include_episode_responses=include_episode_responses), 1):
             self.add(path, f'S{i:03d}')
         for i, target in enumerate(pharmacy, 1):
             self.add(target.id, f'{pharmacy_prefix}RX{i:03d}')
@@ -68,6 +80,11 @@ class LocalReferences:
                                              for i, item in enumerate(value)]
                         elif path in self.by_path:
                             fields[field] = self._label(path, value, 'source_id')
+                for i, episode in enumerate(opinion.get('specialty_details', {}).get('episodes', ())):
+                    path = f'{base}/specialty_details/episodes/{i}/responses'
+                    if f'{path}/0' in self.by_path:
+                        episode['responses'] = [self._label(f'{path}/{j}', item, 'source_id')
+                                                for j, item in enumerate(episode['responses'])]
                 self._label_parameters(opinion, base)
                 record['opinion'] = opinion
             result.append(record)

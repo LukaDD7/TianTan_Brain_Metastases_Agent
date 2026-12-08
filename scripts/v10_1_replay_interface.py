@@ -18,7 +18,7 @@ from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
 from mdt_v10_multi.evidence import EvidenceAccess
-from mdt_v10_multi.interface import LocalReferences
+from mdt_v10_multi.interface import LocalReferences, has_episode_response_ids
 from mdt_v10_multi.models import (ChairReadiness, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
                                  PharmacyDeltaOutput, Preparation, ReReviewOutput, ReviewRecord, RoleExecutionRecord,
                                  SPECIALTY_MODELS, SpecialistRun)
@@ -416,6 +416,7 @@ def archived_re_review(run, folder, source, position=None):
     if source == folder:
         run = review_snapshot(run, folder, stages[:position])
     prior_pharmacy = None
+    visible = {}
     request_path = directory / 'request_1.json'
     if request_path.is_file():
         prompt = saved_request(folder, first_dispatch(ledger, reviewed), role_directory=directory)['prompt']
@@ -425,7 +426,8 @@ def archived_re_review(run, folder, source, position=None):
             prior_pharmacy = review_snapshot(run, folder, stages[:prior_position]).pharmacy_coverage()
     payload, refs, check = run.audit_inputs(MDTDraft.model_validate(current), initial=initial,
                                           prior=ReviewRecord.model_validate(review), edits=edits,
-                                          prior_pharmacy=prior_pharmacy)
+                                          prior_pharmacy=prior_pharmacy,
+                                          include_episode_responses=has_episode_response_ids(visible))
     if request_path.is_file():
         expected = {k: v for k, v in payload.items() if k not in ('draft_sha256', 'prior_draft_sha256') or k in visible}
         if digest(visible) != digest(expected):
@@ -472,7 +474,8 @@ def stage_context(run, prep, folder, stage, *, source_run=None, position=None, r
     if stage == 'evidence_auditor':
         initial = MDTDraft.model_validate(read(folder / 'drafts/initial.json'))
         view = review_snapshot(run, folder, stages[:position])
-        return capture(view, lambda: view.audit(initial))
+        visible = request_view(request['prompt']) if request is not None else {}
+        return capture(view, lambda: view.audit(initial, include_episode_responses=has_episode_response_ids(visible)))
     raise ValueError(f'unsupported archive stage {stage}')
 
 

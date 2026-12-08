@@ -4,8 +4,9 @@ from pydantic import BaseModel
 
 from mdt_v10.llm import OutputValidationError
 
+from .chair_assembly import disputed_observation
 from .fields import handoff_dump
-from .models import EvidenceParameter
+from .models import EvidenceParameter, TreatmentEpisode
 from .pharmacy import needs_pharmacy_review
 from .validation import LocalError, Problem, action_reason_problem, dependent_edit_problem, disposition_problems
 
@@ -17,7 +18,15 @@ DRAFT_SECTIONS = (
 CORRECTIVE_DISPOSITIONS = {'correct', 'decline'}
 
 
-def specialist_targets(specialists):
+def episode_response_targets(specialists):
+    for run in specialists:
+        if run.record.role == 'primary_oncology' and run.opinion is not None:
+            for index, episode in enumerate(run.opinion.specialty_details.episodes):
+                path = f'specialists/primary_oncology/specialty_details/episodes/{index}/responses'
+                yield from (f'{path}/{i}' for i in range(len(episode.responses)))
+
+
+def specialist_targets(specialists, *, include_episode_responses=False):
     targets = []
     for run in specialists:
         prefix = f'specialists/{run.record.role}'
@@ -45,7 +54,19 @@ def specialist_targets(specialists):
                     parameter_targets(getattr(value, field), f'{path}/{field}')
 
         parameter_targets(run.opinion, prefix)
+    if include_episode_responses:
+        # Preserve the identifiers of previously addressable specialist items.
+        targets.extend(episode_response_targets(specialists))
     return targets
+
+
+def specialist_object(run, path):
+    value = run.opinion
+    for part in path.split('/')[2:]:
+        if value is None:
+            return None
+        value = value[int(part)] if isinstance(value, list) else getattr(value, part, None)
+    return value
 
 
 def audit_targets(draft, specialists):
@@ -53,17 +74,17 @@ def audit_targets(draft, specialists):
     for field in DRAFT_SECTIONS:
         targets.append(field)
         targets.extend(f'{field}/{index}' for index in range(len(getattr(draft, field))))
-    return [*targets, *specialist_targets(specialists)]
+    return [*targets, *specialist_targets(specialists, include_episode_responses=True)]
 
 
 def corrective_targets(draft):
     return {item.target for item in draft.specialist_dispositions if item.disposition in CORRECTIVE_DISPOSITIONS}
 
 
-def repeated_source_assertions(draft, specialists):
+def repeated_source_assertions(draft, specialists, *, include_episode_responses=True):
     """Locate whole assertions repeated in the effective decision after a correction."""
-    statements = [row.statement for row in [*draft.current_status, *draft.timeline, *draft.sequence,
-                                            *draft.specialist_differences]]
+    observations = [*draft.current_status, *draft.timeline]
+    statements = [row.statement for row in [*draft.sequence, *draft.specialist_differences]]
     statements.extend(row.statement for row in draft.specialist_dispositions
                       if row.disposition not in CORRECTIVE_DISPOSITIONS)
     statements.extend(draft.uncertainties)
@@ -76,18 +97,25 @@ def repeated_source_assertions(draft, specialists):
                            *action.alternatives, *action.pharmacy_conditions))
         statements.extend(condition for parameter in action.parameters for condition in parameter.conditions)
     effective = {s.strip() for s in statements}
-    opinions = {run.record.role: run.opinion for run in specialists if run.opinion}
+    all_effective = effective | {row.statement.strip() for row in observations}
+    response_targets = set(episode_response_targets(specialists)) if include_episode_responses else set()
+    response_prose = effective | {row.statement.strip() for row in [*draft.current_status, *draft.specialist_dispositions]}
+    opinions = {run.record.role: run for run in specialists if run.opinion}
     repeated = set()
     for path in corrective_targets(draft):
-        _, role, *fields = path.split('/')
-        item = opinions.get(role)
-        for field in fields:
-            item = item[int(field)] if isinstance(item, list) else getattr(item, field, None)
+        run = opinions.get(path.split('/')[1])
+        item = specialist_object(run, path) if run is not None else None
         # Names, dates, action titles and shared pieces of a multi-field plan cannot
-        # establish that a clinical assertion is still in use. Qualified quotations
-        # and the disposition itself are also distinct from an effective assertion.
+        # establish that a clinical assertion is still in use. A qualified
+        # quotation differs from repeating the whole assertion verbatim.
+        if path in response_targets or include_episode_responses and isinstance(item, TreatmentEpisode):
+            responses = item.responses if isinstance(item, TreatmentEpisode) else [item]
+            if any(row.statement.strip() in response_prose for row in responses) or any(
+                    disputed_observation(row, responses, require_shared_source=False) for row in draft.timeline):
+                repeated.add(path)
+            continue
         assertion = getattr(item, 'statement', None) or getattr(item, 'claim', None)
-        if assertion and assertion.strip() in effective:
+        if assertion and assertion.strip() in all_effective:
             repeated.add(path)
     return repeated
 
@@ -115,7 +143,8 @@ def independent_judgment_targets(specialists):
 
 def validate_dispositions(draft, specialists):
     active = {run.record.role for run in specialists if run.record.execution_status == 'completed' and run.opinion}
-    allowed = {path for path in specialist_targets(specialists) if path.split('/')[1] in active}
+    allowed = {path for path in specialist_targets(specialists, include_episode_responses=True)
+               if path.split('/')[1] in active}
     dispositions = [i.model_dump() for i in draft.specialist_dispositions]
     problems = list(disposition_problems([i.model_dump() for i in draft.specialist_differences],
                                          dispositions, active, allowed))

@@ -145,7 +145,7 @@ def frozen(run, original_root):
     prior = ReviewRecord.model_validate(archive.read(source / 'drafts/initial_review.json'))
     role, output = qualified.accepted_stage(source, ledger, 'evidence_auditor')
     auditor_refs = archive.read(source / 'roles/evidence_auditor/references.json')
-    view, refs, _ = run.audit_inputs(initial)
+    view, refs, _ = run.audit_inputs(initial, include_episode_responses=False)
     if (ledger['run_id'] != ORIGIN or ledger['input_sha256'] != run.input_sha256
             or (ledger['clinical_as_of'], ledger['knowledge_cutoff']) != (run.clinical_as_of, run.knowledge_cutoff)
             or not digest(initial) == digest(reconstructed) == ORIGINAL_SHA == prior.draft_sha256
@@ -271,7 +271,7 @@ def compact_draft(view):
 def review_inputs(run, initial, revised, prior, edits):
     if digest(apply_revision(initial, edits)) != digest(revised):
         raise ValueError('re-review draft does not match the accepted revision edits')
-    payload, refs, check = run.audit_inputs(revised, initial=initial, prior=prior)
+    payload, refs, check = run.audit_inputs(revised, initial=initial, prior=prior, include_episode_responses=False)
     refs.resolvable_findings = {binding.finding_id for binding in BINDINGS}
     # Retain the full semantic draft and the entire evidence set. Keep original
     # specialist items that bear on the action gates, dispositions and status.

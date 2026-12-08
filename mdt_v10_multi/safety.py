@@ -11,7 +11,7 @@ from mdt_v10.llm import OutputValidationError
 
 from .chair_assembly import disputed_observation, observation_signature
 from .content import chair_content_problems
-from .contract import specialist_object
+from .decision import specialist_object
 from .evidence import FORMULATION_ALIASES, LABEL_ALIASES, label_identity
 from .models import (
     ChairReadiness, ClinicalRoles, EvidenceParameter, PatientFinding, RadiationDetails, ReadinessBlocker, SpecialistSection,
@@ -576,11 +576,12 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
     held = False
     held_instruction = False
 
-    def retain(path, row, *, history=False):
+    def retain(path, row, *, history=False, children_checked=False):
         nonlocal held, held_instruction
         raw = row if isinstance(row, str) else row.model_dump()
         unsafe = history_has_instruction(raw, patient) if history else has_unstructured_instruction(raw)
-        affected = any(path == target or path.startswith(target + '/') or target.startswith(path + '/')
+        affected = any(path == target or path.startswith(target + '/')
+                       or (not children_checked and target.startswith(path + '/'))
                        for target in targets)
         affected |= assertion_key(row) in held_assertions
         affected |= disputed_observation(row, disputed_observations)
@@ -614,17 +615,16 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
                 retained = []
                 for index, row in enumerate(value):
                     location = f'{path}/{index}'
-                    if field == 'episodes' and disputed_observations:
-                        responses = [response for response in row.responses
-                                     if not disputed_observation(response, disputed_observations)]
+                    if field == 'episodes':
+                        responses = [response for j, response in enumerate(row.responses)
+                                     if retain(f'{location}/responses/{j}', response, history=True)]
                         if len(responses) != len(row.responses):
-                            held = True
                             row = row.model_copy(update={'responses': responses})
                             try:
                                 row.require_episode_content()
                             except ValueError:
                                 continue
-                    if retain(location, row, history=field in historical):
+                    if retain(location, row, history=field in historical, children_checked=field == 'episodes'):
                         retained.append(row)
                 specialty[field] = retained
             elif value is not None:

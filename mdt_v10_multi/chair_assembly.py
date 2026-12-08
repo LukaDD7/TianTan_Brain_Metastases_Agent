@@ -246,17 +246,28 @@ def observation_signature(finding, fields=PatientFinding.model_fields.keys() - {
                       sort_keys=True, separators=(',', ':'))
 
 
-def disputed_observation(finding, observations):
+def disputed_observation(finding, observations, *, require_shared_source=True):
     if not isinstance(finding, (PatientFinding, AssessmentItem)) or not finding.p_refs:
         return False
     for original in observations:
-        if (finding.statement != original.statement or set(finding.p_refs).isdisjoint(original.p_refs)
-                or set(getattr(finding, 'e_refs', ())) != set(getattr(original, 'e_refs', ()))):
+        if finding.statement.strip() != original.statement.strip():
+            continue
+        if require_shared_source and set(finding.p_refs).isdisjoint(original.p_refs):
+            continue
+        if not isinstance(original, PatientFinding) and set(getattr(finding, 'e_refs', ())) != set(original.e_refs):
             continue
         if isinstance(finding, PatientFinding):
             if isinstance(original, PatientFinding):
-                fields = (type(finding).model_fields.keys() & type(original).model_fields.keys()) - {'p_refs'}
-                if observation_signature(finding, fields) != observation_signature(original, fields):
+                fields = (type(finding).model_fields.keys() & type(original).model_fields.keys()) - {
+                    'statement', 'p_refs', 'certainty', 'observation_date', 'date_precision',
+                }
+                # Missing qualifiers do not turn an exact repetition from the same
+                # source into a distinct observation. Explicitly different ones do.
+                if any(getattr(finding, field) and getattr(original, field)
+                       and getattr(finding, field) != getattr(original, field) for field in fields):
+                    continue
+                date, original_date = finding.observation_date, original.observation_date
+                if date and original_date and not (date.startswith(original_date) or original_date.startswith(date)):
                     continue
             elif any(value and value not in finding.statement for value in (finding.observation_date,
                        finding.comparison_target, finding.anatomical_compartment)):

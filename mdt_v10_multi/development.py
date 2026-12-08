@@ -14,7 +14,7 @@ from mdt_v10.models import EvidenceItem
 from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, StageBoyue,
                      _compact_schema, repeating_reference_list, tool_choice_matches)
 from .evidence import EvidenceAccess
-from .interface import LocalReferences
+from .interface import LocalReferences, has_episode_response_ids
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
                      RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
 from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
@@ -351,6 +351,11 @@ class RunArchive:
 
 
 class ReplayRun(Run):
+    def audit(self, draft, **kwargs):
+        request, _ = self.archive.first_reply('evidence_auditor')
+        archived_context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        return super().audit(draft, include_episode_responses=has_episode_response_ids(archived_context), **kwargs)
+
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
         request, reply = self.archive.first_reply(stage)
         self.active_stage = stage

@@ -11,7 +11,7 @@ from mdt_v10_multi.pipeline import PROMPTS, digest
 from mdt_v10.models import EvidenceCandidate
 
 import workflow_gateway
-from workflow_gateway import FIXTURES, PAPERFOLD, WorkflowGateway, add_chair_target, envelope, run_fixture
+from workflow_gateway import CLOUDSAIL, FIXTURES, PAPERFOLD, WorkflowGateway, add_chair_target, envelope, run_fixture
 
 
 @pytest.mark.parametrize(('prepared_coverage', 'review_status', 'expected_verified'), [
@@ -89,6 +89,108 @@ def test_replay_requires_archived_sources_and_a_completed_physical_receipt(tmp_p
     call['transport_attempts'][-1].update(status='OUTCOME_UNKNOWN', response_received=False, outcome_unknown=True)
     with pytest.raises(ValueError, match='completed transport receipt'):
         archive.first_reply('imaging')
+
+
+@pytest.mark.parametrize('kind', [
+    'response', 'episode', 'repeated_correction', 'changed_source', 'other_correction',
+    'changed_status_source', 'changed_timeline_source',
+])
+def test_episode_audit_isolates_the_target_and_binds_the_repeated_fact(tmp_path, monkeypatch, kind):
+    whole_episode = kind == 'episode'
+    repeats_after_revision = kind not in {'response', 'episode'}
+    wrong = {'statement': '左顶叶在本次模拟复查缩小。', 'p_refs': ['P0005'],
+             'observation_date': '2031-04-02', 'date_precision': 'day'}
+    copied = {'statement': wrong['statement'], 'p_refs': wrong['p_refs'], 'certainty': 'observed'}
+    valid = {'statement': '胸部原发灶缩小。', 'p_refs': ['P0006']}
+    course = {'components': [CLOUDSAIL['component']], 'p_refs': ['P0003'], 'responses': [wrong, valid]}
+
+    def episode(context):
+        return context['upstream_opinions'][1]['opinion']['specialty_details']['episodes'][0]
+
+    def inject(stage, _number, body, context, value):
+        if stage == 'primary_oncology':
+            value['specialty_details']['episodes'] = [course]
+            value['patient_findings'] = [copied, valid]
+        elif stage == 'orchestrator':
+            assert 'source_id' not in episode(context)['responses'][0]
+            value['timeline'].append(wrong)
+            if kind == 'changed_status_source':
+                value['current_status'].append({'statement': wrong['statement'], 'p_refs': ['P0006']})
+            if whole_episode:
+                value['specialist_dispositions'].append({
+                    'target': episode(context)['source_id'], 'disposition': 'correct',
+                    'statement': '应根据对应病历重新核对疗效。', 'p_refs': ['P0005'],
+                })
+        elif stage == 'evidence_auditor':
+            original = episode(context)
+            wrong_id, valid_id = (response['source_id'] for response in original['responses'])
+            assert len({original['source_id'], wrong_id, valid_id}) == 3
+            schema = body['tools'][0]['function']['parameters']
+            assert {wrong_id, valid_id} <= set(schema['$defs']['AuditTarget']['enum'])
+            target = original['source_id'] if whole_episode else wrong_id
+            assert target not in context['source_opinion_targets']
+            if whole_episode:
+                assert target in context['corrected_assertions_repeated_in_decision']
+            value['findings'] = [{'severity': 'major', 'category': 'patient_fact', 'target': target,
+                'scope': 'source_opinion' if whole_episode else 'decision', 'description': '误读左顶叶病灶变化。',
+                'required_change': '纠正左顶叶疗效观察。', 'p_refs': ['P0005'],
+                'repairable_with_current_sources': not whole_episode}]
+        elif stage == 'revise':
+            target = episode(context)['responses'][0]['source_id']
+            finding, = context['findings']
+            assert finding['target'] == target
+            old = next(row for row in context['draft_to_revise']['timeline'] if row['statement'] == wrong['statement'])
+            correction = {'target': target, 'disposition': 'correct',
+                          'statement': '左顶叶强化灶增大，组织性质待核。', 'p_refs': ['P0005']}
+            dispositions = [correction]
+            if kind in {'repeated_correction', 'changed_source'}:
+                correction.update(statement=wrong['statement'], p_refs=['P0006' if kind == 'changed_source' else 'P0005'])
+            elif kind == 'other_correction':
+                source = context['upstream_opinions'][1]['opinion']['patient_findings'][0]['source_id']
+                dispositions.append({**correction, 'target': source, 'statement': wrong['statement']})
+            value = {'timeline': [{'target_id': old['target_id'], 'finding_ids': ['F001'],
+                                   'replacement': None, 'reason': '移除误读。'}],
+                     'specialist_dispositions': [{'target_id': None, 'finding_ids': ['F001'], 'reason': '标出原文。',
+                                                  'replacement': row} for row in dispositions]}
+            if kind == 'changed_timeline_source':
+                value['timeline'][0].update(replacement={**wrong, 'p_refs': ['P0006']}, reason='改引另一条记录。')
+        elif stage == 're_review':
+            target = episode(context)['responses'][0]['source_id']
+            assert context['prior_findings'][0]['target'] == target
+            if repeats_after_revision:
+                assert target not in context['source_opinion_targets']
+                assert target in context['corrected_assertions_repeated_in_decision']
+            else:
+                assert target in context['source_opinion_targets']
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    original = run_fixture(tmp_path / 'original')
+    oncology = original.report.specialists[1].opinion
+    assert oncology.assessment and all(row.statement != wrong['statement'] for row in oncology.patient_findings)
+    assert wrong['statement'] not in (original.run_dir / 'report.md').read_text()
+    research = (original.run_dir / 'drafts/research_review.md').read_text()
+    assert '独审提示事实待核 · ' + wrong['statement'] in research
+    if whole_episode:
+        assert original.report.review_status == 'major_findings' and original.report.decision is None
+        assert not oncology.specialty_details.episodes
+    else:
+        assert original.report.selected_review_stage == 're_review'
+        if repeats_after_revision:
+            assert original.report.review_status == 'major_findings' and original.report.decision is None
+        retained, = oncology.specialty_details.episodes
+        assert [row.statement for row in retained.responses] == [valid['statement']]
+        assert [row.statement for row in oncology.patient_findings] == [valid['statement']]
+
+    archive = RunArchive(original.run_dir)
+    settings = MultiConfig.model_validate(archive.execution['configuration'])
+    calls = len(gateway.bodies)
+    directory, replay = run_target((FIXTURES / 'patient.txt').read_bytes(), settings, out=tmp_path / 'replay',
+                                   stage='evidence_auditor', archive=archive, replay=True)
+    assert len(gateway.bodies) == calls
+    assert replay.candidate_integrity == 'full'
+    receipt = json.loads((directory / 'roles/evidence_auditor/recovery.json').read_bytes())
+    assert receipt['wire_schema_matches']
 
 
 @pytest.mark.parametrize(('failure', 'detail'), [
