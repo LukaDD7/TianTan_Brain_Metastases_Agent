@@ -9,12 +9,13 @@ from pydantic import ValidationError
 from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 
-from .chair_assembly import disputed_observation
+from .chair_assembly import disputed_observation, observation_signature
 from .content import chair_content_problems
 from .contract import specialist_object
 from .evidence import FORMULATION_ALIASES, LABEL_ALIASES, label_identity
 from .models import (
-    ChairReadiness, ClinicalRoles, EvidenceParameter, RadiationDetails, ReadinessBlocker, SpecialistSection, SpecialistStatus,
+    ChairReadiness, ClinicalRoles, EvidenceParameter, PatientFinding, RadiationDetails, ReadinessBlocker, SpecialistSection,
+    SpecialistStatus,
 )
 from .pharmacy import NEW_EXPOSURE, explicit_procedure_scope, missing_procedure_target, needs_pharmacy_review, undefined_regimen
 from .validation import LocalError, Problem, action_reason_problem, decision_content_problem, is_verbatim_patient_statement
@@ -549,7 +550,8 @@ def publish_specialist(run, *, allow_interpretations, patient, affected_targets,
     targets = {target for target in affected_targets if target == root or target.startswith(root + '/')}
 
     def assertion_key(item):
-        statement = getattr(item, 'statement', None) or getattr(item, 'claim', None)
+        statement = (observation_signature(item) if isinstance(item, PatientFinding)
+                     else getattr(item, 'statement', None) or getattr(item, 'claim', None))
         if statement:
             return statement.strip(), frozenset(getattr(item, 'p_refs', ())), frozenset(getattr(item, 'e_refs', ()))
 

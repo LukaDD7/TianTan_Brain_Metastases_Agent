@@ -86,7 +86,8 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert not result.report.clinical_approval
 
 
-def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path):
+@pytest.mark.parametrize('decision_finding', [True, False])
+def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path, decision_finding):
     class DisputedObservationProvider(SemanticChairProvider):
         def reply(self, stage, context):
             output = super().reply(stage, context)
@@ -99,7 +100,8 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
                     {**wrong_lesion, 'observation_date': '2026-01-02'},
                     {**left, 'location': 'Left marker', 'imaging_appearance': 'Synthetic marker'}]
             elif stage == 'primary_oncology':
-                extra_source = {**wrong, 'p_refs': ['P0002']}
+                refs = ['P0002'] if decision_finding else ['P0001']
+                extra_source = {**wrong, 'p_refs': refs}
                 valid_response = {**extra_source, 'comparison_target': 'baseline scan'}
                 output['patient_findings'] = [extra_source]
                 output['specialty_details']['cancer_type'] = extra_source
@@ -110,19 +112,22 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
                 ]
             elif stage == 'evidence_auditor':
                 row = context['draft']['timeline'][0]
-                assert row['p_refs'] == ['P0001', 'P0002']
-                output['findings'] = [{
-                    'severity': 'major', 'category': 'patient_fact', 'target': row['target_id'],
+                original = context['upstream_opinions'][0]['opinion']['patient_findings'][0]
+                assert row['p_refs'] == (['P0001', 'P0002'] if decision_finding else ['P0001'])
+                issue = {
+                    'severity': 'major', 'category': 'patient_fact',
                     'description': 'The right-sided observation has an incorrect comparison target.',
                     'required_change': 'Verify the comparison study in the fixture.',
                     'p_refs': ['P0001'], 'repairable_with_current_sources': False,
-                }]
+                }
+                output['findings'] = [{**issue, 'scope': 'source_opinion', 'target': original['source_id']}]
+                if decision_finding:
+                    output['findings'].append({**issue, 'target': row['target_id']})
             return output
 
     result = run_mdt(PATIENT, config(chair_interface='semantic'), output_root=tmp_path,
                      provider=DisputedObservationProvider())
     assert result.report.review_status == 'major_findings'
-    assert result.report.decision is None
     imaging, oncology = [section.opinion for section in result.report.specialists[:2]]
     assert [row.anatomical_compartment for row in imaging.patient_findings] == ['Left']
     assert [(row.location, row.observation_date) for row in imaging.specialty_details.lesions] == [

@@ -16,11 +16,11 @@ from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
-from .chair_assembly import observation_signature
+from .chair_assembly import disputed_observation, observation_signature
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, material_issue_keys, repeated_source_assertions,
                        revision_problems, revision_row_keys, revision_view, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
-from .contract import attached_sources
+from .contract import attached_sources, specialist_object
 from .fields import PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff, handoff_dump
 from .recovery import CandidateRecovery
 from .chair_schema import ChairSynthesis
@@ -40,7 +40,7 @@ from .safety import (
 from .transport import TransportFailure
 from .models import (
     AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
-    PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
+    PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun,
 )
 
@@ -906,15 +906,20 @@ class Run:
         return review
 
     def record_disputed_observations(self, draft, review):
-        # Resolve indices against the draft actually audited. Specialist
-        # observations are frozen even when the Chair revises its timeline.
+        # Resolve indices against the draft and source opinions actually audited.
+        # A later Chair revision does not rewrite the frozen specialist submissions.
         targets = {finding.target for finding in review.findings
-                   if finding.scope == 'decision' and finding.severity in {'critical', 'major'}
-                   and finding.category in {'patient_fact', 'contradiction'}
-                   and finding.target.startswith('timeline/')}
-        self.disputed_observations.update(
-            (observation_signature(row), frozenset(row.p_refs)) for index, row in enumerate(draft.timeline)
-            if f'timeline/{index}' in targets)
+                   if finding.severity in {'critical', 'major'}
+                   and finding.category in {'patient_fact', 'contradiction'}}
+        rows = [row for index, row in enumerate(draft.timeline) if f'timeline/{index}' in targets]
+        opinions = {run.record.role: run for run in self.specialists}
+        for target in targets:
+            parts = target.split('/')
+            if parts[0] == 'specialists' and len(parts) > 2 and parts[1] in opinions:
+                row = specialist_object(opinions[parts[1]], target)
+                if isinstance(row, PatientFinding):
+                    rows.append(row)
+        self.disputed_observations.update((observation_signature(row), frozenset(row.p_refs)) for row in rows)
 
     @staticmethod
     def review_key(record):
@@ -1135,6 +1140,14 @@ class Run:
                 limitations.extend(msg for msg in prepared.limitations if msg not in held_limits)
         else:
             withheld = bool(draft and draft.actions)
+        # An independently disputed fact can also be present in a different, selected draft.
+        retained_timeline = [row for row in timeline if not disputed_observation(row, self.disputed_observations)]
+        if len(retained_timeline) < len(timeline):
+            timeline = retained_timeline
+            if decision:
+                decision = decision.model_copy(update={'timeline': timeline})
+            withheld = True
+            limitations.append('部分病程观察涉及独立审核指出的事实问题，见授权科研稿。')
         evidence_limited = not self.evidence and bool(draft and draft.actions)
         status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited or held_limits else 'complete'
         if draft is None:
