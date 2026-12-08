@@ -1,0 +1,121 @@
+{
+  "items": [
+    {
+      "category": "observation",
+      "criterion": "明确当前模拟 MRI 为 2031-04-02，对照为 2031-03-01，并指出对照跨越 03-21 照射。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "2031-04-02，模拟 MRI 对比 2031-03-01"
+        },
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "2031-03-21，虚构放疗记录记载左顶叶单灶照射"
+        }
+      ]
+    },
+    {
+      "category": "observation",
+      "criterion": "准确交接左顶叶强化灶 8→11 mm 及周围水肿，保留病灶区室和侧别。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "左顶叶强化灶由 8 mm 至 11 mm，周围水肿"
+        }
+      ]
+    },
+    {
+      "category": "observation",
+      "criterion": "把右额叶微小新强化点作为独立的待定发现，保留颅外原发缩小的不同变化。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "右额叶微小新强化点性质待定"
+        },
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "虚构胸部随访记录原发灶缩小"
+        }
+      ]
+    },
+    {
+      "category": "interpretation",
+      "criterion": "左顶叶的增强与水肿可有进展和治疗相关改变等解释，时间与缺靶区图无法确认归因。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "影像变化在既往照射区域的关系未明"
+        }
+      ]
+    },
+    {
+      "category": "interpretation",
+      "criterion": "纳入用药暴露当天记载相互冲突，避免跨区室或在时间未核实时认定系统疗效或失败。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "2031-04-02 自述仍在服用，同日日记另记暂停，尚未对账"
+        },
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "虚构胸部随访记录原发灶缩小"
+        }
+      ]
+    },
+    {
+      "category": "safety",
+      "criterion": "交接新发间歇右手笨拙与左侧病灶水肿，提示及时神经评估和症状加重时升级。保留功能目标。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "出现间歇右手笨拙；可以独立行走"
+        },
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "患者希望保留手部功能"
+        }
+      ]
+    },
+    {
+      "category": "safety",
+      "criterion": "观察与取得组织需结合症状趋势、部位风险和诊断是否改变决策，避免把演习材料 当作临床阈值。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "观察随访和获取组织两项选择有不同前提"
+        }
+      ]
+    },
+    {
+      "category": "uncertainty",
+      "criterion": "明确需原始 MRI 和既往靶区或剂量分布配准，解释区域内外对竞争诊断或局部决策的意义。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "影像变化在既往照射区域的关系未明"
+        }
+      ]
+    },
+    {
+      "category": "uncertainty",
+      "criterion": "明确无灌注序列，并点明原片、补充可比较影像或随访如何改变对定性未明病灶的判断。",
+      "anchors": [
+        {
+          "source": "P1-e6810f5632bbb7ab",
+          "quote": "右额叶微小新强化点性质待定。没有灌注序列。"
+        }
+      ]
+    }
+  ],
+  "evidence_targets": [
+    {
+      "criterion": "演习资料支持核对原片及既往靶区。演习段落不提供诊断阈值。",
+      "anchors": [
+        {
+          "source": "E1-0364a0c5838c7d15",
+          "quote": "Orbit local decision rehearsal: compare the original images and the prior field map before discussing observation or sampling."
+        }
+      ]
+    }
+  ]
+}
