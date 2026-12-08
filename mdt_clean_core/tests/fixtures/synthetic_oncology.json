@@ -1,0 +1,41 @@
+{
+  "consultation": "synthetic-oncology-001",
+  "patient_key": "synthetic-oncology-001",
+  "clinical_as_of": "2031-04-06",
+  "knowledge_cutoff": "2031-04-06",
+  "patient_sources": [
+    {
+      "title": "SYNTHETIC_TEST_ONLY · 模拟内科会诊原始病历",
+      "path": "oncology_patient.txt",
+      "sha256": "94ffa5c55b3b4e527500990ef3e890a1f40cf75c70512fea55e5bae12f0d161c",
+      "available_at": "2031-04-06",
+      "patient_key": "synthetic-oncology-001"
+    }
+  ],
+  "evidence_sources": [
+    {
+      "title": "SYNTHETIC_TEST_ONLY · SEAFOLD · 经口治疗外周研究",
+      "path": "oncology_evidence_seafold.txt",
+      "sha256": "4ee54375cfbe42e4c36040bdc59b9796ef15b211eb6fcb64acec75949246940f",
+      "available_at": "2030-01-01",
+      "type": "synthetic",
+      "published_at": "2030-01-01"
+    },
+    {
+      "title": "SYNTHETIC_TEST_ONLY · STARWEB · 脑实质亚组",
+      "path": "oncology_evidence_starweb.txt",
+      "sha256": "9a4608ccf33526b46fbaecf6908e06558921bedfcb85aa7f6a6c73d9c04f9a98",
+      "available_at": "2030-01-01",
+      "type": "synthetic",
+      "published_at": "2030-01-01"
+    },
+    {
+      "title": "SYNTHETIC_TEST_ONLY · SW-LM · 鞘内探索队列",
+      "path": "oncology_evidence_decoy.txt",
+      "sha256": "0a508b4280d30dd6ee88d841a7ad420f311c00b5b959283e9e1f34d34980c740",
+      "available_at": "2030-01-01",
+      "type": "synthetic",
+      "published_at": "2030-01-01"
+    }
+  ]
+}

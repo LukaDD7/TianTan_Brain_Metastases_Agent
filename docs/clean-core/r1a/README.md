@@ -4,7 +4,7 @@
 
 ## 运行合成病例
 
-使用 Python 3.10 以上版本及项目的 `httpx`。项目 Boyue 配置为 `BOYU_API_BASE=https://apicz.boyuerichdata.com/v1`，凭据来自 `BOYU_API_KEY`。从仓库根目录运行。
+使用 Python 3.10 以上版本及项目依赖中的 `httpx` 和 `markdown-it-py`。项目 Boyue 配置为 `BOYU_API_BASE=https://apicz.boyuerichdata.com/v1`，凭据来自 `BOYU_API_KEY`。从仓库根目录运行。
 
 ```bash
 mkdir -p workspace/traces
