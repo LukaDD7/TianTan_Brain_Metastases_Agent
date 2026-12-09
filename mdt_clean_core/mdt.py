@@ -13,10 +13,11 @@ import httpx
 
 from . import Environment
 from .imaging_provider import Boyue, wire_json
+from .replay import RecordedProvider
 from .report import AUDIT_STATUS, render_mdt, status_text
 from .runner import (
-    NOTICE, citation_checks, messages_for, private_file, section_markdown, specialist_view,
-    tool_result, visible_sources, wire_tool_call,
+    NOTICE, citation_checks, evaluate_reply, messages_for, private_file, render_delivery,
+    section_delivery, section_markdown, specialist_view, trace_metrics,
 )
 from .sources import json_digest, read_json, sha256
 from .specialist import (
@@ -57,7 +58,7 @@ def specialist_opinions(results, role=None, *, scope="all"):
     ]
 
 
-def runtime_failure(role, directory, diagnostic):
+def runtime_failure(role, directory, diagnostic, *, sections=None):
     artifacts = {}
     unreadable = []
     for name in ("trace.jsonl", "environment.json", "analysis.md", "result.json"):
@@ -68,7 +69,7 @@ def runtime_failure(role, directory, diagnostic):
         except OSError:
             unreadable.append(name)
     return {"status": "runtime_error", "delivery": "missing", "sections": {},
-            "missing_sections": list(SECTIONS[role]), "format_issues": [],
+            "missing_sections": list(sections or SECTIONS[role]), "format_issues": [],
             "source_check_passed": False, "diagnostic": diagnostic,
             "artifacts": artifacts, "unreadable_artifacts": unreadable}
 
@@ -144,77 +145,79 @@ def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None
     return summary
 
 
-def replay_role(manifest, directory, role, result, opinions):
+def replay_role(manifest, directory, role, result, opinions, *, sections=None, clinical_context=None,
+                evidence_tools=READ_TOOLS):
     env = Environment(manifest)
     preloaded = result["group"] in ("A", "B")
     expected, aliases = specialist_view(env, preloaded, evidence_titles=result.get("preloaded_evidence_titles"))
     expected["specialist_opinions"] = opinions
-    system, user = messages_for(expected, "", result["group"] in ("B", "D"), SECTIONS[role],
+    if clinical_context is not None:
+        expected["clinical_context"] = clinical_context
+    labels = sections or SECTIONS[role]
+    structured = result["group"] in ("B", "D")
+    system, user = messages_for(expected, "", structured, labels,
                                 headings_phrase=HEADINGS_PHRASE)
-    tools = [] if preloaded else READ_TOOLS
-    allowed = {tool["function"]["name"] for tool in tools}
-    tool_calls = []
-    tool_messages = []
-    first_system = None
-    last_messages = None
-    awaiting_response = None
-    last_response = None
-    executed_in_turn = 0
-    with (directory / "trace.jsonl").open(encoding="utf-8") as trace:
-        for line in trace:
-            event = read_json(line)
-            if event["event"] == "tool":
-                call = event["call"]
-                if last_response is None or last_response["turn"] != event["turn"]:
-                    raise ValueError("工具执行缺少同轮模型回执")
-                returned = read_json(last_response["body"])["choices"][0]["message"]["tool_calls"]
-                if executed_in_turn >= len(returned) or returned[executed_in_turn] != call:
-                    raise ValueError("工具执行与同轮模型回执不一致")
-                executed_in_turn += 1
-                actual = tool_result(env, call, allowed)
-                if actual != event["result"]:
-                    raise ValueError("工具返回与 R0 原文不一致")
-                tool_calls.append(wire_tool_call(call))
-                tool_messages.append({"role": "tool", "tool_call_id": call["id"], "content": wire_json(actual)})
-            elif event["event"] == "request":
-                if awaiting_response is not None:
-                    raise ValueError("缺少已派发请求的传输回执")
-                awaiting_response = event["turn"], event["attempt"]
-                body = read_json(event["body"])
-                sent = body["messages"]
-                if first_system is None:
-                    if (event["turn"] != 1 or event["attempt"] != 1 or sent[0]["role"] != "system"
-                            or not sent[0]["content"].endswith(system["content"])):
-                        raise ValueError("首发角色或交付格式与专科不一致")
-                    first_system = sent[0]
-                if sent[:2] != [first_system, user] or body.get("tools", []) != tools:
-                    raise ValueError("专科首发资料或意见交接与本次报告不一致")
-                if [call for message in sent if message["role"] == "assistant"
-                        for call in message.get("tool_calls", ())] != tool_calls:
-                    raise ValueError("模型实发工具调用与执行记录不一致")
-                if [message for message in sent if message["role"] == "tool"] != tool_messages:
-                    raise ValueError("实发工具正文与 R0 回执不一致")
-                last_messages = sent
-            elif event["event"] == "response":
-                if awaiting_response != (event["turn"], event["attempt"]):
-                    raise ValueError("实发请求与传输回执无法配对")
-                awaiting_response = None
-                last_response = event
-                executed_in_turn = 0
-    receipt = read_json((directory / "environment.json").read_bytes())
-    if last_messages is None or awaiting_response is not None or env.receipt() != receipt:
+    tools = [] if preloaded else evidence_tools
+    trace = directory / "trace.jsonl"
+    events = [read_json(line) for line in trace.read_bytes().splitlines()]
+    requests = [event for event in events if event["event"] == "request"]
+    if not requests:
+        raise ValueError("缺少专科首发记录")
+    first = read_json(requests[0]["body"])
+    first_system, first_user, *history = first["messages"]
+    if first_system["role"] != "system" or not first_system["content"].endswith(system["content"]):
+        raise ValueError("首发角色或交付格式与专科不一致")
+    if first_user != user or history:
+        raise ValueError("专科首发资料或意见交接与本次报告不一致")
+    if first["model"] != result["model"]:
+        raise ValueError("专科模型与首发记录不一致")
+
+    provider = RecordedProvider(events)
+    rebuilt_events = []
+    def record(event, **data):
+        rebuilt_events.append({"event": event, **data})
+
+    last_turn = requests[-1]["turn"]
+    stopped_for_limit = (
+        not any(event["event"] == "tool" and event["turn"] == last_turn for event in events)
+        and result["status"] == "tool_turn_limit"
+    )
+    max_turns = result.get("max_turns", last_turn + (not stopped_for_limit))
+    if type(max_turns) is not int or max_turns < last_turn:
+        raise ValueError("保存的轮次上限与实发请求不一致")
+    status, raw, visible = evaluate_reply(
+        provider, env, [first_system, user], model=first["model"], tools=tools,
+        thinking=first["thinking"]["type"], max_tokens=first["max_tokens"],
+        temperature=first["temperature"], max_turns=max_turns, record=record,
+    )
+    provider.check_exhausted()
+    delivered, issues = section_delivery(raw, structured, labels)
+    if "outer_json_fence_removed" in issues:
+        record("normalization", operation="outer_json_fence_removed")
+    if rebuilt_events != [{key: value for key, value in event.items() if key != "at"} for event in events]:
+        raise ValueError("实发工具调用、同轮模型回执或 R0 工具正文不一致")
+    if env.receipt() != read_json((directory / "environment.json").read_bytes()):
         raise ValueError("专科实发记录与 R0 回执不一致")
-    if result["has_reply"]:
-        rendered = (directory / "analysis.md").read_text("utf-8")
-        visible = visible_sources(last_messages)
-        citations = citation_checks(env, rendered, visible, aliases, annotated=result.get("annotated_citations", False))
-        if (visible != set(result["visible_sources"])
-                or citations != result["citations"]):
-            raise ValueError("专科引用与实际送达资料不一致")
+
+    has_reply = bool(raw and raw.strip())
+    rendered = render_delivery(raw, delivered, structured, labels, specialist=True)
+    analysis_file = directory / "analysis.md"
+    if (analysis_file.exists() != has_reply
+            or has_reply and analysis_file.read_text("utf-8") != f"**{NOTICE}**\n\n{rendered}".replace("\r\n", "\n")
+            or result["status"] != status or result["has_reply"] != has_reply
+            or result["sections"] != delivered or result["format_issues"] != issues
+            or result["missing_sections"] != [key for key in labels if key not in delivered]):
+        raise ValueError("交付正文与 Provider 原答不一致")
+    citations = citation_checks(env, rendered, visible, aliases, annotated=result.get("annotated_citations", False))
+    bound = bool(citations) and all(cite["status"] == "bound" for cite in citations)
+    bound = bound and any(cite["source"].startswith("P") for cite in citations)
+    if (sorted(visible) != result["visible_sources"] or citations != result["citations"]
+            or bound != result["source_check_passed"] or result["metrics"] != trace_metrics(trace)):
+        raise ValueError("专科引用或实发统计与实际送达资料不一致")
 
 
-def replay_mdt(manifest, output):
-    """Verify stored artifacts and requests, replay R0, and reproduce the report."""
+def read_mdt_archive(manifest, output):
+    """Read and verify the report and its role results against the authorized archive."""
     summary = read_json((output / "system.json").read_bytes())
     env = Environment(manifest)
     initial = env.model_input()
@@ -251,10 +254,17 @@ def replay_mdt(manifest, output):
             replay_role(manifest, directory, role, result, opinions[role])
             results[role] = result
             replayed += 1
-    if render_mdt(metadata, results) != (output / "report.md").read_text("utf-8"):
+    report = (output / "report.md").read_bytes()
+    if render_mdt(metadata, results).replace("\r\n", "\n") != report.decode("utf-8").replace("\r\n", "\n"):
         raise ValueError("报告正文与专科回执不一致")
-    return {"report_replay_verified": True, "environment_replays": replayed,
-            "roles": len(results), "unreplayed_roles": unreplayed}
+    receipt = {"report_replay_verified": True, "environment_replays": replayed,
+               "roles": len(results), "unreplayed_roles": unreplayed}
+    return summary, results, report, receipt
+
+
+def replay_mdt(manifest, output):
+    """Verify stored artifacts and requests, replay R0, and reproduce the report."""
+    return read_mdt_archive(manifest, output)[3]
 
 
 def main():

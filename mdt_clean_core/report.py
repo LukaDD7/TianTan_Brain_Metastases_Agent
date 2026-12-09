@@ -18,7 +18,8 @@ def status_text(role, result):
     return text + "。"
 
 
-def render_mdt(metadata, results):
+def render_mdt(metadata, results, *, role_paths=None, audit_status=AUDIT_STATUS):
+    role_paths = role_paths or {role: role for role in results}
     affected = [role for role, result in results.items()
                 if delivery(result) != "complete" or not result["source_check_passed"]]
     lines = ["# 脑转移多专科 MDT 授权研究稿", "", f"**{NOTICE}**", ""]
@@ -41,7 +42,7 @@ def render_mdt(metadata, results):
     section("## 患者当前状态及关键时间线", "chair", "timeline")
     lines.extend(["", "## MDT 综合决策", "", status_text("chair", chair)])
     if "metrics" in chair:
-        lines.append("[主席运行回执](chair/trace.jsonl)")
+        lines.append(f"[主席运行回执]({role_paths['chair']}/trace.jsonl)")
     section("### 综合判断与管理策略", "chair", "decision")
     section("### 行动时序及实施条件", "chair", "sequence")
     section("### 专科意见差异及条件分支", "chair", "differences")
@@ -50,16 +51,17 @@ def render_mdt(metadata, results):
     for role, result in results.items():
         if role == "chair":
             continue
+        path = role_paths[role]
         lines.extend(["", f"## {ROLE_NAMES[role]}独立评估", "", status_text(role, result)])
         if result.get("sections"):
-            lines.append(f"[本科正文]({role}/analysis.md) · [运行回执]({role}/trace.jsonl)")
+            lines.append(f"[本科正文]({path}/analysis.md) · [运行回执]({path}/trace.jsonl)")
         elif "metrics" in result:
-            lines.append(f"[运行回执]({role}/trace.jsonl)")
+            lines.append(f"[运行回执]({path}/trace.jsonl)")
         for key, label in SECTIONS[role].items():
             if key in result["sections"]:
                 section(f"### {label}", role, key)
 
-    lines.extend(["", "## 独立审核状态", "", AUDIT_STATUS + "。医生审核待完成。",
+    lines.extend(["", "## 独立审核状态", "", audit_status + "。医生审核待完成。",
                   "", "## 重要证据及来源", "",
                   "下方列出角色正文中出现且可定位至该角色实际收到的原文标识。"
                   "同一标识在另一角色中仍须独立核对。证据支持程度、覆盖和临床含义待独立审核。"])
@@ -86,7 +88,7 @@ def render_mdt(metadata, results):
             ref = section_markdown(" ".join(binding.get("citation", "").split()))
             date = binding.get("published_at") or binding.get("available_at")
             description = " · ".join(filter(None, (title, ref, date, location)))
-            receipts = "、".join(f"[{ROLE_NAMES[role]}]({role}/result.json)" for role in roles)
+            receipts = "、".join(f"[{ROLE_NAMES[role]}]({role_paths[role]}/result.json)" for role in roles)
             lines.append(f"- `{source}` · {description} · {receipts}")
     if unavailable:
         lines.extend(["", "### 尚未绑定的引用", ""])

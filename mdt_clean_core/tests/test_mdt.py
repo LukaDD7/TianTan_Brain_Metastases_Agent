@@ -134,13 +134,13 @@ def test_system_preserves_partial_work_without_inheriting_sources(tmp_path, monk
         with pytest.raises(ValueError, match=error):
             replay_mdt(FIXTURE, output)
 
-    check_altered_trace(rows, "实发工具正文")
+    check_altered_trace(rows, "does not match rebuilt request")
     body = json.loads(original_body)
     body["messages"][2]["tool_calls"][0]["id"] = "wrong-id"
     request["body"] = json.dumps(body)
-    check_altered_trace(rows, "实发工具调用")
+    check_altered_trace(rows, "does not match rebuilt request")
     request["body"] = original_body
-    check_altered_trace([row for row in rows if row["event"] != "response"], "同轮模型回执")
+    check_altered_trace([row for row in rows if row["event"] != "response"], "does not match rebuilt request")
     imaging_trace.write_bytes(original_imaging_trace)
     summary["roles"]["imaging"]["artifacts"]["trace.jsonl"] = prior_digest
     (output / "system.json").write_text(json.dumps(summary))

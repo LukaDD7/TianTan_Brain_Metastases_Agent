@@ -89,8 +89,10 @@ def messages_for(view, prompt, structured, sections, *, headings_phrase):
             {"role": "user", "content": wire_json(view)}]
 
 
-def chat_body(model, messages, *, thinking="disabled", max_tokens=4096):
-    return {"model": model, "thinking": {"type": thinking}, "temperature": 0, "max_tokens": max_tokens,
+def chat_body(model, messages, *, thinking="disabled", max_tokens=4096, temperature=None):
+    if temperature is None:
+        temperature = 1 if model in {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"} else 0
+    return {"model": model, "thinking": {"type": thinking}, "temperature": temperature, "max_tokens": max_tokens,
             "stream": False, "messages": messages}
 
 
@@ -322,12 +324,12 @@ def wire_tool_call(call):
         key: call["function"][key] for key in ("name", "arguments")}}
 
 
-def evaluate_reply(provider, env, messages, *, model, tools, thinking, max_tokens, max_turns, record):
+def evaluate_reply(provider, env, messages, *, model, tools, thinking, max_tokens, max_turns, record, temperature=None):
     allowed_tools = {tool["function"]["name"] for tool in tools}
     call_ids = set()
     visible = set()
     for turn in range(1, max_turns + 1):
-        body = chat_body(model, list(messages), thinking=thinking, max_tokens=max_tokens)
+        body = chat_body(model, list(messages), thinking=thinking, max_tokens=max_tokens, temperature=temperature)
         if tools:
             body.update(tools=tools, tool_choice="auto")
         try:
@@ -380,9 +382,18 @@ def run_consultation(manifest, output: Path, **options):
     return run_session(Environment(manifest), output, **options)
 
 
+def render_delivery(text, delivered, structured, sections, *, specialist):
+    render = section_markdown if specialist else markdown_text
+    if delivered and (structured or specialist):
+        return "".join(f"## {sections[key]}\n\n{render(body)}\n\n"
+                       for key, body in delivered.items())
+    return render(text or "") + "\n"
+
+
 def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
                 model, thinking, max_tokens, max_turns, provider, archived_snapshot,
-                evidence_tools=EVIDENCE_TOOLS, opinions=None, evidence_titles=None, annotated_citations=False):
+                evidence_tools=EVIDENCE_TOOLS, opinions=None, evidence_titles=None, annotated_citations=False,
+                clinical_context=None):
     if type(archived_snapshot) is not bool:
         raise ValueError("归档快照须显式使用布尔值")
     started = time.monotonic()
@@ -398,6 +409,8 @@ def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
         raise ValueError("空时点清单仅用于获准归档快照")
     if opinions is not None:
         view["specialist_opinions"] = opinions
+    if clinical_context is not None:
+        view["clinical_context"] = clinical_context
     output.mkdir(mode=0o700)
     with private_file(output / "trace.jsonl") as trace:
         def record(event, **data):
@@ -415,12 +428,7 @@ def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
             delivered, issues = section_delivery(text, structured, sections)
             if "outer_json_fence_removed" in issues:
                 record("normalization", operation="outer_json_fence_removed")
-    render = markdown_text if opinions is None else section_markdown
-    if delivered and (structured or opinions is not None):
-        rendered = "".join(f"## {sections[key]}\n\n{render(section)}\n\n"
-                           for key, section in delivered.items())
-    else:
-        rendered = render(text or "") + "\n"
+    rendered = render_delivery(text, delivered, structured, sections, specialist=opinions is not None)
     receipt = env.receipt()
     citations = citation_checks(env, rendered, visible, aliases, annotated=annotated_citations)
     sources_checked = bool(citations) and all(cite["status"] == "bound" for cite in citations)
@@ -434,6 +442,7 @@ def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
     }
     if opinions is not None:
         result.update(
+            max_turns=max_turns,
             missing_sections=[key for key in sections if key not in delivered],
             format_issues=issues,
             has_reply=bool(text and text.strip()),
