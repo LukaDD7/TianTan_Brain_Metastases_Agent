@@ -9,9 +9,9 @@ import pytest
 from mdt_clean_core import Environment
 from mdt_clean_core.imaging_provider import BASE_URL, Boyue
 from mdt_clean_core.mdt import STAGES, replay_mdt, run_mdt, runtime_failure
-from mdt_clean_core.runner import MARKDOWN, input_view, section_delivery, section_markdown, specialist_view
+from mdt_clean_core.runner import MARKDOWN, input_view, messages_for, section_delivery, section_markdown, specialist_view
 from mdt_clean_core.sources import sha256
-from mdt_clean_core.specialist import Inference, ROLE_NAMES, SECTIONS, run_specialist
+from mdt_clean_core.specialist import HEADINGS_PHRASE, SOURCE_GUIDANCE, Inference, ROLE_NAMES, SECTIONS, run_specialist
 
 
 FIXTURE = Path(__file__).with_name("fixtures") / "synthetic_oncology.json"
@@ -24,8 +24,10 @@ def test_system_preserves_partial_work_without_inheriting_sources(tmp_path, monk
     view = Environment(FIXTURE).model_input()
     patient = view["patient_sources"][0]["source"]
     evidence = view["medical_evidence"][0]["source"]
-    role_headers = {role: (Path(__file__).parents[1] / f"{role}_prompt.md").read_text().splitlines()[0]
-                    for role in ROLE_NAMES}
+    role_prompts = {
+        role: (Path(__file__).parents[1] / f"{role}_prompt.md").read_text(encoding="utf-8")
+        for role in ROLE_NAMES
+    }
     stage_barriers = {role: barrier for stage in STAGES if len(stage) > 1
                       for barrier in [Barrier(len(stage), timeout=5)] for role in stage}
     sent = {}
@@ -33,8 +35,13 @@ def test_system_preserves_partial_work_without_inheriting_sources(tmp_path, monk
     def handler(request):
         body = json.loads(request.content)
         system, user, *tools = body["messages"]
-        role = next(role for role, heading in role_headers.items() if system["content"].splitlines()[0] == heading)
+        role = next(role for role, prompt in role_prompts.items()
+                    if system["content"].splitlines()[0] == prompt.splitlines()[0])
         data = json.loads(user["content"])
+        assert system == messages_for(
+            data, role_prompts[role].rstrip() + "\n\n" + SOURCE_GUIDANCE, True, SECTIONS[role],
+            headings_phrase=HEADINGS_PHRASE,
+        )[0]
         assert data["patient_sources"] == view["patient_sources"]
         assert data["medical_evidence"] == view["medical_evidence"]
         assert "path" not in data["patient_sources"][0]

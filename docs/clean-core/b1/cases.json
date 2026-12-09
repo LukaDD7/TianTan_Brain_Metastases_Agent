@@ -1,0 +1,16 @@
+{
+  "notice": "REQUIRES CLINICAL REVIEW",
+  "baseline": "f39c9b0c1b73ffc7a77a137c0fb526200f3ae711",
+  "cases": [
+    {"id":"development-primary_oncology","case":"development","role":"primary_oncology","tests":["T1","T2","T4","T9","T10"],"frozen_request_sha256":"ca69d108a44ad07aaf55ab4a65f35b18a164e4c364d442c5c4a6967552561ddc"},
+    {"id":"holdout-neurosurgery","case":"holdout","role":"neurosurgery","tests":["T3","T4","T6","T9","T10"],"frozen_request_sha256":"021dfa6c16e029ffb2e0f9a3578734e4ddf41a1656d3ced720da07d6c4833a5c"},
+    {"id":"holdout-radiation","case":"holdout","role":"radiation","tests":["T2","T3","T4","T6","T7","T10"],"frozen_request_sha256":"949957da7cadefc1f5f79ce7b7ee8c1d56bd8cc55fc41b2735874170b1abb236"},
+    {"id":"holdout-oncology_pharmacy","case":"holdout","role":"oncology_pharmacy","tests":["T4","T5","T7","T9"],"frozen_request_sha256":"218f0fee2f892ee1affb1f161bfbcdda77327d4ac6d4a0f42af12f1afca4bc1a"},
+    {"id":"development-oncology_pharmacy","case":"development","role":"oncology_pharmacy","tests":["T1","T2","T4","T5","T9"],"frozen_request_sha256":"ea80de98887bd595c21be385f5f0facb0aca62f1bbf28c160f812fd991062e25"},
+    {"id":"development-neurosurgery","case":"development","role":"neurosurgery","tests":["T4","T7","T8","T9"],"frozen_request_sha256":"439b1f807cd1547d9ffae5a5b08ed7606f2cfd811dac92543edae7fc85da88c8"},
+    {"id":"holdout-imaging","case":"holdout","role":"imaging","tests":["T3","T4","T8"],"frozen_request_sha256":"8dee1d7724cfc38c862cd690e41ca4c04cbcd6919d87caf28980ee89b28b7d53"},
+    {"id":"development-molecular_pathology","case":"development","role":"molecular_pathology","tests":["T10"],"frozen_request_sha256":"18db92a37fd6fe55b45ef2f399cd25c7cca9a762bf6760a01088629c451b8239"},
+    {"id":"development-chair","case":"development","role":"chair","tests":["T1","T2","T4","T7","T9","T10"],"frozen_request_sha256":"4cf0b4181bb8f7e299c75b3a6dc5ccc77d3cadc34a3f199d027f83808ded074b"},
+    {"id":"holdout-chair","case":"holdout","role":"chair","tests":["T3","T4","T5","T6","T7","T8","T9","T10"],"frozen_request_sha256":"dc9b88d242685f7b82d1b18923ec4ea7f0358b3e846dc4f5a2c49a64681cfcdb"}
+  ]
+}
