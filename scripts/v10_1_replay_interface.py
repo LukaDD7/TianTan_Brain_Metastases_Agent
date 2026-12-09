@@ -10,13 +10,13 @@ import time
 from collections import Counter
 from copy import copy, deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
+from mdt_v10_multi.development import RunArchive
 from mdt_v10_multi.evidence import EvidenceAccess
 from mdt_v10_multi.interface import LocalReferences, has_episode_response_ids
 from mdt_v10_multi.models import (ChairReadiness, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
@@ -50,12 +50,13 @@ def load_run(folder, patient, dest, *, live):
     if (run.input_sha256 != ledger['input_sha256']
             or [s.model_dump(mode='json') for s in run.spans] != read(folder / 'sources/patient.json')):
         raise ValueError('archived patient sources do not match the supplied input')
-    evidence = read(folder / 'sources/evidence.json')
+    archive = RunArchive(folder)
+    evidence = archive.source('sources/evidence.json')
     if any(hashlib.sha256(e['excerpt'].encode()).hexdigest() != e['content_sha256'] for e in evidence):
         raise ValueError('archived evidence excerpt does not match its fingerprint')
     run.evidence = [EvidenceItem.model_validate(row) for row in evidence]
-    run.retrieval.registry = SimpleNamespace(items=run.evidence)
-    run.retrieval.records = [EvidenceAccess.model_validate(row) for row in read(folder / 'sources/retrieval.json')]
+    run.retrieval.registry.restore(run.evidence)
+    run.retrieval.records = [EvidenceAccess.model_validate(row) for row in archive.source('sources/retrieval.json')]
     prepared = Preparation(limitations=['自动准备不可用，后续角色以原始病历为依据。'])
     for stage in ('prepare', *ClinicalRoles):
         path = folder / 'roles' / stage
@@ -250,15 +251,17 @@ def review_snapshot(run, folder, stages, *, before_delta=None):
             return effective
         raise ValueError('pharmacy delta does not match its chair draft')
 
-    paths = [directory for _, directory in role_directories(folder, stages)]
+    stages_and_paths = [(record, directory) for record, (_, directory)
+                        in zip(stages, role_directories(folder, stages), strict=True)
+                        if record['stage'] != 'supplement_evidence']
     per_draft_scope = (folder / 'drafts/revision_rounds.json').is_file()
     chair = effective = None
-    for i, (record, directory) in enumerate(zip(stages, paths, strict=True)):
+    for i, (record, directory) in enumerate(stages_and_paths):
         stage = record['stage']
         if stage in {'orchestrator', 'revise'} and record['output_sha256']:
             chair = effective = archived_output(directory, record, MDTDraft)
-            delta_follows = (i + 1 < len(stages) and stages[i + 1]['stage'] == 'pharmacy_delta'
-                             or i + 1 == len(stages) and before_delta is not None)
+            delta_follows = (i + 1 < len(stages_and_paths) and stages_and_paths[i + 1][0]['stage'] == 'pharmacy_delta'
+                             or i + 1 == len(stages_and_paths) and before_delta is not None)
             if per_draft_scope and not delta_follows:
                 effective = restore_delta(chair, None)
         elif stage == 'pharmacy_delta':
@@ -336,6 +339,7 @@ def archived_revision(run, prepared, folder, ledger, position):
     if 'revision_interface' not in ledger['configuration']:
         view.config = view.config.model_copy(update={'revision_interface': 'replacement'})
     review = ReviewRecord.model_validate(prior)
+    view.evidence = archived_evidence(view, review.execution.e_refs)
     context = capture(view, lambda: view.chair(prepared, previous=MDTDraft.model_validate(draft),
                                                findings=[*review.findings, *review.unresolved_prior_findings],
                                                historical='historical_input' in visible), archived_view=visible)
@@ -424,6 +428,9 @@ def archived_re_review(run, folder, source, position=None):
         if 'prior_pharmacy_targets' in visible:
             prior_position = next(i for i, stage in enumerate(stages[:position]) if stage == review['execution'])
             prior_pharmacy = review_snapshot(run, folder, stages[:prior_position]).pharmacy_coverage()
+    if request_path.is_file():
+        run = copy(run)
+        run.evidence = archived_evidence(run, [row['id'] for row in visible['evidence']])
     payload, refs, check = run.audit_inputs(MDTDraft.model_validate(current), initial=initial,
                                           prior=ReviewRecord.model_validate(review), edits=edits,
                                           prior_pharmacy=prior_pharmacy,
@@ -445,7 +452,27 @@ def archived_re_review(run, folder, source, position=None):
     return dict(payload=payload, refs=refs, recovery=run.candidate_recovery('re_review', ReReviewOutput, refs, payload, check))
 
 
+def archived_evidence(run, identifiers):
+    delivered = {ref for receipt in run.retrieval.records for ref in receipt.e_refs}
+    items = {item.id: item for item in run.evidence}
+    if len(set(identifiers)) != len(identifiers) or set(identifiers) - (items.keys() & delivered):
+        raise ValueError('archived request evidence lacks an authorized source or receipt')
+    return [items[key] for key in identifiers]
+
+
 def stage_context(run, prep, folder, stage, *, source_run=None, position=None, request=None):
+    if request is not None:
+        run = copy(run)
+        run.execution_kind = 'offline_replay'
+        visible = request_view(request['prompt'])
+        if stage != 'revise':
+            run.evidence = archived_evidence(run, [row['id'] for row in visible['evidence']])
+        if stage in ClinicalRoles:
+            run.retrieval = copy(run.retrieval)
+            records = [row for row in run.retrieval.records if row.role in {'shared', stage}]
+            run.retrieval.records = records[:len(visible['retrieval_coverage'])]
+            if run.retrieval.coverage(stage) != visible['retrieval_coverage']:
+                raise ValueError('archived specialist retrieval coverage differs from the received prefix')
     if stage == 'prepare':
         with patch.object(run, 'evidence', []):
             return capture(run, run.prepare)
@@ -696,6 +723,9 @@ def replays(run, prepared, folder, entries, *, source_run=None):
                 current_refs = sorted(recovery.contract.patient), sorted(recovery.contract.evidence)
             if (saved['p_refs'], saved['e_refs']) != current_refs:
                 raise ValueError('indexed dispatch differs from its source or draft snapshot')
+        if request is not None and preceding is None and stage != 'revise':
+            if payload['evidence'] != request_view(first_prompt)['evidence']:
+                raise ValueError('archived evidence view differs from the reconstructed source snapshot')
         if stage == 'revise' and request is not None:
             visible = request_view(request['prompt'])
             expected = request_view(revision_base_prompt(recovery, context['prompt']))

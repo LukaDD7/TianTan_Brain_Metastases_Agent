@@ -19,7 +19,7 @@ def test_actual_chair_tool_parameters_bound_overview_sources_and_exclude_action_
     assert overview['e_refs']['items']['$ref'] == '#/$defs/ExternalSource'
     assert schema['$defs']['PatientSource']['const'] == 'P0001'
     assert schema['$defs']['ExternalSource']['const'] == 'E0001'
-    assert {'p_refs', 'e_refs'}.isdisjoint(schema['$defs']['ChairAction']['properties'])
+    assert {'p_refs', 'e_refs'} <= schema['$defs']['ChairAction']['properties'].keys()
     properties = set()
     stack = [schema]
     while stack:

@@ -89,12 +89,13 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
     assert effective['confirmed_pharmacy_actions'] == []
     research = read(result, 'drafts/research_review.json')
     assert [a['pharmacy_review_status'] for a in research['decision']['actions']] == ['unreviewed','not_applicable']
-    assert result.report.status == 'restricted'
+    assert result.report.status == 'complete'
     if flag_source:
         assert raw['findings'][0]['scope'] == 'source_opinion'
-        assert effective['findings'][0]['scope'] == 'decision' and result.report.decision is None
+        assert effective['findings'][0]['scope'] == 'decision' and result.report.decision is not None
     else:
-        assert [a.action_id for a in result.report.decision.actions] == ['A2']
+        assert [a.action_id for a in result.report.decision.actions] == ['A1', 'A2']
+        assert result.report.decision.actions[0].pharmacy_review_status == 'unreviewed'
     assert not any('缺少可继承的核对记录' in note for note in effective['verification_notes'])
     assert recovery['validation_attempts'][0]['detected_problems'][0]['allowed_fields'] == [['confirmed_pharmacy_actions']]
 
@@ -260,7 +261,8 @@ def test_research_records_both_audits_and_only_selected_decision_is_published(tm
     assert [x['execution']['stage'] for x in research['review_history']] == ['evidence_auditor', 're_review']
     private = (result.run_dir / 'drafts/research_review.md').read_text()
     assert all(word in private for word in ['初审', '重审', 'Original error', '所指原始条目', 'Fixture correction'])
-    assert 'primary\\_oncology fixture opinion' not in (result.run_dir / 'report.md').read_text()
+    assert 'primary\\_oncology fixture opinion' in (result.run_dir / 'report.md').read_text()
+    assert '独审提示事实待核' in (result.run_dir / 'report.md').read_text()
     assert read(result, 'roles/primary_oncology/output.json')['assessment'][0]['statement'] == 'primary_oncology fixture opinion'
 
 
@@ -268,7 +270,7 @@ def test_noop_revision_still_has_its_own_review(tmp_path):
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=RevisingProvider({'revise': [{}]}))
     assert read(result, 'drafts/revision.json') == read(result, 'drafts/initial.json')
     assert read(result, 'drafts/revision_review.json')['unresolved_prior_findings']
-    assert result.report.status == 'restricted'
+    assert result.report.status == 'complete'
 
 
 @pytest.mark.parametrize('name', ['   ', '—/()', '\u200b'])
@@ -374,7 +376,7 @@ def test_corrected_source_assertion_in_effective_decision(tmp_path, quoted):
     else:
         assert review['findings'][0]['scope'] == 'decision'
         assert read(result, 'drafts/revision_review.json')['unresolved_prior_findings'][0]['target'] == target
-        assert result.report.status == 'restricted' and result.report.decision is None
+        assert result.report.status == 'complete' and result.report.decision is not None
 
 
 def test_prior_source_finding_reappears_in_new_gap_after_revision(tmp_path):
@@ -397,7 +399,8 @@ def test_prior_source_finding_reappears_in_new_gap_after_revision(tmp_path):
     assert read(result, 'drafts/initial_review.json')['findings'][1]['scope'] == 'source_opinion'
     retained, = read(result, 'drafts/revision_review.json')['unresolved_prior_findings']
     assert retained['target'] == target and retained['scope'] == 'decision'
-    assert result.report.decision is None
+    assert result.report.decision.decision_gaps
+    assert '独审问题待处理' in (result.run_dir / 'report.md').read_text()
 
 
 def test_reconciliation_conflict_and_routine_procedure_scope():
@@ -457,7 +460,9 @@ def test_inherited_pharmacy_coverage_needs_independent_confirmation():
     pending = action_statuses([changed], group, checks)
     assert pending[0].pharmacy_review_status == 'unreviewed'
     assert audited_actions(pending, [])[0].pharmacy_review_status == 'unreviewed'
-    assert audited_actions(pending, ['A3'])[0].pharmacy_review_status == 'conditional'
+    assert audited_actions(pending, ['A3'])[0].pharmacy_review_status == 'unreviewed'
+    unchanged = action_statuses([base.model_copy(update={'p_refs': ['P0002', 'P0001']})], group, checks)
+    assert audited_actions(unchanged, ['A3'])[0].pharmacy_review_status == 'conditional'
     for changed in (base.model_copy(update={'components': base.components[:1]}),
                     base.model_copy(update={'components': [base.components[0].model_copy(update={'route': 'oral'}), base.components[1]]})):
         assert action_statuses([changed], group, checks)[0].pharmacy_match is None

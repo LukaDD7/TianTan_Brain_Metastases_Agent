@@ -176,6 +176,37 @@ def test_observe_retries_interrupted_label_read_and_registers_one_source(tmp_pat
         ('read', ['E0001']), ('reused', ['E0001'])]
 
 
+def test_label_lookup_distinguishes_paclitaxel_formulations_and_historical_versions(tmp_path, monkeypatch):
+    from mdt_v10_multi.models import DrugComponent
+    from mdt_v10_multi.pipeline import Run
+
+    def label(set_id, effective, form):
+        return {'set_id': set_id, 'effective_time': effective,
+                'openfda': {'generic_name': ['PACLITAXEL'], 'route': ['INTRAVENOUS']},
+                'dosage_forms_and_strengths': [form], 'warnings_and_cautions': ['Synthetic fixture.']}
+
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append(kwargs['params']['search'])
+        return httpx.Response(200, json={'results': [
+            label('future', '20220101', 'Paclitaxel formulated as albumin-bound particles.'),
+            label('ordinary', '20210101', 'Paclitaxel solution for intravenous infusion.'),
+            label('albumin', '20210101', 'Paclitaxel formulated as albumin-bound particles.'),
+        ]})
+
+    monkeypatch.setattr(http, 'request', request)
+    run = Run(config(external_tools=['label']), tmp_path, ScriptedProvider(), input_bytes=PATIENT,
+              clinical_as_of=None, knowledge_cutoff='2021-12-31')
+    for name, set_id in (('nab-paclitaxel', 'albumin'), ('paclitaxel', 'ordinary')):
+        sources, outcome, _ = run.retrieval._label(DrugComponent(name=name, route='iv'), 'oncology_pharmacy')
+        assert outcome == 'read'
+        assert sources[0].locator.startswith(f'openFDA:set_id={set_id};version=20210101')
+    assert all('effective_time:[19000101 TO 20211231]' in search for search in sent)
+    assert 'dosage_forms_and_strengths:"albumin-bound"' in sent[0]
+    assert 'dosage_forms_and_strengths' not in sent[1]
+
+
 @pytest.mark.parametrize('temporary', [False, True])
 def test_observe_reuses_permanent_public_failure_across_roles(tmp_path, monkeypatch, temporary):
     from mdt_v10_multi.evidence import HTTPBudget

@@ -349,7 +349,7 @@ def test_same_proposal_cannot_be_adopted_twice():
 
 
 @pytest.mark.parametrize("field", [
-    "basis_refs", "p_refs", "e_refs", "action_id", "pharmacy_match", "pharmacy_review_status",
+    "basis_refs", "action_id", "pharmacy_match", "pharmacy_review_status",
     "pharmacy_procedure", "pharmacy_conditions", "pharmacy_change", "parameters", "source_status",
 ])
 def test_action_forbids_legacy_execution_and_source_fields(field):
@@ -441,3 +441,16 @@ def test_specialist_proposal_inherits_its_parameter_evidence_without_disposition
     assert len(result.draft.specialist_dispositions) == 1
     assert result.draft.actions[0].e_refs == ['E0002']
     assert result.draft.actions[0].parameters[0].e_refs == ['E0001']
+
+def test_chair_records_explicit_sources_for_separate_clinical_judgments():
+    raw = synthesis()
+    raw["actions"][0].update(p_refs=["P0001"], e_refs=["E0001"])
+    raw["actions"][1]["coordination_evidence"] = {"p_refs": ["P0001"]}
+    raw["specialist_dispositions"][0]["e_refs"] = ["E0001"]
+    result = assemble_chair_draft(raw, payload())
+    assert result.provenance["actions/0"] == "direct"
+    assert result.draft.actions[0].e_refs == ["E0001"]
+    assert result.provenance["sequence/0"] == "direct"
+    assert result.draft.sequence[0].p_refs == ["P0001"]
+    assert result.provenance["specialist_dispositions/0"] == "direct"
+    assert result.draft.specialist_dispositions[0].e_refs == ["E0001"]

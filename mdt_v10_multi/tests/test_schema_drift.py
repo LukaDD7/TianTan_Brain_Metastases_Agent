@@ -63,7 +63,8 @@ def test_evidence_handoff_reads_only_references_in_the_visible_opinion(tmp_path,
     future = create_model('FutureOpinion', __base__=ImagingAssessment, internal_archive_note=(str, 'E0001'))
     opinion = future(role='imaging', execution_status='completed', specialty_details={},
                      assessment=[{'statement':'Synthetic E0003', 'e_refs':['E0002']}])
-    record = m.RoleExecutionRecord(role='imaging', stage='imaging', execution_status='completed', elapsed_seconds=0)
+    record = m.RoleExecutionRecord(role='imaging', stage='imaging', execution_status='completed',
+                                   elapsed_seconds=0, e_refs=['E0002', 'E0003'])
     gateway = Gateway(monkeypatch, lambda *_: httpx.Response(401))
     run.specialist('neurosurgery', m.Preparation(), [m.SpecialistRun(record=record, opinion=opinion)])
     body, = gateway.requests
@@ -91,7 +92,7 @@ def test_every_stage_actual_post_projects_reviewed_shape(tmp_path, monkeypatch, 
     run = fixture_run(tmp_path)
     payload = {**run.context(), 'internal_only':'secret-canary', 'draft_sha256':'private-hash',
                'available_guidelines': [], 'prepared': {}, 'pharmacy_targets': []}
-    role = {'revise':'orchestrator','re_review':'evidence_auditor','pharmacy_delta':'oncology_pharmacy'}.get(stage,stage)
+    role = {'supplement_evidence':'imaging','revise':'orchestrator','re_review':'evidence_auditor','pharmacy_delta':'oncology_pharmacy'}.get(stage,stage)
     gateway = Gateway(monkeypatch, lambda *_: httpx.Response(401))
     _, record = run.generate(stage, role, extended, 'prepare.md', payload)
     assert record.transport_status == 'TRANSPORT_FAILED'

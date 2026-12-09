@@ -88,7 +88,7 @@ def test_legally_shaped_degenerate_narrative_fails_acceptance(tmp_path, monkeypa
     assert evaluation['L1']['pass'] and evaluation['L2']['pass']
     assert not evaluation['L3']['pass'] and evaluation['L4']['status'] == 'FAIL'
     assert evaluation['L9']['status'] == 'NOT RUN'
-    assert evaluation['L10']['decision_withheld']
+    assert evaluation['L10']['provisional_delivery']
 
 
 @pytest.mark.parametrize('representation', ('arguments_string', 'arguments_object', 'envelope'))
@@ -114,7 +114,7 @@ def test_ambiguous_raw_json_cannot_bind(tmp_path, monkeypatch, representation):
     assert all(evaluation[level]['status'] == 'FAIL' for level in ('L2', 'L3'))
     assert evaluation['L1']['pass'] == (representation == 'arguments_string')
     assert (inputs['call'].input_tokens is not None) == (representation == 'arguments_string')
-    assert evaluation['L10']['decision_withheld']
+    assert evaluation['L10']['provisional_delivery']
 
 
 def test_review_requires_current_run_record_and_draft(tmp_path, monkeypatch):
@@ -124,7 +124,7 @@ def test_review_requires_current_run_record_and_draft(tmp_path, monkeypatch):
     result = evaluate_chair(**inputs, review=review)
 
     assert result['L9']['pass'] and result['L9']['same_run_review_paired']
-    assert result['L10']['pass'] and inputs['report'].decision is None
+    assert result['L10']['pass'] and inputs['report'].decision is not None
     mismatched = review.model_copy(update={'run_id': 'an-older-run'})
     result = evaluate_chair(**inputs, review=mismatched)
     assert result['L9']['status'] == 'FAIL' and not result['L9']['same_run_review_paired']

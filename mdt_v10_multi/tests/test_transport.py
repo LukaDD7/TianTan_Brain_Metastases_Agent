@@ -557,7 +557,7 @@ def test_scheduler_retries_only_post_and_preserves_independent_results(tmp_path,
     assert len(gateway.requests) == run.budget.observed_usage()['transport_http_attempts']
     read = lambda name: json.loads((run.run_dir / name).read_text())
     if fault_stage == 'evidence_auditor':
-        assert result.report.review_status == 'unavailable' and result.report.decision is None
+        assert result.report.review_status == 'unavailable' and result.report.decision is not None
         assert read('drafts/initial_review.json')['findings'] is None
         assert read('drafts/research_review.json')['decision'] == read('drafts/initial.json')
         assert '问题数量未知' in (run.run_dir / 'drafts/research_review.md').read_text()

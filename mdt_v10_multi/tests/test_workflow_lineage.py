@@ -100,7 +100,7 @@ def test_failed_second_review_preserves_attempt_but_excludes_unselected_edits(tm
     assert read(run, 'drafts/revision_review.json')['findings'] is None
     assert private['revision_edits'] is None
     assert '## 主席修订记录' not in (run.run_dir / 'drafts/research_review.md').read_text()
-    assert run.report.review_status == 'major_findings' and run.report.decision is None
+    assert run.report.review_status == 'major_findings' and run.report.decision is not None
     assert run.report.selected_review_stage == 'evidence_auditor'
     assert '初审' in (run.run_dir / 'report.md').read_text()
 
@@ -121,7 +121,7 @@ def test_whitespace_change_does_not_close_an_open_major_finding(tmp_path, monkey
     review = read(run, 'drafts/revisions/round_001/review.json')
     assert review['resolved_prior_findings'] == []
     assert [row['target'] for row in review['unresolved_prior_findings']] == ['current_status/0']
-    assert run.report.status == 'restricted' and run.report.decision is None
+    assert run.report.status == 'complete' and run.report.decision is not None
 
 
 @pytest.mark.parametrize('remove_preceding_row', [False, True])
@@ -173,7 +173,7 @@ def test_unresolved_assessment_does_not_move_to_an_unrelated_sibling(tmp_path, m
     for index in (1, 2):
         review = read(result, f'drafts/revisions/round_{index:03d}/review.json')
         assert [row['target'] for row in review['unresolved_prior_findings']] == ['current_status/0']
-    assert result.report.status == 'restricted' and result.report.decision is None
+    assert result.report.status == 'complete' and result.report.decision is not None
 
 
 def test_unresolved_finding_tracks_retained_action_into_the_next_revision(tmp_path, monkeypatch):
@@ -286,7 +286,7 @@ def test_revision_progress_tracks_distinct_rows_and_stops_a_recurring_issue(tmp_
     rounds = read(run, 'drafts/revision_rounds.json')
     assert [row['status'] for row in rounds] == ['reviewed', 'reviewed_without_progress']
     assert rounds[-1]['draft_sha256'] == run.report.selected_draft_sha256
-    assert run.report.status == 'restricted' and run.report.decision is None
+    assert run.report.status == 'complete' and run.report.decision is not None
 
 
 def test_worse_revision_keeps_prior_draft_review_and_pharmacy_scope(tmp_path, monkeypatch):
@@ -343,15 +343,18 @@ def test_worse_revision_keeps_prior_draft_review_and_pharmacy_scope(tmp_path, mo
     assert research['pharmacy_delta_checks'] == []
     assert research['decision']['actions'][0]['components'] == []
     imaging = next(section.opinion for section in run.report.specialists if section.record.role == 'imaging')
-    assert [item.statement for item in imaging.assessment] == ['保留同科另一独立观察。']
+    assert [item.statement for item in imaging.assessment] == ['原照射区域图缺失。', '保留同科另一独立观察。']
     private_imaging = next(section['opinion'] for section in research['specialists']
                            if section['record']['role'] == 'imaging')
     assert len(private_imaging['assessment']) == 2
     withheld_statement = private_imaging['assessment'][0]['statement']
     assert any(item['statement'] == withheld_statement for item in private_imaging['patient_findings'])
-    assert all(item.statement != withheld_statement for item in imaging.patient_findings)
-    assert [item.statement for item in imaging.specialty_details.lesions] == [LESION]
-    assert run.report.status == 'restricted' and run.report.decision is None
+    assert any(item.statement == withheld_statement for item in imaging.patient_findings)
+    rendered = (run.run_dir / 'report.md').read_text()
+    assert '独审提示事实待核 · ' + withheld_statement in rendered
+    assert [item.statement for item in imaging.specialty_details.lesions] == [LESION, withheld_statement]
+    assert '独审提示事实待核 · ' + LESION not in rendered
+    assert run.report.status == 'complete' and run.report.decision is not None
 
 
 @pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation'])
@@ -390,7 +393,7 @@ def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, 
     review = read(run, 'drafts/revisions/round_001/review.json')
     assert review['resolved_prior_findings'] == ([] if recurs else [0])
     assert gateway.counts['re_review'] == (1 if recurs else 2)
-    assert run.report.status == ('restricted' if recurs else 'complete')
+    assert run.report.status == 'complete'
 
 
 def test_later_action_with_same_id_cannot_close_withdrawn_safety_finding(tmp_path, monkeypatch):
@@ -434,7 +437,7 @@ def test_later_action_with_same_id_cannot_close_withdrawn_safety_finding(tmp_pat
     assert review['resolved_prior_findings'] == [0]
     assert [item['target'] for item in review['unresolved_prior_findings']] == ['withdrawn/actions/A2']
     assert run.report.selected_draft_sha256 == review['draft_sha256']
-    assert run.report.status == 'restricted' and run.report.decision is None
+    assert run.report.status == 'complete' and run.report.decision is not None
 
 
 def test_delta_context_resolves_prior_rx_without_accepting_them_as_new_targets(tmp_path, monkeypatch):
@@ -609,12 +612,12 @@ def test_research_delta_checks_identify_selected_component(tmp_path, monkeypatch
         assert check['target'] in action['pharmacy_match']['check_targets']
         assert f'本稿行动 {expected_id}（已核对）' in rendered
     if edit in ('replace_component', 'unconfirmed_new'):
-        assert result.report.status == 'restricted'
-        assert [a.action_id for a in result.report.decision.actions] == ['A1']
+        assert result.report.status == 'complete'
+        assert [a.action_id for a in result.report.decision.actions] == [a['action_id'] for a in research['decision']['actions']]
         assert action['pharmacy_review_status'] == 'unreviewed'
     if edit == 'unsafe_new':
-        assert result.report.status == 'restricted'
-        assert [a.action_id for a in result.report.decision.actions] == ['A1']
+        assert result.report.status == 'complete'
+        assert [a.action_id for a in result.report.decision.actions] == [a['action_id'] for a in research['decision']['actions']]
         assert action['pharmacy_review_status'] == 'unsafe'
         assert '本稿行动 A3（发现安全或适用性问题）' in rendered
 
@@ -660,7 +663,7 @@ def test_unconfirmed_delta_checks_follow_the_selected_action(tmp_path, monkeypat
     assert gateway.counts['pharmacy_delta'] == rounds
     assert {row['assessment'] for row in research['pharmacy_delta_checks']} == {f'待核合成药学范围 {rounds}'}
     assert digest(revised) == research['selected_draft_sha256'] == read(run, 'drafts/revision_review.json')['draft_sha256']
-    assert run.report.status == 'restricted' and [a.action_id for a in run.report.decision.actions] == ['A1']
+    assert run.report.status == 'complete' and [a.action_id for a in run.report.decision.actions] == ['A1', 'A2']
     rendered = (run.run_dir / 'drafts/research_review.md').read_text()
     status = '来源或适用性待核实' if first_status == 'unreviewed' else '发现安全或适用性问题'
     assert rendered.count(f'本稿行动 A2（{status}）') == 2
@@ -699,6 +702,98 @@ def test_indexed_replay_uses_each_delta_scope_and_the_re_review_snapshot(tmp_pat
     assert read(result, 'roles/pharmacy_delta/round_002/record.json')['draft_sha256'] == frozen[1]['call']['draft_sha256']
     with pytest.raises(ValueError, match='pharmacy_delta output'):
         replays(restored, prepared, folder, frozen)
+
+
+def test_supplemental_evidence_follows_dispatch_snapshots(tmp_path, monkeypatch):
+    from mdt_v10_multi.budget import KIMI_TOOL_INSTRUCTION, MultiConfig, StageBoyue
+    from mdt_v10_multi.development import RunArchive, run_target
+    from mdt_v10_multi.pipeline import PROMPTS
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+    from workflow_gateway import envelope
+
+    queries = {
+        'primary_oncology': 'Orbit local decision rehearsal',
+        'radiation': 'Orbit local decision rehearsal',
+        're_review': 'Orbit reconciliation rehearsal',
+    }
+    planner = (PROMPTS / 'supplement_evidence.md').read_text().rstrip()
+
+    class RetrievalGateway(WorkflowGateway):
+        def __init__(self):
+            self.plans = []
+            super().__init__(monkeypatch, add_chair_target)
+
+        async def handle(self, request):
+            body = json.loads(request.content)
+            instruction = body['messages'][0]['content'].removeprefix(KIMI_TOOL_INSTRUCTION)
+            if instruction.rstrip() != planner:
+                return await super().handle(request)
+            context = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
+            self.plans.append(context)
+            query = queries.get(context['role_task'])
+            return envelope(body, {'queries': [
+                {'provider': 'guideline', 'corpus_ids': ['synthetic_orbit'], 'query': query, 'p_refs': ['P0003']}
+            ] if query else []}, len(self.bodies) + len(self.plans))
+
+    gateway = RetrievalGateway()
+    settings = MultiConfig(api_base='https://workflow.invalid/v1', external_tools=[], active_evidence=True,
+                           guideline_manifest=str(FIXTURES / 'manifest.json'), chair_interface='legacy',
+                           upstream_interface='legacy')
+    original = run_fixture(tmp_path / 'original', settings=settings)
+    folder = original.run_dir
+    original_plans = {plan['role_task']: plan for plan in gateway.plans}
+    receipt, = [row for row in read(original, 'sources/retrieval.json') if row['phase'] == 're_review']
+    late_evidence, = receipt['e_refs']
+    original_views = {stage: {row['id'] for row in context['evidence']} for stage, _, context in gateway.bodies
+                      if stage in {'orchestrator', 'pharmacy_delta', 'evidence_auditor', 're_review'}}
+    assert late_evidence in original_views['re_review']
+    assert all(late_evidence not in view for stage, view in original_views.items() if stage != 're_review')
+    frozen = list(entries(folder, set(original_views)))
+    restored, prepared = load_run(folder, FIXTURES / 'patient.txt', tmp_path / 'replay', live=False)
+    replays(restored, prepared, folder, frozen)
+    replayed = read(restored, 'replay.private.json')
+    assert replayed['provider_requests'] == 0
+    assert len(frozen) == 4
+    assert [row['result'] for row in replayed['candidates']] == ['accepted'] * len(frozen)
+
+    # Restore the radiation planner's first view without its own later retrieval.
+    # It reruns that retrieval after it receives the restored view.
+    monkeypatch.setattr('mdt_v10_multi.development.StageBoyue',
+                        lambda config: StageBoyue(config, api_key='offline-placeholder'))
+    original_plan = original_plans['radiation']
+    assert not any(row['query'] == queries['radiation'] for row in original_plan['retrieval_coverage'])
+    _, record = run_target((FIXTURES / 'patient.txt').read_bytes(), settings, out=tmp_path / 'target',
+                           stage='radiation', archive=RunArchive(folder))
+    assert record.execution_status == 'completed'
+    rerun_plan = gateway.plans[-1]
+    assert rerun_plan['role_task'] == 'radiation'
+    assert rerun_plan['retrieval_coverage'] == original_plan['retrieval_coverage']
+
+    case = (FIXTURES / 'patient.txt').read_bytes()
+    start = len(gateway.plans)
+    run_target(case, settings, out=tmp_path / 'continued_foundation', stage='imaging',
+               archive=RunArchive(folder), continuation=True)
+    continued_plans = {plan['role_task']: plan for plan in gateway.plans[start:]}
+    primary = original_plans['primary_oncology']
+    assert not any(row['query'] == queries['primary_oncology'] for row in primary['retrieval_coverage'])
+    assert continued_plans['primary_oncology']['retrieval_coverage'] == primary['retrieval_coverage']
+    assert continued_plans['primary_oncology']['evidence'] == primary['evidence']
+
+    continued, _ = run_target(case, settings, out=tmp_path / 'continued_chair', stage='orchestrator',
+                              archive=RunArchive(folder), continuation=True)
+    continued_archive = RunArchive(continued)
+    _, record = run_target(case, settings, out=tmp_path / 'continued_target', stage='radiation',
+                           archive=continued_archive)
+    assert record.execution_status == 'completed'
+    rerun_plan = gateway.plans[-1]
+    assert rerun_plan['role_task'] == 'radiation'
+    assert rerun_plan['retrieval_coverage'] == original_plan['retrieval_coverage']
+    assert rerun_plan['evidence'] == original_plan['evidence']
+
+    continued_archive.execution['origin']['reused_outputs']['radiation'] = 'wrong-output'
+    with pytest.raises(ValueError, match='reused specialist record differs'):
+        run_target(case, settings, out=tmp_path / 'mismatched_origin', stage='radiation', archive=continued_archive)
 
 
 @pytest.mark.parametrize('regenerate', [False, True])

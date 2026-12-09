@@ -228,17 +228,13 @@ def trace_run(result, gateway, events, delta):
         identifiers = [a['action_id'] for a in draft['actions']]
         require(identifiers == (['A1', 'A2'] if delta else ['A1']) and
                 all(s['action_ids'] == ['A1'] for s in draft['sequence']), 'action or sequence identity')
-    require(report['status'] == ('restricted' if delta else 'complete'), 'publication outcome')
+    require(report['status'] == 'complete', 'workflow completeness')
     require(research['decision'] == revised, 'unabridged research decision')
+    require(report['decision'] == revised, 'selected clinical decision')
     if delta:
-        allowed, withheld = revised['actions']
-        require(allowed['action_id'] == 'A1' and allowed['pharmacy_review_status'] == 'not_applicable'
-                and withheld['action_id'] == 'A2' and withheld['pharmacy_review_status'] == 'unreviewed'
-                and report['decision']['actions'] == [allowed] and report['decision']['sequence'] == revised['sequence']
-                and report['specialist_dispositions'] == revised['specialist_dispositions'],
-                'delta publication of verified action scope')
-    else:
-        require(report['decision'] == revised, 'selected decision')
+        preliminary = report['decision']['actions'][1]
+        require(preliminary['action_id'] == 'A2' and preliminary['pharmacy_review_status'] == 'unreviewed',
+                'retained candidate with pending pharmacy review')
     prepared = read(run / 'roles/prepare/output.json')
     retrieval = read(run / 'sources/retrieval.json')
     shared, = (r for r in retrieval if r['role'] == 'shared')

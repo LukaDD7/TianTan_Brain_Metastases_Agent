@@ -6,7 +6,7 @@ from mdt_v10_multi import pipeline
 from scripts.v10_1_workflow_audit import rehearse
 
 
-@pytest.mark.parametrize('delta,gate', [(False, 'complete'), (True, 'restricted')])
+@pytest.mark.parametrize('delta,gate', [(False, 'complete'), (True, 'complete')])
 def test_full_synthetic_orchestrator_offline(tmp_path, delta, gate):
     trace = rehearse(tmp_path, delta=delta)
     assert trace['real_posts'] == 0 and trace['gate'] == gate
@@ -39,11 +39,12 @@ def test_incorrect_handoff_cannot_certify_a_trace(tmp_path, monkeypatch, mutatio
         rehearse(tmp_path)
 
 
-@pytest.mark.parametrize('mutation', ['unchecked_public_action', 'wrong_evidence_metadata', 'missing_evidence',
+@pytest.mark.parametrize('mutation', ['missing_candidate', 'wrong_evidence_metadata', 'missing_evidence',
                                       'missing_lesion_id'])
 def test_semantically_corrupted_projection_cannot_pass(tmp_path, monkeypatch, mutation):
-    if mutation == 'unchecked_public_action':
-        monkeypatch.setattr(pipeline, 'restrict_actions', lambda actions, *_: [actions[1]])
+    if mutation == 'missing_candidate':
+        original = pipeline.audited_actions
+        monkeypatch.setattr(pipeline, 'audited_actions', lambda actions, confirmed: original(actions, confirmed)[:1])
     elif mutation == 'wrong_evidence_metadata':
         project = pipeline.evidence_handoff
         monkeypatch.setattr(pipeline, 'evidence_handoff', lambda item: dict(
@@ -65,4 +66,4 @@ def test_semantically_corrupted_projection_cannot_pass(tmp_path, monkeypatch, mu
 
         monkeypatch.setattr(LocalReferences, 'specialist_view', omit_binding)
     with pytest.raises(ValueError, match='Synthetic workflow acceptance failed'):
-        rehearse(tmp_path, delta=(mutation == 'unchecked_public_action'))
+        rehearse(tmp_path, delta=(mutation == 'missing_candidate'))

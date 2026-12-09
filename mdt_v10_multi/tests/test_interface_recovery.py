@@ -3,20 +3,19 @@ import pytest
 from mdt_v10_multi.models import MDTDraft, ReviewRecord
 from mdt_v10_multi.pipeline import Run, digest, run_mdt
 from mdt_v10_multi.pharmacy import action_targets, audited_actions, action_statuses
-from mdt_v10_multi.safety import restrict_actions
 
 from test_execution import PATIENT, ScriptedProvider, config, read
 from test_safety import MAJOR, RevisingProvider
 
 
 @pytest.mark.parametrize('name', [None, '不详', ' — ', 'unknown procedure', '不详。', '术式未明确', '操作名称不详', '操作名称：不详'])
-def test_unidentified_procedure_cannot_be_verified_or_released(name):
+def test_unidentified_procedure_remains_unreviewed(name):
     raw = {'action_id':'A1','action':'Discuss procedure','kind':'surgery','intent':'conditional',
            'rationale':'Synthetic clinical rationale','p_refs':['P0001'],'procedure':{'name':name,'pharmacy_risk':'invasive'}}
     draft=MDTDraft.model_validate({'current_status':[{'statement':'Current synthetic patient status','p_refs':['P0001']}], 'actions':[raw]})
     actions=audited_actions(action_statuses(draft.actions,[],[]),['A1'])
     assert not action_targets(actions,'chair') and actions[0].pharmacy_review_status=='unreviewed'
-    assert restrict_actions(actions,{},None)==[]
+    assert actions[0].procedure == draft.actions[0].procedure
 
 
 def test_typed_patch_preserves_other_items_and_real_error_positions(tmp_path):
@@ -41,7 +40,7 @@ def test_typed_patch_preserves_other_items_and_real_error_positions(tmp_path):
     notice, = next(r[2] for r in provider.requests if r[0]=='evidence_auditor')['upstream_isolated_items']
     assert notice == {'stage': 'prepare', 'section': 'evidence_tasks', 'status': 'unverified', 'reason': raw['reason']}
     assert 'still invalid' not in str(notice)
-    assert result.report.decision is None
+    assert result.report.decision is not None
 
 
 def test_degenerate_specialist_assessment_is_isolated_and_blocks_final_chair(tmp_path):
@@ -53,7 +52,7 @@ def test_degenerate_specialist_assessment_is_isolated_and_blocks_final_chair(tmp
     assert imaging.execution_status == 'completed' and imaging.candidate_integrity == 'partial'
     assert [row.location for row in imaging.isolated_items] == ['assessment/0']
     assert result.report.synthesis_mode == 'provisional'
-    assert not result.report.chair_readiness.final_ready and result.report.decision is None
+    assert not result.report.chair_readiness.final_ready and result.report.decision is not None
     assert read(result, 'roles/imaging/output.json')['patient_findings']
 
 
@@ -92,7 +91,7 @@ def test_one_invalid_disposition_keeps_draft_review_bound_and_default_restricted
     assert patch['status'] == 'rejected' and patch['value'] == {'edit_1': 'prior.D001'}
     review=read(result,'drafts/initial_review.json')
     assert digest(draft)==review['draft_sha256']==result.report.selected_draft_sha256
-    assert review['execution']['execution_status']=='completed' and result.report.decision is None
+    assert review['execution']['execution_status']=='completed' and result.report.decision is not None
     research = (result.run_dir/'drafts/research_review.md').read_text()
     assert r'specialist\_dispositions/1' in research and '(research_review.json)' in research
     assert research.index('## 未解决问题和安全限制') < research.index('## 重要证据及来源')
@@ -120,7 +119,7 @@ def test_prior_local_targets_are_rejected_in_current_audit(tmp_path):
     assert payload['draft']['current_status'][0]['target_id']=='D001'
     assert payload['prior_findings'][0]['target']=='prior.D001'
     assert read(result,'drafts/revision_review.json')['execution']['execution_status']=='failed'
-    assert result.report.status=='restricted'
+    assert result.report.status=='complete'
 
 
 def test_object_in_revision_finding_ids_never_enters_a_retry(tmp_path):

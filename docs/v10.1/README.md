@@ -18,7 +18,7 @@
 
 ## V10.1 独立入口
 
-V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，主席请求前冻结 P/E。观察模式根据诊断及补丁进展继续结构修复。主席默认按 Finding 修改局部字段，所见条目及相关 P/E 随本次请求绑定。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
+V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，并保存每次模型请求所见的来源快照。观察模式允许临床角色、Chair、药学增量和独审按缺口定向补证。观察模式根据诊断及补丁进展继续结构修复。主席默认按 Finding 修改局部字段，所见条目及相关 P/E 随本次请求绑定。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
 
 开发入口默认观察模式。模型与外部取证按 Provider 限制执行，累计请求、时间和用量只记账。暂态错误退避后可再次派发，采用 Provider 的 `Retry-After`。连接和传输停滞有独立检测，持续 900 秒没有进展会结束本次逻辑请求。结构修复遇到同类无进展、永久错误或操作者取消时终止。显式选用 `--budget-mode bounded` 或 `governed` 可运行带研究配额的历史路径。
 
@@ -31,7 +31,7 @@ PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
 
 V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已有尝试记录或运行产物，但缺少模型记录，派发待跑病例前须用 `--brain-model` 和 `--sa-model` 提供原先使用的两条路由。已有有效报告的病例可以直接跳过。尚未派发的批次可以使用当前默认值。
 
-观察模式默认采用 Provider 的输出设置，单次请求总时限默认不设。`--max-output-tokens`、`--request-timeout-seconds` 和 `--max-transport-retries` 可显式指定单次输出、单次发送总时长和同一逻辑请求的重试轮数。外部取证通过 `--external-tools pubmed label oncokb` 显式选择，OncoKB 使用 `ONCOKB_API_KEY`。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
+观察模式默认采用 Provider 的输出设置，单次请求总时限默认不设。`--max-output-tokens`、`--request-timeout-seconds` 和 `--max-transport-retries` 可显式指定单次输出、单次发送总时长和同一逻辑请求的重试轮数。外部取证默认启用 PubMed 摘要和 openFDA 药品标签。OncoKB 通过 `--external-tools pubmed label oncokb` 启用，使用 `ONCOKB_API_KEY`。定点续跑沿用归档的补证和外部工具设置，可用 `--active-evidence`、`--no-active-evidence` 或 `--external-tools` 显式覆盖。离线回放使用归档材料。外部接口仅接收受控医学检索参数。本地可提供 `--guideline-manifest`、`--clinical-as-of` 和 `--knowledge-cutoff`。
 
 在同一条命令后添加以下选项即可定点运行。
 
@@ -47,7 +47,7 @@ V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已�
 
 阶段的 `roles/<stage>/request_1.json` 保存提示、可见上下文和 Wire Schema，`provider_requests.json` 保存实际请求体，`provider_outputs.json` 保存原始响应。接纳、诊断及隔离见 `record.json`、`candidates.json` 和 `recovery.json`。重复阶段的回执放在各自的 `round_###/`。`drafts/revisions/round_###/` 保存修订前稿件、前序审核、实际改动、修改稿和同稿重审。`drafts/revision_rounds.json` 记录各轮收尾状态，`execution.json` 记录最终选定稿及独审哈希。
 
-`report.md` 与 `report.json` 是默认报告。退出码 `0` 对应 `complete`，`2` 对应 `restricted` 或 `incomplete`，`1` 对应输入、写盘或其他工程失败。前台运行可按 Ctrl+C 取消，退出码 `130`，已落盘材料和执行台账保留。`drafts/research_review.md` 汇集已取得的专科意见、Chair 行动、来源、未决事项和独立审阅。报告标记 `REQUIRES CLINICAL REVIEW`。病例、报告与调用原文只保存在授权目录。
+`report.md` 与 `report.json` 是默认报告。退出码 `0` 表示已生成各科评估和综合稿，`2` 表示流程不完整，`1` 表示输入、写盘或其他工程失败。独审状态和未决意见单独呈现。默认报告保留交付稿中的主备候选、相关实施前提和可追溯的原始专科意见。前台运行可按 Ctrl+C 取消，退出码 `130`，已落盘材料和执行台账保留。`drafts/research_review.md` 汇集已取得的专科意见、Chair 行动、来源、未决事项和独立审阅。报告标记 `REQUIRES CLINICAL REVIEW`。病例、报告与调用原文只保存在授权目录。
 
 安装 `mdt_v10_multi/requirements-dev.txt` 中的依赖后可运行本地回归。测试使用合成数据与 HTTP 替身。
 

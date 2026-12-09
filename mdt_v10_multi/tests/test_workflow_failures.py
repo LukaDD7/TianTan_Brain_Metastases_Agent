@@ -8,9 +8,9 @@ import pytest
 
 from mdt_v10_multi import transport
 from mdt_v10_multi.budget import MultiConfig, StageBoyue
-from mdt_v10_multi.models import ClinicalRoles, MDTDraft, MDTReport, ReviewRecord
+from mdt_v10_multi.models import AuditFinding, ClinicalRoles, MDTDraft, MDTReport, ReviewRecord
 from mdt_v10_multi.pipeline import Run, digest
-from mdt_v10_multi.render import ROLE_NAMES
+from mdt_v10_multi.render import ROLE_NAMES, render_markdown
 from workflow_gateway import FIXTURES, OPINIONS, WorkflowGateway, envelope, run_fixture
 
 
@@ -42,7 +42,7 @@ def test_terminal_stage_loss_reaches_report(tmp_path, monkeypatch, failed):
     assert execution['observed_usage']['field_repair'] == execution['observed_usage']['regenerate'] == 0
     report = result.report
     research = read(result, 'drafts/research_review.json')
-    assert report.decision is None
+    assert (report.decision is None) == (failed == 'orchestrator')
     assert read(result, 'sources/patient.json') == [row.model_dump(mode='json') for row in report.patient_sources]
     assert len(research['specialists']) == 6
     if failed in ClinicalRoles:
@@ -98,7 +98,7 @@ def test_unfinished_function_is_never_a_handoff(tmp_path, monkeypatch, defect):
     assert candidates[0]['value'] is None and candidates[0]['status'] == 'rejected'
     if defect == 'length_twice':
         assert candidates[1]['value'] is None and chair_opinion(gateway, 'imaging')['opinion'] is None
-        assert result.report.status == 'incomplete' and result.report.decision is None
+        assert result.report.status == 'incomplete' and result.report.decision is not None
     else:
         assert candidates[1]['status'] == 'accepted' and chair_opinion(gateway, 'imaging')['opinion']
         assert result.report.status == 'complete'
@@ -154,7 +154,7 @@ def test_unavailable_local_patch_preserves_independent_validated_content(tmp_pat
         assert first_send['retry_decision'] == 'retry' and resend['retry_decision'] == 'no_transport_progress'
     else:
         assert gateway.counts['imaging'] == 2
-    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert result.report.status == 'complete' and result.report.decision is not None
     assert result.report.synthesis_mode == 'provisional'
     candidates = read(result, 'roles/imaging/candidates.json')
     assert candidates[0]['status'] == 'partial'
@@ -202,7 +202,7 @@ def test_budget_rejected_patch_preserves_only_independent_items(tmp_path, monkey
     result = run_fixture(tmp_path, settings=settings)
     record = read(result, 'roles/imaging/record.json')
     assert gateway.counts['imaging'] == len(record['call_indices']) == 1
-    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert result.report.status == ('complete' if defect == 'optional_action' else 'incomplete') and result.report.decision is not None
     opinion = chair_opinion(gateway, 'imaging')['opinion']
     if defect != 'optional_action':
         assert record['execution_status'] == 'failed' and opinion is None
@@ -277,7 +277,7 @@ def test_unavailable_patch_cannot_clear_identity_or_core_fact_failure(tmp_path, 
     run = run_fixture(tmp_path)
     assert gateway.counts['imaging'] == 2
     assert chair_opinion(gateway, 'imaging')['opinion'] is None
-    assert run.report.status == 'incomplete' and run.report.decision is None
+    assert run.report.status == 'incomplete' and run.report.decision is not None
     assert not (run.run_dir / 'roles/imaging/output.json').exists()
 
 
@@ -338,7 +338,7 @@ def test_observe_resubmits_only_the_bound_repair_after_a_malformed_name(tmp_path
         assert second['tools'][0]['function']['name'] != third['tools'][0]['function']['name']
     if outcome != 'resolved':
         assert chair_opinion(gateway, 'imaging')['opinion'] is None
-        assert result.report.status == 'incomplete' and result.report.decision is None
+        assert result.report.status == 'incomplete' and result.report.decision is not None
         return
 
     output = read(result, 'roles/imaging/output.json')
@@ -433,7 +433,7 @@ def test_unavailable_resubmission_retains_the_last_merged_candidate(tmp_path, mo
     output = read(result, 'roles/imaging/output.json')
     kept, = output['proposed_actions']
     assert kept['procedure'] == 'Alpha' and kept['pharmacy_procedure'] == 'invasive'
-    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert result.report.status == 'complete' and result.report.decision is not None
 
 
 def test_retried_revision_executes_one_edit_and_one_review(tmp_path, monkeypatch):
@@ -494,7 +494,7 @@ def test_two_runs_keep_evidence_opinions_and_audits_separate(tmp_path, monkeypat
     source = (FIXTURES / 'patient.txt').read_bytes() + b'\nSynthetic visit B only.'
     b = run_fixture(tmp_path, settings=settings, provider=adapter, source=source)
     assert a.report.input_sha256 != b.report.input_sha256 and a.run_dir != b.run_dir
-    assert a.report.status == 'complete' and b.report.status == 'incomplete' and b.report.decision is None
+    assert a.report.status == 'complete' and b.report.status == 'incomplete' and b.report.decision is not None
     later = gateway.bodies[separator:]
     assert 'RUN_A_EVIDENCE' not in str(later) and 'RUN_B_EVIDENCE' in str(later)
     b_chair = next(ctx for stage, _, ctx in later if stage == 'orchestrator')
@@ -536,7 +536,7 @@ def test_pharmacist_cannot_close_na_with_a_new_recent_episode(tmp_path, monkeypa
         assert ctx['pharmacy_targets'][0]['context'] == 'Paperfold' and ctx['pharmacy_checks'][0]['target'] == 'RX001'
     else:
         assert chair_opinion(gateway, 'oncology_pharmacy')['opinion'] is None
-        assert run.report.status == 'incomplete' and run.report.decision is None
+        assert run.report.status == 'incomplete' and run.report.decision is not None
 
 
 def test_pharmacy_information_gap_is_preserved_without_becoming_a_medication_target(tmp_path, monkeypatch):
@@ -600,11 +600,11 @@ def test_revision_uses_pharmacy_scope_of_selected_draft(tmp_path, monkeypatch, c
         assert [t['components'][0]['name'] for t in scoped] == ['Lakewing']
         assert gateway.counts['pharmacy_delta'] == 2
         assert ctx['draft']['actions'][1]['components'][0]['name'] == 'Lakewing'
-        assert run.report.status == 'restricted'
+        assert run.report.status == 'complete'
     else:
         assert [t['components'][0]['name'] for t in scoped] == ['Inkwing']
         if change in ('remain_after_failure', 'omitted_check'):
-            assert run.report.status == 'restricted' and run.report.decision is None
+            assert run.report.status == 'complete' and run.report.decision is not None
         if change == 'omitted_check':
             assert read(run, 'roles/pharmacy_delta/output.json')['checks'] == []
 
@@ -665,7 +665,31 @@ def test_delta_quarantine_follows_selected_scope(tmp_path, monkeypatch, branch):
     assert run.report.selected_review_stage == ('evidence_auditor' if branch == 'abandoned_revision' else 're_review')
     if branch == 'withdrawn':
         assert run.report.status == 'complete' and [a.action_id for a in run.report.decision.actions] == ['A1']
-    elif separate and not selected_isolation:
-        assert run.report.status == 'restricted' and [a.action_id for a in run.report.decision.actions] == ['A1']
     else:
-        assert run.report.status == 'restricted' and run.report.decision is None
+        assert run.report.status == 'complete'
+        assert [a.action_id for a in run.report.decision.actions] == [a['action_id'] for a in research['decision']['actions']]
+        assert 'DELTA_QUARANTINE_SENTINEL' not in (run.run_dir / 'report.md').read_text()
+
+def test_physician_report_flags_section_findings_and_conditional_adoption(tmp_path, monkeypatch):
+    WorkflowGateway(monkeypatch)
+    run = run_fixture(tmp_path)
+    report = MDTReport.model_validate_json((run.run_dir / 'report.json').read_bytes())
+    targets = ('current_status', 'timeline', 'sequence', 'specialists/radiation/assessment/0')
+    findings = [AuditFinding(
+        severity='major', category='patient_fact', target=target,
+        description=f'合成审核事项 {number}', required_change='确认原始记录。',
+        repairable_with_current_sources=True,
+        scope='source_opinion' if target.startswith('specialists/') else 'decision',
+    ) for number, target in enumerate(targets, 1)]
+    markdown = render_markdown(report.model_copy(update={'audit_findings': findings}))
+    rows = markdown.splitlines()
+
+    def marked(statement):
+        return any('独审问题待处理' in line and statement in line for line in rows)
+
+    assert marked(report.decision.current_status[0].statement)
+    assert marked(report.decision.timeline[0].statement)
+    assert marked(report.decision.sequence[0].statement)
+    assert marked('有条件采纳 · ' + OPINIONS['radiation'][0])
+    assert marked('独审问题待处理 · ' + OPINIONS['radiation'][0])
+    assert all(finding.description in markdown for finding in findings)

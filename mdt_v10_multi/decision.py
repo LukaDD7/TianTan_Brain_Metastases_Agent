@@ -206,9 +206,8 @@ def revision_view(draft):
 
 
 def _carry_pharmacy_scope(previous, replacement, reason):
-    if (previous.pharmacy_match and previous.pharmacy_match.status in {'unreviewed', 'unsafe'}
-            and any(target.startswith('chair_delta/') for target in previous.pharmacy_match.check_targets)
-            and previous.alternatives != replacement.alternatives):
+    if (previous.alternatives != replacement.alternatives
+            and (needs_pharmacy_review(previous) or needs_pharmacy_review(replacement))):
         alternatives = '；'.join(replacement.alternatives) or '无'
         change = f'备选方案变更，需药学核对当前备选（{alternatives}）。'
         if replacement.pharmacy_change:
@@ -378,8 +377,7 @@ def _finding_observation(finding):
             frozenset(finding.p_refs), frozenset(finding.e_refs))
 
 
-def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None,
-                        prior_unresolved=()):
+def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, repeated=(), verified=None):
     if not audit:
         return []
     unresolved = []
@@ -400,11 +398,12 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
     withdrawn = {action.action_id for action in initial.actions} - action_positions.keys()
     for finding_index, former in enumerate(prior_findings):
         field, _, index = former.target.partition('/')
+        original_row = (getattr(initial, field)[int(index)]
+                        if field in DRAFT_SECTIONS and index.isdecimal()
+                        and int(index) < len(getattr(initial, field)) else None)
         source_binding = (former.severity == 'minor' and former.scope == 'decision' and former.category == 'evidence'
-                          and (former in prior_unresolved or (
-                              field in DRAFT_SECTIONS and index.isdecimal()
-                              and getattr(getattr(initial, field)[int(index)], 'source_status', None) == 'unresolved')))
-        if former.severity == 'minor' and not source_binding:
+                          and getattr(original_row, 'source_status', None) == 'unresolved')
+        if former.severity == 'minor' and former.category != 'evidence':
             continue
         if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
             unresolved.append(former.model_copy(update={'scope': 'decision'}))
@@ -479,13 +478,7 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                 linked = any(edit.index == int(index) and finding_index in edit.finding_indices
                              and _edit_changes(field, before, after, edit, former.category)
                              for edit in section_edits)
-                binding_already_changed = (source_binding and former in prior_unresolved and retained_position is not None
-                                           and getattr(old, 'source_status', None) != 'unresolved'
-                                           and _reviewed_value(field, old, former.category)
-                                           == _reviewed_value(field, after[retained_position], former.category))
-                if binding_already_changed and finding_index in resolved:
-                    targets = []
-                elif unchanged:
+                if unchanged:
                     targets = unchanged
                 elif linked and finding_index in resolved:
                     targets = []

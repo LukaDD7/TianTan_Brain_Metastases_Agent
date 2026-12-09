@@ -145,7 +145,7 @@ def revalidate_historical(role, record):
 def snapshot(run, out, revalidated):
     historical, prepared = archive.restore(archive.RUN2, archive.FIXTURE.read_bytes(), out / 'snapshot')
     run.evidence = historical.evidence
-    run.retrieval.registry = SimpleNamespace(items=run.evidence)
+    run.retrieval.registry.restore(run.evidence)
     run.retrieval.records = historical.retrieval.records
     historical_roles = {row.record.role: row for row in historical.specialists}
     allowed = Foundation if run.component == 'radiation' else (*Foundation, 'neurosurgery')

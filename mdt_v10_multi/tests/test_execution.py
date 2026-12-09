@@ -85,6 +85,8 @@ class ScriptedProvider:
 
 
 def config(**kwargs):
+    kwargs.setdefault('active_evidence', False)
+    kwargs.setdefault('external_tools', [])
     kwargs.setdefault('guideline_manifest', '/nonexistent/synthetic-test-manifest.json')
     kwargs.setdefault('budget_mode', 'bounded')
     kwargs.setdefault('upstream_interface', 'legacy')

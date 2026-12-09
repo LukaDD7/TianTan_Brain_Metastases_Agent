@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from mdt_v10.models import EvidenceItem, StrictModel
 from . import models as m
-from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
+from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis, CoordinationEvidence,
                            ChairMedicationIntent, OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
 
@@ -75,18 +75,22 @@ OUTPUT = {
     m.PharmacyDetails: ('reconciled_medications', 'checks', 'interactions', 'perioperative_conditions', 'monitoring'),
     **dict.fromkeys((m.ImagingAssessment, m.OncologyAssessment, m.MolecularAssessment,
                      m.NeurosurgeryAssessment, m.RadiationAssessment, m.PharmacyAssessment), SPECIALTY),
+    m.EvidenceQuery: ('query', 'provider', 'corpus_ids', 'external_terms', 'fallback_terms',
+                      'fallback_purpose', 'molecular', 'p_refs'),
+    m.EvidencePlan: ('queries',),
     m.EvidenceTask: ('role', 'query', 'provider', 'corpus_ids', 'external_terms', 'fallback_terms',
                      'fallback_purpose', 'molecular', 'p_refs'),
     m.MolecularEvidenceQuery: ('gene', 'alteration', 'tumor_type', 'partner'),
     m.Preparation: ('patient_findings', 'actual_medications', 'decision_gaps', 'evidence_tasks', 'limitations'),
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
     OverallAssessment: ('statement', 'p_refs', 'e_refs'),
-    ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys'),
+    ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys', 'p_refs', 'e_refs'),
+    CoordinationEvidence: ('p_refs', 'e_refs'),
     ChairMedicationIntent: ('name',),
     ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority',
                   'prerequisites', 'risks', 'alternatives', 'depends_on', 'coordination', 'components',
-                  'procedure'),
-    ChairAdoptedAction: ('action_key', 'adopt_judgment_key', 'depends_on', 'coordination'),
+                  'procedure', 'p_refs', 'e_refs', 'coordination_evidence'),
+    ChairAdoptedAction: ('action_key', 'adopt_judgment_key', 'depends_on', 'coordination', 'coordination_evidence'),
     UnresolvedIssue: ('missing_information', 'why_it_matters', 'how_to_obtain', 'responsible_specialty',
                       'decision_branch', 'action_keys'),
     ChairSynthesis: ('overall_assessment', 'specialist_dispositions', 'actions', 'unresolved_issues', 'no_action_reason'),
@@ -145,7 +149,7 @@ HANDOFF = {
     EvidenceItem: ('source_type', 'title', 'locator', 'excerpt', 'publication_date', 'id'),
 }
 
-STAGES = {'prepare': m.Preparation, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
+STAGES = {'prepare': m.Preparation, 'supplement_evidence': m.EvidencePlan, **m.SPECIALTY_MODELS, 'pharmacy_delta': m.PharmacyDeltaOutput,
           'orchestrator': ChairSynthesis, 'revise': m.DraftRevision,
           'evidence_auditor': m.AuditorOutput, 're_review': m.ReReviewOutput}
 
@@ -163,6 +167,9 @@ SCOPED_REVISION_INPUT = (*SOURCES, 'draft_to_revise', 'findings', 'pharmacy_chec
 SCOPED_RE_REVIEW_INPUT = (*AUDIT_INPUT, 'prior_findings', 'revision_edits', 'draft_sha256', 'prior_draft_sha256',
                           'prior_review', 'draft_defaults')
 PROMPT_FIELDS = {
+    'supplement_evidence': (*SOURCES, 'available_guidelines', 'available_providers', 'role_task',
+                            'retrieval_coverage', 'prepared', 'upstream_opinions', 'draft',
+                            'pharmacy_targets', 'pharmacy_checks', 'clinical_questions'),
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
     'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),

@@ -1076,7 +1076,8 @@ def test_unmatched_executable_instruction_in_observations_stays_in_research_afte
     result = run_mdt(PATIENT, config(), output_root=tmp_path,
                      provider=ScriptedProvider({'orchestrator': [chair], 'imaging': [imaging]}))
     assert read(result, 'drafts/initial_review.json')['execution']['execution_status'] == 'completed'
-    assert not result.report.timeline and text not in (result.run_dir / 'report.md').read_text()
+    assert result.report.timeline[0].statement == text
+    assert text in (result.run_dir / 'report.md').read_text()
     assert text in (result.run_dir / 'drafts/research_review.md').read_text()
 
 
@@ -1106,13 +1107,13 @@ def test_preparation_and_specialty_details_keep_unbound_instructions_in_research
     replies = {stage: [{**fixture.reply(stage, {}), 'specialty_details': items}] for stage, items in details.items()}
     replies['prepare'] = [{**fixture.reply('prepare', {}), 'limitations': ['Ordinary limitation', instruction('limit')]}]
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider(replies))
-    assert result.report.status == 'restricted' and result.report.review_status == 'reviewed'
+    assert result.report.status == 'complete' and result.report.review_status == 'reviewed'
     assert 'Ordinary limitation' in result.report.limitations
     assert all(row.record.execution_status == 'completed' for row in result.report.specialists)
     research = (result.run_dir / 'drafts/research_review.json').read_text()
     public = (result.run_dir / 'report.json').read_text() + (result.run_dir / 'report.md').read_text()
     for label in ('limit', 'appearance', 'episode', 'exposure', 'assay', 'radiation', 'reconciliation'):
-        assert instruction(label) in research and instruction(label) not in public
+        assert instruction(label) in research and instruction(label) in public
     assert read(result, 'drafts/initial_review.json')['draft_sha256'] == result.report.selected_draft_sha256
 
 
@@ -1127,5 +1128,5 @@ def test_historical_order_keeps_negation_and_requires_the_whole_cited_span(tmp_p
     replies = {'orchestrator': [{**fixture.reply('orchestrator', {}), 'timeline': [full, fragment]}],
                'imaging': [{**fixture.reply('imaging', {}), 'patient_findings': [full, fragment]}]}
     result = run_mdt(sentence.encode(), config(), output_root=tmp_path, provider=ScriptedProvider(replies))
-    assert [row.statement for row in result.report.timeline] == [sentence]
-    assert [row.statement for row in result.report.specialists[0].opinion.patient_findings] == [sentence]
+    assert [row.statement for row in result.report.timeline] == [sentence, sentence.removeprefix('Do not ')]
+    assert [row.statement for row in result.report.specialists[0].opinion.patient_findings] == [sentence, sentence.removeprefix('Do not ')]

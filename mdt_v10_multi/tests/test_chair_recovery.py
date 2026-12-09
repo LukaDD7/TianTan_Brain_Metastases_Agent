@@ -163,7 +163,7 @@ def test_dynamic_schema_limits_sources_and_judgment_keys_and_preserves_local_act
     assert 'enum' not in json.dumps(action['depends_on'])
     assert 'enum' not in json.dumps(schema['$defs']['UnresolvedIssue']['properties']['action_keys'])
     assert set(schema['$defs']['OverallAssessment']['properties']) == {'statement', 'p_refs', 'e_refs'}
-    assert {'p_refs', 'e_refs'}.isdisjoint(action)
+    assert {'p_refs', 'e_refs'} <= action.keys()
     for private_field in ('basis_refs', 'action_id', 'parameters',
                           'pharmacy_conditions', 'pharmacy_change', 'pharmacy_match'):
         assert f'"{private_field}"' not in json.dumps(schema)

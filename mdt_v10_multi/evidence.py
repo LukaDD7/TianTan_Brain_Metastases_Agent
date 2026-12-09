@@ -24,7 +24,7 @@ from mdt_v10.retrieval import LiveEvidenceProvider
 
 from .models import ClinicalRole, ERef, EvidenceTask, PRef, PublicPaper
 from . import transport
-from .validation import LocalError, task_problems
+from .validation import INLINE_REF, LocalError, is_verbatim_patient_statement, task_problems
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ LABEL_DRUGS = frozenset(get_args(LabelDrug)) | {
     'apixaban', 'rivaroxaban', 'warfarin', 'aspirin', 'clopidogrel', 'valproic acid',
     'mannitol', 'etoposide', 'prednisone', 'pantoprazole', 'folic acid',
     'fluorouracil', 'oxaliplatin', 'leucovorin calcium', 'cetuximab', 'panitumumab', 'regorafenib', 'fruquintinib',
+    'paclitaxel albumin-bound', 'tislelizumab-jsgr',
 }
 # Match verified generic names. Product brands and biosimilar suffixes keep
 # their own identities and do not fall back to a reference-product label.
@@ -56,8 +57,11 @@ LABEL_ALIASES = {
     '西妥昔单抗': 'cetuximab', '帕尼单抗': 'panitumumab', '瑞戈非尼': 'regorafenib',
     '呋喹替尼': 'fruquintinib', '左乙拉西坦': 'levetiracetam', '地塞米松': 'dexamethasone',
     '甘露醇': 'mannitol', '叶酸': 'folic acid',
+    'nab-paclitaxel': 'paclitaxel albumin-bound',
+    '白蛋白紫杉醇': 'paclitaxel albumin-bound', '白蛋白结合型紫杉醇': 'paclitaxel albumin-bound',
 }
-LABEL_GENERIC_NAMES = {'irinotecan': ('irinotecan', 'irinotecan hydrochloride')}
+LABEL_GENERIC_NAMES = {'irinotecan': ('irinotecan', 'irinotecan hydrochloride'),
+                       'paclitaxel albumin-bound': ('paclitaxel',)}
 ROUTES = {
     'oral': 'ORAL', 'po': 'ORAL', '口服': 'ORAL', 'intravenous': 'INTRAVENOUS', 'iv': 'INTRAVENOUS',
     '静脉': 'INTRAVENOUS', '静滴': 'INTRAVENOUS', '静脉输注': 'INTRAVENOUS', '静脉注射': 'INTRAVENOUS',
@@ -81,7 +85,7 @@ LABEL_SECTIONS = ('contraindications', 'drug_interactions', 'warnings_and_cautio
 
 
 class EvidenceAccess(StrictModel):
-    role: ClinicalRole | Literal['shared']
+    role: ClinicalRole | Literal['shared', 'orchestrator', 'evidence_auditor']
     provider: str
     query: str
     outcome: Literal['read', 'reused', 'search_hit_only', 'empty', 'not_applicable', 'read_failed', 'auth_failed', 'missing', 'not_attempted']
@@ -90,6 +94,7 @@ class EvidenceAccess(StrictModel):
     e_refs: list[ERef] = Field(default_factory=list)
     tool_indices: list[int] = Field(default_factory=list)
     p_refs: list[PRef] = Field(default_factory=list)
+    phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class EvidenceRegistry(BaselineRegistry):
@@ -380,7 +385,7 @@ class RunEvidence:
                                             lambda timeout: self.source.catalog(timeout_seconds=timeout))
         except (OSError, ValueError, KeyError, TypeError, BudgetExhausted, TimeoutError) as exc:
             self._append(EvidenceAccess(role='shared', provider='guideline', query='本地指南目录',
-                                        outcome='not_attempted' if isinstance(exc, BudgetExhausted) else 'read_failed',
+                                        outcome='not_attempted' if isinstance(exc, BudgetExhausted) else 'read_failed', phase='prepare',
                                         detail=type(exc).__name__))
         return self.catalog
 
@@ -388,12 +393,15 @@ class RunEvidence:
         if not (preparation.patient_findings or preparation.actual_medications or preparation.evidence_tasks
                 or preparation.decision_gaps or preparation.limitations):
             raise OutputValidationError('preparation requires a sourced finding, evidence plan, or explicit limitation')
-        known_ids = {item['corpus_id'] for item in visible_catalog}
-        problems = [issue for i, task in enumerate(preparation.evidence_tasks)
-                    for issue in task_problems(task.model_dump(), ('evidence_tasks', i), known_ids)]
+        self.validate_queries(preparation.evidence_tasks, visible_catalog, field='evidence_tasks')
+        return preparation
+
+    def validate_queries(self, queries, catalog, *, field='queries'):
+        known_ids = {item['corpus_id'] for item in catalog}
+        problems = [issue for i, task in enumerate(queries)
+                    for issue in task_problems(task.model_dump(), (field, i), known_ids)]
         if problems:
             raise LocalError(*problems)
-        return preparation
 
     def _append(self, record):
         self.records.append(record)
@@ -448,7 +456,7 @@ class RunEvidence:
                 cacheable = self.config.budget_mode != 'observe' or not isinstance(exc, OSError)
         row = EvidenceAccess(role=role, provider=provider, query=query, outcome=outcome, detail=detail, e_refs=ids,
                              tool_indices=list(range(start + 1, len(self.budget.tool_operations) + 1)), p_refs=list(p_refs),
-                             search_terms=list(search_terms))
+                             search_terms=list(search_terms), phase=phase)
         if new_source:
             self.save('sources/evidence.json', self.registry.items)
         if cacheable and key not in self.query_cache and outcome != 'not_attempted':
@@ -575,7 +583,7 @@ class RunEvidence:
         return [EvidenceCandidate(source_type='database', title='OncoKB variant annotation', locator=locator,
                                   excerpt=json.dumps(details, ensure_ascii=False, separators=(',', ':')))], 'read', None
 
-    def _task(self, task, phase):
+    def _task(self, task, phase, *, role=None):
         if task.provider == 'guideline':
             params = [normalized(task.query), sorted(task.corpus_ids), 1800]
             operation = self._local
@@ -585,13 +593,17 @@ class RunEvidence:
         else:
             params = [task.molecular.model_dump(mode='json') if task.molecular else None, sorted(task.p_refs)]
             operation = self._oncokb
-        row = self._record(task.role, task.provider, task.query, phase, lambda: operation(task, phase),
+        role = role or task.role
+        row = self._record(role, task.provider, task.query, phase, lambda: operation(task, phase),
                            params=params, p_refs=task.p_refs, search_terms=task.external_terms if task.provider == 'pubmed' else ())
         if task.provider == 'pubmed' and row.outcome == 'empty' and task.fallback_terms:
             alternate = task.model_copy(update={'external_terms': task.fallback_terms, 'fallback_terms': [],
                                                 'query': task.fallback_purpose, 'fallback_purpose': None})
-            return self._task(alternate, phase)
+            return self._task(alternate, phase, role=role)
         return row
+
+    def supplement(self, role, phase, plan):
+        return {ref for query in plan.queries for ref in self._task(query, phase, role=role).e_refs}
 
     def retrieve(self, phase, roles, tasks):
         # Give each role one first read before supplementary tasks use phase capacity.
@@ -620,6 +632,11 @@ class RunEvidence:
         names_query = ' OR '.join(f'openfda.generic_name.exact:"{name.upper()}"' for name in names_allowed)
         params = {'search': f'({names_query}) AND openfda.route.exact:"{route}"',
                   'limit': 12, 'sort': 'effective_time:desc'}
+        if drug == 'paclitaxel albumin-bound':
+            params['search'] += ' AND dosage_forms_and_strengths:"albumin-bound"'
+        if self.knowledge_cutoff:
+            end = self.knowledge_cutoff.strftime('%Y%m%d')
+            params['search'] += f' AND effective_time:[19000101 TO {end}]'
         try:
             response = self.source._public_get('openfda_label_read', 'https://api.fda.gov/drug/label.json', params,
                                               HTTPBudget(self.budget, phase))
@@ -643,6 +660,10 @@ class RunEvidence:
                 continue
             label_form = label.get('dosage_forms_and_strengths', [])
             form_text = ' '.join(label_form)
+            if drug in {'paclitaxel', 'paclitaxel albumin-bound'}:
+                albumin_bound = 'albumin-bound' in normalized(form_text)
+                if albumin_bound != (drug == 'paclitaxel albumin-bound') or not form_text.strip():
+                    continue
             if not matches_label_form(formulation, form_text):
                 continue
             sections = []
@@ -664,7 +685,7 @@ class RunEvidence:
                                       excerpt=identity_line + '\n\n' + '\n\n'.join(sections), publication_date=published)], 'read', None
         return [], 'not_applicable' if labels else 'empty', '未读到匹配成分、途径、制剂和时间范围的适用版本。'
 
-    def labels(self, targets):
+    def labels(self, targets, *, phase='oncology_pharmacy'):
         seen = set()
         for target in targets:
             for component in target.components:
@@ -673,19 +694,30 @@ class RunEvidence:
                 if scope in seen:
                     continue
                 seen.add(scope)
-                self._record('oncology_pharmacy', 'openfda', component.name, 'oncology_pharmacy',
-                             lambda: self._label(component, 'oncology_pharmacy'),
+                self._record('oncology_pharmacy', 'openfda', component.name, phase,
+                             lambda: self._label(component, phase),
                              params=[*scope[:-1], 'US label', LABEL_SECTIONS, 450], p_refs=target.p_refs)
 
     def view(self, role, upstream=()):
         # The handoff catalog also names pharmacy types, which depend on evidence retrieval.
         from .fields import handoff_dump
 
+        def references(node):
+            if isinstance(node, dict):
+                for field, child in node.items():
+                    if field != 'statement' or not is_verbatim_patient_statement(node, self.patient_sources):
+                        yield from references(child)
+            elif isinstance(node, list):
+                for child in node:
+                    yield from references(child)
+            elif isinstance(node, str):
+                yield from INLINE_REF.findall(node)
+
         identifiers = {ref for row in self.records if row.role in {'shared', role} for ref in row.e_refs}
         for item in upstream:
             if item.opinion is not None:
                 visible = handoff_dump(item.opinion, exclude_none=True, exclude_defaults=True)
-                identifiers.update(re.findall(r'(?<![A-Za-z0-9])E\d{4}(?![A-Za-z0-9])', json.dumps(visible, ensure_ascii=False)))
+                identifiers.update(set(item.record.e_refs).intersection(references(visible)))
         return [item for item in self.registry.items if item.id in identifiers]
 
     def coverage(self, role=None):

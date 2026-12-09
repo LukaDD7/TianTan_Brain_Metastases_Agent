@@ -49,6 +49,7 @@ class Limits:
 
 LIMITS = {
     'prepare': Limits(16_000, 3_000, 12, 4),
+    'supplement_evidence': Limits(48_000, 3_000),
     **dict.fromkeys(('imaging', 'primary_oncology', 'molecular_pathology'), Limits(24_000, 5_000, 8, 4)),
     **dict.fromkeys(('neurosurgery', 'radiation'), Limits(32_000, 5_000, 8, 3)),
     'oncology_pharmacy': Limits(36_000, 6_000, 12, 5),
@@ -87,6 +88,9 @@ class MultiConfig(RunConfig):
     model_name: str = KIMI_PRO
     budget_mode: Literal['observe', 'bounded', 'governed'] = 'observe'
     upstream_interface: Literal['focused', 'legacy'] = 'focused'
+    active_evidence: bool = True
+    reasoning_effort: Literal['low', 'high', 'max'] | None = 'high'
+    external_tools: list[Literal['pubmed', 'label', 'oncokb']] = Field(default_factory=lambda: ['pubmed', 'label'])
     max_model_requests: int = Field(default=22, ge=1, le=80)
     max_physical_requests: int = Field(default=30, ge=1, le=80)
     max_recovery_requests: int = Field(default=6, ge=0, le=22)

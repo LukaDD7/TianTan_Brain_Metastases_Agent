@@ -25,6 +25,8 @@ class ChairDisposition(StrictModel):
     rationale: ChairNarrative = Field(description='说明接受、修正或暂缓该专科判断的病例理由。')
     difference: ChairNarrative | None = Field(default=None, description='有实质跨科分歧时说明差异。存在关联判断键时填写。')
     related_judgment_keys: list[JudgmentKey] = Field(default_factory=list)
+    p_refs: list[PRef] = Field(default_factory=list, description='支持新增病例判断的 P。')
+    e_refs: list[ERef] = Field(default_factory=list, description='支持新增证据判断的 E。')
 
     @model_validator(mode='after')
     def difference_has_participants(self):
@@ -35,10 +37,16 @@ class ChairDisposition(StrictModel):
         return self
 
 
+class CoordinationEvidence(StrictModel):
+    p_refs: list[PRef] = Field(default_factory=list)
+    e_refs: list[ERef] = Field(default_factory=list)
+
+
 class CoordinatedAction(StrictModel):
     action_key: SemanticKey
     depends_on: list[SemanticKey] = Field(default_factory=list)
     coordination: ChairNarrative | None = Field(default=None, description='用一句临床正文说明前置结果如何影响下一步。')
+    coordination_evidence: CoordinationEvidence | None = None
 
     @model_validator(mode='after')
     def dependency_has_coordination(self):
@@ -63,6 +71,8 @@ class ChairAction(CoordinatedAction):
     alternatives: list[str] = Field(default_factory=list)
     components: list[ChairMedicationIntent] = Field(default_factory=list)
     procedure: ChairNarrative | None = Field(default=None, description='填写会影响该决策的完整操作名称。')
+    p_refs: list[PRef] = Field(default_factory=list, description='支持本病例采取此行动的 P。')
+    e_refs: list[ERef] = Field(default_factory=list, description='直接支持本行动的外部原文。')
 
 
 class ChairAdoptedAction(CoordinatedAction):

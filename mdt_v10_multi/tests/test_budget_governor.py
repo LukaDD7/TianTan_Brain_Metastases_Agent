@@ -185,7 +185,7 @@ def test_governed_complete_workflow_covers_conditional_recovery_and_review(tmp_p
                            chair_interface='legacy')
     gateway = WorkflowGateway(monkeypatch, add_chair_target)
     result = run_fixture(tmp_path, settings=settings)
-    assert result.report.status == 'restricted'
+    assert result.report.status == 'complete'
     assert [call['stage'] for call in json.loads((result.run_dir / 'execution.json').read_text())['model_calls']] == [
         'prepare', 'imaging', 'primary_oncology', 'molecular_pathology', 'neurosurgery', 'radiation',
         'oncology_pharmacy', 'orchestrator', 'pharmacy_delta', 'evidence_auditor', 'revise', 're_review']
@@ -258,7 +258,7 @@ def test_budget_failure_cannot_become_a_negative_clinical_review(tmp_path):
     result = run_mdt(PATIENT, settings, output_root=tmp_path, provider=provider)
     auditor = next(row for row in result.stages if row.stage == 'evidence_auditor')
     assert auditor.execution_status in {'failed', 'not_attempted'}
-    assert result.report.review_status == 'unavailable' and result.report.decision is None
+    assert result.report.review_status == 'unavailable' and result.report.decision is not None
     assert result.report.audit_findings is None and not result.report.clinical_approval
 
 

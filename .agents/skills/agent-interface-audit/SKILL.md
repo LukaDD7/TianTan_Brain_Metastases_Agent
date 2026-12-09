@@ -9,7 +9,7 @@ description: Audit and implement agent-facing contracts when creating or changin
 
 For semantic failures, start with the task and clinical guidance in the prompt or runtime skill, then inspect the context and interface the model sees, then consider model and inference strategy. Change runtime logic when an engineering responsibility or a reliable safety boundary calls for it. Fix confirmed deterministic defects directly, including broken timeouts, ineffective capacity changes, incorrect state transitions and lost bindings.
 
-Improve the quality of the task description. Remove conflicting or repeated instructions, explain reusable reasoning methods and keep examples applicable across cases. Give the agent the actual sources it needs to distinguish facts, inferences and missing information, judge evidence applicability and revise a clinical finding. Avoid one-off checks, new required fields and clinical rules driven by a single failure. The runtime still owns deterministic binding, assembly, state, traceability and release safeguards, with independent review for clinical meaning.
+Improve the quality of the task description. Remove conflicting or repeated instructions, explain reusable reasoning methods and keep examples applicable across cases. Give the agent the actual sources it needs to distinguish facts, inferences and missing information, judge evidence applicability and revise a clinical finding. Avoid one-off checks, new required fields and clinical rules driven by a single failure. The runtime owns deterministic binding, assembly, state, authorized access and traceability. Independent review evaluates factual fidelity, evidence applicability and clinical judgment. Keep conditional and competing paths visible to clinicians with their prerequisites, risks and specific review findings. Clinical decisions belong to the treating team.
 
 This skill guides the coding agent. Verify that any changed clinical prompt or runtime skill is present in the actual first-answer and repair requests. Compare saved replies with an authorized live recheck when evaluating a semantic change.
 
@@ -21,7 +21,7 @@ This skill guides the coding agent. Verify that any changed clinical prompt or r
 4. **Allocate responsibility.** Assign evidence interpretation, tradeoffs and uncertainty to the agent. Assign identity, reference resolution, structural assembly, state transitions, deterministic checks and defaults to the runtime. Identify safety decisions that require independent review.
 5. **Design the boundary.** Sketch the semantic input and output, request-local vocabulary, canonical object and persisted receipt. Use one authority for the allowed values. Attach references to their objects. Bind replies to the originating request outside the agent payload. Specify how stored older records are read.
 6. **Audit failure and recovery.** Separate field, item, dependent-object, whole-output and safety failures. Collect independent issues before retry. For related fields, edit the smallest complete semantic unit. Specify which siblings survive, when quarantine is safe, which errors must reject the submission and where the original is retained.
-7. **Implement and verify.** Reproduce the observed failure with the saved reply or an authorized live synthetic call. Add focused regression cases for the changed boundary and verify downstream publication. Compare the original with the merged result outside the permitted scope. Distinguish original replies, reconstructed fixtures, and live results. Iterate as evidence arrives.
+7. **Implement and verify.** Reproduce the observed failure with the saved reply or an authorized live synthetic call. Add focused regression cases for the changed boundary and verify downstream report and the visibility of review findings. Compare the original with the merged result outside the permitted scope. Distinguish original replies, reconstructed fixtures, and live results. Iterate as evidence arrives.
 8. **Report.** Name the observed leakage and former owner, the new wire and storage contracts, code changes, evidence from tests and replay, and outstanding risks or domain acceptance. Record the effect on valid content and the reasons for rejections.
 
 ## Review checklist
@@ -47,7 +47,7 @@ Compare each role's reviewed field list against canonical fields, nested types, 
 
 ## Transport Boundary Audit
 
-Trace scheduling, HTTP dispatch, response parsing, structural repair and independent review. Record observed phases, cause types, errno, status, safe response metadata and missing usage. Exercise relevant failure paths and concurrent runs when a change affects them. Keep the original dossier, current draft and matching review identifiable through the final publication decision.
+Trace scheduling, HTTP dispatch, response parsing, structural repair and independent review. Record observed phases, cause types, errno, status, safe response metadata and missing usage. Exercise relevant failure paths and concurrent runs when a change affects them. Keep the original dossier, current draft and matching review identifiable in the clinician-facing report.
 
 ## Retry / Idempotency Audit
 

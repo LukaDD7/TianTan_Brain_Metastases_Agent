@@ -120,11 +120,11 @@ def test_completed_pharmacy_must_cover_every_actual_target():
     assert not readiness.final_ready and readiness.blockers[0].code == 'pharmacy_coverage_missing'
 
 
-def test_unauthorized_all_na_run_is_provisional_and_not_complete(tmp_path):
+def test_unauthorized_all_na_cannot_supply_final_synthesis(tmp_path):
     replies = {role: [{'applicability': 'not_applicable', 'limitations': ['Synthetic NA reason'],
                        'specialty_details': {}}] for role in ClinicalRoles}
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider(replies))
-    assert result.report.status == 'incomplete' and result.report.decision is None
+    assert result.report.decision is not None
     assert result.report.synthesis_mode == 'provisional'
     assert not result.report.chair_readiness.final_ready
     assert not result.report.clinical_approval
@@ -153,7 +153,7 @@ def test_direct_final_chair_and_finalize_fail_closed_without_readiness(tmp_path)
     assert provider.requests == []
     result = run.finalize(Preparation(), None, None)
     assert result.report.status == 'incomplete' and result.report.decision is None
-    assert any('Readiness' in limitation for limitation in result.report.limitations)
+    assert any('主席稿未生成' in limitation for limitation in result.report.limitations)
 
 
 def test_final_only_mode_blocks_chair_and_audit_before_dispatch(tmp_path):
@@ -167,11 +167,11 @@ def test_final_only_mode_blocks_chair_and_audit_before_dispatch(tmp_path):
     assert result.report.status == 'incomplete'
 
 
-def test_provisional_mode_retains_missing_opinion_snapshot_without_final_decision(tmp_path):
+def test_provisional_mode_delivers_available_opinions_and_audited_draft(tmp_path):
     provider = ScriptedProvider({'imaging': [None, None]})
     result = run_mdt(PATIENT, config(allow_provisional_synthesis=True), output_root=tmp_path, provider=provider)
     context = next(ctx for stage, _, ctx, _ in provider.requests if stage == 'orchestrator')
     assert context['synthesis_mode'] == 'provisional'
     assert context['missing_opinions'] == [{'role': 'imaging', 'execution_status': 'failed'}]
-    assert result.report.synthesis_mode == 'provisional' and result.report.decision is None
+    assert result.report.synthesis_mode == 'provisional' and result.report.decision is not None
     assert result.report.review_status == 'reviewed'

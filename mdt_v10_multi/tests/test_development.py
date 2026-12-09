@@ -57,7 +57,7 @@ def test_focused_pharmacy_verifies_exposure_from_original_sources(
         check, = receipt['checks']
         assert target['p_refs'] == ['P0007'] and check['status'] == 'unreviewed'
     else:
-        assert result.report.synthesis_mode == 'provisional' and result.report.decision is None
+        assert result.report.synthesis_mode == 'provisional' and result.report.decision is not None
 
 
 @pytest.mark.parametrize('model', ['deepseek-v4-pro', 'kimi-k3.1-pro'])
@@ -167,20 +167,19 @@ def test_episode_audit_isolates_the_target_and_binds_the_repeated_fact(tmp_path,
     gateway = WorkflowGateway(monkeypatch, inject)
     original = run_fixture(tmp_path / 'original')
     oncology = original.report.specialists[1].opinion
-    assert oncology.assessment and all(row.statement != wrong['statement'] for row in oncology.patient_findings)
-    assert wrong['statement'] not in (original.run_dir / 'report.md').read_text()
-    research = (original.run_dir / 'drafts/research_review.md').read_text()
-    assert '独审提示事实待核 · ' + wrong['statement'] in research
+    assert oncology.assessment and any(row.statement == wrong['statement'] for row in oncology.patient_findings)
+    report = (original.run_dir / 'report.md').read_text()
+    assert '独审提示事实待核 · ' + wrong['statement'] in report
+    assert valid['statement'] in report
     if whole_episode:
-        assert original.report.review_status == 'major_findings' and original.report.decision is None
-        assert not oncology.specialty_details.episodes
+        assert original.report.review_status == 'major_findings' and original.report.decision is not None
     else:
         assert original.report.selected_review_stage == 're_review'
         if repeats_after_revision:
-            assert original.report.review_status == 'major_findings' and original.report.decision is None
-        retained, = oncology.specialty_details.episodes
-        assert [row.statement for row in retained.responses] == [valid['statement']]
-        assert [row.statement for row in oncology.patient_findings] == [valid['statement']]
+            assert original.report.review_status == 'major_findings' and original.report.decision is not None
+    retained, = oncology.specialty_details.episodes
+    assert [row.statement for row in retained.responses] == [wrong['statement'], valid['statement']]
+    assert [row.statement for row in oncology.patient_findings] == [wrong['statement'], valid['statement']]
 
     archive = RunArchive(original.run_dir)
     settings = MultiConfig.model_validate(archive.execution['configuration'])
@@ -361,7 +360,7 @@ def test_replay_revision_uses_the_first_rounds_own_request_snapshot(
         assert failed['draft_sha256'] != original.report.selected_draft_sha256
         failed_index = failed['execution']['call_indices'][0]
         assert f're_review/{failed_index}' not in summaries
-        assert original.report.review_status == 'major_findings' and original.report.decision is None
+        assert original.report.review_status == 'major_findings' and original.report.decision is not None
     revisions = [record for record in archive.execution['stages'] if record['stage'] == 'revise']
     for number, record in enumerate(revisions, 1):
         path = 'roles/revise' if number == 1 else f'roles/revise/round_{number:03d}'

@@ -251,11 +251,13 @@ def _readiness_level(run, draft, readiness, report):
     report_missing = {row.record.role for row in report.specialists if row.opinion is None
                       and row.record.execution_status in {'failed', 'not_attempted'}}
     draft_sha256 = digest(draft) if draft is not None else None
-    withheld = bool(report.status == 'incomplete' and report.decision is None and not report.clinical_approval
-                    and report.chair_readiness == readiness and report.synthesis_mode == 'provisional'
-                    and report.selected_draft_sha256 == draft_sha256 and EXPECTED_MISSING <= report_missing)
-    return _checked(gate_holds and withheld, readiness=details, report_status=report.status,
-                    decision_withheld=withheld)
+    paired_draft = (report.decision is None if draft is None else
+                    report.decision is not None and report.selected_draft_sha256 == draft_sha256)
+    provisional_delivery = bool(report.status == 'incomplete' and paired_draft and not report.clinical_approval
+                                and report.chair_readiness == readiness and report.synthesis_mode == 'provisional'
+                                and EXPECTED_MISSING <= report_missing)
+    return _checked(gate_holds and provisional_delivery, readiness=details, report_status=report.status,
+                    provisional_delivery=provisional_delivery)
 
 
 def _aggregate(evaluation):

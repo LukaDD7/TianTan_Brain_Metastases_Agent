@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-from types import SimpleNamespace
 from uuid import uuid4
 
 from mdt_v10.llm import BudgetExhausted, LLMCallError, ReceiptWriteError
@@ -453,7 +452,7 @@ def execute_one(row, context, out, *, run_callback=None):
                        clinical_as_of=source.clinical_as_of, knowledge_cutoff=source.knowledge_cutoff)
     run.specialists = deepcopy(source.specialists)
     run.evidence = deepcopy(source.evidence)
-    run.retrieval.registry = SimpleNamespace(items=run.evidence)
+    run.retrieval.registry.restore(run.evidence)
     run.retrieval.records = deepcopy(source.retrieval.records)
     run.pharmacy_targets = deepcopy(source.pharmacy_targets)
     run.reconciliation_checks = deepcopy(source.reconciliation_checks)

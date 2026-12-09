@@ -138,7 +138,61 @@ class RunArchive:
         run.write(f'{directory}/record.json', reused)
         return reused
 
-    def restore(self, run, stage, *, replay):
+    def planner_archive(self, role):
+        # Continued runs keep the original specialist record but have no planner call of their own for it.
+        archive = self
+        seen = {archive.path}
+        while (origin := archive.execution.get('origin')) and role in origin['reused_outputs']:
+            record = archive.first_role_record(role)
+            if record is None or record['call_indices'] or record['output_sha256'] != origin['reused_outputs'][role]:
+                raise ValueError('reused specialist record differs from its archive origin')
+            parent = RunArchive(Path(origin['path']))
+            previous = parent.first_role_record(role)
+            if (parent.path in seen or parent.execution['run_id'] != origin['run_id']
+                    or parent.execution['source_sha256'] != origin['source_sha256']
+                    or any(parent.execution[key] != archive.execution[key]
+                           for key in ('input_sha256', 'clinical_as_of', 'knowledge_cutoff'))
+                    or previous is None or {**previous, 'call_indices': []} != record):
+                raise ValueError('reused specialist does not match its originating execution')
+            seen.add(parent.path)
+            archive = parent
+        return archive
+
+    def preceding_retrieval(self, role, access):
+        # The planner is dispatched after preparation reads and before its own reads.
+        archive = self.planner_archive(role)
+        occurrence = 0
+        for record in archive.execution['stages']:
+            if record['stage'] != 'supplement_evidence':
+                continue
+            occurrence += 1
+            if record['role'] != role or not record['call_indices']:
+                continue
+            index = record['call_indices'][0]
+            calls = archive.execution['model_calls']
+            if not 1 <= index <= len(calls) or calls[index - 1]['stage'] != 'supplement_evidence':
+                raise ValueError('archived evidence plan does not match the dispatch ledger')
+            base = 'roles/supplement_evidence' + (f'/round_{occurrence:03d}' if occurrence > 1 else '')
+            if archive.read(f'{base}/record.json') != record:
+                raise ValueError('archived evidence plan differs from the stage record')
+            request = archive.read(f'{base}/request_1.json')
+            prompt = request['prompt']
+            if hashlib.sha256(prompt.encode()).hexdigest() != calls[index - 1]['prompt_sha256']:
+                raise ValueError('archived evidence plan prompt differs from the dispatch')
+            view = json.loads(prompt.partition(INPUT_SEPARATOR)[2])
+            if view['role_task'] != role:
+                continue
+            size = len(view['retrieval_coverage'])
+            visible = [row for row in access if row['role'] in {'shared', role}][:size]
+            keys = ('role', 'provider', 'query', 'outcome', 'search_terms', 'detail', 'e_refs')
+            coverage = [{key: row[key] for key in keys if row.get(key) is not None} for row in visible]
+            if coverage != view['retrieval_coverage']:
+                raise ValueError('archived evidence planner coverage differs from its retrieval prefix')
+            retained = {id(row) for row in visible}
+            return [row for row in access if row['role'] != role or id(row) in retained]
+        return access
+
+    def restore(self, run, stage, *, replay, requested):
         if (run.input_sha256 != self.execution['input_sha256']
                 or run.clinical_as_of != self.execution['clinical_as_of']
                 or run.knowledge_cutoff != self.execution['knowledge_cutoff']
@@ -163,13 +217,49 @@ class RunArchive:
         else:
             evidence = None
         if not replay:
+            for role in requested:
+                if role in roles and role in SPECIALTY_MODELS:
+                    access = self.preceding_retrieval(role, access)
             # A role can start its model request only after its retrieval has finished.
             finished = {row['stage'] for key in ('stages', 'model_calls') for row in self.execution[key]}
             if finished.intersection(SPECIALTY_MODELS):
                 finished.add('shared')
             roles.intersection_update(finished)
-        run.retrieval.records = [EvidenceAccess.model_validate({**row, 'tool_indices': []})
-                                 for row in access if row['role'] in roles]
+        # Chair, Delta and Auditor may add evidence after the specialist handoff.
+        # Restore only what was delivered in the selected prefix or replay request.
+        late_stages = set()
+        if stage in {'evidence_auditor', 'revise'}:
+            late_stages.update({'orchestrator', 'pharmacy_delta'})
+        if stage == 'revise' or (replay and stage == 'evidence_auditor'):
+            late_stages.add('evidence_auditor')
+        if replay:
+            late_stages.add(stage)
+        late_refs = set()
+        for row in self.execution['stages']:
+            if row['stage'] in late_stages:
+                late_refs.update(row.get('e_refs', ()))
+            if row['stage'] == 'evidence_auditor':
+                break  # Delta and evidence added in later revision rounds are a different snapshot.
+        if replay:
+            request, _ = self.first_reply(stage)
+            context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+            late_refs.update(item['id'] for item in context.get('evidence', ()))
+        receipt_refs = {ref for row in access for ref in row['e_refs']}
+        if not late_refs <= receipt_refs:
+            raise ValueError('archived stage evidence lacks a retrieval receipt')
+        allowed_phases = set(prefix) | set(Foundation) | set(Local)
+        if replay:
+            allowed_phases.add(stage)
+        def early_receipt(row):
+            return row['role'] in roles and (not row.get('phase') or row['phase'] in allowed_phases)
+
+        run.retrieval.records = [
+            EvidenceAccess.model_validate({**row, 'tool_indices': [],
+                                           'e_refs': row['e_refs'] if early_receipt(row) else refs})
+            for row in access
+            if (refs := [ref for ref in row['e_refs'] if ref in late_refs
+                         and (not row.get('phase') or row['phase'] in late_stages)]) or early_receipt(row)
+        ]
         visible_ids = {ref for row in run.retrieval.records for ref in row.e_refs}
         if visible_ids:
             if evidence is None:
@@ -246,9 +336,13 @@ class RunArchive:
         preceding = self.execution['stages']
         chair_position = next(i for i, row in enumerate(preceding) if row['stage'] == 'orchestrator')
         effective = chair
-        for occurrence, row in enumerate(preceding[chair_position + 1:], 1):
+        occurrence = 0
+        for row in preceding[chair_position + 1:]:
+            if row['stage'] == 'supplement_evidence':
+                continue
             if row['stage'] != 'pharmacy_delta':
                 break
+            occurrence += 1
             directory = 'roles/pharmacy_delta' + (f'/round_{occurrence:03d}' if occurrence > 1 else '')
             delta, delta_record = self.role_output(directory, row, PharmacyDeltaOutput)
             subject = chair if delta_record.draft_sha256 == record.output_sha256 else effective
@@ -444,7 +538,8 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
     run.execution_kind = 'offline_replay' if replay else 'continued' if continuation else 'component_live'
     run.active_stage = stage
     try:
-        prepared, restored = archive.restore(run, stage, replay=replay) if archive else (None, set())
+        sequence = INITIAL_STAGES[INITIAL_STAGES.index(stage):] if continuation else (stage,)
+        prepared, restored = archive.restore(run, stage, replay=replay, requested=sequence) if archive else (None, set())
         initial = archive.initial_draft(run, replay=replay) if stage in {'evidence_auditor', 'revise'} else None
         prior = archive.initial_review(initial, replay=replay) if stage == 'revise' else None
         if stage == 'evidence_auditor' and not replay:
@@ -464,7 +559,6 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
                     raise ValueError('archived revision references differ from the original draft binding')
                 run.revision_reference_prefix = label.removesuffix('report')
             restored.update({'shared', *SPECIALTY_MODELS})  # All evidence in a replay comes from the archive.
-        sequence = INITIAL_STAGES[INITIAL_STAGES.index(stage):] if continuation else (stage,)
         result = run.execute(requested=sequence, prepared=prepared, initial=initial, component=not continuation,
                              archived_retrieval=restored, prepare_catalog=catalog, prior_review=prior)
         return run.run_dir, result

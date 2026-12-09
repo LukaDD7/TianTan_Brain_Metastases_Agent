@@ -4,7 +4,6 @@ from mdt_v10_multi.budget import MultiConfig
 from mdt_v10_multi.chair_schema import ChairSynthesis
 from mdt_v10_multi.models import MDTDraft
 from mdt_v10_multi.pipeline import digest, run_mdt
-from mdt_v10_multi.safety import retain_linked_actions, retain_unrelated_prose
 from test_execution import PATIENT, ScriptedProvider, config, read
 
 
@@ -57,7 +56,8 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert context['prepared']['patient_findings'] == [provider.fact()]
     definitions = schema.model_json_schema()['$defs']
     fields = definitions['ChairAction']['properties']
-    assert {'p_refs', 'e_refs', 'basis_refs', 'parameters', 'pharmacy_change'}.isdisjoint(fields)
+    assert {'basis_refs', 'parameters', 'pharmacy_change'}.isdisjoint(fields)
+    assert {'p_refs', 'e_refs'} <= fields.keys()
     assert 'ChairAdoptedAction' not in definitions
     upstream = context['upstream_opinions'][0]['opinion']['assessment'][0]
     assert upstream['judgment_key'] == context['independent_judgments'][0]['judgment_key']
@@ -83,8 +83,8 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert review['run_id'] == result.run_dir.name
     assert result.report.chair_readiness.final_ready
     assert result.report.review_status == 'reviewed'
-    assert result.report.status == 'restricted'
-    assert result.report.decision is None
+    assert result.report.status == 'complete'
+    assert result.report.decision is not None
     research = read(result, 'drafts/research_review.json')
     assert research['decision']['actions'][0]['action_id'] == 'A1'
     assert research['timeline'] == research['decision']['timeline']
@@ -95,22 +95,13 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert not result.report.clinical_approval
 
 
-@pytest.mark.parametrize(('variant', 'visible'), [
-    ('withheld_dependent', ['A1', 'A4']),
-    ('withheld_prerequisite', ['A4']),
-    ('repeated_action_in_gap', ['A4']),
-    ('unsafe_gap', ['A4']),
-    ('unsafe_sequence', ['A1', 'A4']),
-    ('disputed_sequence', ['A1', 'A4']),
-    ('repeated_action_in_sequence', ['A1']),
-    ('rewritten_sequence', ['A1', 'A4']),
-    ('rewritten_gap', ['A1', 'A4']),
-])
-def test_semantic_publication_preserves_required_conditions(tmp_path, variant, visible):
+@pytest.mark.parametrize('variant', ['withheld_dependent', 'withheld_prerequisite', 'repeated_action_in_gap',
+    'unsafe_gap', 'unsafe_sequence', 'disputed_sequence', 'repeated_action_in_sequence',
+    'rewritten_sequence', 'rewritten_gap'])
+def test_semantic_report_preserves_candidates_conditions_and_sequence(tmp_path, variant):
     second_action = 'Review interval marker changes.'
     unsafe_instruction = 'Prescribe the unverified fixture intervention.'
     condition = 'Document the original acquisition method before interpreting the marker.'
-
     class PublicationProvider(SemanticChairProvider):
         def reply(self, stage, context):
             if stage == 'prepare':
@@ -204,54 +195,19 @@ def test_semantic_publication_preserves_required_conditions(tmp_path, variant, v
                      output_root=tmp_path, provider=PublicationProvider())
     report = read(result, 'report.json')
     research = read(result, 'drafts/research_review.json')
-    revised = read(result, 'drafts/revision.json')
-    assert report['status'] == 'restricted' and report['review_status'] == 'reviewed'
+    selected_name = 'revision' if report['selected_review_stage'] == 're_review' else 'initial'
+    revised = read(result, f'drafts/{selected_name}.json')
+    assert report['status'] == 'complete' and report['review_status'] == 'reviewed'
     assert report['selected_draft_sha256'] == digest(revised)
     assert [row['action_id'] for row in research['decision']['actions']] == ['A1', 'A2', 'A3', 'A4']
-    expected_gap_links = ['A2', 'A1'] if variant == 'rewritten_gap' else ['A1', 'A2']
+    expected_gap_links = ['A2', 'A1'] if variant == 'rewritten_gap' and selected_name == 'revision' else ['A1', 'A2']
     assert research['decision']['decision_gaps'][0]['action_ids'] == expected_gap_links
-    assert [row['action_id'] for row in report['decision']['actions']] == visible
-    assert not report['decision']['sequence']
-    if variant == 'disputed_sequence':
-        assert any('行动时序涉及独立审核指出的事实问题' in item for item in report['limitations'])
-        assert research['decision']['sequence'][0]['action_ids'] == ['A2', 'A1']
+    assert report['decision'] == research['decision']
+    assert report['decision']['sequence'] == revised['sequence']
+    assert report['decision']['decision_gaps'] == revised['decision_gaps']
     rendered = (result.run_dir / 'report.md').read_text()
-    assert unsafe_instruction not in rendered and second_action not in rendered
-    if 'A1' in visible:
-        assert report['decision']['decision_gaps'] == [{**revised['decision_gaps'][0], 'action_ids': ['A1']}]
-        assert revised['decision_gaps'][0]['decision_branch'].rstrip('.') in rendered
-    else:
-        assert not report['decision']['decision_gaps']
-
-
-def test_identifiers_do_not_count_as_withheld_treatment_mentions():
-    draft = MDTDraft.model_validate({
-        'current_status': [{'statement': 'The independent finding is supported.', 'e_refs': ['E0002']}],
-        'actions': [
-            {'action_id': action_id, 'action': description, 'rationale': 'Clarify the source.',
-             'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001'], 'procedure': procedure}
-            for action_id, description, procedure in (
-                ('A1', 'Retrieve the original report.', None),
-                ('A2', 'Compare the verified observations.', None),
-                ('A3', 'Evaluate the unverified intervention.', 'E0002'),
-                ('A4', 'Evaluate the separate unverified intervention.', 'A1'),
-            )
-        ],
-        'sequence': [{'statement': 'Compare once the original report is available.',
-                      'action_ids': ['A2', 'A1'], 'e_refs': ['E0002']}],
-        'decision_gaps': [{'missing_information': 'The original acquisition date.',
-                           'why_it_matters': 'It identifies the interval.',
-                           'how_to_obtain': 'Retrieve the signed report.',
-                           'responsible_specialty': 'Imaging',
-                           'decision_branch': 'Compare when the date has been verified.',
-                           'action_ids': ['A1', 'A2']}],
-    })
-    links = {('sequence', 0), ('decision_gaps', 0)}
-    visible, gaps = retain_linked_actions(draft, draft.actions[:2], {}, chair_links=links)
-    assert visible == draft.actions[:2] and gaps == draft.decision_gaps
-    unsafe = draft.sequence[0].model_copy(update={'statement': 'Proceed with E0002 after retrieval.'})
-    assert retain_unrelated_prose(draft.sequence + [unsafe], draft.actions[2:], {}) == draft.sequence
-    assert retain_unrelated_prose(draft.current_status, draft.actions[2:], {}) == draft.current_status
+    assert second_action in rendered
+    assert revised['decision_gaps'][0]['decision_branch'].rstrip('.') in rendered
 
 
 def test_inherited_timeline_accepts_the_same_short_observations_as_prepare(tmp_path):
@@ -271,7 +227,7 @@ def test_inherited_timeline_accepts_the_same_short_observations_as_prepare(tmp_p
 
 
 @pytest.mark.parametrize('decision_finding', [True, False])
-def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path, decision_finding):
+def test_timeline_fact_finding_flags_only_the_inherited_observation(tmp_path, decision_finding):
     class DisputedObservationProvider(SemanticChairProvider):
         def reply(self, stage, context):
             output = super().reply(stage, context)
@@ -316,17 +272,18 @@ def test_timeline_fact_finding_withholds_only_the_inherited_observation(tmp_path
                      provider=DisputedObservationProvider())
     assert result.report.review_status == 'major_findings'
     imaging, oncology = [section.opinion for section in result.report.specialists[:2]]
-    assert [row.anatomical_compartment for row in imaging.patient_findings] == ['Left']
+    assert [row.anatomical_compartment for row in imaging.patient_findings] == ['Right', 'Left']
     assert [(row.location, row.observation_date) for row in imaging.specialty_details.lesions] == [
-        ('Right marker', '2026-01-02'), ('Left marker', '2026-01-03')]
-    assert not oncology.patient_findings
-    assert oncology.specialty_details.cancer_type is None
-    episode, = oncology.specialty_details.episodes
+        ('Right marker', '2026-01-03'), ('Right marker', '2026-01-02'), ('Left marker', '2026-01-03')]
+    assert oncology.patient_findings
+    assert oncology.specialty_details.cancer_type.statement == imaging.patient_findings[0].statement
+    episode, second_episode = oncology.specialty_details.episodes
     assert episode.administration_dates_as_reported == ['2026-01-02']
     assert [row.comparison_target for row in episode.responses] == (
-        ['baseline scan'] if decision_finding else ['baseline scan', 'prior scan'])
+        ['prior scan', 'baseline scan'] if decision_finding else ['prior scan', 'baseline scan', 'prior scan'])
+    assert [row.comparison_target for row in second_episode.responses] == ['prior scan']
     assert imaging.assessment and oncology.assessment
-    assert all(row.statement != DisputedObservationProvider.fact()['statement'] for row in imaging.assessment)
+    assert any(row.statement == DisputedObservationProvider.fact()['statement'] for row in imaging.assessment)
     research = read(result, 'drafts/research_review.json')
     assert [len(section['opinion']['patient_findings']) for section in research['specialists'][:2]] == [2, 1]
     report_lines = (result.run_dir / 'drafts/research_review.md').read_text().splitlines()
@@ -362,9 +319,9 @@ def test_disputed_status_and_lesion_preserve_distinct_patient_observations(tmp_p
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert result.report.review_status == 'major_findings'
     opinion = result.report.specialists[0].opinion
-    assert [row.statement for row in opinion.assessment] == ['imaging fixture opinion']
-    assert [row.anatomical_compartment for row in opinion.patient_findings] == ['left']
-    assert [row.location for row in opinion.specialty_details.lesions] == ['Left']
+    assert [row.statement for row in opinion.assessment] == ['imaging fixture opinion', wrong_status['statement']]
+    assert [row.anatomical_compartment for row in opinion.patient_findings] == [None, 'left']
+    assert [row.location for row in opinion.specialty_details.lesions] == ['Right', 'Left']
     research = (result.run_dir / 'drafts/research_review.md').read_text()
     assert '独审提示事实待核 · Both synthetic markers shrank.' in research
     assert '独审提示事实待核 · Right' in research
@@ -394,7 +351,7 @@ def test_minor_source_binding_can_trigger_revision_and_same_draft_review(tmp_pat
     assert 'source_status' not in revised['current_status'][0]
     assert result.report.selected_review_stage == 're_review'
     assert result.report.selected_draft_sha256 == digest(revised)
-    assert result.report.status == 'restricted' and result.report.decision is None
+    assert result.report.status == 'complete' and result.report.decision is not None
 
 
 def test_unbound_minor_finding_survives_an_omission_in_re_review(tmp_path):
@@ -455,7 +412,7 @@ def test_failed_specialty_preserves_absence_and_blocks_final_decision(tmp_path, 
     chair_requests = [row for row in provider.requests if row[0] == 'orchestrator']
     assert not result.report.chair_readiness.final_ready
     assert result.report.status == 'incomplete'
-    assert result.report.decision is None
+    assert (result.report.decision is not None) is provisional
     assert any(row.role == 'radiation' and row.code == 'unavailable'
                for row in result.report.chair_readiness.blockers)
     if provisional:

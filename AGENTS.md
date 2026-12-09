@@ -10,7 +10,7 @@
 - 先用授权合成病例运行，检查真实输入、原答与失败位置，再修改并复验。开发入口为 `python -m mdt_v10_multi`，支持全链路、定点运行、续跑和离线回放。[运行方式](docs/v10.1/README.md)
 - 开发授权覆盖本项目的合成调用、模型替换、复验及 E2E。默认观察模式直接派发，按实际传输进展、服务端限流和显式请求参数退避或停止。历史额度、审批、结算和研究阶段预检属于显式选用的历史实验路径。
 - 如实记录实际用量、耗时、请求及错误。未回传用量或费用标为未知。续跑按原始 P/E、前序回执及当前稿件配对核验，标记为续跑或回放。
-- 专科部分交接或失败后可执行下游调试。Readiness、药学核对、证据校验及独立同稿审核决定默认报告能否呈现综合决定。临床产物标记 `REQUIRES CLINICAL REVIEW`。
+- 医生版保留有效专科意见、主备选、暂缓或否定意见及实施条件。分别记录工作流完整性、同稿独审和药学核对，并在对应条目呈现未决问题。医生决定是否采纳和实施。临床产物标记 `REQUIRES CLINICAL REVIEW`。
 
 ## Prompt-first, Code-second
 
@@ -21,7 +21,7 @@
 - 临床运行时 Prompt / Skill 应教会 Agent 区分病历事实、推断和缺失，评价证据适用性，理解治疗暴露和时序，裁决冲突，制定行动前提并按独审意见实质修订。检查首答与修复实际发出的上下文，确认改动进入请求。项目开发 Skill 指导 Coding Agent，临床指令通过运行时入口进入模型上下文。
 - 直接修复已确认的超时、无效扩容、错误状态转换、引用绑定、数据传递等工程缺陷。Runtime 负责标识、结构、状态、补丁合并、溯源、传输和必要的临床安全与发布校验，独立审核负责核实临床和证据判断。新增规则前核对能否由提示、上下文或确定性转换解决，以及代码是否能泛化。
 
-这是日常开发的默认策略。根据证据选择验证范围，保留实际请求、原答和接纳结果。
+这是日常开发的默认策略。用真实临床内容验收事实、证据适用性和决策完整性。遇到临床语义错误，优先补证、修订和标注临床不确定性。Runtime 保证结构、授权、来源和同稿回执，开发资源限制按实际服务能力及明确试验配置执行。
 
 ## Agent-centric Interface Design
 
@@ -44,7 +44,7 @@ Before adding retries, prompts, or schema fields to fix an Agent output error, a
 
 ## V10.1 Provider 调用与恢复
 
-- Chair 默认使用 `ChairSynthesis` 临床语义接口。模型提交整体判断、独立专科判断处置、MDT 行动和未决问题。请求局部 `judgment_key` 指向独立判断，`adopt_judgment_key` 可精确采纳已有行动，`action_key/depends_on` 表达临床依赖。P/E 管理、采纳来源继承、正式 Action ID、时间线和对象装配由 Runtime 负责，药学执行核对由 Pharmacy 负责。`chair_assembly.py` 生成 canonical `MDTDraft`，再进入药学增量、独立审核、修订重审及 Readiness Gate。跨专科新综合的来源保持 unresolved，直到证据核对和同稿重审闭合。`chair_interface=legacy` 与 `chair_projection=False` 用于受控对照和历史回归，默认生产路径为语义接口加保留矩阵验证后的输入投影。
+- Chair 默认使用 `ChairSynthesis` 临床语义接口。模型提交整体判断、独立专科判断处置、MDT 行动和未决问题。请求局部 `judgment_key` 指向独立判断，`adopt_judgment_key` 可精确采纳已有行动，`action_key/depends_on` 表达临床依赖。P/E 管理、采纳来源继承、正式 Action ID、时间线和对象装配由 Runtime 负责，药学执行核对由 Pharmacy 负责。`chair_assembly.py` 生成 canonical `MDTDraft`，再进入药学增量、独立审核及修订重审。沿用可追溯的源条目关系，新增综合判断由主席明确引用并由独审核对。`chair_interface=legacy` 与 `chair_projection=False` 用于受控对照和历史回归，默认生产路径为语义接口加保留矩阵验证后的输入投影。
 - 模型可见字段、嵌套对象、工具参数和交接视图须有明确的字段清单与规范对象映射。首答和定点修复使用同一来源快照。新增内部字段须测试实际发出的 Schema、提示与下游证据可见性。
 - Transport Retry、Structured Repair、Full Regeneration、Semantic Revision 分别记载。传输重试维持本次逻辑请求内容，为每次发送分配独立尝试 ID。按错误类别、Retry-After、请求期限和重试上限决定是否重试。研究预算与下游预留适用于显式选择的管控模式。
 - 传输记录保留指纹、已观察阶段、底层异常类型和 errno、状态码与经筛选的响应头。送达或处理不确定时标记 `outcome_unknown`。没有正式幂等保证时重发须标记 `duplicate_possible`。费用和用量只采信 Provider 实报。

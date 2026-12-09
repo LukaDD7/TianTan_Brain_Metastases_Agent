@@ -43,7 +43,7 @@ def valid_probe_result(body):
 
 @pytest.mark.parametrize('retry', [False, True])
 def test_boyue_campaign_has_one_shared_nonresetting_cap(tmp_path, monkeypatch, retry):
-    settings = MultiConfig(api_base='https://' + smoke.HOST + '/v1', budget_mode='bounded', reasoning_effort='low',
+    settings = MultiConfig(api_base='https://' + smoke.HOST + '/v1', budget_mode='bounded', external_tools=[], reasoning_effort='low',
                  max_model_requests=8,max_transport_retries=1,max_output_tokens=512,max_total_output_tokens=4096,
                  max_tool_calls=0,max_http_calls=0,chair_interface='legacy')
     def handle(req, body, n):
@@ -73,7 +73,7 @@ def test_synthetic_error_receipt_redaction():
 
 
 def smoke_settings(**changes):
-    limits = dict(api_base='https://' + smoke.HOST + '/v1', budget_mode='bounded', max_model_requests=8,
+    limits = dict(api_base='https://' + smoke.HOST + '/v1', budget_mode='bounded', external_tools=[], max_model_requests=8,
                   max_transport_retries=1, max_output_tokens=512, max_total_output_tokens=4096,
                   max_tool_calls=0, max_http_calls=0)
     return MultiConfig(**{**limits, **changes})

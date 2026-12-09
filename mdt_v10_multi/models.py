@@ -344,11 +344,14 @@ SearchTerm = TypeAliasType('SearchTerm', PublicTerm | PublicPaper | Literal[
     'G12V', 'regorafenib', 'fruquintinib', 'trifluridine tipiracil', 'irinotecan', 'refractory',
     'repotrectinib', 'entrectinib', 'intracranial response', 'intrathecal', 'pemetrexed',
     'AURA3', 'TRIDENT-1', 'FRESCO-2', 'SUNLIGHT', 'temozolomide', 'ivonescimab',
+    'radiation necrosis', 'repeat stereotactic radiosurgery', 'radionecrosis', 'perfusion MRI',
+    'anticoagulation', 'intracranial hemorrhage', 'gadolinium', 'neurosurgery', 'wound healing',
+    'leptomeningeal metastases', 'cerebrospinal fluid', 'BLOOM', 'BLOSSOM', 'osimertinib',
+    'dexamethasone', 'bevacizumab', 'drug interactions', 'reirradiation',
 ])
 
 
-class EvidenceTask(StrictModel):
-    role: ClinicalRole | Literal['shared']
+class EvidenceQuery(StrictModel):
     query: str = Field(min_length=1, max_length=350)
     provider: Literal['guideline', 'pubmed', 'oncokb']
     corpus_ids: list[str] = Field(default_factory=list, max_length=3)
@@ -365,6 +368,14 @@ class EvidenceTask(StrictModel):
             return data
         unused = set().union(*TOOL_ARGUMENTS.values()) - TOOL_ARGUMENTS[data['provider']]
         return {key: value for key, value in data.items() if key not in unused}
+
+
+class EvidenceTask(EvidenceQuery):
+    role: ClinicalRole | Literal['shared']
+
+
+class EvidencePlan(StrictModel):
+    queries: list[EvidenceQuery] = Field(default_factory=list)
 
 
 TOOL_ARGUMENTS = {
@@ -656,6 +667,7 @@ class MDTReport(StrictModel):
     specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
     pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
     audit_findings: list[AuditFinding] | None = None
+    audit_verification_notes: list[str] = Field(default_factory=list, exclude_if=lambda notes: not notes)
     review_history: list[ReviewRecord] = Field(default_factory=list)
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     selected_review_stage: Literal['evidence_auditor', 're_review'] | None = None

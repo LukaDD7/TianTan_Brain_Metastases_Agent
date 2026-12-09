@@ -368,6 +368,15 @@ def undefined_regimen(action):
     )
 
 
+def same_delta_scope(previous, current):
+    return (previous.id == current.id
+            and target_key(previous) == target_key(current)
+            and previous.pharmacy_change == current.pharmacy_change
+            and previous.patient_source_unbound == current.patient_source_unbound
+            and safety_conditions(previous.prerequisites) == safety_conditions(current.prerequisites)
+            and set(previous.p_refs) <= set(current.p_refs))
+
+
 def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
     by_id = {check.target: check for check in checks}
     check_counts = Counter(check.target for check in checks)
@@ -394,10 +403,7 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
                 compatible = [
                     target for target in targets
                     if (not required_action.pharmacy_change and not target.id.startswith('chair_delta/'))
-                    or (target.id in current
-                        and target.pharmacy_change == current[target.id].pharmacy_change
-                        and safety_conditions(target.prerequisites) == safety_conditions(current[target.id].prerequisites)
-                        and set(target.p_refs) <= set(current[target.id].p_refs))
+                    or (target.id in current and same_delta_scope(target, current[target.id]))
                 ]
             exact_delta = {target.id for target in compatible
                            if target == current.get(target.id) and target_counts[target.id] == check_counts[target.id] == 1}
@@ -408,27 +414,39 @@ def action_statuses(actions, targets, checks, *, owner='chair', fresh_ids=()):
                 continue
             states = {by_id[target.id].status for target in group}
             status_for_group = next(state for state in ('unsafe', 'unreviewed', 'conditional', 'reviewed') if state in states)
+            if is_chair and status_for_group in {'reviewed', 'conditional'} and any(
+                safety_conditions(target.prerequisites) != safety_conditions(required[0].prerequisites)
+                or not set(target.p_refs) <= set(required[0].p_refs) for target in group
+            ):
+                continue
             matches.append(PharmacyMatch(check_targets=[target.id for target in group], status=status_for_group))
 
-        if matches:
-            # Retain applicable safety objections and prefer the current action's
-            # Delta assessment over broader historical matches.
-            preference = ('unsafe', 'reviewed', 'conditional', 'unreviewed')
-            best_match = min(matches, key=lambda match: (
-                match.status != 'unsafe', not set(match.check_targets) <= exact_delta,
-                preference.index(match.status)))
+        applicable_delta = set()
+        if is_chair:
+            applicable_delta = {target.id for target in compatible if target.id in current
+                                and target_counts[target.id] == check_counts[target.id] == 1}
+        exact_pending = [check.target for check in checks
+                         if check.target in exact_delta and check.status == 'unreviewed']
+        partial_objections = {check.target for check in checks
+                              if check.target in applicable_delta and check.status == 'unsafe'}
+        preference = ('unsafe', 'reviewed', 'conditional', 'unreviewed')
+        best_match = min(matches, key=lambda match: (
+            match.status != 'unsafe', not set(match.check_targets) <= exact_delta,
+            preference.index(match.status)), default=None)
+        if partial_objections and (best_match is None or best_match.status != 'unsafe'
+                                   or not partial_objections <= set(best_match.check_targets)):
+            # A complete assessment can coexist with a more specific objection.
+            objection_targets = best_match.check_targets if best_match and best_match.status == 'unsafe' else []
+            pending = partial_objections | set(exact_pending) | set(objection_targets)
+            best_match = PharmacyMatch(check_targets=[check.target for check in checks if check.target in pending],
+                                       status='unsafe')
+        if best_match:
             if not is_chair or best_match.status == 'unsafe':
                 updates['pharmacy_review_status'] = best_match.status
             if is_chair:
                 updates['pharmacy_match'] = best_match
-        elif is_chair and required_action.action_id and status == 'unreviewed':
-            # Incomplete scope cannot clear an action, but exact pending checks and safety objections still apply.
-            exact = [check for check in checks
-                     if check.target in exact_delta and check.status in {'unreviewed', 'unsafe'}]
-            if exact:
-                status = 'unsafe' if any(check.status == 'unsafe' for check in exact) else status
-                updates['pharmacy_match'] = PharmacyMatch(check_targets=[check.target for check in exact], status=status)
-                updates['pharmacy_review_status'] = status
+        elif exact_pending and required_action.action_id and status == 'unreviewed':
+            updates['pharmacy_match'] = PharmacyMatch(check_targets=exact_pending, status='unreviewed')
 
         statuses.append(required_action.model_copy(update=updates))
     return statuses
@@ -449,7 +467,7 @@ def selected_delta_checks(actions, targets, checks, confirmed):
         selected.update(target.id for target in current if original.get(target.id) == target)
         if not action.pharmacy_match:
             continue
-        # A matched safety objection already restricts this action. Only positive
+        # Preserve the originating objection in the report. Positive
         # inheritance requires independent confirmation.
         inherited = action.pharmacy_match.status == 'unsafe' or action.action_id in confirmed
         if inherited:
@@ -457,10 +475,23 @@ def selected_delta_checks(actions, targets, checks, confirmed):
     return [check for check in checks if check.target in selected]
 
 
-def delta_targets(actions, targets, *, owner='chair'):
+def delta_targets(actions, targets, checks=None, *, owner='chair'):
     requested = []
+    by_id = {check.target: check for check in checks or ()}
     for action in actions:
         group = action_targets([action], owner)
-        if group and (action.pharmacy_change or not _matching_groups(group, targets)):
+        if not group:
+            continue
+        matches = _matching_groups(group, targets)
+        if checks is not None:
+            ref = group[0]
+            matches = [match for match in matches if all(
+                safety_conditions(target.prerequisites) == safety_conditions(ref.prerequisites)
+                and set(target.p_refs) <= set(ref.p_refs) for target in match)]
+            if ref.p_refs and not any(by_id.get(t.id) and by_id[t.id].status == 'unsafe'
+                                     for match in matches for t in match):
+                matches = [match for match in matches if all(
+                    by_id.get(t.id) and by_id[t.id].status != 'unreviewed' for t in match)]
+        if action.pharmacy_change or not matches:
             requested.extend(group)
     return requested

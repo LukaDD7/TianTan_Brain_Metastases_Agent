@@ -25,7 +25,7 @@ def main(argv=None):
     archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
     archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的原始首答')
     parser.add_argument('--model', help='覆盖模型。新运行默认使用 kimi-k3.1-pro，续跑沿用归档模型。')
-    parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
+    parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'))
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
     parser.add_argument('--revision-interface', choices=('local', 'replacement'))
@@ -43,7 +43,9 @@ def main(argv=None):
     parser.add_argument('--clinical-as-of')
     parser.add_argument('--knowledge-cutoff')
     parser.add_argument('--guideline-manifest', type=Path)
-    parser.add_argument('--external-tools', nargs='*', choices=('pubmed', 'label', 'oncokb'), default=[])
+    parser.add_argument('--external-tools', nargs='*', choices=('pubmed', 'label', 'oncokb'))
+    parser.add_argument('--active-evidence', action=argparse.BooleanOptionalAction,
+                        help='启用或关闭角色定向补证。续跑默认沿用归档设置。')
     parser.add_argument('--no-revision', action='store_true')
     parser.add_argument('--authorize-not-applicable', nargs='*', choices=ClinicalRoles, default=[],
                         help='显式授权本次运行中可判为不适用的专科；药学仍只在无实际目标时自动允许。')
@@ -77,10 +79,14 @@ def main(argv=None):
             limits.setdefault('revision_interface', archived_settings.get('revision_interface', 'replacement'))
         config = MultiConfig(
             model_name=args.model or archived_settings.get('model_name') or KIMI_PRO,
-            reasoning_effort=args.reasoning_effort,
+            reasoning_effort=args.reasoning_effort or archived_settings.get('reasoning_effort') or 'high',
             guideline_manifest=str(args.guideline_manifest or archived_settings.get('guideline_manifest')
                                    or ROOT / 'mdt_v10/guidelines.json'),
-            external_tools=args.external_tools, allow_revision=not args.no_revision, budget_mode=args.budget_mode,
+            external_tools=args.external_tools if args.external_tools is not None else (
+                archived_settings.get('external_tools', []) if archived else ['pubmed', 'label']),
+            active_evidence=not args.replay and (args.active_evidence if args.active_evidence is not None
+                                                else archived_settings.get('active_evidence', not archived)),
+            allow_revision=not args.no_revision, budget_mode=args.budget_mode,
             authorized_not_applicable_roles=args.authorize_not_applicable,
             allow_provisional_synthesis=not args.no_provisional_synthesis, **limits,
         )

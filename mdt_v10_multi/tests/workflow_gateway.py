@@ -117,6 +117,8 @@ class WorkflowGateway:
         body = json.loads(request.content)
         context = json.JSONDecoder().raw_decode(body['messages'][1]['content'])[0]
         instruction = body['messages'][0]['content'].removeprefix(KIMI_TOOL_INSTRUCTION)
+        if instruction.rstrip() == (PROMPTS / 'supplement_evidence.md').read_text().rstrip():
+            return envelope(body, {'queries': []}, len(self.bodies) + 1)
         stage = self.prompts[instruction.removesuffix('\n\n' + SOURCE_FACTS).rstrip()]
         if stage == 'evidence_auditor' and 'prior_findings' in context:
             stage = 're_review'
@@ -139,7 +141,7 @@ class WorkflowGateway:
 
 def run_fixture(root, *, source=None, provider=None, settings=None):
     settings = settings or MultiConfig(api_base='https://workflow.invalid/v1', reasoning_effort='low',
-                                       external_tools=[], guideline_manifest=str(FIXTURES / 'manifest.json'),
+                                       external_tools=[], active_evidence=False, guideline_manifest=str(FIXTURES / 'manifest.json'),
                                        chair_interface='legacy', upstream_interface='legacy')
     provider = provider or StageBoyue(settings, api_key='offline-placeholder')
     return run_mdt(source or (FIXTURES / 'patient.txt').read_bytes(), settings, provider=provider,

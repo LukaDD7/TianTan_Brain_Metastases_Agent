@@ -29,18 +29,16 @@ from .projection import label_chair_judgments, project_chair_context
 from .validation import LocalError, Problem, validate_refs
 from .evidence import RunEvidence
 from .pharmacy import (action_statuses, action_targets, audited_actions, bind_delta_isolations, collect_targets,
-                       complete_checks, delta_targets, reconciliation_limitations, selected_delta_checks,
+                       complete_checks, delta_targets, reconciliation_limitations, same_delta_scope, selected_delta_checks,
                        supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
 from .scoped_revision import revision_focus
 from .safety import (
-    action_quantity_problems, assess_chair_readiness, draft_instruction_locations, has_unstructured_instruction, publish_specialist,
-    retain_linked_actions, retain_unrelated_prose, sequence_quantity_problems, unresolved_draft_sources,
-    restrict_actions, source_observations, validate_draft_structure,
+    action_quantity_problems, assess_chair_readiness, sequence_quantity_problems, unresolved_draft_sources, validate_draft_structure,
 )
 from .transport import TransportFailure
 from .models import (
-    AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, MDTReport,
+    AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, EvidencePlan, Foundation, Local, MDTDraft, MDTReport,
     PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun, TreatmentEpisode,
 )
@@ -550,6 +548,34 @@ class Run:
         output, _ = self.generate('prepare', 'prepare', Preparation, prompt, payload, check=check)
         return output or Preparation(limitations=[PREPARATION_UNAVAILABLE])
 
+    def supplement_evidence(self, stage, role, payload):
+        if (not self.config.active_evidence or self.config.budget_mode != 'observe'
+                or self.execution_kind == 'offline_replay' or not isinstance(self.provider, StageBoyue)):
+            return set()
+        catalog = [{'corpus_id': row['corpus_id'], 'title': row['title']} for row in self.retrieval.catalog]
+        providers = [provider for provider in self.config.external_tools if provider in {'pubmed', 'oncokb'}]
+        if catalog:
+            providers.append('guideline')
+        if not providers:
+            return set()
+        view = {**payload, 'role_task': stage, 'available_guidelines': catalog,
+                'available_providers': providers, 'retrieval_coverage': self.retrieval.coverage(role)}
+
+        def check(plan):
+            self.retrieval.validate_queries(plan.queries, catalog)
+            validate_refs(plan, {row['id'] for row in payload['patient_spans']},
+                          {row['id'] for row in payload['evidence']})
+            if any(query.provider not in providers for query in plan.queries):
+                raise OutputValidationError('choose a provider from available_providers')
+            return plan
+
+        plan, _ = self.generate('supplement_evidence', role, EvidencePlan, 'supplement_evidence.md', view, check=check)
+        if plan is None:
+            return set()
+        identifiers = self.retrieval.supplement(role, stage, plan)
+        self.evidence = self.retrieval.registry.items
+        return identifiers
+
     def specialist(self, role, prepared, upstream):
         evidence = self.retrieval.view(role, upstream)
         refs = LocalReferences(upstream, self.pharmacy_targets if role == 'oncology_pharmacy' else ())
@@ -558,6 +584,12 @@ class Run:
                    'prepared': compact(prepared.model_copy(update={'evidence_tasks': []})),
                    'upstream_opinions': refs.specialist_view(upstream), 'retrieval_coverage': self.retrieval.coverage(role)}
 
+        if role == 'oncology_pharmacy':
+            payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
+        self.supplement_evidence(role, role, payload)
+        evidence = self.retrieval.view(role, upstream)
+        payload.update(evidence=[evidence_handoff(item) for item in evidence],
+                       retrieval_coverage=self.retrieval.coverage(role))
         validate_opinion = specialist_validator(role, self.pharmacy_targets, evidence)
         effective_targets = self.pharmacy_targets
 
@@ -582,7 +614,6 @@ class Run:
 
         check = validate_opinion
         if role == 'oncology_pharmacy':
-            payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
             check = validate_reconciliation
 
         prompt = f'roles/{role}.md'
@@ -628,6 +659,8 @@ class Run:
                    'pharmacy_checks': refs.checks_view(checks, compact=previous is None),
                    'pharmacy_targets': refs.chair_pharmacy_view(targets, opinions),
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(original)]}
+        if previous is None and self.supplement_evidence(stage, 'orchestrator', payload):
+            payload.update(self.context())
         semantic = previous is None and self.config.chair_interface == 'semantic'
         schema = ChairSynthesis if semantic else ChairDraft
         prompt = 'orchestrator.md' if semantic else 'orchestrator_legacy.md'
@@ -722,13 +755,23 @@ class Run:
         return items + [item for key, item in self.delta_isolations if key in active or (key is None and active)]
 
     def delta_scope(self, draft):
-        current = delta_targets(draft.actions, self.pharmacy_targets, owner='chair_delta')
+        requested = delta_targets(draft.actions, self.pharmacy_targets, self.base_pharmacy_checks(), owner='chair_delta')
+        current = action_targets(draft.actions, 'chair_delta')
         previous = {target.id: target for target in self.delta_targets}
-        retained = [target for target in current if previous.get(target.id) == target
-                    and target.id not in self.delta_missing]
-        retained_ids = {target.id for target in retained}
-        targets = [target for target in current if target.id not in retained_ids]
-        return current, retained, targets
+        requested_ids = {target.id for target in requested}
+        objections = {check.target for check in self.delta_checks if check.status == 'unsafe'}
+        retained = []
+        for target in current:
+            old = previous.get(target.id)
+            if old is not None and target.id not in self.delta_missing and (
+                    (target.id in requested_ids and old == target)
+                    or (target.id in objections and same_delta_scope(old, target))):
+                retained.append(old)
+        retained_by_id = {target.id: target for target in retained}
+        targets = [target for target in requested if target.id not in retained_by_id]
+        effective = [retained_by_id.get(target.id, target) for target in current
+                     if target.id in retained_by_id or target.id in requested_ids]
+        return effective, retained, targets
 
     def retain_delta_scope(self, current, retained, targets):
         retained_ids = {target.id for target in retained}
@@ -762,6 +805,9 @@ class Run:
             self.skip('pharmacy_delta', 'oncology_pharmacy', '本次运行关闭药学增量复核。')
             coverage, checks = self.pharmacy_coverage()
             return draft.model_copy(update={'actions': action_statuses(draft.actions, coverage, checks)})
+        if 'label' in self.config.external_tools and self.execution_kind != 'offline_replay':
+            self.retrieval.labels(targets, phase='pharmacy_delta')
+            self.evidence = self.retrieval.registry.items
         prior = [*self.pharmacy_targets, *retained]
         if pharmacy_prefix is None:
             pharmacy_prefix = f'D{uuid4().hex[:10]}.'
@@ -771,6 +817,9 @@ class Run:
                    'prior_pharmacy_targets': refs.pharmacy_view(prior),
                    'draft_actions': refs.draft_view(draft)['actions'],
                    'upstream_opinions': refs.specialist_view(self.specialists)}
+
+        if self.supplement_evidence('pharmacy_delta', 'oncology_pharmacy', {**payload, 'draft': payload['draft_actions']}):
+            payload.update(self.context())
 
         def check(output):
             output.checks = complete_checks(output.checks, targets, {item.id: item for item in self.evidence},
@@ -855,6 +904,12 @@ class Run:
         payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits,
                                                 prior_pharmacy=prior_pharmacy,
                                                 include_episode_responses=include_episode_responses)
+        if self.supplement_evidence(stage, 'evidence_auditor', {
+                **payload, 'clinical_questions': [finding.required_change for finding in
+                                                 [*prior.findings, *prior.unresolved_prior_findings]] if prior else []}):
+            payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits,
+                                                    prior_pharmacy=prior_pharmacy,
+                                                    include_episode_responses=include_episode_responses)
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check, refs=refs)
         return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits)
 
@@ -891,8 +946,7 @@ class Run:
             unresolved = [finding for i, finding in enumerate(prior_findings) if i not in verified]
         else:
             unresolved = unresolved_findings(MDTDraft.model_validate(initial), draft, prior_findings, result, edits,
-                                             repeated=repeated, verified=verified,
-                                             prior_unresolved=prior.unresolved_prior_findings) if prior else []
+                                             repeated=repeated, verified=verified) if prior else []
             unverified = sorted(submitted_resolutions - verified)
             if unverified:
                 notes.append('重审申报关闭、仍待核对闭合情况的问题编号 '
@@ -943,16 +997,14 @@ class Run:
         return f'{record.stage}/{record.call_indices[0]}' if record.call_indices else None
 
     def revise_and_reaudit(self, prepared, initial, review):
-        def revision_findings(draft, review):
-            missing_sources = {f'{section}/{index}' for section, index in unresolved_draft_sources(draft)}
+        def revision_findings(review):
             return [*review.material_findings, *(finding for finding in [*review.findings, *review.unresolved_prior_findings]
-                    if finding.severity == 'minor' and finding.scope == 'decision' and finding.category == 'evidence'
-                    and finding.target in missing_sources)]
+                    if finding.severity == 'minor' and finding.scope == 'decision' and finding.category == 'evidence')]
 
         row_keys = revision_row_keys(initial) if initial is not None else {}
         if not self.audit_matches(initial, review):
             return initial, review, row_keys
-        pending = revision_findings(initial, review)
+        pending = revision_findings(review)
         if not pending:
             return initial, review, row_keys
         if not self.config.allow_revision:
@@ -1028,10 +1080,12 @@ class Run:
                             self.write('drafts/revision_review.json', reassessment)
                         seen_issues.update(issues)
                         draft, review, row_keys = revision, reassessment, revised_keys
-                        pending = revision_findings(draft, review)
+                        pending = revision_findings(review)
                         receipt['status'] = 'reviewed' if advancing or not observe else 'reviewed_without_progress'
                         self.write('drafts/revision_rounds.json', rounds)
-                        if observe and advancing:
+                        closed_evidence = any(findings[i].severity == 'minor' and findings[i].category == 'evidence'
+                                              for i in reassessment.resolved_prior_findings)
+                        if observe and (advancing or closed_evidence):
                             continue
                         break
                     receipt['status'] = 'reviewed_without_progress'
@@ -1060,38 +1114,26 @@ class Run:
                    and self.budget.calls[index - 1].draft_sha256 == identifier
                    and self.budget.calls[index - 1].status == 'completed' for index in record.call_indices)
 
-    def finalize(self, prepared, draft, review, *, chair_links=None):
+    def finalize(self, prepared, draft, review):
         affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
         preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
                                      for record in self.stages)
-        final_ready = self.chair_readiness.final_ready if self.chair_readiness is not None else False
-        incomplete = bool(affected or preparation_failed or draft is None or not final_ready)
-        limitations = []
-        if not final_ready:
-            limitations.append('Final MDT Readiness 未通过；本结果仅作 Provisional 工程与研究整理，不构成完整 MDT 决策。')
-            if self.chair_readiness:
-                limitations.extend(f'Readiness 阻断 {item.role}/{item.code}：{item.detail}'
-                                   for item in self.chair_readiness.blockers)
+        status = 'incomplete' if affected or preparation_failed or draft is None else 'complete'
+        limitations = list(prepared.limitations)
         if affected:
             names = '、'.join(ROLE_NAMES[role] for role in sorted(affected))
             limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
         if preparation_failed:
             limitations.append('自动准备失败。患者资料由原始病历和各科观察核对。')
         if self.execution_kind == 'continued':
-            limitations.append('本次为从既有执行记录续跑的研究稿，执行来源见 execution.json。')
+            limitations.append('本次从既有执行记录续跑，执行来源见 execution.json。')
         if draft is None:
             limitations.append('主席稿未生成。综合优先级与治疗时序由 MDT 团队核查。')
         reviewed = self.audit_matches(draft, review)
-        material = review.material_findings if reviewed else []
-        confirmed = review.confirmed_pharmacy_actions if reviewed else []
         if draft and not reviewed:
-            limitations.append('独立证据审阅不可用。综合行动需要临床团队另行核查。')
-        if material:
-            for finding in material:
-                limitations.append(f'独立审核保留重要问题（{finding.target}，{finding.category}）。相关临床解释和行动待对应专科核查。')
+            limitations.append('当前主席稿缺少配对的独立证据审核。综合行动供 MDT 讨论，需另行核查。')
         if not self.evidence:
             limitations.append('本次取证未登记可用外部原文。相关疗效、安全及参数需要补证。')
-        evidence_by_id = {item.id: item for item in self.evidence}
         isolated = [item for record in self.stages if record.stage in SPECIALTY_MODELS
                     for item in record.isolated_items]
         isolated.extend(self.non_specialist_isolations(draft))
@@ -1099,150 +1141,42 @@ class Run:
             isolated.extend(draft.unresolved_items)
         if isolated:
             limitations.append(f'有 {len(isolated)} 个未核实的隔离条目，独审及各科需结合原件核查。')
-        delta_failed = bool(draft and self.delta_missing)
-        if delta_failed:
-            limitations.append('药学增量复核未完成，相关行动保留在科研稿中。')
-        source_gaps = unresolved_draft_sources(draft) if draft else []
-        if source_gaps:
-            limitations.append(f'主席稿有 {len(source_gaps)} 条判断或行动的来源关系待核实，见授权科研稿。')
-        open_source_reviews = {finding.target for finding in review.unresolved_prior_findings
-                               if finding.severity == 'minor' and finding.category == 'evidence'} if reviewed else set()
-        if open_source_reviews - {f'{section}/{index}' for section, index in source_gaps}:
-            limitations.append('已有来源改动仍待独立重审确认，见授权科研稿。')
-        safe = (final_ready and reviewed and not material and not incomplete and not isolated
-                and not delta_failed and not source_gaps and not open_source_reviews
-                and self.execution_kind != 'continued')
-        patient = {span.id: span.text for span in self.spans}
-        timeline = draft.timeline if safe else prepared.patient_findings
-        reviewed_draft = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
-        held_limits = [msg for msg in prepared.limitations if has_unstructured_instruction(msg)]
-        if held_limits:
-            limitations.append('准备阶段限制中含待核实的执行指令或参数，原文见授权研究稿。')
-        decision = None
-        withheld_actions = list(draft.actions) if draft else []
-        if safe:
-            actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of, patient)
-            unsafe_prose, unsafe_conditions = draft_instruction_locations(draft, patient, evidence_by_id)
-            disputed_sequence = {index for index, step in enumerate(draft.sequence)
-                                 if disputed_observation(step, self.disputed_observations)}
-            actions, decision_gaps = retain_linked_actions(
-                draft, actions, patient, chair_links=chair_links,
-                unsafe_prose=unsafe_prose, unsafe_conditions=unsafe_conditions, disputed_sequence=disputed_sequence,
-            )
-            actions_withheld = len(actions) != len(draft.actions)
-            withheld = actions_withheld or bool(unsafe_prose or disputed_sequence)
-            if withheld:
-                limitations.append('部分决策的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动及其依赖。')
-                if unsafe_prose:
-                    paths = '、'.join(field if index is None else f'{field}/{index}' for field, index in sorted(unsafe_prose))
-                    limitations.append(f'以下条目含需核实的执行指令或参数，见授权科研稿。{paths}')
-                if disputed_sequence:
-                    limitations.append('部分行动时序涉及独立审核指出的事实问题，相关条目见授权科研稿。')
-                ids = {action.action_id for action in actions}
-                excluded = unsafe_prose | {('sequence', index) for index in disputed_sequence}
-                visible = {field: [row for index, row in enumerate(getattr(draft, field))
-                                   if (field, index) not in excluded and set(getattr(row, 'action_ids', ())) <= ids]
-                           for field in ('current_status', 'timeline', 'sequence', 'uncertainties',
-                                         'specialist_differences', 'specialist_dispositions')}
-                visible['decision_gaps'] = decision_gaps
-                if actions_withheld:
-                    withheld_actions = [action for action in draft.actions if action.action_id not in ids]
-                    visible = {field: retain_unrelated_prose(rows, withheld_actions, patient,
-                                                             history=field in {'current_status', 'timeline'})
-                               for field, rows in visible.items()}
-                else:
-                    withheld_actions = []
-                timeline = visible['timeline']
-                reason = None if ('no_action_reason', None) in unsafe_prose else draft.no_action_reason
-                if actions or (not draft.actions and reason):
-                    decision = reviewed_draft.model_copy(update={**visible, 'actions': actions, 'no_action_reason': reason})
-            else:
-                decision = reviewed_draft
-                withheld_actions = []
-                limitations.extend(msg for msg in prepared.limitations if msg not in held_limits)
-        else:
-            withheld = bool(draft and draft.actions)
-        # An independently disputed fact can also be present in a different, selected draft.
-        retained_timeline = [row for row in timeline if not disputed_observation(row, self.disputed_observations)]
-        retained_prose = {}
-        if decision:
-            retained_prose = {field: [row for row in getattr(decision, field)
-                                      if not disputed_observation(row, self.disputed_observations)]
-                              for field in ('current_status', 'specialist_differences', 'specialist_dispositions')}
-        if len(retained_timeline) < len(timeline) or any(
-                len(rows) < len(getattr(decision, field)) for field, rows in retained_prose.items()):
-            withheld = True
-            limitations.append('部分患者状态或病程观察涉及独立审核指出的事实问题，见授权科研稿。')
-        timeline = retained_timeline if safe else source_observations(retained_timeline, patient)
-        if decision:
-            if not retained_prose['current_status']:
-                retained_prose['current_status'] = [AssessmentItem(
-                    statement='临床状态请核对患者原文。', p_refs=[self.spans[0].id])]
-            decision = decision.model_copy(update={'timeline': timeline, **retained_prose})
-        evidence_limited = not self.evidence and bool(draft and draft.actions)
-        status = 'incomplete' if incomplete else 'restricted' if not safe or withheld or evidence_limited or held_limits else 'complete'
+        if draft and self.delta_missing:
+            limitations.append('药学增量复核仍有缺项，实施前须核对受影响行动的药学条件。')
+
+        self.retrieval.freeze()
         if draft is None:
             review_status = 'not_generated'
         elif not reviewed:
             review_status = 'unavailable'
-        elif material:
+        elif review.material_findings:
             review_status = 'major_findings'
         else:
             review_status = 'reviewed'
-        dates = [item.observation_date for item in timeline if item.date_precision == 'day']
-        affected_targets = corrective_targets(draft) if reviewed else set()
-        if reviewed:
-            # The specialist submissions are frozen across Chair revisions. A
-            # rejected Chair draft can still expose a defect in the same source.
-            source_reviews = [review, *(entry for entry in self.review_history
-                                        if entry.run_id == self.run_dir.name and entry.findings is not None
-                                        and self.review_digests.get(self.review_key(entry.execution)) == digest(entry))]
-            affected_targets.update(finding.target for entry in source_reviews
-                                    for finding in [*entry.findings, *entry.unresolved_prior_findings]
-                                    if finding.target.startswith('specialists/') and finding.severity in {'critical', 'major'})
-        specialist_reviewed = (reviewed and self.execution_kind != 'continued'
-                               and not any(finding.target == 'report' for finding in material))
-        published = [publish_specialist(run, allow_interpretations=specialist_reviewed, patient=patient,
-                                       affected_targets=affected_targets, withheld_actions=withheld_actions,
-                                       disputed_observations=self.disputed_observations)
-                     for run in self.specialists]
-        if any(held_instruction for _, held_instruction in published):
-            if status == 'complete':
-                status = 'restricted'
-            limitations.append('部分专科条目含需核实的执行指令或参数，原文见授权科研稿。')
+        confirmed = review.confirmed_pharmacy_actions if reviewed else []
+        decision = draft.model_copy(update={'actions': audited_actions(draft.actions, confirmed)}) if draft else None
+        timeline = draft.timeline if draft else prepared.patient_findings
+        dates = (row.observation_date for row in timeline if row.date_precision == 'day'
+                 and not disputed_observation(row, self.disputed_observations))
         report = MDTReport(
             status=status, input_sha256=self.input_sha256, clinical_as_of=self.clinical_as_of,
             knowledge_cutoff=self.knowledge_cutoff, patient_sources=self.spans, timeline=timeline,
             last_observation_date=max(dates, default=None), evidence=self.evidence,
-            specialists=[section for section, _ in published],
+            specialists=[SpecialistSection(record=SpecialistStatus(role=run.record.role,
+                         execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists],
             limitations=limitations, review_status=review_status, decision=decision,
-            specialist_dispositions=decision.specialist_dispositions if decision else [],
+            specialist_dispositions=draft.specialist_dispositions if draft else [],
             selected_draft_sha256=digest(draft) if draft else None,
             selected_review_stage=review.execution.stage if reviewed else None,
+            pharmacy_delta_checks=selected_delta_checks(draft.actions if draft else (), self.delta_targets,
+                                                       self.delta_checks, confirmed),
+            audit_findings=[*review.findings, *review.unresolved_prior_findings] if reviewed else None,
+            audit_verification_notes=review.verification_notes if reviewed else [],
             chair_readiness=self.chair_readiness, synthesis_mode=self.synthesis_mode,
         )
         if draft or self.specialists:
-            full_specialists = [SpecialistSection(record=SpecialistStatus(role=run.record.role,
-                                execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists]
-            # A replacement can retain A2 and its component path while changing the
-            # assessed medication. The original delta receipt stays in its stage.
-            selected_checks = selected_delta_checks(draft.actions if draft else (), self.delta_targets,
-                                                   self.delta_checks, confirmed)
-            research_limits = [*report.limitations, *('准备阶段原始限制（待核实） · ' + msg for msg in held_limits)]
-            if len(selected_checks) < len(self.delta_checks):
-                research_limits.append('本稿未采用的药学变更核对保存在 roles/pharmacy_delta/，可按原始稿件指纹追溯。')
-            research_timeline = reviewed_draft.timeline if reviewed_draft else report.timeline
-            research_dates = (row.observation_date for row in research_timeline
-                              if row.date_precision == 'day'
-                              and not disputed_observation(row, self.disputed_observations))
             research = report.model_copy(update={
-                'decision': reviewed_draft, 'specialists': full_specialists,
-                'timeline': research_timeline, 'last_observation_date': max(research_dates, default=None),
-                'limitations': research_limits,
-                'specialist_dispositions': draft.specialist_dispositions if draft else [],
                 'isolated_items': isolated,
-                'pharmacy_delta_checks': selected_checks,
-                'audit_findings': [*review.findings, *review.unresolved_prior_findings] if reviewed else None,
                 'review_history': self.review_history,
                 'revision_edits': self.revision_edits if report.selected_review_stage == 're_review' else None,
             })
@@ -1252,7 +1186,7 @@ class Run:
                                               revision_edits=research.revision_edits,
                                               disputed_observations=self.disputed_observations))
         self.write('report.json', report)
-        atomic_write_text(self.run_dir / 'report.md', render_markdown(report))
+        atomic_write_text(self.run_dir / 'report.md', render_markdown(report, disputed_observations=self.disputed_observations))
         review_digests = dict(self.review_digests)
         if report.selected_review_stage == 're_review':
             review_digests['re_review'] = review_digests[self.review_key(review.execution)]
@@ -1277,7 +1211,7 @@ class Run:
                    'checks': checks, 'upstream_missing': missing_upstream,
                    'prepare_medication_coverage': prepared.medication_coverage,
                    'pharmacy_medication_coverage': medication_review, 'exposure_verified': exposure_verified})
-        self.evidence = self.retrieval.freeze()
+        self.evidence = self.retrieval.registry.items
         self.write('sources/evidence.json', self.evidence)
         self.chair_readiness = assess_chair_readiness(
             self.specialists, self.pharmacy_targets, checks,
@@ -1311,7 +1245,8 @@ class Run:
         if 'prepare' in requested:
             prepared = self.prepare(catalog=prepare_catalog)
         elif (self.execution_kind != 'offline_replay'
-              and (set(requested).intersection(ClinicalRoles) - set(archived_retrieval))):
+              and ((set(requested).intersection(ClinicalRoles) - set(archived_retrieval))
+                   or self.config.active_evidence and self.config.budget_mode == 'observe')):
             self.retrieval.load_catalog()
         prepared = prepared or Preparation(limitations=[PREPARATION_UNAVAILABLE])
         if set(requested).intersection(Foundation + Local + ('oncology_pharmacy',)) and 'shared' not in archived_retrieval:
@@ -1335,11 +1270,8 @@ class Run:
             self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
         if set(requested).intersection({'orchestrator', 'evidence_auditor', 'revise'}):
             self.finish_handoff(prepared)
-        semantic_chair = None
         if 'orchestrator' in requested:
             initial = self.initial_chair(prepared)
-            if self.config.chair_interface == 'semantic':
-                semantic_chair = initial
             if not component:
                 initial = self.review_changes(initial)
         elif initial is not None:
@@ -1369,20 +1301,8 @@ class Run:
         if component:
             self.checkpoint('component_finished', finished_at=_utc_now())
             return self.stages[-1]
-        draft, review, row_keys = self.revise_and_reaudit(prepared, initial, initial_review)
-        chair_links = None
-        if semantic_chair is not None:
-            # Chair gaps link the actions they affect. A direction on a sequence
-            # step is known only while its assembled dependencies are preserved.
-            chair_links = {
-                (field, index)
-                for field in ('sequence', 'decision_gaps')
-                for index, (round_number, origin) in enumerate(row_keys[field])
-                if round_number == 0
-                and (field == 'decision_gaps'
-                     or draft.sequence[index].action_ids == semantic_chair.sequence[origin].action_ids)
-            }
-        return self.finalize(prepared, draft, review, chair_links=chair_links)
+        draft, review, _ = self.revise_and_reaudit(prepared, initial, initial_review)
+        return self.finalize(prepared, draft, review)
 
     def abort(self, status, error):
         # Preserve partial publication locally and leave the default filenames

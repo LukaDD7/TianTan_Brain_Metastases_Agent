@@ -326,26 +326,30 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
             adopted_from[formal_id] = source['path']
             provenance[f'actions/{index}'] = 'inherited'
         else:
-            row = action.model_dump(exclude={'action_key', 'depends_on', 'coordination'})
-            row.update(p_refs=[], source_status='unresolved')
+            row = action.model_dump(exclude={'action_key', 'depends_on', 'coordination', 'coordination_evidence'})
+            if not action.p_refs:
+                row.update(e_refs=[], source_status='unresolved')
             if action.procedure:
                 row['pharmacy_procedure'] = ('invasive' if action.kind == 'surgery'
                                              else explicit_procedure_scope(action.procedure) or 'other')
             if action.components or action.procedure:
                 row['pharmacy_change'] = '主席新增药物或操作意图，需核对当前适用范围。'
-            provenance[f'actions/{index}'] = 'unresolved'
+            provenance[f'actions/{index}'] = 'direct' if action.p_refs else 'unresolved'
         actions.append(MDTAction.model_validate({**row, 'action_id': formal_id}))
 
     sequence = []
     for action in synthesis.actions:
         if action.coordination is None:
             continue
+        refs = action.coordination_evidence
+        has_refs = bool(refs and (refs.p_refs or refs.e_refs))
         step = SequenceStep(
             statement=action.coordination,
-            source_status='unresolved',
+            p_refs=refs.p_refs if refs else [], e_refs=refs.e_refs if refs else [],
+            source_status=None if has_refs else 'unresolved',
             action_ids=[action_mapping[key] for key in [action.action_key, *dependencies[action.action_key]]],
         )
-        provenance[f'sequence/{len(sequence)}'] = 'unresolved'
+        provenance[f'sequence/{len(sequence)}'] = 'direct' if has_refs else 'unresolved'
         sequence.append(step)
 
     dispositions, differences = [], []
@@ -355,9 +359,11 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
             target=judgment['path'],
             disposition=disposition.disposition,
             statement=disposition.rationale,
-            source_status='unresolved',
+            p_refs=disposition.p_refs, e_refs=disposition.e_refs,
+            source_status=None if disposition.p_refs or disposition.e_refs else 'unresolved',
         ))
-        provenance[f'specialist_dispositions/{index}'] = 'unresolved'
+        provenance[f'specialist_dispositions/{index}'] = (
+            'direct' if disposition.p_refs or disposition.e_refs else 'unresolved')
 
         if disposition.difference is None:
             continue

@@ -6,7 +6,6 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 import time
-from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -179,7 +178,7 @@ def dispatch(out, plan, *, allocated_tokens):
         raise ValueError('runtime source changed after the recovery preflight')
     run.specialists = deepcopy(source.specialists)
     run.evidence = deepcopy(source.evidence)
-    run.retrieval.registry = SimpleNamespace(items=run.evidence)
+    run.retrieval.registry.restore(run.evidence)
     run.retrieval.records = deepcopy(source.retrieval.records)
     run.pharmacy_targets = deepcopy(source.pharmacy_targets)
     run.reconciliation_checks = deepcopy(source.reconciliation_checks)

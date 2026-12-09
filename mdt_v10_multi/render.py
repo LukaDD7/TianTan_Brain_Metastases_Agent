@@ -16,7 +16,7 @@ ROLE_NAMES = {
     'neurosurgery': '神经外科', 'radiation': '放射肿瘤科', 'oncology_pharmacy': '肿瘤药学',
 }
 STATUS_NAMES = {'completed': '已完成', 'not_applicable': '经评估不适用', 'failed': '评估失败', 'not_attempted': '未执行'}
-REPORT_STATES = {'complete': '已完成独立自动审核', 'restricted': '受限', 'incomplete': '评估不完整'}
+REPORT_STATES = {'complete': '已生成综合稿及各科评估', 'restricted': '历史受限状态', 'incomplete': '评估不完整'}
 REVIEW_STATES = {'reviewed': '已审核', 'major_findings': '有待解决的重要问题',
                  'unavailable': '未取得有效审阅，问题数量未知', 'not_generated': '无可供审阅的主席稿'}
 CERTAINTY = {'observed': '已观察', 'reported': '据报', 'uncertain': '不确定', 'conflicting': '记录有分歧'}
@@ -109,19 +109,45 @@ def _parameter_line(parameter):
     return _entry(display, e_refs=parameter.e_refs)
 
 
-def _action_lines(action, *, research=False):
-    title = ' · '.join(part for part in (getattr(action, 'action_id', None), PRIORITY_NAMES[action.priority],
-                                         INTENT_NAMES[action.intent], action.action) if part)
+def _needs_clinical_resolution(findings):
+    return any(item.severity == 'critical' or (
+        item.severity == 'major' and item.category in {
+            'patient_fact', 'evidence', 'applicability', 'contradiction', 'clinical_safety', 'pharmacy',
+        }) for _, item in findings)
+
+
+def _action_lines(action, *, research=False, findings=(), section_findings=(), disposition=None):
+    unsafe = action.pharmacy_review_status == 'unsafe'
+    flagged = _needs_clinical_resolution([*findings, *section_findings])
+    if disposition and disposition.disposition in {'decline', 'correct'}:
+        status = '原专科提案 · ' + DISPOSITION_NAMES[disposition.disposition]
+    elif unsafe:
+        status = '暂不采纳'
+    elif flagged:
+        status = '原候选方案 · 独审问题待处理'
+    elif action.intent in {'defer', 'avoid'}:
+        status = INTENT_NAMES[action.intent]
+    else:
+        status = f'{PRIORITY_NAMES[action.priority]} · {INTENT_NAMES[action.intent]}'
+    title = ' · '.join(part for part in (getattr(action, 'action_id', None), status, action.action) if part)
     lines = [_entry(title, action.p_refs, action.e_refs), f'  - {text(action.rationale)}']
-    if research and (note := _source_note(action)):
+    if disposition and disposition.disposition in {'decline', 'correct'}:
+        lines.append('  ' + _entry(disposition.statement, disposition.p_refs, disposition.e_refs))
+    if unsafe or flagged:
+        lines.append('  - 供临床复核。须处理所列问题后再评估实施及相关参数。')
+    if section_findings:
+        numbers = '、'.join(str(number) for number, _ in section_findings)
+        lines.append(f'  - 所属栏目独审待核事项 {numbers}。')
+    lines.extend('  ' + line for line in _findings(findings))
+    if note := _source_note(action):
         lines.append('  - ' + note)
     if action.components:
         lines.append('  - 成分 ' + '、'.join(text(_component(component)) for component in action.components))
     if action.procedure:
         lines.append('  - 操作 ' + text(action.procedure))
-    if research and undefined_regimen(action):
+    if undefined_regimen(action):
         lines.append('  - 治疗方向待明确具体成分，药学及给药条件待核实。')
-    if research and missing_procedure_target(action):
+    if missing_procedure_target(action):
         lines.append('  - 操作名称或对应的药学安全范围待核实。')
     if getattr(action, 'action_id', None):
         lines.append(f'  - 药学核对 {PHARMACY_NAMES[action.pharmacy_review_status]}')
@@ -254,12 +280,19 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
              f'报告完整性 **{REPORT_STATES[report.status]}**']
     review_label = {'evidence_auditor': '初审', 're_review': '重审'}.get(report.selected_review_stage, '独审')
     lines.append(f'本稿{review_label} · {REVIEW_STATES[report.review_status]}')
+    if report.decision and report.review_status == 'unavailable':
+        lines.append('**以下综合为待独立审核的讨论稿，临床团队应复核每项行动及实施条件。**')
     if report.synthesis_mode:
-        mode = {'final': 'Final MDT Synthesis', 'provisional': 'Provisional Synthesis', 'not_run': 'Chair 未执行'}
+        mode = {'final': '综合评估', 'provisional': '部分交接下的综合评估', 'not_run': '主席未执行'}
         lines.append(f'综合模式 **{mode[report.synthesis_mode]}**')
     if report.chair_readiness and not report.chair_readiness.final_ready:
-        lines.append('Final Readiness 未通过：' + '；'.join(
-            f'{item.role}/{item.code}' for item in report.chair_readiness.blockers))
+        if research:
+            lines.append('交接记录 · ' + '；'.join(
+                f'{item.role}/{item.code}' for item in report.chair_readiness.blockers))
+        else:
+            _section(lines, '### 综合时需补核的交接事项', (
+                _entry(f'{ROLE_NAMES.get(item.role, item.role)} · {item.detail}')
+                for item in report.chair_readiness.blockers))
     if research:
         lines.extend(['', '**供授权人员核对。包含待核实候选和可能有审核问题的内容。**'])
         if report.selected_draft_sha256:
@@ -273,41 +306,93 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         lines.append(f'最近病程观察日期 {text(report.last_observation_date)}')
     if report.knowledge_cutoff:
         lines.append(f'知识截止 {text(report.knowledge_cutoff)}')
-    if research:
-        lines.extend(['', '<a id="case-timeline"></a>'])
+    lines.extend(['', '<a id="case-timeline"></a>'])
     lines.extend(['', '## 患者当前状态及关键时间线', ''])
+    findings = list(enumerate(report.audit_findings or (), 1))
+    displayed_findings = set()
+
+    def at(*paths):
+        return [(number, finding) for number, finding in findings
+                if any(finding.target == path or finding.target.startswith(path + '/') for path in paths)]
+
+    def ancestors(path):
+        return [(number, finding) for number, finding in findings if path.startswith(finding.target + '/')]
+
+    def annotate_status(line, attached):
+        if _needs_clinical_resolution(attached):
+            line = '- 原稿条目 · 独审问题待处理 · ' + line.removeprefix('- ')
+        return line
+
+    def annotated(line, path):
+        attached = at(path)
+        displayed_findings.update(number for number, _ in attached)
+        yield annotate_status(line, [*attached, *ancestors(path)])
+        yield from ('  ' + entry for entry in _findings(attached))
+
     timeline = list(_timeline_items(report, report.decision.timeline if report.decision else report.timeline))
     if report.decision:
-        lines.extend(map(assessment_line, report.decision.current_status))
+        for index, item in enumerate(report.decision.current_status):
+            lines.extend(annotated(assessment_line(item), f'current_status/{index}'))
+        indices = {id(row): index for index, row in enumerate(report.decision.timeline)}
+        for item in timeline:
+            lines.extend(annotated(patient_line(item), f'timeline/{indices[id(item)]}'))
     else:
         lines.extend(['当前状态由原始病历及下方专科观察供临床团队核对。', ''])
-    lines.extend(map(patient_line, timeline))
+        lines.extend(map(patient_line, timeline))
     timeline_sources = {observation_signature(row): set(row.p_refs) for row in timeline
-                        if research and not disputed_observation(row, disputed_observations)}
+                        if not disputed_observation(row, disputed_observations)}
 
-    if research:
-        findings = list(enumerate(report.audit_findings or (), 1))
-        _section(lines, '## 当前稿重点待核', _findings(
-            (number, item) for number, item in findings if item.scope == 'decision' and item.severity in {'critical', 'major'}))
     lines.extend(['', '## MDT 综合决策', ''])
     if report.decision:
         decision = report.decision
-        lines.extend(line for action in decision.actions for line in _action_lines(action, research=research))
+        source_findings = [(number, finding) for number, finding in findings
+                           if finding.scope == 'decision' and finding.target.startswith('specialists/')]
+        if _needs_clinical_resolution(at('decision', 'report')):
+            lines.append('**独审提出全稿层面的问题。以下候选须结合该审核意见复核。**')
+        if _needs_clinical_resolution(source_findings):
+            lines.append('**独审问题待处理 · 综合稿仍涉及独审有异议的原始专科判断。请结合下列意见复核相关决策。**')
+            lines.extend(_findings(source_findings))
+        action_section_findings = [(number, finding) for number, finding in at('actions')
+                                   if finding.target == 'actions' and _needs_clinical_resolution([(number, finding)])]
+        affected_actions = set()
+        for index, action in enumerate(decision.actions):
+            paths = (f'actions/{index}', f'actions/{action.action_id}')
+            action_findings = at(*paths)
+            displayed_findings.update(number for number, _ in action_findings)
+            if action.pharmacy_review_status == 'unsafe' or action_section_findings or _needs_clinical_resolution(action_findings):
+                affected_actions.add(action.action_id)
+            lines.extend(_action_lines(action, research=research, findings=action_findings, section_findings=action_section_findings))
         if decision.no_action_reason:
-            lines.append(text(decision.no_action_reason))
-        _section(lines, '### 行动时序', (_entry(step.statement + _action_refs(step) + _source_note(step), step.p_refs, step.e_refs)
-                                          for step in decision.sequence))
+            lines.extend(annotated(_entry(decision.no_action_reason), 'no_action_reason'))
+        sequence_lines = []
+        for index, step in enumerate(decision.sequence):
+            step_findings = at(f'sequence/{index}')
+            displayed_findings.update(number for number, _ in step_findings)
+            linked = [action_id for action_id in step.action_ids if action_id in affected_actions]
+            note = ('独审问题待处理 · ' if _needs_clinical_resolution([*step_findings, *ancestors(f'sequence/{index}')])
+                    else '')
+            if linked:
+                note += f'关联行动待复核（{"、".join(linked)}） · '
+            sequence_lines.append(_entry(note + step.statement + _action_refs(step) + _source_note(step),
+                                         step.p_refs, step.e_refs))
+            sequence_lines.extend('  ' + line for line in _findings(step_findings))
+        _section(lines, '### 行动时序', sequence_lines)
         _section(lines, '### 专科意见差异', (
-            _entry('、'.join(ROLE_NAMES[role] for role in item.roles) + ' · ' + item.statement + _source_note(item),
-                   item.p_refs, item.e_refs)
-            for item in decision.specialist_differences))
-        _section(lines, '### 信息获取与决策分支', map(_gap_line, decision.decision_gaps))
+            line for index, item in enumerate(decision.specialist_differences)
+            for line in annotated(_entry('、'.join(ROLE_NAMES[role] for role in item.roles) + ' · '
+                                        + item.statement + _source_note(item), item.p_refs, item.e_refs),
+                                  f'specialist_differences/{index}')))
+        _section(lines, '### 信息获取与决策分支', (
+            line for index, gap in enumerate(decision.decision_gaps)
+            for line in annotated(_gap_line(gap), f'decision_gaps/{index}')))
+        _section(lines, '### 综合稿待核事项', _findings(
+            (number, finding) for number, finding in findings
+            if number not in displayed_findings and not finding.target.startswith('specialists/')))
     else:
         lines.append('综合行动待临床团队核查。')
+    _section(lines, '### 药学变更复核', _delta_check_lines(report))
     if not research:
-        _section(lines, '### 专科意见处置', map(_disposition_line, report.specialist_dispositions))
-    else:
-        _section(lines, '### 药学变更复核', _delta_check_lines(report))
+        _section(lines, '### 审核核对备注', map(_entry, report.audit_verification_notes))
 
     uncertainties = report.decision.uncertainties if report.decision else []
     _section(lines, '## 未解决问题和安全限制', map(_entry, [*report.limitations, *uncertainties]))
@@ -317,26 +402,43 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
         lines.extend(['', f'## {ROLE_NAMES[record.role]}独立评估', '', f'评估状态 {STATUS_NAMES[record.execution_status]}'])
         if not opinion:
             lines.extend(['', '该专业意见缺席，涉及该科的判断仍需临床核查。'])
+            _section(lines, '### 独审待核事项', _findings(at(f'specialists/{record.role}')))
             continue
-        if research:
-            if any(item.stage == record.role for item in report.isolated_items):
-                lines.extend(['', '本科部分交接。待核条目见已隔离的提交。'])
-            scope = f'specialists/{record.role}'
-            _section(lines, '### 有待核对的专科条目', _findings((number, item) for number, item in findings
-                     if item.target == scope or item.target.startswith(scope + '/')))
-            dispositions = [item for item in report.specialist_dispositions if item.target.split('/')[1] == record.role]
-            _section(lines, '### 主席对原始意见的处置',
-                     (line for item in dispositions for line in _source_disposition(item, opinion)))
+        if any(item.stage == record.role for item in report.isolated_items):
+            lines.extend(['', '本科部分交接。待核条目见已隔离的提交。'])
+        scope = f'specialists/{record.role}'
+        _section(lines, '### 独审待核事项', _findings(at(scope)))
+        dispositions = [(index, item) for index, item in enumerate(report.specialist_dispositions)
+                        if item.target.split('/')[1] == record.role]
+        disposition_lines = []
+        for index, item in dispositions:
+            line, *original = _source_disposition(item, opinion)
+            path = f'specialist_dispositions/{index}'
+            attached = [*at(path), *ancestors(path)]
+            if item.disposition not in {'decline', 'correct'}:
+                attached.extend([*at(item.target), *ancestors(item.target)])
+            disposition_lines.extend([annotate_status(line, attached), *original])
+            disposition_lines.extend('  ' + entry for entry in _findings(at(path)))
+        _section(lines, '### 主席对原始意见的处置', disposition_lines)
         observations = [row for row in opinion.patient_findings
-                        if not research or not row.p_refs or disputed_observation(row, disputed_observations)
+                        if not row.p_refs or disputed_observation(row, disputed_observations)
                         or not set(row.p_refs) <= timeline_sources.get(observation_signature(row), set())]
         shared = (['- 本科与病程重复的观察见[关键时间线](#case-timeline)。']
                   if len(observations) < len(opinion.patient_findings) else [])
         _section(lines, '### 病历观察', [*shared, *map(patient_line, observations)])
         details = _specialty_lines(opinion.specialty_details, patient_line, assessment_line)
-        _section(lines, '### 专科结果', [*map(assessment_line, opinion.assessment), *details])
+        assessments = [annotate_status(assessment_line(item), [*at(path), *ancestors(path)])
+                       for index, item in enumerate(opinion.assessment)
+                       for path in (f'{scope}/assessment/{index}',)]
+        _section(lines, '### 专科结果', [*assessments, *details])
         _section(lines, '### 证据适用性', map(_evidence_line, opinion.evidence_uses))
-        _section(lines, '### 讨论方案', (line for action in opinion.proposed_actions for line in _action_lines(action, research=research)))
+        by_target = {item.target: item for _, item in dispositions}
+        action_lines = []
+        for index, action in enumerate(opinion.proposed_actions):
+            target = f'{scope}/proposed_actions/{index}'
+            action_lines.extend(_action_lines(action, findings=at(target), section_findings=ancestors(target),
+                                              disposition=by_target.get(target)))
+        _section(lines, '### 讨论方案', action_lines)
         _section(lines, '### 决策缺口', map(_gap_line, opinion.decision_gaps))
         _section(lines, '### 专科限制', (_entry(item) for item in opinion.limitations))
 
@@ -374,6 +476,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:
         lines.append(f'- <a id="{item.id.lower()}"></a> **{item.id}** · {text(item.title)} · {text(item.locator)}')
+        if match := re.fullmatch(r'PMID:([0-9]+)#abstract', item.locator):
+            lines.append(f'  - [PubMed 摘要](https://pubmed.ncbi.nlm.nih.gov/{match[1]}/)')
         if item.publication_date:
             lines.append(f'  - 发表或版本日期 {text(item.publication_date)}')
         lines.append(f'  - {text(item.excerpt)}')
