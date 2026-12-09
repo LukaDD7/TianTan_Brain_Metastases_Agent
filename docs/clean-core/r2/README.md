@@ -1,6 +1,6 @@
 # MDT Clean Core · R1c / R2
 
-六个专科可独立分析同一授权快照。会诊入口按临床依赖传递正文，由 MDT 主席综合决策。Markdown 研究稿保留医院报告骨架，标记 `REQUIRES CLINICAL REVIEW` 和正式独审待完成状态。 [PI 审阅报告](PI_REPORT.md) · [独立技术审计](INDEPENDENT_AUDIT.md) · [合成实测对照](SYNTHETIC_COMPARISON.md)
+六个专科可独立分析同一授权快照。会诊入口按临床依赖传递正文，由 MDT 主席综合决策。Markdown 研究稿保留医院报告骨架，标记 `REQUIRES CLINICAL REVIEW` 和正式独审待完成状态。 [Track B PI 审阅报告](../TRACK_B_PI_REPORT.md) · [R2 历史 PI 报告](PI_REPORT.md) · [R2 独立技术审计](INDEPENDENT_AUDIT.md) · [R2 合成实测对照](SYNTHETIC_COMPARISON.md)
 
 ## 运行
 
@@ -13,7 +13,7 @@ r2_manifest=mdt_clean_core/tests/fixtures/synthetic_oncology.json
 python -m mdt_clean_core.specialist molecular_pathology "$r2_manifest" \
   --out "$r2_dir/molecular" --send-to-boyue
 python -m mdt_clean_core.mdt "$r2_manifest" \
-  --out "$r2_dir/consultation" --send-to-boyue --timeout 300
+  --out "$r2_dir/consultation" --send-to-boyue
 python -m mdt_clean_core.mdt "$r2_manifest" --replay "$r2_dir/consultation"
 ```
 
@@ -27,11 +27,13 @@ python -m mdt_clean_core.mdt "$r2_manifest" --replay "$r2_dir/consultation"
 | `oncology_pharmacy` | 实际药品对账、个体给药安全和与操作的协作。 [提示](../../../mdt_clean_core/oncology_pharmacy_prompt.md) |
 | `chair` | 状态与时间线、综合判断、行动顺序、实质分歧和安全限制。独立调用收到 P/E。会诊调用同时收到六科意见。 [提示](../../../mdt_clean_core/chair_prompt.md) |
 
-默认使用 `deepseek-v4.1-flash`、Thinking disabled、温度 0、Markdown 正文、每次模型答复上限 8192 tokens。`--model`、`--thinking`、`--max-tokens`、`--max-turns` 和 `--timeout` 可调整。会诊另支持 `--chair-model`、`--chair-thinking`、`--chair-max-tokens` 和 `--chair-format`。`--format json` 使用相同临床区块的正文字段。使用 `--evidence catalog` 可按目录调用 `read_evidence(source)`，默认 `full` 在首发提供所有许可原文。历史快照若经授权且缺时点，显式传 `--archived-snapshot`。
+Track B 默认使用 `deepseek-v4-pro`、Thinking enabled、温度 0、Markdown 正文、每次模型答复上限 32,768 tokens、每个角色最多 12 个会话轮次。单次网络等待默认 420 秒，可用 `--timeout` 调整。冻结 R2 使用 `deepseek-v4.1-flash`、Thinking disabled 和 8,192 tokens。`--model`、`--thinking`、`--max-tokens` 和 `--max-turns` 可分别调整。会诊的 `--role-model ROLE MODEL` 可重复指定单科模型，主席专用的 `--chair-model`、`--chair-thinking`、`--chair-max-tokens` 和 `--chair-format` 优先应用。`--format json` 使用相同临床区块的正文字段。
+
+默认 `--evidence full` 在首发提供所有许可原文。`--evidence catalog` 提供完整目录，角色可调用 `read_evidence(source)`。会诊用 `--preload-evidence ROLE TITLE` 为指定角色预载许可目录中该标题的正文，可重复设置。独立运行对应参数为 `--preload-evidence TITLE`。采用预载的角色首发仍可看到其余许可条目的题录，并按需读原文。历史快照若经授权且缺时点，显式传 `--archived-snapshot`。
 
 ## 交接和报告
 
-影像、内科、分子病理并行。神外和放疗收到第一阶段意见后并行。药学收到上述五科意见，主席接收六科意见。每个角色各建 R0 会话，开跑前核对授权快照相同。模型在 `patient_sources`、`medical_evidence` 和 `specialist_opinions` 分别看到病历原文、证据和专科正文。意见可供引述和质疑，P/E 引证须对应本角色实际收到的原文。
+影像、内科、分子病理先并行，神外和放疗随后并行，药学和主席依次完成。默认 `--opinions all` 交接全部前序正文。Track B 两例复验使用 `--opinions focused`，向神外和放疗交接影像意见，向药学交接内科、神外及放疗的候选路径和实施条件。主席接收六科完整意见。每个角色各建 R0 会话，开跑前核对授权快照相同。模型在 `patient_sources`、`medical_evidence` 和 `specialist_opinions` 分别看到完整许可病历、证据和专科意见。P/E 引证须对应本角色实际收到的原文。
 
 全文模式使用较短的来源标识。程序无损编码原 R0 句柄的后缀，按实发片段精确核对，再写入正式绑定。目录模式沿用 R0 句柄和同一会话内实际读取记录。报告末尾按正文中出现的标识列出处、原文区间及相应角色回执。
 

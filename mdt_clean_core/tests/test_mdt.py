@@ -245,6 +245,93 @@ def test_preloaded_short_citations_and_exception_replay(tmp_path, monkeypatch):
         replay_mdt(FIXTURE, output)
 
 
+def test_focused_handoffs_and_selective_evidence_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOYU_API_BASE", BASE_URL)
+    monkeypatch.setenv("BOYU_API_KEY", "test-credential")
+    view = Environment(FIXTURE).model_input()
+    selected, on_demand, *_ = view["medical_evidence"]
+    foreign = Environment(FIXTURE.with_name("synthetic_consultation.json")).model_input()["medical_evidence"][0]
+    headers = {(Path(__file__).parents[1] / f"{role}_prompt.md").read_text().splitlines()[0]: role
+               for role in ROLE_NAMES}
+    sent = {}
+
+    def handler(request):
+        body = json.loads(request.content)
+        system, user, *later = body["messages"]
+        role = headers[system["content"].splitlines()[0]]
+        data = json.loads(user["content"])
+        patient = data["patient_sources"][0]["source"]
+        evidence = data["medical_evidence"][0]["source"]
+        if role == "imaging":
+            assert body["model"] == "imaging-test"
+            assert all("text" in item for item in data["medical_evidence"])
+            assert "tools" not in body
+        else:
+            assert body["model"] == Inference.model
+            assert data["patient_sources"] == view["patient_sources"]
+            assert data["medical_evidence"][0]["text"]
+            assert data["medical_evidence"][1:] == view["medical_evidence"][1:]
+            assert [tool["function"]["name"] for tool in body["tools"]] == ["read_evidence"]
+        if not later:
+            sent[role] = data
+        raw = f"合成研究正文 [{patient}] [{evidence}]。"
+        if role == "neurosurgery" and not later:
+            calls = [{"id": f"read-{index}", "type": "function", "function": {
+                      "name": "read_evidence", "arguments": json.dumps({"source": item["source"]})}}
+                     for index, item in enumerate((on_demand, foreign))]
+            return httpx.Response(200, json={"model": body["model"], "choices": [
+                {"finish_reason": "tool_calls", "message": {"tool_calls": calls}}]})
+        if role == "neurosurgery":
+            assert json.loads(later[-2]["content"])["source"] == on_demand["source"]
+            assert json.loads(later[-1]["content"]) == {"error": "source_not_available"}
+            raw += f" 已读 [{on_demand['source']}：所引原句]。"
+        if role == "radiation":
+            raw += f" 已读 [{evidence}: 所引原句]。"
+            raw += f" 未读 [{on_demand['source']}：未收正文]，其他快照 [{foreign['source']}: 其他上下文]。"
+        if role == "primary_oncology":
+            raw += CONDITION
+        reply = "\n\n".join(f"## {label}\n\n{raw}" for label in SECTIONS[role].values())
+        return httpx.Response(200, json={"model": body["model"], "choices": [
+            {"finish_reason": "stop", "message": {"content": reply}}]})
+
+    output = tmp_path / "focused"
+    focus = {role: [selected["title"]] for role in ROLE_NAMES if role != "imaging"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        summary = run_mdt(FIXTURE, output, provider=Boyue(client), inference=Inference(),
+                          role_inference={"imaging": Inference(model="imaging-test")},
+                          evidence_by_role=focus, opinion_scope="focused")
+
+    for role in ("neurosurgery", "radiation"):
+        assert [row["role"] for row in sent[role]["specialist_opinions"]] == [ROLE_NAMES["imaging"]]
+    pharmacy = {row["role"]: row for row in sent["oncology_pharmacy"]["specialist_opinions"]}
+    assert set(pharmacy) == {ROLE_NAMES[role] for role in ("primary_oncology", "neurosurgery", "radiation")}
+    oncology = pharmacy[ROLE_NAMES["primary_oncology"]]["sections"]
+    assert list(oncology) == ["治疗候选路径", "实施条件与协作"]
+    assert all(CONDITION in section for section in oncology.values())
+    chair = {row["role"]: row for row in sent["chair"]["specialist_opinions"]}
+    assert len(chair) == 6 and "来源待核" in chair[ROLE_NAMES["radiation"]]["delivery"]
+    assert "治疗史与实际暴露" in chair[ROLE_NAMES["primary_oncology"]]["sections"]
+    radiation = json.loads((output / "radiation" / "result.json").read_bytes())
+    assert [(cite["source"], cite["status"]) for cite in radiation["citations"]] == [
+        (view["patient_sources"][0]["source"], "bound"), (selected["source"], "bound"),
+        (f"{on_demand['source']}：未收正文", "unavailable"), (f"{foreign['source']}: 其他上下文", "unavailable")]
+    assert f"[{selected['source']}: 所引原句]" in (output / "radiation" / "analysis.md").read_text()
+    assert summary["roles"]["neurosurgery"]["source_check_passed"] and not radiation["source_check_passed"]
+    assert replay_mdt(FIXTURE, output)["environment_replays"] == 7
+
+
+def test_unlicensed_preload_does_not_dispatch(tmp_path):
+    output = tmp_path / "unlicensed"
+    with pytest.raises(ValueError, match="预载证据标题须来自本次许可目录"):
+        run_mdt(FIXTURE, output, provider=None, inference=Inference(),
+                evidence_by_role={"radiation": ["未授权证据"]})
+    assert not output.exists()
+    env = Environment(FIXTURE)
+    title = env.model_input()["medical_evidence"][0]["title"]
+    with pytest.raises(ValueError, match="保留目录读取能力"):
+        specialist_view(env, True, evidence_titles=[title])
+
+
 def test_runtime_failure_can_record_unreadable_artifact(tmp_path):
     (tmp_path / "trace.jsonl").mkdir()
     record = runtime_failure("chair", tmp_path, "synthetic error")

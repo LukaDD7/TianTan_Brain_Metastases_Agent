@@ -33,22 +33,34 @@ JSON_FENCE = re.compile(r"[ \t\r\n]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t\r\n
                         re.DOTALL | re.IGNORECASE)
 
 
-def input_view(env, preloaded):
+def input_view(env, preloaded, *, evidence_titles=None):
+    if preloaded and evidence_titles is not None:
+        raise ValueError("按标题预载证据须保留目录读取能力")
     view = env.model_input()
-    if preloaded:
-        full = []
-        for item in view["medical_evidence"]:
-            source = item["source"]
-            while source:
-                passage = env.read_evidence(source)
-                full.append(passage)
-                source = passage.get("next_source")
-        view["medical_evidence"] = full
+    if not preloaded and evidence_titles is None:
+        return view
+    catalog = view["medical_evidence"]
+    selected = {item["title"] for item in catalog}
+    if evidence_titles is not None:
+        if set(evidence_titles) - selected:
+            raise ValueError("预载证据标题须来自本次许可目录")
+        selected = set(evidence_titles)
+    evidence = []
+    for item in catalog:
+        if item["title"] not in selected:
+            evidence.append(item)
+            continue
+        source = item["source"]
+        while source:
+            passage = env.read_evidence(source)
+            evidence.append(passage)
+            source = passage.get("next_source")
+    view["medical_evidence"] = evidence
     return view
 
 
-def specialist_view(env, preloaded):
-    view = input_view(env, preloaded)
+def specialist_view(env, preloaded, *, evidence_titles=None):
+    view = input_view(env, preloaded, evidence_titles=evidence_titles)
     if not preloaded:
         return view, {}
     parts = view["patient_sources"] + view["medical_evidence"]
@@ -90,7 +102,7 @@ def visible_sources(messages):
     return {row["source"] for row in sources if isinstance(row.get("text"), str) and row["text"]}
 
 
-def citation_checks(env, text, visible, aliases=None):
+def citation_checks(env, text, visible, aliases=None, *, annotated=False):
     aliases = aliases or {}
     checks = []
     # A handle in a Markdown link target or image metadata is not a displayed citation.
@@ -104,9 +116,15 @@ def citation_checks(env, text, visible, aliases=None):
                 else "\n" if child.type in ("softbreak", "hardbreak", "image") else ""
                 for child in token.children
             ))
-    markers = (next(value for value in match.groups() if value is not None).strip()
-               for match in CITATION.finditer("\n".join(prose)))
-    for source in dict.fromkeys(markers):
+    sources = {}
+    for match in CITATION.finditer("\n".join(prose)):
+        marker = next(value for value in match.groups() if value is not None).strip()
+        if annotated:
+            handle = re.split("[:：]", marker, maxsplit=1)[0].rstrip()
+            if handle in visible:
+                marker = handle
+        sources[marker] = None
+    for source in sources:
         if source in visible:
             checks.append({"source": source, "status": "bound", "binding": env.binding(aliases.get(source, source))})
         else:
@@ -364,13 +382,18 @@ def run_consultation(manifest, output: Path, **options):
 
 def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
                 model, thinking, max_tokens, max_turns, provider, archived_snapshot,
-                evidence_tools=EVIDENCE_TOOLS, opinions=None):
+                evidence_tools=EVIDENCE_TOOLS, opinions=None, evidence_titles=None, annotated_citations=False):
     if type(archived_snapshot) is not bool:
         raise ValueError("归档快照须显式使用布尔值")
     started = time.monotonic()
     preloaded = group in ("A", "B")
     structured = group in ("B", "D")
-    view, aliases = specialist_view(env, preloaded) if opinions is not None else (input_view(env, preloaded), {})
+    if evidence_titles is not None:
+        evidence_titles = tuple(evidence_titles)
+    if opinions is None:
+        view, aliases = input_view(env, preloaded, evidence_titles=evidence_titles), {}
+    else:
+        view, aliases = specialist_view(env, preloaded, evidence_titles=evidence_titles)
     if not archived_snapshot and (view["clinical_as_of"] is None or view["knowledge_cutoff"] is None):
         raise ValueError("空时点清单仅用于获准归档快照")
     if opinions is not None:
@@ -399,7 +422,7 @@ def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
     else:
         rendered = render(text or "") + "\n"
     receipt = env.receipt()
-    citations = citation_checks(env, rendered, visible, aliases)
+    citations = citation_checks(env, rendered, visible, aliases, annotated=annotated_citations)
     sources_checked = bool(citations) and all(cite["status"] == "bound" for cite in citations)
     sources_checked = sources_checked and any(cite["source"].startswith("P") for cite in citations)
     result = {
@@ -416,6 +439,10 @@ def run_session(env, output: Path, *, group, prompt, sections, headings_phrase,
             has_reply=bool(text and text.strip()),
             metrics=trace_metrics(output / "trace.jsonl"),
         )
+    if evidence_titles is not None:
+        result["preloaded_evidence_titles"] = list(evidence_titles)
+    if annotated_citations:
+        result["annotated_citations"] = True
     with private_file(output / "environment.json") as file:
         file.write(wire_json(receipt) + "\n")
     if text and text.strip():

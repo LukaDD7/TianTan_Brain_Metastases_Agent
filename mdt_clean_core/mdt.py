@@ -32,12 +32,28 @@ STAGES = (
     ("chair",),
 )
 
+# Each downstream role receives the clinical material it needs for its own decisions.
+DIRECT_OPINIONS = {
+    "neurosurgery": {"imaging": tuple(SECTIONS["imaging"])},
+    "radiation": {"imaging": tuple(SECTIONS["imaging"])},
+    "oncology_pharmacy": {
+        "primary_oncology": ("therapeutic_options", "clinical_conditions"),
+        "neurosurgery": ("options", "conditions"),
+        "radiation": ("options", "conditions"),
+    },
+}
+OPINION_SCOPES = ("all", "focused")
 
-def specialist_opinions(results):
+
+def specialist_opinions(results, role=None, *, scope="all"):
+    if scope not in OPINION_SCOPES:
+        raise ValueError("请核对专科意见范围")
+    selected = DIRECT_OPINIONS.get(role) if scope == "focused" else None
     return [
-        {"role": ROLE_NAMES[role], "delivery": status_text(role, result),
-         "sections": {SECTIONS[role][key]: section_markdown(body) for key, body in result["sections"].items()}}
-        for role, result in results.items()
+        {"role": ROLE_NAMES[source], "delivery": status_text(source, result),
+         "sections": {SECTIONS[source][key]: section_markdown(body) for key, body in result["sections"].items()
+                      if selected is None or key in selected[source]}}
+        for source, result in results.items() if selected is None or source in selected
     ]
 
 
@@ -64,7 +80,8 @@ def role_artifacts(directory, result):
     return {name: sha256((directory / name).read_bytes()) for name in names}
 
 
-def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None, archived_snapshot=False):
+def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None, archived_snapshot=False,
+            role_inference=None, evidence_by_role=None, opinion_scope="all"):
     if type(archived_snapshot) is not bool:
         raise ValueError("归档快照须显式使用布尔值")
     started = time.monotonic()
@@ -74,6 +91,18 @@ def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None
     if any(env.receipt() != snapshot for env in environments.values()):
         raise ValueError("各专科必须使用同一授权快照")
     initial = environments["imaging"].model_input()
+    if opinion_scope not in OPINION_SCOPES:
+        raise ValueError("请核对专科意见范围")
+    role_inference = role_inference or {}
+    evidence_by_role = {role: tuple(titles) for role, titles in (evidence_by_role or {}).items()}
+    if (role_inference.keys() | evidence_by_role.keys()) - ROLE_NAMES.keys():
+        raise ValueError("专科配置须使用有效角色")
+    available_titles = {item["title"] for item in initial["medical_evidence"]}
+    if any(set(titles) - available_titles for titles in evidence_by_role.values()):
+        raise ValueError("预载证据标题须来自本次许可目录")
+    settings = {role: role_inference.get(role, inference) for role in ROLE_NAMES}
+    if chair_inference is not None:
+        settings["chair"] = chair_inference
     metadata = {key: initial[key] for key in ("clinical_as_of", "knowledge_cutoff")}
     if not archived_snapshot and None in metadata.values():
         raise ValueError("空时点清单仅用于获准归档快照")
@@ -82,11 +111,11 @@ def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None
     results = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for stage in STAGES:
-            opinions = specialist_opinions(results)
             pending = {role: pool.submit(
                 run_specialist, environments[role], output / role, role, provider=provider,
-                inference=(chair_inference or inference) if role == "chair" else inference,
-                archived_snapshot=archived_snapshot, opinions=opinions, prompt=prompts[role],
+                inference=settings[role], evidence_titles=evidence_by_role.get(role),
+                archived_snapshot=archived_snapshot, prompt=prompts[role],
+                opinions=specialist_opinions(results, role, scope=opinion_scope),
             ) for role in stage}
             for role, future in pending.items():
                 try:
@@ -97,6 +126,7 @@ def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None
     report = render_mdt(metadata, results)
     summary = {
         "notice": NOTICE, "snapshot_sha256": snapshot["snapshot_sha256"],
+        "opinion_scope": opinion_scope,
         "archived_snapshot": archived_snapshot, **metadata, "independent_audit": AUDIT_STATUS,
         "elapsed_s": time.monotonic() - started,
         "roles": {
@@ -117,7 +147,7 @@ def run_mdt(manifest, output: Path, *, provider, inference, chair_inference=None
 def replay_role(manifest, directory, role, result, opinions):
     env = Environment(manifest)
     preloaded = result["group"] in ("A", "B")
-    expected, aliases = specialist_view(env, preloaded)
+    expected, aliases = specialist_view(env, preloaded, evidence_titles=result.get("preloaded_evidence_titles"))
     expected["specialist_opinions"] = opinions
     system, user = messages_for(expected, "", result["group"] in ("B", "D"), SECTIONS[role],
                                 headings_phrase=HEADINGS_PHRASE)
@@ -177,8 +207,9 @@ def replay_role(manifest, directory, role, result, opinions):
     if result["has_reply"]:
         rendered = (directory / "analysis.md").read_text("utf-8")
         visible = visible_sources(last_messages)
+        citations = citation_checks(env, rendered, visible, aliases, annotated=result.get("annotated_citations", False))
         if (visible != set(result["visible_sources"])
-                or citation_checks(env, rendered, visible, aliases) != result["citations"]):
+                or citations != result["citations"]):
             raise ValueError("专科引用与实际送达资料不一致")
 
 
@@ -193,10 +224,11 @@ def replay_mdt(manifest, output):
             or summary["roles"].keys() != ROLE_NAMES.keys()):
         raise ValueError("系统回执与授权快照不一致")
     results = {}
+    opinion_scope = summary.get("opinion_scope", "all")
     replayed = 0
     unreplayed = []
     for stage in STAGES:
-        opinions = specialist_opinions(results)
+        opinions = {role: specialist_opinions(results, role, scope=opinion_scope) for role in stage}
         for role in stage:
             record = summary["roles"][role]
             if record["status"] == "runtime_error":
@@ -216,7 +248,7 @@ def replay_mdt(manifest, output):
                     or json_digest(result) != record["result_sha256"]
                     or role_artifacts(directory, result) != record["artifacts"]):
                 raise ValueError("专科回执与本次报告不一致")
-            replay_role(manifest, directory, role, result, opinions)
+            replay_role(manifest, directory, role, result, opinions[role])
             results[role] = result
             replayed += 1
     if render_mdt(metadata, results) != (output / "report.md").read_text("utf-8"):
@@ -232,6 +264,10 @@ def main():
     parser.add_argument("--chair-thinking", choices=("enabled", "disabled"))
     parser.add_argument("--chair-format", choices=("markdown", "json"))
     parser.add_argument("--chair-max-tokens", type=int)
+    parser.add_argument("--role-model", action="append", nargs=2, metavar=("ROLE", "MODEL"), default=[])
+    parser.add_argument("--preload-evidence", action="append", nargs=2, metavar=("ROLE", "TITLE"), default=[],
+                        help="按角色预载许可目录中的指定证据标题，可多次提供")
+    parser.add_argument("--opinions", choices=OPINION_SCOPES, default="all", help="专科交接使用全部或直接相关的前序意见")
     parser.add_argument("--replay", type=Path, help="重放本地报告与 R0 回执")
     args = parser.parse_args()
     try:
@@ -241,12 +277,18 @@ def main():
             print(wire_json(replay_mdt(args.manifest, args.replay)))
             return 0
         inference = live_inference(parser, args)
+        role_models = {role: replace(inference, model=model) for role, model in args.role_model}
+        evidence_by_role = {}
+        for role, title in args.preload_evidence:
+            evidence_by_role.setdefault(role, []).append(title)
         chair_options = {key: value for key in ("model", "thinking", "format", "max_tokens")
                          if (value := getattr(args, f"chair_{key}")) is not None}
-        chair = replace(inference, **chair_options)
+        chair = replace(role_models.get("chair", inference), **chair_options)
         with httpx.Client(timeout=args.timeout, follow_redirects=False, trust_env=False) as client:
             summary = run_mdt(args.manifest, args.out, provider=Boyue(client), inference=inference,
-                              chair_inference=chair, archived_snapshot=args.archived_snapshot)
+                              chair_inference=chair, archived_snapshot=args.archived_snapshot,
+                              role_inference=role_models, evidence_by_role=evidence_by_role,
+                              opinion_scope=args.opinions)
     except (OSError, ValueError, KeyError, TypeError):
         parser.exit(2, "无法运行或回放本次会诊。请核对本地快照、运行目录和 Boyue 配置。\n")
     roles = {role: {key: record.get(key) for key in ("status", "delivery", "source_check_passed")}
