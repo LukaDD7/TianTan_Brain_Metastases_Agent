@@ -2,7 +2,9 @@ import pytest
 
 from mdt_v10_multi.budget import MultiConfig
 from mdt_v10_multi.chair_schema import ChairSynthesis
+from mdt_v10_multi.models import MDTDraft
 from mdt_v10_multi.pipeline import digest, run_mdt
+from mdt_v10_multi.safety import retain_linked_actions, retain_unrelated_prose
 from test_execution import PATIENT, ScriptedProvider, config, read
 
 
@@ -91,6 +93,165 @@ def test_semantic_chair_is_default_and_preserves_audit_and_readiness(tmp_path):
     assert '最近病程观察日期 2026-01-03' in rendered
     assert '[关键时间线](#case-timeline)' in rendered
     assert not result.report.clinical_approval
+
+
+@pytest.mark.parametrize(('variant', 'visible'), [
+    ('withheld_dependent', ['A1', 'A4']),
+    ('withheld_prerequisite', ['A4']),
+    ('repeated_action_in_gap', ['A4']),
+    ('unsafe_gap', ['A4']),
+    ('unsafe_sequence', ['A1', 'A4']),
+    ('disputed_sequence', ['A1', 'A4']),
+    ('repeated_action_in_sequence', ['A1']),
+    ('rewritten_sequence', ['A1', 'A4']),
+    ('rewritten_gap', ['A1', 'A4']),
+])
+def test_semantic_publication_preserves_required_conditions(tmp_path, variant, visible):
+    second_action = 'Review interval marker changes.'
+    unsafe_instruction = 'Prescribe the unverified fixture intervention.'
+    condition = 'Document the original acquisition method before interpreting the marker.'
+
+    class PublicationProvider(SemanticChairProvider):
+        def reply(self, stage, context):
+            if stage == 'prepare':
+                return {'patient_findings': [self.fact()], 'actual_medications': [],
+                        'medication_coverage': 'no_relevant_exposure', 'decision_gaps': [],
+                        'evidence_tasks': [], 'limitations': []}
+            if stage in {'molecular_pathology', 'neurosurgery'}:
+                output = super().reply(stage, context)
+                del output['specialty_details']
+                if stage == 'neurosurgery':
+                    output.update(proposed_actions=[], decision_gaps=[])
+                return output
+            if stage == 'oncology_pharmacy':
+                return {'execution_status': 'completed', 'specialty_details': {
+                    'medication_coverage': {'status': 'no_relevant_exposure',
+                                            'statement': 'The test marker record contains no relevant exposure.',
+                                            'p_refs': ['P0001']},
+                    'reconciled_medications': [], 'checks': []}, 'decision_gaps': [], 'limitations': []}
+            if stage == 'orchestrator':
+                output = super().reply(stage, context)
+                output['overall_assessment']['p_refs'] = ['P0001']
+                coordination = 'Use the source comparison to choose the follow-on assessment.'
+                if variant == 'unsafe_sequence':
+                    coordination = unsafe_instruction
+                elif variant == 'disputed_sequence':
+                    output['overall_assessment']['statement'] = coordination
+                elif variant == 'repeated_action_in_sequence':
+                    coordination = 'A separate condition remains. Review the independent laboratory record.'
+                actions = [
+                    ('baseline', 'Compare the original source records.', []),
+                    ('interval', second_action, ['baseline']),
+                    ('summary', 'Document the synthetic extent assessment.', ['interval']),
+                    ('independent', 'Review the independent laboratory record.', []),
+                ]
+                held = {'withheld_prerequisite': 'baseline', 'repeated_action_in_sequence': 'independent'}
+                safe = variant in {'unsafe_gap', 'unsafe_sequence', 'disputed_sequence'}
+                output['actions'] = [{'action_key': key, 'action': statement, 'kind': 'testing', 'intent': 'consider',
+                    'rationale': (unsafe_instruction if not safe and key == held.get(variant, 'interval')
+                                  else 'The original fixture record can clarify the documented assessment.'),
+                    'depends_on': dependencies,
+                    'coordination': (coordination if key == 'interval' else
+                                     'The interval comparison informs the extent assessment.' if dependencies else None),
+                } for key, statement, dependencies in actions]
+                branch = {'repeated_action_in_gap': second_action, 'unsafe_gap': unsafe_instruction}.get(variant, condition)
+                output['unresolved_issues'] = [{
+                    'action_keys': ['baseline', 'interval'], 'missing_information': 'Original acquisition method.',
+                    'why_it_matters': 'Comparison depends on a consistent acquisition method.',
+                    'how_to_obtain': 'Retrieve the original fixture record.', 'responsible_specialty': 'Imaging',
+                    'decision_branch': branch,
+                }]
+                return output
+            if stage == 'evidence_auditor':
+                observations = context['draft']
+                targets = [row for field in ('actions', 'sequence', 'specialist_dispositions')
+                           for row in observations[field] if row.get('source_status') == 'unresolved']
+                findings = [{'severity': 'minor', 'category': 'evidence', 'target': row['target_id'],
+                             'description': 'Bind the documented fixture source.', 'p_refs': ['P0001'],
+                             'required_change': 'Attach the source.', 'repairable_with_current_sources': True}
+                            for row in targets]
+                if variant == 'rewritten_gap':
+                    findings.append({**findings[0], 'severity': 'major',
+                                     'target': observations['decision_gaps'][0]['target_id']})
+                elif variant == 'disputed_sequence':
+                    findings.append({**findings[0], 'severity': 'major', 'category': 'contradiction',
+                                     'target': observations['current_status'][0]['target_id'],
+                                     'description': 'The record does not support this sequence.',
+                                     'required_change': 'Correct the stated status.'})
+                return {'findings': findings}
+            if stage == 'revise':
+                items = {row['target_id']: row for row in context['items']}
+                edits = []
+                for finding in context['findings']:
+                    row = items[finding['target']]
+                    changes = {'p_refs': ['P0001']}
+                    if row['section'] == 'decision_gaps':
+                        changes = {'decision_branch': 'Confirm the original protocol before interpretation.',
+                                   'action_refs': row['action_refs'][::-1]}
+                    elif variant == 'disputed_sequence' and row['section'] == 'current_status':
+                        changes['statement'] = 'The fixture contains two independent laboratory records.'
+                    elif variant == 'rewritten_sequence' and row['section'] == 'sequence':
+                        changes['statement'] = 'Coordinate after reviewing the comparison in the source record.'
+                    edits.append({'target': finding['target'], 'changes': changes,
+                                  'finding_ids': [finding['finding_id']], 'reason': 'Apply the reported correction.'})
+                return {'edits': edits}
+            if stage == 're_review':
+                return {'findings': [], 'resolved_finding_ids': [row['finding_id'] for row in context['prior_findings']]}
+            return super().reply(stage, context)
+
+    result = run_mdt(PATIENT, config(chair_interface='semantic', budget_mode='observe', upstream_interface='focused',
+                                     revision_interface='local'),
+                     output_root=tmp_path, provider=PublicationProvider())
+    report = read(result, 'report.json')
+    research = read(result, 'drafts/research_review.json')
+    revised = read(result, 'drafts/revision.json')
+    assert report['status'] == 'restricted' and report['review_status'] == 'reviewed'
+    assert report['selected_draft_sha256'] == digest(revised)
+    assert [row['action_id'] for row in research['decision']['actions']] == ['A1', 'A2', 'A3', 'A4']
+    expected_gap_links = ['A2', 'A1'] if variant == 'rewritten_gap' else ['A1', 'A2']
+    assert research['decision']['decision_gaps'][0]['action_ids'] == expected_gap_links
+    assert [row['action_id'] for row in report['decision']['actions']] == visible
+    assert not report['decision']['sequence']
+    if variant == 'disputed_sequence':
+        assert any('行动时序涉及独立审核指出的事实问题' in item for item in report['limitations'])
+        assert research['decision']['sequence'][0]['action_ids'] == ['A2', 'A1']
+    rendered = (result.run_dir / 'report.md').read_text()
+    assert unsafe_instruction not in rendered and second_action not in rendered
+    if 'A1' in visible:
+        assert report['decision']['decision_gaps'] == [{**revised['decision_gaps'][0], 'action_ids': ['A1']}]
+        assert revised['decision_gaps'][0]['decision_branch'].rstrip('.') in rendered
+    else:
+        assert not report['decision']['decision_gaps']
+
+
+def test_identifiers_do_not_count_as_withheld_treatment_mentions():
+    draft = MDTDraft.model_validate({
+        'current_status': [{'statement': 'The independent finding is supported.', 'e_refs': ['E0002']}],
+        'actions': [
+            {'action_id': action_id, 'action': description, 'rationale': 'Clarify the source.',
+             'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001'], 'procedure': procedure}
+            for action_id, description, procedure in (
+                ('A1', 'Retrieve the original report.', None),
+                ('A2', 'Compare the verified observations.', None),
+                ('A3', 'Evaluate the unverified intervention.', 'E0002'),
+                ('A4', 'Evaluate the separate unverified intervention.', 'A1'),
+            )
+        ],
+        'sequence': [{'statement': 'Compare once the original report is available.',
+                      'action_ids': ['A2', 'A1'], 'e_refs': ['E0002']}],
+        'decision_gaps': [{'missing_information': 'The original acquisition date.',
+                           'why_it_matters': 'It identifies the interval.',
+                           'how_to_obtain': 'Retrieve the signed report.',
+                           'responsible_specialty': 'Imaging',
+                           'decision_branch': 'Compare when the date has been verified.',
+                           'action_ids': ['A1', 'A2']}],
+    })
+    links = {('sequence', 0), ('decision_gaps', 0)}
+    visible, gaps = retain_linked_actions(draft, draft.actions[:2], {}, chair_links=links)
+    assert visible == draft.actions[:2] and gaps == draft.decision_gaps
+    unsafe = draft.sequence[0].model_copy(update={'statement': 'Proceed with E0002 after retrieval.'})
+    assert retain_unrelated_prose(draft.sequence + [unsafe], draft.actions[2:], {}) == draft.sequence
+    assert retain_unrelated_prose(draft.current_status, draft.actions[2:], {}) == draft.current_status
 
 
 def test_inherited_timeline_accepts_the_same_short_observations_as_prepare(tmp_path):

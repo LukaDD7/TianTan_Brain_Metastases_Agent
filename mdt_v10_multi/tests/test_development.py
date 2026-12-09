@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from mdt_v10_multi import development
-from mdt_v10_multi.budget import MultiConfig, StageBoyue
+from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
 from mdt_v10_multi.development import RunArchive, run_target
 from mdt_v10_multi.evidence import EvidenceRegistry
 from mdt_v10_multi.pipeline import PROMPTS, digest
@@ -368,6 +368,11 @@ def test_replay_revision_uses_the_first_rounds_own_request_snapshot(
         requests = archive.read(f'{path}/provider_requests.json')
         expected = [archive.execution['model_calls'][index - 1]['logical_request_id'] for index in record['call_indices']]
         assert [row['logical_request_id'] for row in requests] == expected
+        if interface == 'local':
+            request = archive.read(f'{path}/request_1.json')
+            context = json.loads(request['prompt'].split(INPUT_SEPARATOR, 1)[1])
+            assert context['action_parameter_fields']['e_refs']['required']
+            assert not context['action_parameter_fields']['conditions']['required']
     first = archive.read('roles/revise/record.json')
     if interface == 'replacement':
         archive.execution['configuration'].pop('revision_interface')

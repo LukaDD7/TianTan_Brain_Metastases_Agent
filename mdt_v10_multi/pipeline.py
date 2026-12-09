@@ -949,22 +949,22 @@ class Run:
                     if finding.severity == 'minor' and finding.scope == 'decision' and finding.category == 'evidence'
                     and finding.target in missing_sources)]
 
+        row_keys = revision_row_keys(initial) if initial is not None else {}
         if not self.audit_matches(initial, review):
-            return initial, review
+            return initial, review, row_keys
         pending = revision_findings(initial, review)
         if not pending:
-            return initial, review
+            return initial, review, row_keys
         if not self.config.allow_revision:
             self.skip('revise', 'orchestrator', '本次运行关闭自动修订。')
-            return initial, review
+            return initial, review, row_keys
         observe = self.config.budget_mode == 'observe'
         recovery = ('revise', 're_review')
         if not observe and not self.budget.can_reserve(recovery if self.config.governed else recovery * 2):
             self.skip('revise', 'orchestrator', '所选研究模式的修订与重审预算不足。')
-            return initial, review
+            return initial, review, row_keys
         draft = initial
         seen_drafts = {digest(draft)}
-        row_keys = revision_row_keys(draft)
         seen_issues = material_issue_keys(row_keys, review.material_findings)
         rounds = []
         while pending:
@@ -1043,7 +1043,7 @@ class Run:
                 self.write('drafts/revision_edits.json', self.revision_edits)
             self.write('drafts/revision_rounds.json', rounds)
             break
-        return draft, review
+        return draft, review, row_keys
 
     def audit_matches(self, draft, review):
         if draft is None or review is None:
@@ -1060,7 +1060,7 @@ class Run:
                    and self.budget.calls[index - 1].draft_sha256 == identifier
                    and self.budget.calls[index - 1].status == 'completed' for index in record.call_indices)
 
-    def finalize(self, prepared, draft, review):
+    def finalize(self, prepared, draft, review, *, chair_links=None):
         affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
         preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
                                      for record in self.stages)
@@ -1122,20 +1122,29 @@ class Run:
         withheld_actions = list(draft.actions) if draft else []
         if safe:
             actions = restrict_actions(reviewed_draft.actions, evidence_by_id, self.clinical_as_of, patient)
-            unsafe_prose, unsafe_links = draft_instruction_locations(draft, patient, evidence_by_id)
-            actions = retain_linked_actions(draft, [action for action in actions if action.action_id not in unsafe_links], patient)
+            unsafe_prose, unsafe_conditions = draft_instruction_locations(draft, patient, evidence_by_id)
+            disputed_sequence = {index for index, step in enumerate(draft.sequence)
+                                 if disputed_observation(step, self.disputed_observations)}
+            actions, decision_gaps = retain_linked_actions(
+                draft, actions, patient, chair_links=chair_links,
+                unsafe_prose=unsafe_prose, unsafe_conditions=unsafe_conditions, disputed_sequence=disputed_sequence,
+            )
             actions_withheld = len(actions) != len(draft.actions)
-            withheld = actions_withheld or bool(unsafe_prose)
+            withheld = actions_withheld or bool(unsafe_prose or disputed_sequence)
             if withheld:
                 limitations.append('部分决策的证据、患者前提或药学覆盖尚未充分。报告暂缓呈现相应行动及其依赖。')
                 if unsafe_prose:
                     paths = '、'.join(field if index is None else f'{field}/{index}' for field, index in sorted(unsafe_prose))
                     limitations.append(f'以下条目含需核实的执行指令或参数，见授权科研稿。{paths}')
+                if disputed_sequence:
+                    limitations.append('部分行动时序涉及独立审核指出的事实问题，相关条目见授权科研稿。')
                 ids = {action.action_id for action in actions}
+                excluded = unsafe_prose | {('sequence', index) for index in disputed_sequence}
                 visible = {field: [row for index, row in enumerate(getattr(draft, field))
-                                   if (field, index) not in unsafe_prose and set(getattr(row, 'action_ids', ())) <= ids]
-                           for field in ('current_status', 'timeline', 'sequence', 'decision_gaps', 'uncertainties',
+                                   if (field, index) not in excluded and set(getattr(row, 'action_ids', ())) <= ids]
+                           for field in ('current_status', 'timeline', 'sequence', 'uncertainties',
                                          'specialist_differences', 'specialist_dispositions')}
+                visible['decision_gaps'] = decision_gaps
                 if actions_withheld:
                     withheld_actions = [action for action in draft.actions if action.action_id not in ids]
                     visible = {field: retain_unrelated_prose(rows, withheld_actions, patient,
@@ -1159,7 +1168,7 @@ class Run:
         if decision:
             retained_prose = {field: [row for row in getattr(decision, field)
                                       if not disputed_observation(row, self.disputed_observations)]
-                              for field in ('current_status', 'sequence', 'specialist_differences', 'specialist_dispositions')}
+                              for field in ('current_status', 'specialist_differences', 'specialist_dispositions')}
         if len(retained_timeline) < len(timeline) or any(
                 len(rows) < len(getattr(decision, field)) for field, rows in retained_prose.items()):
             withheld = True
@@ -1326,8 +1335,11 @@ class Run:
             self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
         if set(requested).intersection({'orchestrator', 'evidence_auditor', 'revise'}):
             self.finish_handoff(prepared)
+        semantic_chair = None
         if 'orchestrator' in requested:
             initial = self.initial_chair(prepared)
+            if self.config.chair_interface == 'semantic':
+                semantic_chair = initial
             if not component:
                 initial = self.review_changes(initial)
         elif initial is not None:
@@ -1357,8 +1369,20 @@ class Run:
         if component:
             self.checkpoint('component_finished', finished_at=_utc_now())
             return self.stages[-1]
-        draft, review = self.revise_and_reaudit(prepared, initial, initial_review)
-        return self.finalize(prepared, draft, review)
+        draft, review, row_keys = self.revise_and_reaudit(prepared, initial, initial_review)
+        chair_links = None
+        if semantic_chair is not None:
+            # Chair gaps link the actions they affect. A direction on a sequence
+            # step is known only while its assembled dependencies are preserved.
+            chair_links = {
+                (field, index)
+                for field in ('sequence', 'decision_gaps')
+                for index, (round_number, origin) in enumerate(row_keys[field])
+                if round_number == 0
+                and (field == 'decision_gaps'
+                     or draft.sequence[index].action_ids == semantic_chair.sequence[origin].action_ids)
+            }
+        return self.finalize(prepared, draft, review, chair_links=chair_links)
 
     def abort(self, status, error):
         # Preserve partial publication locally and leave the default filenames

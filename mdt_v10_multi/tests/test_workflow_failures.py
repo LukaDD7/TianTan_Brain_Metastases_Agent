@@ -477,9 +477,9 @@ def test_two_runs_keep_evidence_opinions_and_audits_separate(tmp_path, monkeypat
     adapter = StageBoyue(settings, api_key='offline-placeholder')
     runs = []
     final = Run.finalize
-    def capture(run, *args):
+    def capture(run, *args, **kwargs):
         runs.append(run)
-        return final(run, *args)
+        return final(run, *args, **kwargs)
     monkeypatch.setattr(Run, 'finalize', capture)
     gateway = WorkflowGateway(monkeypatch)
     corpus(b'RUN_A_EVIDENCE')

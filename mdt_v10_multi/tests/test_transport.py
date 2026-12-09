@@ -645,11 +645,11 @@ def test_research_history_uses_reviews_produced_in_this_run(tmp_path, monkeypatc
     run = Run(config(), tmp_path, ScriptedProvider(), input_bytes=b'SYNTHETIC_TEST_ONLY card',
               clinical_as_of=None, knowledge_cutoff=None)
     finalize = run.finalize
-    def substitute(prepared, draft, review):
+    def substitute(prepared, draft, review, **kwargs):
         stale = review.model_dump(mode='json')
         stale['run_id'] = 'old-test-run'
         run.write('drafts/initial_review.json', stale)
-        result = finalize(prepared, draft, review)
+        result = finalize(prepared, draft, review, **kwargs)
         assert not run.audit_matches(draft, ReviewRecord.model_validate(stale))
         return result
     monkeypatch.setattr(run, 'finalize', substitute)

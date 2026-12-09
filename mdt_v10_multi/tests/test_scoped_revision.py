@@ -61,6 +61,10 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
     ids = rec.refs.by_path
     view = rec.revision_scope.request_view(rec.contract.schema)
     assert view['evidence'] == [{'id': 'E0001'}]
+    assert {name for name, field in view['action_parameter_fields'].items() if field['required']} == {
+        'name', 'value', 'e_refs',
+    }
+    assert view['action_parameter_fields'].keys() == {'name', 'value', 'unit', 'e_refs', 'conditions'}
     action = next(item for item in view['items'] if item['target_id'] == ids['actions/0'])
     assert action['procedure'] == {'name': 'Synthetic tissue sampling', 'pharmacy_risk': 'invasive'}
     answer = {'edits': [
@@ -85,6 +89,14 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
         rec.submit(invalid)
     assert '<non-field key>' in str(rejected.value)
     assert illegal_key not in str(rejected.value)
+    assert rec.accepted_input is None
+
+    prose_parameter = deepcopy(answer)
+    prose_parameter['edits'][0]['changes']['parameters'] = [{
+        'schedule': 'Following clinical reassessment.', 'scope': 'The synthetic follow-up.',
+    }]
+    with pytest.raises(OutputValidationError, match='unexpected object or fields'):
+        rec.submit(prose_parameter)
     assert rec.accepted_input is None
 
     with pytest.raises(OutputValidationError, match='placeholder'):

@@ -106,17 +106,27 @@ class RevisionScope:
         }
 
     @staticmethod
-    def fields_for(section, full_wire):
+    def replacement_model(section, full_wire):
+        edit_type, = get_args(full_wire.model_fields[section].annotation)
+        return next(t for t in get_args(edit_type.model_fields['replacement'].annotation)
+                    if t is not type(None))
+
+    def fields_for(self, section, full_wire):
         if section in {'uncertainties', 'no_action_reason'}:
             return {'value' if section == 'uncertainties' else 'statement'}
-        edit_type, = get_args(full_wire.model_fields[section].annotation)
-        replacement_type = next(t for t in get_args(edit_type.model_fields['replacement'].annotation)
-                                if t is not type(None))
-        return set(replacement_type.model_fields)
+        return set(self.replacement_model(section, full_wire).model_fields)
 
     def request_view(self, full_wire):
-        return {**self.view(), 'editable_fields': {section: sorted(self.fields_for(section, full_wire))
-                                                   for section in DRAFT_SECTIONS}}
+        action = self.replacement_model('actions', full_wire)
+        parameter, = get_args(action.model_fields['parameters'].annotation)
+        return {
+            **self.view(),
+            'editable_fields': {section: sorted(self.fields_for(section, full_wire)) for section in DRAFT_SECTIONS},
+            'action_parameter_fields': {
+                name: {'required': field.is_required(), 'description': field.description}
+                for name, field in parameter.model_fields.items()
+            },
+        }
 
     def repair_view(self, candidate, issues):
         tasks = {}

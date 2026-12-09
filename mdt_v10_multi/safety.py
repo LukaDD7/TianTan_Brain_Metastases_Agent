@@ -148,21 +148,64 @@ def draft_instruction_locations(draft, patient, evidence):
                      if _operational_quantity(item, ()))
     if has_unstructured_instruction(draft.no_action_reason) or _operational_quantity(draft.no_action_reason, ()):
         locations.add(('no_action_reason', None))
-    action_ids = {action_id for field, index in linked_conditions for action_id in getattr(draft, field)[index].action_ids}
-    return locations | linked_conditions, action_ids
+    return locations | linked_conditions, linked_conditions
 
 
-def retain_linked_actions(draft, actions, patient):
-    """Retain complete coordination groups when some of their actions are withheld."""
-    links = [set(step.action_ids) for step in [*draft.sequence, *draft.decision_gaps]]
+def retain_linked_actions(draft, actions, patient, *, chair_links=None, unsafe_prose=(), unsafe_conditions=(),
+                          disputed_sequence=()):
+    """Retain publishable actions and the decision gaps that qualify them."""
     original = {action.action_id: action for action in draft.actions}
     withheld = original.keys() - {action.action_id for action in actions}
+    groups = {}
+    dependencies = []
+    semantic = chair_links is not None
+    blocking_locations = set(unsafe_prose if semantic else unsafe_conditions)
+    blocking_locations.update(('sequence', index) for index in disputed_sequence)
+    for index, step in enumerate(draft.sequence):
+        location = ('sequence', index)
+        ids = step.action_ids
+        if ids and semantic and location in chair_links:
+            # Chair assembly stores the dependent first, followed by its prerequisites.
+            dependencies.append((index, ids[0], set(ids[1:])))
+            if location in blocking_locations:
+                withheld.add(ids[0])
+        else:
+            groups[location] = set(ids)
+    shared_gaps = {}
+    for index, gap in enumerate(draft.decision_gaps):
+        # The semantic Chair uses these links to identify the affected actions.
+        # Only the sequence carries the prerequisites to those actions.
+        if not semantic or ('decision_gaps', index) not in chair_links:
+            groups['decision_gaps', index] = set(gap.action_ids)
+        else:
+            shared_gaps[index] = set(gap.action_ids)
+    for location, linked in groups.items():
+        if location in blocking_locations:
+            withheld.update(linked)
+    for index, linked in shared_gaps.items():
+        if ('decision_gaps', index) in blocking_locations:
+            withheld.update(linked)
     while withheld:
         withheld_rows = [original[key] for key in withheld]
         labels = _withheld_action_labels(withheld_rows)
         treatment_terms = _withheld_treatment_terms(withheld_rows, patient)
         contrast_modalities = _withheld_contrast_modalities(withheld_rows)
-        affected = set().union(*(group for group in links if group & withheld))
+        affected = set()
+        for (field, index), linked in groups.items():
+            if linked & withheld or (semantic and linked and _repeats_withheld_action(
+                    (getattr(draft, field)[index].model_dump(),),
+                    labels, treatment_terms, contrast_modalities)):
+                affected.update(linked)
+        for index, dependent, prerequisites in dependencies:
+            if dependent not in withheld and (prerequisites & withheld or _repeats_withheld_action(
+                    (draft.sequence[index].statement,), labels, treatment_terms, contrast_modalities)):
+                affected.add(dependent)
+        for index, linked in shared_gaps.items():
+            if linked - withheld and _repeats_withheld_action(
+                    (draft.decision_gaps[index].model_dump(),),
+                    labels, treatment_terms, contrast_modalities,
+            ):
+                affected.update(linked)
         for action in actions:
             if action.action_id in withheld:
                 continue
@@ -178,7 +221,16 @@ def retain_linked_actions(draft, actions, patient):
         if affected <= withheld:
             break
         withheld.update(affected)
-    return [action for action in actions if action.action_id not in withheld]
+    gaps = []
+    for index, gap in enumerate(draft.decision_gaps):
+        if ('decision_gaps', index) in unsafe_prose:
+            continue
+        visible_ids = [action_id for action_id in gap.action_ids if action_id not in withheld]
+        if len(visible_ids) == len(gap.action_ids):
+            gaps.append(gap)
+        elif visible_ids and index in shared_gaps:
+            gaps.append(gap.model_copy(update={'action_ids': visible_ids}))
+    return [action for action in actions if action.action_id not in withheld], gaps
 
 
 def _withheld_action_labels(actions):
@@ -244,8 +296,10 @@ def _repeats_withheld_action(values, labels, treatment_terms, contrast_modalitie
                     mentioned = _imaging_modalities(clause)
                     if not contrast_modalities or not mentioned or contrast_modalities & mentioned:
                         return True
-        if isinstance(value, dict) and _repeats_withheld_action(value.values(), labels, treatment_terms, contrast_modalities):
-            return True
+        if isinstance(value, dict):
+            prose = (text for field, text in value.items() if field not in {'p_refs', 'e_refs', 'action_id', 'action_ids'})
+            if _repeats_withheld_action(prose, labels, treatment_terms, contrast_modalities):
+                return True
         if isinstance(value, list) and _repeats_withheld_action(value, labels, treatment_terms, contrast_modalities):
             return True
     return False
@@ -256,7 +310,7 @@ def retain_unrelated_prose(rows, withheld_actions, patient, *, history=False):
     terms = _withheld_treatment_terms(withheld_actions, patient)
     contrast_modalities = _withheld_contrast_modalities(withheld_actions)
     return [row for row in rows if not _repeats_withheld_action(
-        (row,) if isinstance(row, str) else (_without_verbatim_history(row.model_dump(), patient if history else None),),
+        (_without_verbatim_history(row if isinstance(row, str) else row.model_dump(), patient if history else None),),
         labels, terms, contrast_modalities)]
 
 
