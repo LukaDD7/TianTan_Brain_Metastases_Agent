@@ -20,6 +20,7 @@ from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOu
 from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
                        missing_check, supplement_reconciliation)
 from .pipeline import PROMPTS, PREPARATION_UNAVAILABLE, Run, digest, submission_prompt
+from .scoped_revision import HISTORICAL_CONTEXT, revision_focus
 from .transport import decode_json, safe_id, tool_reply_fields
 from .validation import validate_refs
 
@@ -444,6 +445,18 @@ class RunArchive:
         return review
 
 
+def revision_replay_input(payload, wire_schema, archived_view):
+    fields = wire_schema.get('properties', {})
+    local = 'edits' in fields
+    historical_context = None
+    if local and 'context_request' in fields:
+        historical_context = set(HISTORICAL_CONTEXT) - set(archived_view['available_context'])
+    if historical_context is not None or 'revision_focus' in archived_view:
+        focus = revision_focus(payload['draft_to_revise'], payload['findings'], payload)
+        payload = {'revision_focus': focus, **payload}
+    return payload, {'local_revision': local, 'historical_revision_context': historical_context}
+
+
 class ReplayRun(Run):
     def audit(self, draft, **kwargs):
         request, _ = self.archive.first_reply('evidence_auditor')
@@ -458,13 +471,14 @@ class ReplayRun(Run):
         if stage == 'orchestrator' and 'prepared' in payload and 'prepared' not in archived_context:
             payload = {key: value for key, value in payload.items() if key != 'prepared'}
             refs.chair_binding.pop('prepared', None)
-        if stage == 'revise' and 'draft_to_revise' in archived_context and 'revision_focus' not in archived_context:
-            payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
+        revision_options = {}
+        if stage == 'revise':
+            payload, revision_options = revision_replay_input(payload, request['schema'], archived_context)
         if stage == 'molecular_pathology' and self.config.upstream_interface == 'focused':
             self.grouped_molecular = 'specialty_details' not in request['schema'].get('properties', {})
             prompt_file = ('roles/molecular_pathology_grouped.md' if self.grouped_molecular
                            else 'roles/molecular_pathology.md')
-        recovery = self.candidate_recovery(stage, schema, refs, payload, check)
+        recovery = self.candidate_recovery(stage, schema, refs, payload, check, **revision_options)
         if recovery.revision_scope is not None:
             prompt_file = 'revise_local.md'
         instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
@@ -526,11 +540,6 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
             clinical_as_of = archive.execution['clinical_as_of']
         if knowledge_cutoff is None:
             knowledge_cutoff = archive.execution['knowledge_cutoff']
-        if replay and stage == 'revise' and 'revision_interface' not in config.model_fields_set:
-            interface = archive.execution.get('configuration', {}).get('revision_interface', 'replacement')
-            if interface not in ('local', 'replacement'):
-                raise ValueError('unsupported archived revision interface')
-            config = config.model_copy(update={'revision_interface': interface})
     run_type = ReplayRun if replay else Run
     provider = None if replay else StageBoyue(config)
     run = run_type(config, out, provider, input_bytes=input_bytes,

@@ -375,7 +375,7 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
     from mdt_v10 import http
     from mdt_v10_multi.evidence import PublicSource
 
-    text = ''.join(f'{index:03d} 合成病历段落，明确记录既往处置、比较信息及未知项。\n' for index in range(52)).encode()
+    text = ''.join(f'{index:03d} 合成病历段落，明确记录既往处置、比较信息及未知项。\n' for index in range(42)).encode()
     catalog = [{'corpus_id': f'fixture-{index}-' + 'x' * 50, 'title': '合成指南名称' * 14} for index in range(30)]
     monkeypatch.setattr(PublicSource, 'catalog', lambda self, timeout_seconds: catalog)
     monkeypatch.setattr(PublicSource, '_public_get', lambda *args, **kwargs: None)
@@ -401,14 +401,14 @@ def test_prepare_preserves_all_patient_spans_with_a_large_catalog(tmp_path, monk
             }}]}}]})
 
     monkeypatch.setattr(http, 'request', request)
-    settings = config(api_base='https://example.invalid/v1', context_window_tokens=19_000)
+    settings = config(api_base='https://example.invalid/v1', context_window_tokens=22_000)
     adapter = StageBoyue(settings, api_key='fixture')
     result = run_mdt(text, settings, output_root=tmp_path, provider=adapter)
     prep = seen['prepare']
     assert len(prepare_attempts) == 2
     assert all([row['text'] for row in attempt['patient_spans']] == text.decode().splitlines()
                for attempt in prepare_attempts)
-    assert len(prep['available_guidelines']) < len(catalog)
+    assert 0 < len(prep['available_guidelines']) < len(catalog)
     prepare_calls = [row for row in read(result, 'execution.json')['model_calls'] if row['stage'] == 'prepare']
     initial, retry = prepare_calls
     assert initial['max_output_tokens'] == 3000

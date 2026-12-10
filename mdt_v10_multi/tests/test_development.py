@@ -386,6 +386,15 @@ def test_replay_revision_uses_the_first_rounds_own_request_snapshot(
     assert replay.p_refs == first['p_refs'] and replay.e_refs == first['e_refs']
     receipt = json.loads((directory / 'roles/revise/recovery.json').read_bytes())
     assert receipt['wire_schema_matches'] and receipt['execution_kind'] == 'offline_replay'
+    from scripts.v10_1_freeze_candidates import entries
+    from scripts.v10_1_replay_interface import load_run, replays
+
+    indexed, prepared = load_run(archive.path, FIXTURES / 'patient.txt', tmp_path / 'indexed', live=False)
+    replays(indexed, prepared, archive.path, list(entries(archive.path, {'revise'})))
+    replayed = json.loads((indexed.run_dir / 'replay.private.json').read_bytes())
+    assert replayed['provider_requests'] == 0 and len(gateway.bodies) == calls
+    assert [row['result'] for row in replayed['candidates']] == ['accepted'] * rounds
+    assert [row['output'] for row in replayed['candidates']] == [row['output_sha256'] for row in revisions]
     if rounds > 1:
         other_request = archive.read('roles/revise/round_002/request_1.json')
         (archive.path / 'roles/revise/request_1.json').write_text(json.dumps(other_request))

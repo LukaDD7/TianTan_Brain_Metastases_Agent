@@ -216,3 +216,36 @@ def evidence_handoff(item):
             r'|;pdf_page=\d+|;excerpt_chars=\d+:\d+/\d+)*\Z', locator)
         row['locator'] = item.id + (window.group() if window else '')
     return row
+
+
+def evidence_planner_view(payload):
+    """Keep retrieval questions and source locators in the planning request."""
+    def select(row, fields):
+        return {field: row[field] for field in fields if field in row}
+
+    def actions_and_gaps(section, action_field):
+        action_fields = ('action', 'kind', 'intent', 'components', 'procedure', 'p_refs', 'e_refs')
+        return {action_field: [select(row, action_fields) for row in section.get(action_field, ())],
+                'decision_gaps': section.get('decision_gaps', [])}
+
+    view = select(payload, ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'draft_sha256', 'clinical_questions'))
+    view['evidence'] = [select(item, ('id', 'source_type', 'title', 'locator', 'publication_date'))
+                        for item in payload['evidence']]
+    if 'prepared' in payload:
+        view['prepared'] = {'decision_gaps': payload['prepared'].get('decision_gaps', [])}
+    if 'upstream_opinions' in payload:
+        view['upstream_opinions'] = [
+            {**select(record, ('role', 'execution_status')),
+             'opinion': actions_and_gaps(record['opinion'], 'proposed_actions') if record['opinion'] else None}
+            for record in payload['upstream_opinions']
+        ]
+    if 'draft' in payload:
+        view['draft'] = actions_and_gaps(payload['draft'], 'actions')
+    if 'pharmacy_targets' in payload:
+        view['pharmacy_targets'] = [select(row, ('id', 'kind', 'context', 'components', 'procedure',
+                                                'procedure_safety', 'action_ref', 'p_refs'))
+                                    for row in payload['pharmacy_targets']]
+    if 'pharmacy_checks' in payload:
+        view['pharmacy_checks'] = [select(row, ('target', 'status', 'target_note', 'e_refs'))
+                                  for row in payload['pharmacy_checks']]
+    return view

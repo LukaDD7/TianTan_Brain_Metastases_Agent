@@ -122,7 +122,7 @@ class RequestContract:
                            and self.paths[key].startswith('specialists/')
                            and self.paths[key].split('/')[1] in self.active_roles}
         if revision_view is not None:
-            self.specialist.intersection_update(attached_sources(visible['specialist_items']))
+            self.specialist.intersection_update(attached_sources(visible.get('upstream_opinions', visible.get('specialist_items', []))))
         self.adoptions = {'current_status': {}, 'timeline': {}}
         for run in refs.specialists:
             if run.record.role not in self.active_roles:

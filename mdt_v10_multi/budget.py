@@ -129,6 +129,8 @@ class MultiConfig(RunConfig):
                     'max_output_tokens': FLASH_OUTPUT_SETTING, 'wall_time_seconds': 3_600,
                     'request_timeout_seconds': 480, 'tool_timeout_seconds': 12, 'max_transport_retries': 4,
                     'revision_interface': 'replacement', **data}
+        if data.get('upstream_interface') == 'legacy':
+            return {'revision_interface': 'replacement', **data}
         return data
 
     @model_validator(mode='after')

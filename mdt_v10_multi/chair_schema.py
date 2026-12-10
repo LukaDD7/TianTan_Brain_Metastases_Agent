@@ -61,12 +61,12 @@ class ChairMedicationIntent(StrictModel):
 
 
 class ChairAction(CoordinatedAction):
-    action: ChairNarrative = Field(description='写清拟采取的行动、对象和适用条件。')
+    action: ChairNarrative = Field(description='面向医生的管理建议，可写信息获取、评估、条件性治疗、备选或暂缓。注明对象及分支。')
     rationale: ChairNarrative = Field(description='说明本病例为何考虑这项行动。')
     kind: Literal['testing', 'followup', 'surgery', 'radiation', 'systemic', 'supportive', 'perioperative', 'urgent']
     intent: Literal['consider', 'conditional', 'defer', 'avoid']
     priority: Literal['preferred', 'alternative', 'supporting'] = 'supporting'
-    prerequisites: list[str] = Field(default_factory=list)
+    prerequisites: list[str] = Field(default_factory=list, description='本行动所涉成分、途径或操作各自需要满足的临床及药学条件。')
     risks: list[str] = Field(default_factory=list)
     alternatives: list[str] = Field(default_factory=list)
     components: list[ChairMedicationIntent] = Field(default_factory=list)
@@ -91,9 +91,9 @@ class UnresolvedIssue(StrictModel):
 class ChairSynthesis(StrictModel):
     overall_assessment: OverallAssessment
     specialist_dispositions: list[ChairDisposition]
-    actions: list[ChairAction | ChairAdoptedAction]
+    actions: list[ChairAction | ChairAdoptedAction] = Field(description='在现有资料下可讨论的临床与信息获取行动，含条件性路径。')
     unresolved_issues: list[UnresolvedIssue]
-    no_action_reason: ChairNarrative | None = Field(default=None, description='仅在行动集合为空时填写，说明无法提出行动的病例理由。')
+    no_action_reason: ChairNarrative | None = Field(default=None, description='仅在没有可提出的评估、资料获取、条件性诊疗或暂缓建议时说明病例理由。')
 
     @model_validator(mode='after')
     def decision_has_action_or_explicit_reason(self):

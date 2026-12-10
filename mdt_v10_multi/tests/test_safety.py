@@ -151,64 +151,6 @@ def test_radiation_plan_is_retained_in_both_reports(tmp_path):
     assert plan['technique'] in (result.run_dir / 'report.md').read_text()
 
 
-def test_action_parameter_intake_requires_the_correct_number_and_complete_unit():
-    from mdt_v10_multi.models import ActionProposal
-    from mdt_v10_multi.safety import action_quantity_problems
-    from types import SimpleNamespace
-
-    evidence = {'E0001': SimpleNamespace(excerpt=('Synthetic 7 Gy, 8 mg/kg, 9 毫克每千克 and 137 subjects. Trial window 2-3 MONTHS.'),
-                                         publication_date=None)}
-    parameter = {'name': 'fixture', 'value': '7', 'unit': 'mg', 'e_refs': ['E0001'], 'conditions': ['fixture condition']}
-    proposal = ActionProposal.model_validate({**action(candidate()), 'kind': 'supportive', 'e_refs': ['E0001'],
-                                              'parameters': [parameter], 'pharmacy_review_status': 'reviewed'})
-    def issues(action):
-        return list(action_quantity_problems(action.model_dump(), (), evidence, {}))
-
-    assert issues(proposal)
-    for value, unit in (('137 Gy', None), ('137', 'fractions'), ('8', 'mg'), ('9', 'mg')):
-        unsupported = proposal.parameters[0].model_copy(update={'value': value, 'unit': unit})
-        assert issues(proposal.model_copy(update={'parameters': [unsupported]}))
-    translated = proposal.parameters[0].model_copy(update={'unit': '戈瑞'})
-    assert not issues(proposal.model_copy(update={'parameters': [translated]}))
-    assert issues(proposal.model_copy(update={'parameters': [], 'rationale': 'Apply 8 Gy.'}))
-    assert issues(proposal.model_copy(update={'parameters': [], 'rationale': 'Apply 8 Gy/fraction.'}))
-    assert not issues(proposal.model_copy(update={'parameters': [], 'rationale': 'Historical Hb 75 g/L.'}))
-    followup = proposal.model_copy(update={'kind': 'followup', 'parameters': [proposal.parameters[0].model_copy(
-        update={'value': '2-3', 'unit': '个月'})]})
-    assert not issues(followup)
-
-
-@pytest.mark.parametrize(('excerpt', 'value', 'unit', 'supported'), [
-    ('The source gives 2,750 mg.', '750', 'mg', False),
-    ('The source gives 2,750 mg.', '2750', 'mg', True),
-    ('The source gives 2750 mg.', '2,750', 'mg', True),
-    ('The source gives 2\u202f750 mg.', '750', 'mg', False),
-    ('The source gives 2\u00a0750 mg.', '2\u2009750', 'mg', True),
-    ('The source gives 20 Gy to 25 Gy.', '20–25', 'Gy', True),
-    ('The source gives 20–25 Gy.', '20–25', 'Gy', True),
-    ('The source gives 20 Gy to 25 Gy.', '20', 'Gy', False),
-    ('The source gives 20 Gy to 25 Gy.', '25', 'Gy', False),
-    ('The source gives 20 Gy to 25 cGy.', '20–25', 'Gy', False),
-    ('The source gives 20 Gy / 5 fractions.', '20', 'Gy', True),
-    ('The source gives 20 mg per kilogram.', '20', 'mg', False),
-    ('The source gives 20 mg per kilogram.', '20', 'mg per kilogram', True),
-    ('The source gives 20 mg·kg−1.', '20', 'mg', False),
-    ('The source gives 20 mg·kg−1.', '20', 'mg·kg−1', True),
-    ('The source gives 20 mg/5 mL.', '20', 'mg', False),
-])
-def test_execution_quantity_preserves_the_whole_value_and_unit(excerpt, value, unit, supported):
-    from types import SimpleNamespace
-
-    from mdt_v10_multi.models import ActionProposal
-    from mdt_v10_multi.safety import action_quantity_problems
-
-    evidence = {'E0001': SimpleNamespace(excerpt=excerpt, publication_date=None)}
-    parameter = {'name': 'fixture quantity', 'value': value, 'unit': unit, 'e_refs': ['E0001']}
-    proposed = ActionProposal.model_validate({**action(candidate()), 'kind': 'supportive', 'e_refs': ['E0001'],
-                                             'parameters': [parameter], 'pharmacy_review_status': 'reviewed'})
-    assert bool(list(action_quantity_problems(proposed.model_dump(), (), evidence, {}))) is (not supported)
-
-
 @pytest.mark.parametrize('target', ['specialists/primary_oncology', 'report'])
 def test_unchanged_specialist_major_findings_remain_visible(tmp_path, target):
     def unrelated_edit(context):

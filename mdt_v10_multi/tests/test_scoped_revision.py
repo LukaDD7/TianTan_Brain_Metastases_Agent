@@ -15,7 +15,7 @@ from mdt_v10_multi.pharmacy import delta_targets
 from mdt_v10_multi.pipeline import digest
 from mdt_v10_multi.recovery import CandidateRecovery
 from mdt_v10_multi.safety import validate_draft_structure
-from mdt_v10_multi.scoped_revision import ScopedActionRevision, revision_focus
+from mdt_v10_multi.scoped_revision import ScopedActionRevision
 from scripts import v10_1_revision_closure as closure
 from workflow_gateway import envelope
 
@@ -48,7 +48,6 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
                    'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
                    'clinical_as_of': None, 'knowledge_cutoff': None,
                    'draft_to_revise': draft, 'findings': findings}
-        payload['revision_focus'] = revision_focus(draft, findings, payload)
 
         def validate(edits):
             revised = apply_revision(initial, edits)
@@ -60,7 +59,7 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
     rec = recovery()
     ids = rec.refs.by_path
     view = rec.revision_scope.request_view(rec.contract.schema)
-    assert view['evidence'] == [{'id': 'E0001'}]
+    assert view['evidence'] == [{'id': 'E0001'}, {'id': 'E0002'}]
     assert {name for name, field in view['action_parameter_fields'].items() if field['required']} == {
         'name', 'value', 'e_refs',
     }
@@ -73,12 +72,10 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
         {'target': ids['sequence/0'], 'finding_ids': ['F001'], 'reason': 'Coordinate timing with the procedure.',
          'changes': {'statement': '待定'}},
     ]}
-    hidden = deepcopy(answer)
-    hidden['edits'][0]['changes']['e_refs'] = ['E0002']
+    unknown = deepcopy(answer)
+    unknown['edits'][0]['changes']['e_refs'] = ['E9999']
     with pytest.raises(OutputValidationError, match='outside the visible source view'):
-        rec.submit(hidden)
-    with pytest.raises(OutputValidationError, match='visible item'):
-        recovery().submit(answer)
+        rec.submit(unknown)
 
     illegal_key = 'Synthetic sentence accidentally supplied as a field name.'
     invalid = {'edits': [answer['edits'][0], {
@@ -135,7 +132,6 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(submitted_state
                'evidence': [{'id': 'E0001'}, {'id': 'E0002'}], 'upstream_opinions': [],
                'pharmacy_targets': [], 'pharmacy_checks': [], 'clinical_as_of': None,
                'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
-    payload['revision_focus'] = revision_focus(draft, findings, payload)
     recovery = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True,
                                  validate=lambda edits: apply_revision(initial, edits))
     answer = {'edits': [
@@ -153,15 +149,17 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(submitted_state
         assert 'placeholder' in repair.issues[0].reason
         assert not wire.is_valid({'edit_1': {'e_refs': ['E0001']}})
     wire.validate({'edit_1': correction})
+    full_view_correction = {**correction, 'e_refs': ['E0002']}
+    wire.validate({'edit_1': full_view_correction})
     for invalid in ({**correction, 'p_refs': [], 'e_refs': []},
-                    {**correction, 'e_refs': ['E0002']},
+                    {**correction, 'e_refs': ['E9999']},
                     {**correction, 'statement': None},
                     {**correction, 'p_refs': ['P0001', 'P0001']}):
         assert not wire.is_valid({'edit_1': invalid})
         with pytest.raises(ValidationError):
             repair.apply({'edit_1': invalid})
     with pytest.raises(OutputValidationError, match='outside the visible source view'):
-        recovery.submit({'edit_1': {**correction, 'e_refs': ['E0002']}}, repair=repair)
+        recovery.submit({'edit_1': {**correction, 'e_refs': ['E9999']}}, repair=repair)
 
     patched = recovery.submit({'edit_1': correction}, repair=repair)
     assert patched.sequence[0].model_dump() == {
@@ -175,7 +173,7 @@ def test_local_assessment_source_repair_accepts_one_sourced_list(submitted_state
     assert patched.current_status == initial.current_status and patched.actions == initial.actions
 
 
-def test_local_revision_loads_hidden_dependents_before_withdrawal():
+def test_local_revision_exposes_and_checks_dependents_before_withdrawal():
     initial = MDTDraft.model_validate({
         'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
         'actions': [{'action_id': f'A{i}', 'action': f'Consider synthetic action {i}.', 'kind': 'testing',
@@ -192,7 +190,6 @@ def test_local_revision_loads_hidden_dependents_before_withdrawal():
     payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
                'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
                'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
-    payload['revision_focus'] = revision_focus(draft, findings, payload)
 
     def validate(edits):
         revised = apply_revision(initial, edits)
@@ -202,12 +199,13 @@ def test_local_revision_loads_hidden_dependents_before_withdrawal():
     recovery = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True, validate=validate)
     labels = refs.by_path
     assert labels['actions/2'] in recovery.contract.revision_targets
-    assert labels['sequence/2'] not in recovery.contract.revision_targets
+    assert labels['sequence/2'] in recovery.contract.revision_targets
     edits = [{'target': labels['actions/2'], 'finding_ids': ['F001'], 'reason': 'Withdraw the conflicting action.',
               'changes': None}]
-    with pytest.raises(OutputValidationError, match='additional coordination'):
+    with pytest.raises(OutputValidationError):
         recovery.submit({'edits': edits})
-    assert recovery.attempts[-1]['added_context'] == ['draft']
+    assert recovery.repair.issues[0].path == ('sequence',)
+    assert recovery.repair.issues[0].dependent_rows == (1, 2)
     for i, retained in ((1, 1), (2, 3)):
         edits.append({'target': labels[f'sequence/{i}'], 'finding_ids': ['F001'], 'reason': 'Preserve valid links.',
                       'changes': {'action_refs': [labels[f'actions/{retained}']]}})
@@ -218,8 +216,7 @@ def test_local_revision_loads_hidden_dependents_before_withdrawal():
     assert revised.current_status == initial.current_status
 
 
-@pytest.mark.parametrize('request_context', [False, True])
-def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_answer(request_context):
+def test_local_revision_edits_related_draft_items_from_one_request():
     initial = MDTDraft.model_validate({
         'current_status': [{'statement': 'Preserve the synthetic status.', 'p_refs': ['P0001']}],
         'actions': [{'action_id': 'A1', 'action': 'Review the observation.', 'kind': 'testing',
@@ -240,7 +237,6 @@ def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_a
     payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
                'upstream_opinions': [], 'pharmacy_targets': [], 'pharmacy_checks': [],
                'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': draft, 'findings': findings}
-    payload['revision_focus'] = revision_focus(draft, findings, payload)
 
     def validate(edits):
         revised = apply_revision(initial, edits)
@@ -254,30 +250,25 @@ def test_local_revision_loads_a_hidden_current_item_without_applying_the_first_a
         {'target': target, 'finding_ids': ['F001'], 'reason': 'Clarify the status.',
          'changes': {'statement': 'The synthetic record includes an observation to verify.'}},
     ]}
-    assert target not in recovery.contract.revision_targets
+    assert target in recovery.contract.revision_targets
     foreign_target = LocalReferences(draft=initial, revision=True).by_path['current_status/0']
     for rejected_target in (audit_label, foreign_target):
         foreign_reply = deepcopy(reply)
         foreign_reply['edits'][1]['target'] = rejected_target
-        with pytest.raises(OutputValidationError, match='identify a visible item'):
+        with pytest.raises(OutputValidationError, match='item shown in the draft'):
             recovery.submit(foreign_reply)
-    assert not recovery.revision_scope.extra
-    assert recovery.accepted_input is None
+        assert recovery.accepted_input is None
 
-    submission = {**reply, 'context_request': ['draft']} if request_context else reply
-    with pytest.raises(OutputValidationError, match='context is now included'):
-        recovery.submit(submission)
-    assert recovery.attempts[-1]['added_context'] == ['draft']
-    assert recovery.accepted_input is recovery.merged is None
     view = recovery.revision_scope.request_view(recovery.contract.schema)
     assert next(item for item in view['items'] if item['target_id'] == target)['statement'] == initial.current_status[0].statement
-
-    with pytest.raises(OutputValidationError, match='already included'):
-        recovery.submit({**reply, 'context_request': ['draft']})
-    assert 'added_context' not in recovery.attempts[-1]
-    assert recovery.accepted_input is recovery.merged is None
-    with pytest.raises(OutputValidationError, match='identify a visible item'):
-        recovery.submit(foreign_reply)
+    wire = Draft202012Validator(StageBoyue(MultiConfig())._parameters(recovery.request_schema))
+    wire.validate(reply)
+    assert not wire.is_valid({'edits': []})
+    obsolete = {**reply, 'context_request': ['draft']}
+    assert not wire.is_valid(obsolete)
+    with pytest.raises(ValidationError):
+        recovery.submit(obsolete)
+    assert recovery.accepted_input is None
 
     revised = recovery.submit(reply)
     assert revised.actions == [initial.actions[0].model_copy(update=reply['edits'][0]['changes'])]

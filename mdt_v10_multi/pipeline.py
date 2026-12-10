@@ -22,7 +22,8 @@ from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, episo
                        unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
 from .contract import attached_sources
-from .fields import PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff, handoff_dump
+from .fields import (PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff,
+                     evidence_planner_view, handoff_dump)
 from .recovery import CandidateRecovery
 from .chair_schema import ChairSynthesis
 from .projection import label_chair_judgments, project_chair_context
@@ -32,9 +33,9 @@ from .pharmacy import (action_statuses, action_targets, audited_actions, bind_de
                        complete_checks, delta_targets, reconciliation_limitations, same_delta_scope, selected_delta_checks,
                        supplement_reconciliation)
 from .render import ROLE_NAMES, render_markdown
-from .scoped_revision import revision_focus
+from .scoped_revision import is_revision_finding
 from .safety import (
-    action_quantity_problems, assess_chair_readiness, sequence_quantity_problems, unresolved_draft_sources, validate_draft_structure,
+    assess_chair_readiness, unresolved_draft_sources, validate_draft_structure,
 )
 from .transport import TransportFailure
 from .models import (
@@ -46,12 +47,16 @@ from .models import (
 PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
 PREPARATION_UNAVAILABLE = '自动准备不可用，后续角色以原始病历为依据。'
+REVISION_NOT_NEEDED = '同稿审核没有可依据现有资料修订的决策问题。'
 SOURCE_FACTS = (
+    'P 是患者原始记录，可能相互矛盾或缺失。E 是外部证据，须核实其对本病例和拟议路径的适用性。'
+    'Prepare、专科意见 S 和药学目标 RX 是可核实的线索。对改变本专业判断的内容，回查原始 P/E，'
+    '写明自己的结论、依据和待核条件。发现上游表述与原始记录冲突时，在专业意见及相应结构化字段中纠正。'
     '区分病历事实、推断和资料缺失。阴性须有结果和适用标本，确认未做须有病历明载。'
-    '按病灶区室、对照时点和实际治疗暴露解释疗效。'
+    '按病灶区室、对照检查和每项干预的独立时点解释疗效。按原始记录区分已给药、现用状态和计划。'
     '历史测量、给药、照射及派生量写入有来源的观察或评估，派生值交代计算依据。'
     '样本量及 OS、PFS、DOR 等研究结果写入证据解释。'
-    '拟议处置的标题、理由、前提、备选和时序用临床事件说明判断与触发条件。'
+    '行动是供医生评估的候选管理建议，含信息获取、条件性治疗与暂缓。按各自的成分、途径或操作交接前提。'
     '接口提供 parameters 且确需拟执行量值时，保留适用证据支持的原单位和区间。'
     '量值待定时写明核对资料及其影响的决策。'
 )
@@ -350,11 +355,15 @@ class Run:
         occurrence = 1 + sum(row.stage == stage for row in self.stages)
         return f'roles/{stage}' if occurrence == 1 else f'roles/{stage}/round_{occurrence:03d}'
 
-    def candidate_recovery(self, stage, schema, refs, payload, check, before_request=None):
-        local = (stage == 'revise' and self.config.revision_interface == 'local' and refs.action_revision is None
-                 and 'revision_focus' in payload and 'historical_input' not in payload)
+    def candidate_recovery(self, stage, schema, refs, payload, check, before_request=None, *,
+                           local_revision=None, historical_revision_context=None):
+        if local_revision is None:
+            local_revision = self.config.revision_interface == 'local'
+        local = (stage == 'revise' and schema is DraftRevision and local_revision
+                 and refs.action_revision is None and 'historical_input' not in payload)
         return CandidateRecovery(stage, schema, refs, payload, validate=check, before_request=before_request,
                                  focused=self.config.upstream_interface == 'focused', local_revision=local,
+                                 historical_revision_context=historical_revision_context,
                                  grouped_molecular=self.grouped_molecular)
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
@@ -407,10 +416,7 @@ class Run:
                 self.provider.stage = stage
 
             focused = self.config.upstream_interface == 'focused'
-            def request_prompt():
-                return submission_prompt(instruction, payload, stage, refs, recovery, focused=focused)
-
-            prompt = request_prompt()
+            prompt = submission_prompt(instruction, payload, stage, refs, recovery, focused=focused)
             if self.config.bounded and stage == 'prepare' and isinstance(self.provider, StageBoyue):
                 catalog = payload['available_guidelines']
                 retry_input_limit = self.config.input_limit(stage, self.budget.length_retry_output_limit(stage))
@@ -434,8 +440,7 @@ class Run:
                     'targets': refs.by_id, 'prior_findings': recovery.findings})
             try:
                 output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery,
-                                           recover_while_progressing=self.config.budget_mode == 'observe',
-                                           refresh_prompt=request_prompt if recovery.revision_scope else None)
+                                           recover_while_progressing=self.config.budget_mode == 'observe')
             except LLMCallError as exc:
                 calls = self.budget.calls[first_call:]
                 if self.budget.tripped:
@@ -558,13 +563,13 @@ class Run:
             providers.append('guideline')
         if not providers:
             return set()
-        view = {**payload, 'role_task': stage, 'available_guidelines': catalog,
+        view = {**evidence_planner_view(payload), 'role_task': stage, 'available_guidelines': catalog,
                 'available_providers': providers, 'retrieval_coverage': self.retrieval.coverage(role)}
 
         def check(plan):
             self.retrieval.validate_queries(plan.queries, catalog)
-            validate_refs(plan, {row['id'] for row in payload['patient_spans']},
-                          {row['id'] for row in payload['evidence']})
+            validate_refs(plan, {row['id'] for row in view['patient_spans']},
+                          {row['id'] for row in view['evidence']})
             if any(query.provider not in providers for query in plan.queries):
                 raise OutputValidationError('choose a provider from available_providers')
             return plan
@@ -688,8 +693,6 @@ class Run:
             schema, prompt = DraftRevision, 'revise.md'
             draft = refs.draft_view(original)
             visible_findings = refs.findings_view(findings)
-            if self.config.upstream_interface == 'focused':
-                payload = {'revision_focus': revision_focus(draft, visible_findings, payload), **payload}
             payload.update(draft_to_revise=draft, draft_sha256=digest(previous), findings=visible_findings)
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
@@ -723,11 +726,6 @@ class Run:
                     validator(draft)
                 except LocalError as exc:
                     problems.extend(exc.problems)
-            if self.config.upstream_interface == 'focused':
-                for index, action in enumerate(draft.actions):
-                    problems.extend(action_quantity_problems(action.model_dump(), ('actions', index), evidence, patient))
-                for index, step in enumerate(draft.sequence):
-                    problems.extend(sequence_quantity_problems(step, ('sequence', index), patient))
             if problems:
                 raise LocalError(*(revision_problems(original, value, problems) if original is not None else problems))
             validate_refs(handoff_dump(draft), set(patient), set(evidence), patient_text=patient)
@@ -818,7 +816,8 @@ class Run:
                    'draft_actions': refs.draft_view(draft)['actions'],
                    'upstream_opinions': refs.specialist_view(self.specialists)}
 
-        if self.supplement_evidence('pharmacy_delta', 'oncology_pharmacy', {**payload, 'draft': payload['draft_actions']}):
+        if self.supplement_evidence('pharmacy_delta', 'oncology_pharmacy',
+                                    {**payload, 'draft': {'actions': payload['draft_actions']}}):
             payload.update(self.context())
 
         def check(output):
@@ -1020,7 +1019,7 @@ class Run:
         seen_issues = material_issue_keys(row_keys, review.material_findings)
         rounds = []
         while pending:
-            if not any(item.repairable_with_current_sources for item in pending):
+            if not any(is_revision_finding(item) for item in pending):
                 self.skip('revise', 'orchestrator', '待修订条目需要补充资料或证据。')
                 break
             directory = f'drafts/revisions/round_{len(rounds) + 1:03d}'
@@ -1294,6 +1293,9 @@ class Run:
                 raise ValueError('revision debugging requires an archived draft and its paired initial review')
             if initial is None:
                 self.skip('revise', 'orchestrator', 'Final Readiness 未通过，且本次运行禁用 Provisional Synthesis。')
+            elif self.execution_kind != 'offline_replay' and not any(
+                    is_revision_finding(finding) for finding in prior_review.findings):
+                self.skip('revise', 'orchestrator', REVISION_NOT_NEEDED)
             else:
                 revision = self.chair(prepared, previous=initial, findings=prior_review.findings)
                 if revision is not None:

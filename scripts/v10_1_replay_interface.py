@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
-from mdt_v10_multi.development import RunArchive
+from mdt_v10_multi.development import RunArchive, revision_replay_input
 from mdt_v10_multi.evidence import EvidenceAccess
 from mdt_v10_multi.interface import LocalReferences, has_episode_response_ids
 from mdt_v10_multi.models import (ChairReadiness, ClinicalRoles, DraftRevision, Foundation, Local, MDTDraft, PharmacyCheck,
@@ -83,15 +83,16 @@ class Captured(Exception):
     pass
 
 
-def capture(run, invoke, *, archived_view=None):
+def capture(run, invoke, *, revision_request=None):
     """Obtain the production stage context and validators without dispatching a request."""
     context = {}
     def intercept(stage, role, schema, prompt_file, payload, *, check, refs=None):
         refs = refs or LocalReferences()
-        if (stage == 'revise' and archived_view is not None and 'draft_to_revise' in archived_view
-                and 'revision_focus' not in archived_view):
-            payload = {key: value for key, value in payload.items() if key != 'revision_focus'}
-        recovery = run.candidate_recovery(stage, schema, refs, payload, check)
+        options = {}
+        if stage == 'revise' and revision_request is not None:
+            payload, options = revision_replay_input(
+                payload, revision_request['schema'], request_view(revision_request['prompt']))
+        recovery = run.candidate_recovery(stage, schema, refs, payload, check, **options)
         if recovery.revision_scope is not None:
             prompt_file = 'revise_local.md'
         instruction = (PROMPTS / prompt_file).read_text(encoding='utf-8')
@@ -314,7 +315,7 @@ def archived_prior_pair(folder, ledger, occurrence, position):
     return draft, review, path, receipt
 
 
-def archived_revision(run, prepared, folder, ledger, position):
+def archived_revision(run, prepared, folder, ledger, position, *, request=None):
     if ledger['run_id'] != folder.name or ledger['input_sha256'] != run.input_sha256:
         raise ValueError('revision archive does not belong to the supplied run')
     stages = ledger['stages']
@@ -331,18 +332,18 @@ def archived_revision(run, prepared, folder, ledger, position):
             or not re.fullmatch(r'T[0-9a-f]{10}\.report', report_label)):
         raise ValueError('archived revision references differ from the original draft binding')
     first = saved_request(folder, first_dispatch(ledger, record), role_directory=directory)
+    if request is not None and request['schema'] != first['schema']:
+        raise ValueError('archived revision regeneration has a different submission schema')
     visible = request_view(first['prompt'])
     view = review_snapshot(run, folder, stages[:position])
     view.chair_readiness = ChairReadiness.model_validate(read(folder / 'chair_readiness.json'))
     view.synthesis_mode = 'final' if view.chair_readiness.final_ready else 'provisional'
     view.revision_reference_prefix = report_label.removesuffix('report')
-    if 'revision_interface' not in ledger['configuration']:
-        view.config = view.config.model_copy(update={'revision_interface': 'replacement'})
     review = ReviewRecord.model_validate(prior)
     view.evidence = archived_evidence(view, review.execution.e_refs)
     context = capture(view, lambda: view.chair(prepared, previous=MDTDraft.model_validate(draft),
                                                findings=[*review.findings, *review.unresolved_prior_findings],
-                                               historical='historical_input' in visible), archived_view=visible)
+                                               historical='historical_input' in visible), revision_request=request or first)
     if context['refs'].by_id != bindings['targets'] or context['payload']['draft_sha256'] != record['draft_sha256']:
         raise ValueError('revision references differ from the reconstructed request')
     return context
@@ -492,7 +493,7 @@ def stage_context(run, prep, folder, stage, *, source_run=None, position=None, r
         if position is None:
             position = next(i for i, row in enumerate(stages) if row['stage'] == stage)
     if stage == 'revise':
-        return archived_revision(run, prep, folder, ledger, position)
+        return archived_revision(run, prep, folder, ledger, position, request=request)
     if stage == 'pharmacy_delta':
         view, draft = review_snapshot(run, folder, stages[:position], before_delta=stages[position])
         _, directory = list(role_directories(folder, stages))[position]
@@ -703,6 +704,9 @@ def replays(run, prepared, folder, entries, *, source_run=None):
                 raise ValueError('archived field repair scope differs from the reconstructed contract')
         elif mode == 'regenerate' and is_next:
             context, first_prompt = preceding[:2]
+            scope = context['recovery'].revision_scope
+            if scope is not None and 'available_context' in scope.view:
+                context = stage_context(run, prepared, folder, stage, position=position, request=request)
         else:
             first = (saved_request(folder, first_dispatch(ledger, saved), role_directory=directory)
                      if mode == 'regenerate' else request)

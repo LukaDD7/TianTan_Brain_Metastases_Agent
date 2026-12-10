@@ -12,7 +12,7 @@ from mdt_v10_multi.fields import CHAIR_INPUT, STAGES
 from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import MDTDraft
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError, SemanticChairRecovery
-from mdt_v10_multi.safety import action_quantity_problems, sequence_quantity_problems, validate_draft_structure
+from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.validation import Problem
 
 
@@ -443,62 +443,22 @@ def test_inherited_action_source_error_can_only_reselect_the_proposal():
     assert rec.repair.schema.model_json_schema()['$defs']['AdoptableProposal']['const'] == 'radiation_proposal'
 
 
-@pytest.mark.parametrize('unsafe_coordination', [False, True])
-def test_chair_can_rewrite_an_adopted_action_with_unsafe_inherited_quantities(unsafe_coordination):
-    def validate(draft):
-        problems = [
-            issue for i, row in enumerate(draft.actions)
-            for issue in action_quantity_problems(row.model_dump(), ('actions', i), {}, {})
-        ]
-        problems.extend(issue for i, row in enumerate(draft.sequence)
-                        for issue in sequence_quantity_problems(row, ('sequence', i), {}))
-        if problems:
-            raise LocalError(*problems)
-        return draft
-
-    rec = recovery(validate, evidence=False)
+def test_chair_preserves_quantities_in_adopted_risks_and_coordination():
+    rec = recovery(lambda draft: validate_draft_structure(draft) or draft)
     proposal = rec.binding['upstream_opinions'][1]['opinion']['proposed_actions'][0]
-    proposal['risks'] = ['需要每3个月复查。']
+    risk = '既往照射后3个月复查仍见病灶变化，需核对既往剂量分布。'
+    proposal['risks'] = [risk]
     raw = synthesis()
-    if unsafe_coordination:
-        raw['actions'][1]['coordination'] = '取得记录后每3个月复查。'
+    coordination = '比较两次相隔6周的影像，核对既往照射记录后评估。'
+    raw['actions'][1]['coordination'] = coordination
 
-    with pytest.raises(LocalError) as exc:
-        rec.submit(raw)
-    assert paths(exc) == {('actions', 1)}
-    assert 'executable quantity in risks' in str(exc.value)
-    if unsafe_coordination:
-        assert 'coordination text' in str(exc.value)
-        assert rec.retain_valid_candidate('no_progress') is None
-    else:
-        assert exc.value.problems[0].isolate == ('actions', 1)
-    repair = rec.repair
-    correction = {'action': '取得放疗记录后讨论局部治疗。', 'rationale': '需核对既往照射范围及重复照射风险。',
-                  'kind': 'radiation', 'intent': 'conditional'}
-    if unsafe_coordination:
-        with pytest.raises(ValidationError, match='coordination'):
-            repair.apply({'edit_1': correction})
-        assert repair.valid_edits({'edit_1': correction}) == raw
-        correction['coordination'] = '取得完整既往放疗资料后评估。'
-    else:
-        with pytest.raises(OutputValidationError, match='unexpected object or fields'):
-            repair.apply({'edit_1': {**correction, 'coordination': '改写已有效的顺序。'}})
-    for forbidden in ('action_key', 'adopt_judgment_key', 'depends_on'):
-        with pytest.raises(OutputValidationError, match='unexpected object or fields'):
-            repair.apply({'edit_1': {**correction, forbidden: raw['actions'][1][forbidden]}})
+    result = rec.submit(raw)
 
-    result = rec.submit({'edit_1': correction}, repair=repair)
-    assert repair.applied_fields == [['actions', 1]]
-    merged = {key: value for key, value in raw['actions'][1].items() if key != 'adopt_judgment_key'}
-    merged.update(correction)
-    assert rec.merged == {**raw, 'actions': [raw['actions'][0], merged]}
-    assert result.actions[1].source_status == 'unresolved'
-    assert result.actions[1].parameters == [] and result.actions[1].p_refs == []
+    assert result.actions[1].risks == [risk]
+    assert result.actions[1].parameters[0].value == '30'
     assert result.sequence[0].action_ids == ['A2', 'A1']
-    assert result.sequence[0].statement == merged['coordination']
+    assert result.sequence[0].statement == coordination
     assert result.decision_gaps[0].action_ids == ['A2']
-    assert rec.assembly_result.adopted_from == {}
-    assert proposal['risks'] == ['需要每3个月复查。']
 
 
 @pytest.mark.parametrize('target,invalid,replacement', [

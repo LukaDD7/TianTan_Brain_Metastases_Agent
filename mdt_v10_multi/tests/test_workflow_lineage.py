@@ -743,6 +743,20 @@ def test_supplemental_evidence_follows_dispatch_snapshots(tmp_path, monkeypatch)
     original = run_fixture(tmp_path / 'original', settings=settings)
     folder = original.run_dir
     original_plans = {plan['role_task']: plan for plan in gateway.plans}
+    sent_contexts = {stage: context for stage, _, context in gateway.bodies}
+    chair_plan = original_plans['orchestrator']
+    assert chair_plan['patient_spans'] == sent_contexts['orchestrator']['patient_spans']
+    assert chair_plan['evidence'] == [
+        {key: value for key, value in row.items() if key != 'excerpt'}
+        for row in sent_contexts['orchestrator']['evidence']
+    ]
+    assert any(row['excerpt'] for row in sent_contexts['orchestrator']['evidence'])
+    for row in chair_plan['upstream_opinions']:
+        assert not row['opinion'] or set(row['opinion']) == {'proposed_actions', 'decision_gaps'}
+    delta_plan = original_plans['pharmacy_delta']
+    assert delta_plan['draft']['actions'][0]['action'] == sent_contexts['pharmacy_delta']['draft_actions'][0]['action']
+    assert 'rationale' not in delta_plan['draft']['actions'][0]
+    assert delta_plan['pharmacy_targets'][0]['components'] == sent_contexts['pharmacy_delta']['pharmacy_targets'][0]['components']
     receipt, = [row for row in read(original, 'sources/retrieval.json') if row['phase'] == 're_review']
     late_evidence, = receipt['e_refs']
     original_views = {stage: {row['id'] for row in context['evidence']} for stage, _, context in gateway.bodies

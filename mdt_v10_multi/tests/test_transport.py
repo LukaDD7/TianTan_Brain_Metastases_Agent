@@ -187,7 +187,7 @@ def test_retry_phases_refresh_active_send_without_extending_retry_window(monkeyp
     assert progress.remaining() == 10
 
 
-@pytest.mark.parametrize('remaining_invalid_value', ['1234', 'Review'])
+@pytest.mark.parametrize('remaining_invalid_value', ['1234', '调'])
 def test_observe_stops_repair_when_the_same_fields_remain_invalid(tmp_path, monkeypatch, remaining_invalid_value):
     run = fixture_run(tmp_path, budget_mode='observe', max_output_tokens=None, request_timeout_seconds=None)
 
@@ -496,7 +496,7 @@ def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, m
         assert body['messages'][0]['content'].startswith(KIMI_TOOL_INSTRUCTION)
         assert body['tool_choice'] == 'auto' and len(body['tools']) == 1
         if number == 1:
-            action = {'action': '安排虚构影像复查。', 'rationale': '建议每6周复查。',
+            action = {'action': '安排虚构影像复查。',
                       'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}
             return returned(body, {'assessment': [assessment], 'proposed_actions': [action], 'specialty_details': {}})
         patch = {'edit_1': '根据临床变化决定复查时机。'}

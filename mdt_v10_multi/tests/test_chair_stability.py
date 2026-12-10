@@ -285,14 +285,13 @@ def test_content_adequacy_distinguishes_structure_degeneration_and_review(text, 
 
 
 @pytest.mark.parametrize('text', ['观察', '禁食', '停药', '转诊', '左侧'])
-def test_reasonable_short_chinese_action_is_needs_review_not_degenerate(text):
+def test_short_clinical_action_reaches_independent_review(text):
     rec, _ = recovery()
     short = dict(action(), action_key='short', action=text, rationale='Synthetic clinical rationale')
     good = dict(action(), action_key='good', action='Obtain synthetic MRI', rationale='Synthetic clinical rationale')
     out = rec.submit(decision_with_actions(short, good), last=True)
-    assert len(out.actions) == 1 and out.actions[0].action == 'Obtain synthetic MRI'
-    isolated = next(row for row in rec.isolated if row.location == 'actions/0')
-    assert 'NEEDS_REVIEW' in isolated.reason and 'DEGENERATE' not in isolated.reason
+    assert [row.action for row in out.actions] == [text, 'Obtain synthetic MRI']
+    assert not rec.isolated
 
 
 @pytest.mark.parametrize('reason', ['调', 'TBD。', '具体原因待定', 'N/A（待补）',

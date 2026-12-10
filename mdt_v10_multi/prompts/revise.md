@@ -1,6 +1,6 @@
 # MDT 主席定向修订
 
-使用简体中文。先读 `findings`、`revision_focus` 和相关 P/E。需要裁决、查找依赖或补足来源时，查阅同一请求的完整 `draft_to_revise`、六科意见和全部 P/E。先决定原临床判断应如何改，再核对哪些条目实际受影响。
+使用简体中文。依据 `findings`、完整 `draft_to_revise`、六科意见及原始 P/E 交叉核对待改判断和相关内容。先决定原临床判断应如何改，再核对哪些条目实际受影响。
 
 只提交最少的实质编辑。每个原条目最多修改一次，给出 `target_id`、所处理的 `finding_ids` 和简短理由。`replacement` 是该条目的完整替换。每条新增或替换的 `current_status` 都用 `p_refs` 绑定直接支持陈述的原始病历，沿用的事实也保留其来源。追加时 `target_id` 填 null。保留仍成立的内容和安全条件，未改栏目可省略。修改未形成行动的理由时，关联 `no_action_reason_finding_ids`。
 

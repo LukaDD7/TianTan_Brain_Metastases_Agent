@@ -155,13 +155,26 @@ def test_retention_invariants_detect_lost_patient_fact_and_independent_plan():
 
 
 def test_treatment_status_is_not_trimmed_and_duplicate_evidence_has_visible_equivalent():
-    context = load_frozen()
-    primary_opinion = primary(context)['opinion']
-    primary_opinion['specialty_details']['episodes'][0]['treatment_line'] = '诱导治疗。完成。结束。以上。'
+    treatment_line = '诱导治疗。完成。结束。以上。'
+    first, second = '合成指南的首段。', '合成指南的次段。'
+    context = {
+        'patient_spans': [{'id': 'P0001', 'text': '合成治疗记录。'}],
+        'upstream_opinions': [{
+            'role': 'primary_oncology', 'execution_status': 'completed',
+            'opinion': {'specialty_details': {'episodes': [
+                {'source_id': 'S001', 'p_refs': ['P0001'], 'treatment_line': treatment_line},
+            ]}},
+        }],
+        'evidence': [
+            {'id': 'E0001', 'excerpt': first},
+            {'id': 'E0002', 'excerpt': f'{first}\n\n{second}'},
+            {'id': 'E0003', 'excerpt': f'{first}\n\n{second}'},
+        ],
+    }
     result = project_chair_context(context)
     projected = result['context']
     retained = primary(projected)['opinion']['specialty_details']['episodes'][0]
-    assert retained['treatment_line'] == '诱导治疗。完成。结束。以上。'
+    assert retained['treatment_line'] == treatment_line
     evidence = {row['id']: row for row in projected['evidence']}
     assert evidence['E0003']['excerpt'] == ''
     assert set(evidence['E0003']['equivalent_excerpt_refs']) == {'E0001', 'E0002'}

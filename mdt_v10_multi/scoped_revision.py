@@ -24,17 +24,31 @@ class RevisionEdit(WireModel):
 
 
 class LocalRevision(WireModel):
-    edits: list[RevisionEdit] = Field(default_factory=list)
-    context_request: list[Literal['patient_spans', 'evidence', 'draft', 'specialist_opinions', 'pharmacy']] = Field(
-        default_factory=list, description='Request supporting context before submitting any edits.')
+    edits: list[RevisionEdit] = Field(min_length=1)
+
+
+HISTORICAL_CONTEXT = ('draft', 'patient_spans', 'evidence', 'specialist_opinions', 'pharmacy')
+
+# Only used to verify and decode historical replies.
+HistoricalLocalRevision = create_model(
+    'LocalRevision', __base__=WireModel,
+    edits=(list[RevisionEdit], Field(default_factory=list)),
+    context_request=(list[Literal['patient_spans', 'evidence', 'draft', 'specialist_opinions', 'pharmacy']],
+                     Field(default_factory=list, description='Request supporting context before submitting any edits.')),
+)
+
+
+def is_revision_finding(finding):
+    return finding.scope == 'decision' and finding.repairable_with_current_sources
 
 
 class RevisionScope:
-    """A sparse editing view backed by one immutable draft and source snapshot."""
+    """Targeted edits against the draft and sources sent with this request."""
 
-    def __init__(self, payload, refs):
+    def __init__(self, payload, refs, *, historical_context=None):
         self.payload, self.refs = deepcopy(payload), refs
-        self.extra = set()
+        historical = historical_context is not None
+        self.schema = HistoricalLocalRevision if historical else LocalRevision
         draft = self.payload['draft_to_revise']
         for action in draft['actions']:
             risk = action.pop('pharmacy_procedure', None)
@@ -44,15 +58,36 @@ class RevisionScope:
         self.additions = {f'new_{section}': section for section in DRAFT_SECTIONS}
         self.findings = [row for row in self.payload['findings'] if row['scope'] == 'decision'
                          and row['repairable_with_current_sources']]
-        active = {row['finding_id'] for row in self.findings}
-        self.focus = [row for row in self.payload['revision_focus'] if row['finding_id'] in active]
         self.no_action = refs.by_path['no_action_reason']
-        self.upstream = dict(_rows_with_label(self.payload['upstream_opinions'], 'source_id'))
+        self.view = self._historical_view(historical_context) if historical else self._full_view()
 
-    def view(self):
+    def _item_view(self, label, row):
+        return {**{key: val for key, val in row.items() if val not in (None, [], {}, '')},
+                'section': self.refs.by_id[label].split('/')[0]}
+
+    def _full_view(self):
         draft = self.payload['draft_to_revise']
+        return {
+            'findings': self.findings,
+            'other_findings': [row for row in self.payload['findings'] if row not in self.findings],
+            'items': [self._item_view(label, row) for label, row in self.items.items()],
+            'additions': self.additions,
+            'no_action_reason': {'target_id': self.no_action, 'statement': draft['no_action_reason']},
+            'unresolved_items': draft.get('unresolved_items', []),
+            **{name: self.payload[name] for name in (
+                'clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence', 'upstream_opinions',
+                'pharmacy_targets', 'pharmacy_checks', 'prepare_limitations', 'missing_opinions',
+                'upstream_isolated_items', 'synthesis_mode') if name in self.payload},
+        }
+
+    def _historical_view(self, expanded):
+        """Rebuild the archived sparse view for the specific dispatch being replayed."""
+        draft = self.payload['draft_to_revise']
+        upstream = dict(_rows_with_label(self.payload['upstream_opinions'], 'source_id'))
+        active = {row['finding_id'] for row in self.findings}
+        focus = [row for row in self.payload['revision_focus'] if row['finding_id'] in active]
         items, opinions, targets, checks, associations = {}, {}, {}, {}, []
-        for row in self.focus:
+        for row in focus:
             linked = []
             for item in (row['affected'], *row['related_items']):
                 if label := item.get('target_id'):
@@ -68,7 +103,7 @@ class RevisionScope:
             section = self.refs.by_id.get(finding['target'])
             if section in DRAFT_SECTIONS:
                 items.update((item['target_id'], item) for item in draft[section])
-        if 'draft' in self.extra:
+        if 'draft' in expanded:
             items.update(self.items)
         action_ids = set(items).intersection(self.refs.action_labels.values())
         for section in ('sequence', 'decision_gaps'):
@@ -81,27 +116,25 @@ class RevisionScope:
                     items.setdefault(ref, self.items[ref])
             if self.refs.by_id[row['target_id']].startswith('specialist_dispositions/'):
                 source = row['target']
-                if source in self.upstream:
-                    opinions.setdefault(source, self.upstream[source])
-        if 'specialist_opinions' in self.extra:
+                if source in upstream:
+                    opinions.setdefault(source, upstream[source])
+        if 'specialist_opinions' in expanded:
             opinions.update((row['source_id'], row) for row in self.payload['upstream_opinions'])
-        if 'pharmacy' in self.extra:
+        if 'pharmacy' in expanded:
             targets.update((item['id'], item) for item in self.payload['pharmacy_targets'])
             checks.update((item['target'], item) for item in self.payload['pharmacy_checks'])
         source_ids = set(_sources_in([self.findings, list(items.values()), list(opinions.values()),
                                       list(targets.values()), list(checks.values())]))
         return {
             'findings': self.findings, 'related_items': associations,
-            'items': [{**{key: val for key, val in row.items() if val not in (None, [], {}, '')},
-                       'section': self.refs.by_id[label].split('/')[0]} for label, row in items.items()],
+            'items': [self._item_view(label, row) for label, row in items.items()],
             'additions': self.additions,
             'no_action_reason': {'target_id': self.no_action, 'statement': draft['no_action_reason']},
-            'available_context': [name for name in ('draft', 'patient_spans', 'evidence', 'specialist_opinions', 'pharmacy')
-                                  if name not in self.extra],
+            'available_context': [name for name in HISTORICAL_CONTEXT if name not in expanded],
             'specialist_items': list(opinions.values()), 'pharmacy_targets': list(targets.values()),
             'pharmacy_checks': list(checks.values()),
             **{name: self.payload[name] for name in ('clinical_as_of', 'knowledge_cutoff')},
-            **{name: [row for row in self.payload[name] if name in self.extra or row['id'] in source_ids]
+            **{name: [row for row in self.payload[name] if name in expanded or row['id'] in source_ids]
                for name in ('patient_spans', 'evidence')},
         }
 
@@ -120,7 +153,7 @@ class RevisionScope:
         action = self.replacement_model('actions', full_wire)
         parameter, = get_args(action.model_fields['parameters'].annotation)
         return {
-            **self.view(),
+            **self.view,
             'editable_fields': {section: sorted(self.fields_for(section, full_wire)) for section in DRAFT_SECTIONS},
             'action_parameter_fields': {
                 name: {'required': field.is_required(), 'description': field.description}
@@ -160,20 +193,14 @@ class RevisionScope:
         return {'allowed_fields': tasks}
 
     def expand(self, raw, full_wire):
-        submission = LocalRevision.model_validate(raw)
-        view = self.view()
-        if submission.context_request:
-            more = set(submission.context_request) - self.extra
-            if not more:
-                raise OutputValidationError('Requested context is already included. Submit edits using the current view.')
-            # Resubmit against the expanded view before any edits enter the merge.
-            self.extra.update(more)
-            raise OutputValidationError('Requested context is now included. Check it and resubmit the clinical edits.')
+        submission = self.schema.model_validate(raw)
+        if getattr(submission, 'context_request', None):
+            raise OutputValidationError('Archived first reply requested more context without submitting clinical edits.')
         if not submission.edits:
             raise OutputValidationError('No clinical edits submitted for the available findings.')
-        visible = {row['target_id'] for row in view['items']}
-        linked_actions = visible | {ref for row in view['items'] for ref in row.get('action_refs', [])}
-        sources = set(attached_sources(view['specialist_items']))
+        visible = {row['target_id'] for row in self.view['items']}
+        linked_actions = visible | {ref for row in self.view['items'] for ref in row.get('action_refs', [])}
+        sources = set(attached_sources(self.view.get('upstream_opinions', self.view.get('specialist_items', []))))
         findings = {row['finding_id'] for row in self.findings}
         seen, expanded, errors = set(), {}, []
         for edit in submission.edits:
@@ -194,21 +221,9 @@ class RevisionScope:
                 continue
             original = self.items[target] if target in visible else None
             section = self.refs.by_id[target].split('/')[0] if original else self.additions.get(target)
-            if target in self.items and target not in visible:
-                self.extra.add('draft')
-                errors.append(f'{target}: draft context is now included. Check the item before resubmitting the edits.')
-                continue
             if section is None or (changes is None and original is None) or changes == {}:
-                errors.append(f'{target}: identify a visible item or addition and supply its changes')
+                errors.append('Identify an item shown in the draft or an available addition and supply its changes.')
                 continue
-            if section == 'actions' and changes is None:
-                draft = self.payload['draft_to_revise']
-                if any(row['target_id'] not in visible and target in row['action_refs']
-                       for name in ('sequence', 'decision_gaps') for row in draft[name]):
-                    self.extra.add('draft')
-                    raise OutputValidationError(
-                        'The withdrawal affects additional coordination or decision items. '
-                        'Their context is now included. Submit the clinical edits and reconcile those dependencies.')
             replacement = None
             if changes is not None:
                 allowed = self.fields_for(section, full_wire)
@@ -218,11 +233,13 @@ class RevisionScope:
                     errors.append(f'{target}: remove {", ".join(keys)} from changes. '
                                   f'Use only editable_fields for {section}.')
                     continue
-                if ('target' in changes and (not isinstance(changes['target'], str) or changes['target'] not in sources)
-                        or isinstance(changes.get('action_refs'), list) and any(
-                            isinstance(ref, str) and ref in self.refs.action_labels.values() and ref not in linked_actions
-                            for ref in changes['action_refs'])):
-                    errors.append(f'{target}: use linked items shown in this request or request more context')
+                if 'target' in changes and (not isinstance(changes['target'], str) or changes['target'] not in sources):
+                    errors.append(f'{target}: use a specialist item shown in this request')
+                    continue
+                if (self.schema is HistoricalLocalRevision and isinstance(changes.get('action_refs'), list)
+                        and any(isinstance(ref, str) and ref in self.refs.action_labels.values()
+                                and ref not in linked_actions for ref in changes['action_refs'])):
+                    errors.append(f'{target}: use linked items shown in the archived request')
                     continue
                 replacement = {key: val for key, val in (original or {}).items() if key in allowed} | changes
                 if section == 'actions' and 'procedure' in changes:

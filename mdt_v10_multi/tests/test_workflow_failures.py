@@ -298,7 +298,7 @@ def test_observe_resubmits_only_the_bound_repair_after_a_malformed_name(tmp_path
         if stage != 'imaging':
             return
         if number == 1:
-            value['proposed_actions'] = [{'action': '调阅既往影像并核对病灶变化。', 'rationale': '建议每6周复查。',
+            value['proposed_actions'] = [{'action': '调阅既往影像并核对病灶变化。',
                 'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0005']}]
             return value
         if number == 2 or outcome == 'repeated':

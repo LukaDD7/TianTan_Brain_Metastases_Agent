@@ -121,11 +121,10 @@ def content_problem(path, value, *, isolate=None, review_short_chinese=True, rev
     status, reason = assess_content(value, review_short_chinese=review_short_chinese,
                                     review_single_english=review_single_english,
                                     observation_label=path[-1] if path[-1] in OBSERVATION_LABELS else None)
-    if status == 'adequate':
+    if status != 'degenerate':
         return None
-    label = 'DEGENERATE' if status == 'degenerate' else 'NEEDS_REVIEW'
-    return Problem(path, f'{label}: {reason}; supply a complete task-specific statement.', str, isolate,
-                   category=f'content_{status}')
+    return Problem(path, f'DEGENERATE: {reason}; supply a complete task-specific statement.', str, isolate,
+                   category='content_degenerate')
 
 
 def chair_content_problems(value, *, patient_text=None):

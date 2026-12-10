@@ -9,7 +9,7 @@ from mdt_v10.llm import BudgetExhausted
 from .budget import INITIAL_STAGES, KIMI_PRO, MultiConfig
 from .development import RunArchive, run_target
 from .models import ClinicalRoles
-from .pipeline import run_mdt
+from .pipeline import REVISION_NOT_NEEDED, run_mdt
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -98,7 +98,9 @@ def main(argv=None):
             if args.stage:
                 print(f'{stage}  {result.execution_status}  {result.candidate_integrity or "no_candidate"}')
                 print(directory)
-                return 0 if result.candidate_integrity == 'full' else 2
+                skipped_revision = (args.stage == 'revise' and result.execution_status == 'not_attempted'
+                                    and result.detail == REVISION_NOT_NEEDED)
+                return 0 if result.candidate_integrity == 'full' or skipped_revision else 2
         else:
             result = run_mdt(input_bytes, config, output_root=args.out, **boundaries)
     except KeyboardInterrupt:

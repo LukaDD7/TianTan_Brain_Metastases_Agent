@@ -26,8 +26,7 @@ from .decision import DRAFT_SECTIONS
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
-from .safety import action_quantity_problems, radiation_plan_quantity_problems
-from .scoped_revision import LocalRevision, RevisionScope
+from .scoped_revision import RevisionScope
 from .transport import decode_json
 from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
                          action_reason_problem, bind_molecular_result_excerpt, decision_content_problem,
@@ -268,11 +267,6 @@ class Repair:
                 if issue.members and name not in value:
                     continue
                 replacement = value[name] if issue.members else value
-                if issue.category == 'adopted_action_quantity':
-                    # The rewrite changes the proposal. The identity and valid coordination belong to the existing links.
-                    preserved = {field: parent[name][field] for field in ('action_key', 'depends_on', 'coordination')
-                                 if field in parent[name] and field not in replacement}
-                    replacement = {**preserved, **replacement}
                 if issue.dependent_rows or issue.append_only:
                     destination = parent.setdefault(name, [])
                     for replacement_edit in replacement:
@@ -313,7 +307,7 @@ class CandidateRecovery:
         return super().__new__(cls)
 
     def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None, *,
-                 focused=False, local_revision=False, grouped_molecular=False):
+                 focused=False, local_revision=False, historical_revision_context=None, grouped_molecular=False):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
         self.submitted = self.accepted_input = self.merged = None
@@ -328,21 +322,20 @@ class CandidateRecovery:
         self.repair = None
         self.focused = focused
         self.grouped_molecular = grouped_molecular
-        self.revision_scope = RevisionScope(payload, refs) if local_revision else None
-        self._bind_contract()
+        self.revision_scope = (
+            RevisionScope(payload, refs, historical_context=historical_revision_context) if local_revision else None
+        )
+        view = self.revision_scope.view if self.revision_scope is not None else None
+        self.contract = RequestContract(stage, schema, refs, payload, focused=focused,
+                                        revision_view=view, grouped_molecular=grouped_molecular)
         self.patient = {row['id']: row['text'] for row in payload['patient_spans'] if 'text' in row}
         self.evidence = {row['id']: row for row in payload['evidence']}
         self.findings = self.contract.findings
         self.action_mapping = {}
 
-    def _bind_contract(self):
-        view = self.revision_scope.view() if self.revision_scope is not None else None
-        self.contract = RequestContract(self.stage, self.schema, self.refs, self.payload,
-                                        focused=self.focused, revision_view=view, grouped_molecular=self.grouped_molecular)
-
     @property
     def request_schema(self):
-        return LocalRevision if self.revision_scope is not None else self.contract.schema
+        return self.revision_scope.schema if self.revision_scope is not None else self.contract.schema
 
     def _semantic_input(self, candidate):
         """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
@@ -664,29 +657,6 @@ class CandidateRecovery:
 
     def _revision_effects(self, semantic):
         """A known withdrawal can break an untouched link even if a sibling edit cannot parse."""
-        focused = {row['finding_id']: {item['target_id'] for item in [row['affected'], *row['related_items']]
-                                      if 'target_id' in item}
-                   for row in self.payload.get('revision_focus', []) if 'target_id' in row['affected']}
-        addresses = {}
-        for section in DRAFT_SECTIONS:
-            for index, edit in list_rows(semantic, section):
-                if not isinstance(edit, dict) or not isinstance(edit.get('finding_ids'), list):
-                    continue
-                target = edit.get('target_id')
-                replacement = edit.get('replacement')
-                affected = {target} if isinstance(target, str) else set()
-                if isinstance(replacement, dict):
-                    links = replacement.get('action_refs')
-                    if isinstance(links, list):
-                        affected.update(ref for ref in links if isinstance(ref, str))
-                claimed = [ref for ref in edit['finding_ids'] if isinstance(ref, str)]
-                for ref in claimed:
-                    addresses.setdefault(ref, []).append(((section, index, 'finding_ids'), affected))
-        for ref, entries in addresses.items():
-            if ref in focused and all(affected.isdisjoint(focused[ref]) for _, affected in entries):
-                for path, _ in entries:
-                    yield Problem(path, 'Link the focused finding to an edit of its target or an affected '
-                                  'dependency. Explain the clinical reason for other additions.')
         action_edits = [row for _, row in list_rows(semantic, 'actions')]
         if any(not isinstance(e, dict) or 'replacement' not in e or 'target_id' not in e for e in action_edits):
             return
@@ -767,20 +737,11 @@ class CandidateRecovery:
             if self.stage == 'primary_oncology':
                 issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans'],
                                                          require_reported_line=self.contract.focused))
-            if self.contract.focused:
-                for i, row in list_rows(semantic, 'proposed_actions'):
+            if self.contract.focused and self.stage == 'molecular_pathology':
+                for i, row in list_rows(decoded.get('specialty_details'), 'results'):
                     if isinstance(row, dict):
-                        issues.extend(action_quantity_problems(row, ('proposed_actions', i), self.evidence, self.patient))
-                details = semantic.get('specialty_details')
-                if self.stage == 'molecular_pathology':
-                    for i, row in list_rows(decoded.get('specialty_details'), 'results'):
-                        if isinstance(row, dict):
-                            path = ('specialty_details', 'results', i)
-                            issues.extend(molecular_result_problems(row, path, self.patient, require_excerpt=True))
-                if self.stage == 'radiation':
-                    for i, row in list_rows(details, 'plans'):
-                        if isinstance(row, dict):
-                            issues.extend(radiation_plan_quantity_problems(row, ('specialty_details', 'plans', i), self.evidence))
+                        path = ('specialty_details', 'results', i)
+                        issues.extend(molecular_result_problems(row, path, self.patient, require_excerpt=True))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         issues.extend(stage_content_problems(semantic, self.stage, patient_text=self.patient))
@@ -961,14 +922,7 @@ class CandidateRecovery:
             if 'role' in raw and (repair or self.stage not in ClinicalRoles or raw['role'] != self.stage):
                 raise OutputValidationError('wrong role for this submission')
             if self.revision_scope is not None and not repair and not expanded:
-                extra = self.revision_scope.extra.copy()
-                try:
-                    raw = self.revision_scope.expand(raw, self.contract.schema)
-                finally:
-                    if extra != self.revision_scope.extra:
-                        self._bind_contract()
-                        record['mode'] = 'context_expansion'
-                        record['added_context'] = sorted(self.revision_scope.extra - extra)
+                raw = self.revision_scope.expand(raw, self.contract.schema)
             if not repair and not expanded:
                 self.original_candidate = deepcopy(raw) if self.revision_scope is not None else self.submitted
             semantic_chair = issubclass(self.schema, ChairSynthesis)
@@ -1339,7 +1293,6 @@ class SemanticChairRecovery(CandidateRecovery):
             try:
                 final = self.validate(assembled.draft.model_copy(deep=True)) if self.validate else assembled.draft
             except LocalError as exc:
-                adopted_rewrites = set()
                 for problem in exc.problems:
                     path = self._canonical_path(problem.path, semantic)
                     if path not in slots:
@@ -1349,32 +1302,7 @@ class SemanticChairRecovery(CandidateRecovery):
                             ) from exc
                         raise RuntimeError(f'canonical repair target outside semantic Chair contract: {problem.path}')
                     isolate = path[:2] if problem.isolate and path[0] == 'actions' else None
-                    if (isolate and path[-1] == 'adopt_judgment_key'
-                            and problem.category in {'operational_quantity', 'quantity_source'}):
-                        adopted_rewrites.add(isolate)
-                        problem = replace(problem, reason=(
-                            f'The adopted proposal has an executable quantity in {location(problem.path[2:])} '
-                            'that cannot be carried into this action.'
-                        ))
                     issues.append(replace(problem, path=path, annotation=slots[path][0], isolate=isolate))
-                for path in sorted(adopted_rewrites):
-                    affected = [p for p in issues if p.path[:2] == path]
-                    issues = [p for p in issues if p.path[:2] != path]
-                    action = model_type(slots[path][0], {})
-                    fields = {name: (field.annotation, field) for name, field in action.model_fields.items()
-                              if name not in {'action_key', 'depends_on', 'coordination'}}
-                    if any(p.path[-1] == 'coordination' for p in affected):
-                        fields['coordination'] = (ChairNarrative, ...)
-                    correction = create_model(
-                        f'IndependentActionCorrection{path[1] + 1}', __base__=WireModel, **fields,
-                    )
-                    reasons = ' | '.join(dict.fromkeys(p.reason for p in affected))
-                    isolate = path if all(p.isolate == path for p in affected) else None
-                    issues.append(Problem(
-                        path, 'Rewrite this adopted proposal as an independent action. The existing action key and '
-                        'dependencies are retained. Use qualitative clinical triggers and prerequisites. ' + reasons,
-                        correction, isolate, category='adopted_action_quantity',
-                    ))
             else:
                 self.accepted_input = typed
                 return final

@@ -18,7 +18,7 @@
 
 ## V10.1 独立入口
 
-V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，并保存每次模型请求所见的来源快照。观察模式允许临床角色、Chair、药学增量和独审按缺口定向补证。观察模式根据诊断及补丁进展继续结构修复。主席默认按 Finding 修改局部字段，所见条目及相关 P/E 随本次请求绑定。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
+V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，并保存每次模型请求所见的来源快照。观察模式允许临床角色、Chair、药学增量和独审按缺口定向补证。观察模式根据诊断及补丁进展继续结构修复。主席读取完整上下文，按独审发现修订受影响的字段。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
 
 开发入口默认观察模式。模型与外部取证按 Provider 限制执行，累计请求、时间和用量只记账。暂态错误退避后可再次派发，采用 Provider 的 `Retry-After`。连接和传输停滞有独立检测，持续 900 秒没有进展会结束本次逻辑请求。结构修复遇到同类无进展、永久错误或操作者取消时终止。显式选用 `--budget-mode bounded` 或 `governed` 可运行带研究配额的历史路径。
 
@@ -42,8 +42,10 @@ V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已�
 | `--from-stage radiation --reuse "$run_dir"` | 从放疗开始完成后续阶段，标记为 `continued`。 |
 | `--stage primary_oncology --replay "$run_dir"` | 将保存的原始首答交给当前校验器，记录 Schema 是否相同。离线回放产生零次 Provider 调用。原回复的模型以归档的 Provider 回执为准。 |
 | `--stage evidence_auditor --reuse "$run_dir"` | 对已有运行的已接纳稿件发起独立审核。 |
-| `--stage revise --reuse "$run_dir"` | 对已有运行中配对的初稿和初审进行修订调试。 |
+| `--stage revise --reuse "$run_dir"` | 对配对的初稿和初审进行修订调试。有现有来源可处理的决策 Finding 时派发，跳过时保存原因。 |
 | `--revision-interface replacement` | 在受控对照中使用整条替换对象。默认 `local` 用字段改动表达。 |
+
+六科请求分别提供原始病历 P、适用性需核实的 E 和可纠正的上游 S。药学可依据 P 在结构化交接中修正已有暴露。常规修订同时提供完整稿件、原始 P、可用 E、相关上游意见与独审发现，只提交实际修改的字段。历史稀疏请求按其原始可见范围回放。
 
 阶段的 `roles/<stage>/request_1.json` 保存提示、可见上下文和 Wire Schema，`provider_requests.json` 保存实际请求体，`provider_outputs.json` 保存原始响应。接纳、诊断及隔离见 `record.json`、`candidates.json` 和 `recovery.json`。重复阶段的回执放在各自的 `round_###/`。`drafts/revisions/round_###/` 保存修订前稿件、前序审核、实际改动、修改稿和同稿重审。`drafts/revision_rounds.json` 记录各轮收尾状态，`execution.json` 记录最终选定稿及独审哈希。
 

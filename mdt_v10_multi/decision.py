@@ -206,6 +206,8 @@ def revision_view(draft):
 
 
 def _carry_pharmacy_scope(previous, replacement, reason):
+    conditions = (replacement.pharmacy_conditions if 'pharmacy_conditions' in replacement.model_fields_set
+                  else previous.pharmacy_conditions)
     if (previous.alternatives != replacement.alternatives
             and (needs_pharmacy_review(previous) or needs_pharmacy_review(replacement))):
         alternatives = '；'.join(replacement.alternatives) or '无'
@@ -213,10 +215,9 @@ def _carry_pharmacy_scope(previous, replacement, reason):
         if replacement.pharmacy_change:
             change = f'{replacement.pharmacy_change} {change}'
         return replacement.model_copy(update={'pharmacy_change': change,
-                                              'pharmacy_conditions': replacement.pharmacy_conditions or previous.pharmacy_conditions})
+                                              'pharmacy_conditions': conditions})
     if replacement.pharmacy_change:
         return replacement
-    conditions = replacement.pharmacy_conditions or previous.pharmacy_conditions
     change = previous.pharmacy_change
     if needs_pharmacy_review(previous) and not (conditions or needs_pharmacy_review(replacement) or change):
         change = '修订已移除原行动的药学核对对象，需确认范围变更。' + reason

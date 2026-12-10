@@ -95,7 +95,8 @@ class DrugComponent(StrictModel):
 
 class MedicationUse(StrictModel):
     component: DrugComponent
-    status: Literal['current', 'recent', 'held', 'stopped', 'historical', 'unknown']
+    status: Literal['current', 'recent', 'held', 'stopped', 'historical', 'unknown'] = Field(
+        description='Use current only with documented use at the assessment time. A dated administration or plan to continue can leave current use unknown.')
     actual_use: NonEmpty
     p_refs: list[PRef] = Field(min_length=1)
     event_date: str | None = Field(default=None, description='Documented date of this medication event, at known YYYY, YYYY-MM or YYYY-MM-DD precision.')
@@ -121,7 +122,7 @@ class EvidenceParameter(StrictModel):
 
 
 class ActionProposal(StrictModel):
-    action: NonEmpty
+    action: NonEmpty = Field(description='A clinician-facing management proposal, including assessment, information gathering, a conditional option, or deferral.')
     rationale: NonEmpty
     kind: Literal['testing', 'followup', 'surgery', 'radiation', 'systemic', 'supportive', 'perioperative', 'urgent']
     intent: Literal['consider', 'conditional', 'defer', 'avoid']
@@ -134,7 +135,7 @@ class ActionProposal(StrictModel):
     components: list[DrugComponent] = Field(default_factory=list)
     procedure: str | None = None
     pharmacy_procedure: ProcedureSafety | None = Field(default=None, description='Pharmaceutical safety scope of an actual procedure, if applicable.')
-    pharmacy_conditions: list[NonEmpty] = Field(default_factory=list, description='Material drug and procedural safety conditions, including concurrent medicines, monitoring and administration timing.')
+    pharmacy_conditions: list[NonEmpty] = Field(default_factory=list, description='Safety conditions specific to the ingredient, route, procedure or combination in this proposal.')
     parameters: list[EvidenceParameter] = Field(default_factory=list, description='Optional. Include only decision-relevant quantities directly supported by an E passage. Use prerequisites or decision gaps for other conditions.')
     pharmacy_review_status: PharmacyStatus = 'unreviewed'
 
