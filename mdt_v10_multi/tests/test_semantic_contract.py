@@ -1108,7 +1108,10 @@ def test_preparation_and_specialty_details_keep_unbound_instructions_in_research
     replies['prepare'] = [{**fixture.reply('prepare', {}), 'limitations': ['Ordinary limitation', instruction('limit')]}]
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=ScriptedProvider(replies))
     assert result.report.status == 'complete' and result.report.review_status == 'reviewed'
-    assert 'Ordinary limitation' in result.report.limitations
+    assert 'Ordinary limitation' in result.report.initial_input_limitations
+    assert 'Ordinary limitation' not in result.report.limitations
+    assert read(result, 'report.json')['initial_input_limitations'] == ['Ordinary limitation', instruction('limit')]
+    assert '## 病例准备阶段的资料局限' in (result.run_dir / 'report.md').read_text()
     assert all(row.record.execution_status == 'completed' for row in result.report.specialists)
     research = (result.run_dir / 'drafts/research_review.json').read_text()
     public = (result.run_dir / 'report.json').read_text() + (result.run_dir / 'report.md').read_text()

@@ -1118,7 +1118,7 @@ class Run:
         preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
                                      for record in self.stages)
         status = 'incomplete' if affected or preparation_failed or draft is None else 'complete'
-        limitations = list(prepared.limitations)
+        limitations = []
         if affected:
             names = '、'.join(ROLE_NAMES[role] for role in sorted(affected))
             limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
@@ -1163,6 +1163,7 @@ class Run:
             last_observation_date=max(dates, default=None), evidence=self.evidence,
             specialists=[SpecialistSection(record=SpecialistStatus(role=run.record.role,
                          execution_status=run.record.execution_status), opinion=run.opinion) for run in self.specialists],
+            initial_input_limitations=prepared.limitations if not preparation_failed else [],
             limitations=limitations, review_status=review_status, decision=decision,
             specialist_dispositions=draft.specialist_dispositions if draft else [],
             selected_draft_sha256=digest(draft) if draft else None,

@@ -675,4 +675,5 @@ class MDTReport(StrictModel):
     revision_edits: DraftRevision | None = None
     chair_readiness: ChairReadiness | None = None
     synthesis_mode: Literal['final', 'provisional', 'not_run'] | None = None
+    initial_input_limitations: list[str] = Field(default_factory=list, exclude_if=lambda items: not items)
     limitations: list[str] = Field(default_factory=list)

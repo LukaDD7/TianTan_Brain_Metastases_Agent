@@ -62,6 +62,48 @@ def test_revision_feedback_identifies_original_bounds_dangling_link_and_pharmacy
     assert action_statuses([test], [], [])[0].pharmacy_review_status == 'not_applicable'
 
 
+@pytest.mark.parametrize('overrides,expected', [
+    ({}, ['Check the synthetic baseline.']),
+    ({'pharmacy_conditions': ['Check the synthetic follow-up.']}, ['Check the synthetic follow-up.']),
+    ({'pharmacy_conditions': []}, []),
+])
+def test_replacement_preserves_omitted_pharmacy_conditions(overrides, expected):
+    action_payload = action(candidate(), action_id='A1')
+    original = MDTAction.model_validate({**action_payload, 'pharmacy_conditions': ['Check the synthetic baseline.']})
+    draft = MDTDraft(current_status=[{'statement': 'Synthetic status', 'p_refs': ['P0001']}], actions=[original])
+    revision = DraftRevision.model_validate({'actions': [{'index': 0, 'reason': 'Updated fixture scope.',
+        'replacement': {**action_payload, 'pharmacy_change': 'Recheck the fixture scope.', **overrides}}]})
+
+    updated, = apply_revision(draft, revision).actions
+
+    assert updated.pharmacy_conditions == expected
+    assert updated.pharmacy_change == 'Recheck the fixture scope.'
+    assert draft.actions[0].pharmacy_conditions == ['Check the synthetic baseline.']
+
+
+@pytest.mark.parametrize('substantive,confirmed,recurs,closed', [
+    (True, True, False, True),
+    (False, True, False, False),
+    (True, False, False, False),
+    (True, True, True, False),
+])
+def test_minor_pharmacy_closure_uses_the_existing_re_review(substantive, confirmed, recurs, closed):
+    option = MDTAction.model_validate(action(candidate(), action_id='A1'))
+    draft = MDTDraft(current_status=[{'statement': 'Synthetic status', 'p_refs': ['P0001']}], actions=[option])
+    finding = AuditFinding.model_validate({**MAJOR, 'target': 'actions/0', 'category': 'pharmacy', 'severity': 'minor'})
+    finding_edits = DraftRevision(actions=[{'index': 0, 'reason': 'Check the fixture condition.',
+        'finding_indices': [0], 'replacement': option.model_copy(update={
+            'rationale': 'Updated the synthetic condition.' if substantive else option.rationale})}])
+    review = ReReviewOutput(findings=[finding] if recurs else [], resolved_prior_findings=[0] if confirmed else [])
+    verified = set()
+
+    remaining = unresolved_findings(draft, apply_revision(draft, finding_edits), [finding], review, finding_edits,
+                                    verified=verified)
+
+    assert verified == ({0} if closed else set())
+    assert remaining == ([] if closed else [finding])
+
+
 @pytest.mark.parametrize('flag_source', [False, True])
 def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag_source):
     draft = ScriptedProvider().reply('orchestrator', {})

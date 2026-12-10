@@ -216,9 +216,7 @@ def _carry_pharmacy_scope(previous, replacement, reason):
             change = f'{replacement.pharmacy_change} {change}'
         return replacement.model_copy(update={'pharmacy_change': change,
                                               'pharmacy_conditions': conditions})
-    if replacement.pharmacy_change:
-        return replacement
-    change = previous.pharmacy_change
+    change = replacement.pharmacy_change or previous.pharmacy_change
     if needs_pharmacy_review(previous) and not (conditions or needs_pharmacy_review(replacement) or change):
         change = '修订已移除原行动的药学核对对象，需确认范围变更。' + reason
     return replacement.model_copy(update={'pharmacy_change': change, 'pharmacy_conditions': conditions})
@@ -384,8 +382,7 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
     unresolved = []
     resolved = set(audit.resolved_prior_findings)
     verified = verified if verified is not None else set()
-    continuing = [finding for finding in audit.findings if finding.scope == 'decision'
-                  and (finding.severity != 'minor' or finding.category == 'evidence')]
+    continuing = [finding for finding in audit.findings if finding.scope == 'decision']
     corrections_reported = {(finding.target, _finding_correction(finding)) for finding in continuing}
     observations_reported = {(finding.target, _finding_observation(finding)) for finding in continuing}
     corrections = corrective_targets(draft)
@@ -404,8 +401,6 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
                         and int(index) < len(getattr(initial, field)) else None)
         source_binding = (former.severity == 'minor' and former.scope == 'decision' and former.category == 'evidence'
                           and getattr(original_row, 'source_status', None) == 'unresolved')
-        if former.severity == 'minor' and former.category != 'evidence':
-            continue
         if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
             unresolved.append(former.model_copy(update={'scope': 'decision'}))
             continue

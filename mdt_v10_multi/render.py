@@ -396,6 +396,11 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
 
     uncertainties = report.decision.uncertainties if report.decision else []
     _section(lines, '## 未解决问题和安全限制', map(_entry, [*report.limitations, *uncertainties]))
+    if report.initial_input_limitations:
+        _section(lines, '## 病例准备阶段的资料局限', [
+            '以下记录来自取证前的病例准备。本轮取证结果见「重要证据及来源」。',
+            *map(_entry, report.initial_input_limitations),
+        ])
 
     for run in report.specialists:
         record, opinion = run.record, run.opinion
