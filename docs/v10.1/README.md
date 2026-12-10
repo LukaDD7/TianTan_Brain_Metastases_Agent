@@ -2,6 +2,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
+| [Track A 首跑可靠性与自主恢复](TRACK_A_AUTONOMOUS_RECOVERY_CN.md) | 结构化接纳、传输重试、Finding 修订及统一版本十例对照 |
 | [V10.1 最小可靠性修复验证](MINIMAL_RELIABILITY_CN.md) | Case 19、21、38 定点复验、同稿发布复演及回归结果 |
 | [V10.1 临床可靠性迭代](CLINICAL_RELIABILITY_CN.md) | 证据与药学修复、真实病例结果、同稿闭环及科研稿索引 |
 | [V10.1 开发运行与真实复验](DEVELOPMENT_LOOP_CN.md) | 接口诊断、合成交接、修复和验收状态 |
@@ -20,14 +21,14 @@
 
 V10.1 通过 Boyue 独立执行 Prepare、六个临床专科、MDT 主席与 Evidence Auditor。各阶段共享只追加的证据注册表，并保存每次模型请求所见的来源快照。观察模式允许临床角色、Chair、药学增量和独审按缺口定向补证。观察模式根据诊断及补丁进展继续结构修复。主席读取完整上下文，按独审发现修订受影响的字段。Runtime 合并并复验，按新稿更新药学覆盖，每个拟选稿单独重审。
 
-开发入口默认观察模式。模型与外部取证按 Provider 限制执行，累计请求、时间和用量只记账。暂态错误退避后可再次派发，采用 Provider 的 `Retry-After`。连接和传输停滞有独立检测，持续 900 秒没有进展会结束本次逻辑请求。结构修复遇到同类无进展、永久错误或操作者取消时终止。显式选用 `--budget-mode bounded` 或 `governed` 可运行带研究配额的历史路径。
+开发入口默认观察模式。暂态错误按 `Retry-After` 或本地退避规则重试。同一逻辑模型请求默认至多重试 8 次，可通过 `--max-transport-retries` 调整。连接和传输停滞有独立检测。首次连续 900 秒无进展可在重试额度与时限内重新发送，再次停滞则结束请求。发送结果未知和可能重复处理分别留痕，费用和 Token 以 Provider 实报为准。结构修复遇到同类无进展、永久错误或操作者取消时终止。显式选用 `--budget-mode bounded` 或 `governed` 可运行带研究配额的历史路径。
 
 ```bash
 PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m mdt_v10_multi \
   -f "$case_path" --out workspace/traces/dev
 ```
 
-将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。V10.1 新运行默认使用 `kimi-k3.1-pro`，以 `temperature=1` 和 `tool_choice=auto` 发送请求，并验证返回的唯一工具与本次请求匹配。可通过 `--model deepseek-v4-pro` 显式选择另一主实验模型，也支持 `qwen3.8-max`。复用归档时默认沿用其模型记录，同一请求的传输重试沿用已选模型。
+将 `case_path` 设为授权病例原文路径。Boyue 使用 `BOYU_API_BASE` 和 `BOYU_API_KEY`。V10.1 新运行默认使用 `kimi-k3.1-pro`，以 `temperature=1` 和 `tool_choice=auto` 发送请求。适配器读取唯一工具调用或单一 JSON 正文，兼容 `function_call` 及对象型工具参数。所有候选均按实发 Schema、请求身份及可见来源校验。可通过 `--model deepseek-v4-pro` 显式选择另一主实验模型，也支持 `qwen3.8-max`。复用归档时默认沿用其模型记录，同一请求的传输重试沿用已选模型。
 
 V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已有尝试记录或运行产物，但缺少模型记录，派发待跑病例前须用 `--brain-model` 和 `--sa-model` 提供原先使用的两条路由。已有有效报告的病例可以直接跳过。尚未派发的批次可以使用当前默认值。
 
