@@ -1,4 +1,4 @@
-"""Run one stage, continue from an archived prefix, or replay a saved first reply."""
+"""Run one stage, continue from an archived prefix, or replay a saved submission."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 
 from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, StageBoyue,
-                     _compact_schema, repeating_reference_list, tool_choice_matches)
+                     _compact_schema, tool_choice_matches)
 from .evidence import EvidenceAccess
 from .interface import LocalReferences, has_episode_response_ids
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
@@ -21,8 +21,15 @@ from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, c
                        missing_check, supplement_reconciliation)
 from .pipeline import PROMPTS, PREPARATION_UNAVAILABLE, Run, digest, submission_prompt
 from .scoped_revision import HISTORICAL_CONTEXT, revision_focus
-from .transport import decode_json, safe_id, tool_reply_fields
+from .transport import (matches_structured_receipt, safe_id, structured_error, structured_reply, tool_reply_fields,
+                        verify_structured_projection)
 from .validation import validate_refs
+
+
+def request_context(prompt):
+    # A full regeneration appends feedback after the unchanged input object.
+    context = prompt.partition(INPUT_SEPARATOR)[2]
+    return json.JSONDecoder().raw_decode(context)[0]
 
 
 class RunArchive:
@@ -67,58 +74,68 @@ class RunArchive:
             output = schema.model_validate(raw)
         return output, RoleExecutionRecord.model_validate(record)
 
-    def first_reply(self, stage, *, directory=None, record=None):
+    def full_reply(self, stage, *, attempt=1, directory=None, record=None):
+        """Verify a completed first submission or full regeneration against its POST."""
+        if type(attempt) is not int or attempt < 1:
+            raise ValueError('archived reply attempt must be a positive integer')
         calls = self.execution['model_calls']
         if directory is None:
             directory = f'roles/{stage}'
             record = self.first_role_record(stage)
         elif self.read(f'{directory}/record.json') != record or record not in self.execution['stages']:
             raise ValueError(f'archived {stage} record differs from its execution ledger')
-        if record is None:
-            # An interrupted stage may have a completed transport receipt before its role record.
-            candidates = [call for call in calls if call['stage'] == stage and call['attempt'] == 1]
-            if len(candidates) != 1:
-                raise ValueError(f'expected one initial call for {stage} in the archive')
-            call = candidates[0]
-        else:
+        if record is not None:
             indices = record['call_indices']
-            index = indices[0] if indices else 0
-            if type(index) is not int or not 1 <= index <= len(calls):
-                raise ValueError(f'archived {stage} has no recorded first call')
-            call = calls[index - 1]
-            if (call['stage'] != stage or call['attempt'] != 1
-                    or call.get('draft_sha256') != record.get('draft_sha256')):
-                raise ValueError(f'archived {stage} first call differs from its role record')
+            if any(type(index) is not int or not 1 <= index <= len(calls) for index in indices):
+                raise ValueError(f'archived {stage} has an invalid call index')
+            calls = [calls[index - 1] for index in indices]
+        candidates = [call for call in calls if call['stage'] == stage and call['attempt'] == attempt
+                      and (record is None or call.get('draft_sha256') == record.get('draft_sha256'))]
+        if len(candidates) != 1 or (attempt > 1 and candidates[0].get('operation') != 'regenerate'):
+            raise ValueError(f'archived {stage} attempt {attempt} is not a unique full submission')
+        call = candidates[0]
         physical = call.get('transport_attempts', [])
         if (call.get('transport_status') != 'COMPLETED' or not physical
                 or physical[-1]['status'] != 'COMPLETED' or not physical[-1]['response_received']
                 or physical[-1]['outcome_unknown'] or physical[-1]['completion_id'] != call['completion_id']):
-            raise ValueError('archived first reply lacks a matching completed transport receipt')
-        request = self.read(f'{directory}/request_1.json')
+            raise ValueError('archived reply lacks a matching completed transport receipt')
+        request = self.read(f'{directory}/request_{attempt}.json')
+        call_label = 'the first call' if attempt == 1 else f'call attempt {attempt}'
         if (hashlib.sha256(request['prompt'].encode()).hexdigest() != call['prompt_sha256']
                 or hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest() != call['schema_sha256']):
-            raise ValueError('archived prompt or schema does not match the first call')
+            raise ValueError(f'archived prompt or schema does not match {call_label}')
         requests = self.read(f'{directory}/provider_requests.json')
         replies = self.read(f'{directory}/provider_outputs.json')
-        sent = next((row for row in requests if row['logical_request_id'] == call['logical_request_id']), None)
-        reply = next((row for row in replies if row.get('logical_request_id') == call['logical_request_id']), None)
-        if (not sent or digest(sent['body']) != sent['request_sha256']
-                or sent['request_sha256'] != call['request_fingerprint'] or not reply or reply['stage'] != stage):
-            raise ValueError('archived first reply is unavailable or unpaired')
+        dispatch = call['logical_request_id']
+        sent_rows, reply_rows = ([row for row in items if row.get('logical_request_id') == dispatch]
+                                for items in (requests, replies))
+        if not dispatch or len(sent_rows) != 1 or len(reply_rows) != 1:
+            raise ValueError('archived reply is unavailable or unpaired')
+        sent, = sent_rows
+        reply, = reply_rows
+        if (digest(sent['body']) != sent['request_sha256']
+                or sent['request_sha256'] != call['request_fingerprint'] or reply['stage'] != stage):
+            raise ValueError('archived reply request fingerprint does not match the dispatch')
         instruction, _, context = request['prompt'].partition(INPUT_SEPARATOR)
         body = sent['body']
         tool = body['tools'][0]['function']
         if (body['messages'] != [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
                 or tool['parameters'] != request['schema']
                 or len(body['tools']) != 1 or not tool_choice_matches(body, tool['name'])
-                or reply['expected_function'] != tool['name']):
-            raise ValueError('archived first request differs from the dispatched body')
+                or reply['expected_function'] != tool['name'] or not tool['name'].endswith('_' + dispatch)):
+            raise ValueError('archived request differs from the dispatched body')
         envelope = reply['provider_envelope']
         expected = call.get('provider_envelope_sha256')
         if (expected is not None and digest(envelope) != expected
                 or safe_id(envelope.get('id')) != call['completion_id']
                 or reply['response']['id'] != call['completion_id']):
-            raise ValueError('archived Provider envelope differs from the first-call record')
+            raise ValueError('archived Provider envelope differs from the call record')
+        if call.get('provider_receipt_sha256') or 'structured_format' in reply or 'physical_attempt_id' in reply:
+            parsed = structured_reply(envelope, tool['name'])
+            if (not matches_structured_receipt(call, reply, physical[-1])
+                    or parsed.finish != call['finish_reason'] or not verify_structured_projection(reply, parsed)):
+                raise ValueError('archived structured projection differs from the completed Provider reply')
+            return request, reply
         message, function, ambiguous, finish = tool_reply_fields(envelope)
         arguments, name = function.get('arguments'), safe_id(function.get('name'))
         if reply['wire_arguments'] != arguments or reply['returned_function'] != name:
@@ -129,6 +146,9 @@ class RunArchive:
         if bool(reply.get('unexpected_tool_call')) != unexpected:
             raise ValueError('archived tool call ambiguity differs from the Provider envelope')
         return request, reply
+
+    def first_reply(self, stage, *, directory=None, record=None):
+        return self.full_reply(stage, directory=directory, record=record)
 
     def copy_role(self, run, stage, output, record):
         directory = run.stage_directory(stage)
@@ -180,7 +200,7 @@ class RunArchive:
             prompt = request['prompt']
             if hashlib.sha256(prompt.encode()).hexdigest() != calls[index - 1]['prompt_sha256']:
                 raise ValueError('archived evidence plan prompt differs from the dispatch')
-            view = json.loads(prompt.partition(INPUT_SEPARATOR)[2])
+            view = request_context(prompt)
             if view['role_task'] != role:
                 continue
             size = len(view['retrieval_coverage'])
@@ -193,7 +213,7 @@ class RunArchive:
             return [row for row in access if row['role'] != role or id(row) in retained]
         return access
 
-    def restore(self, run, stage, *, replay, requested):
+    def restore(self, run, stage, *, replay, requested, replay_attempt=1):
         if (run.input_sha256 != self.execution['input_sha256']
                 or run.clinical_as_of != self.execution['clinical_as_of']
                 or run.knowledge_cutoff != self.execution['knowledge_cutoff']
@@ -242,8 +262,8 @@ class RunArchive:
             if row['stage'] == 'evidence_auditor':
                 break  # Delta and evidence added in later revision rounds are a different snapshot.
         if replay:
-            request, _ = self.first_reply(stage)
-            context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+            request, _ = self.full_reply(stage, attempt=replay_attempt)
+            context = request_context(request['prompt'])
             late_refs.update(item['id'] for item in context.get('evidence', ()))
         receipt_refs = {ref for row in access for ref in row['e_refs']}
         if not late_refs <= receipt_refs:
@@ -380,7 +400,7 @@ class RunArchive:
             request = self.read(request_path)
         if hashlib.sha256(request['prompt'].encode()).hexdigest() != record.input_sha256:
             raise ValueError('archived Pharmacy Delta request differs from its stage record')
-        archived = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        archived = request_context(request['prompt'])
         binding_path = f'{directory}/references.json'
         binding = self.read(binding_path)
         if (binding['run_id'] != self.execution['run_id'] or binding['stage'] != record.stage
@@ -459,15 +479,15 @@ def revision_replay_input(payload, wire_schema, archived_view):
 
 class ReplayRun(Run):
     def audit(self, draft, **kwargs):
-        request, _ = self.archive.first_reply('evidence_auditor')
-        archived_context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        request, _ = self.archive.full_reply('evidence_auditor', attempt=self.replay_attempt)
+        archived_context = request_context(request['prompt'])
         return super().audit(draft, include_episode_responses=has_episode_response_ids(archived_context), **kwargs)
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
-        request, reply = self.archive.first_reply(stage)
+        request, reply = self.archive.full_reply(stage, attempt=self.replay_attempt)
         self.active_stage = stage
         refs = refs if refs is not None else LocalReferences()
-        archived_context = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])
+        archived_context = request_context(request['prompt'])
         if stage == 'orchestrator' and 'prepared' in payload and 'prepared' not in archived_context:
             payload = {key: value for key, value in payload.items() if key != 'prepared'}
             refs.chair_binding.pop('prepared', None)
@@ -486,7 +506,7 @@ class ReplayRun(Run):
                                    focused=self.config.upstream_interface == 'focused')
         if request['prompt'].startswith(KIMI_TOOL_INSTRUCTION):
             prompt = KIMI_TOOL_INSTRUCTION + prompt
-        replay_context = json.loads(prompt.partition(INPUT_SEPARATOR)[2])
+        replay_context = request_context(prompt)
         if stage == 'revise':
             for context in (replay_context, archived_context):
                 for focus in context.get('revision_focus', ()):
@@ -505,14 +525,10 @@ class ReplayRun(Run):
         output = None
         detail = None
         try:
-            if (reply['finish_reason'] not in {'stop', 'tool_calls'} or reply.get('unexpected_tool_call')
-                    or reply['returned_function'] != reply['expected_function']):
-                raise OutputValidationError('archived first reply did not complete the expected tool call')
-            raw = reply['wire_arguments']
-            value = decode_json(raw) if isinstance(raw, str) else raw
-            if self.config.budget_mode == 'observe':
-                repeating_reference_list(value, collapse=True)
-            output = recovery.submit(value, last=True)
+            parsed = structured_reply(reply['provider_envelope'], reply['expected_function'])
+            if parsed.value is None:
+                raise OutputValidationError(structured_error(parsed, recovery.request_schema.__name__))
+            output = recovery.submit(parsed.value, last=True)
         except (OutputValidationError, ValueError, RecursionError) as exc:
             detail = str(exc)
         record = RoleExecutionRecord(role=role, stage=stage, elapsed_seconds=0,
@@ -523,7 +539,9 @@ class ReplayRun(Run):
                     candidate_integrity=('partial' if recovery.isolated else 'full') if output is not None else None,
                     isolated_items=recovery.isolated if output is not None else [])
         self.write(f'roles/{stage}/recovery.json', {'execution_kind': 'offline_replay', 'source_run': self.origin,
-                    'original_reply_sha256': digest(reply), 'wire_schema_matches': wire == request['schema'],
+                    'original_reply_sha256': digest(reply), 'original_attempt': self.replay_attempt,
+                    'structured_format': parsed.format, 'structured_error': parsed.error,
+                    'wire_schema_matches': wire == request['schema'],
                     'validation_attempts': recovery.attempts, 'rejection_reason': detail})
         if output is not None:
             self.last_submission = recovery.accepted_input
@@ -534,7 +552,7 @@ class ReplayRun(Run):
 
 
 def run_target(input_bytes, config, *, out, stage, archive=None, continuation=False, replay=False,
-               clinical_as_of=None, knowledge_cutoff=None):
+               replay_attempt=1, clinical_as_of=None, knowledge_cutoff=None):
     if archive:
         if clinical_as_of is None:
             clinical_as_of = archive.execution['clinical_as_of']
@@ -548,7 +566,8 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
     run.active_stage = stage
     try:
         sequence = INITIAL_STAGES[INITIAL_STAGES.index(stage):] if continuation else (stage,)
-        prepared, restored = archive.restore(run, stage, replay=replay, requested=sequence) if archive else (None, set())
+        prepared, restored = archive.restore(run, stage, replay=replay, requested=sequence,
+                                             replay_attempt=replay_attempt) if archive else (None, set())
         initial = archive.initial_draft(run, replay=replay) if stage in {'evidence_auditor', 'revise'} else None
         prior = archive.initial_review(initial, replay=replay) if stage == 'revise' else None
         if stage == 'evidence_auditor' and not replay:
@@ -557,9 +576,10 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
         catalog = None
         if replay:
             run.archive = archive
+            run.replay_attempt = replay_attempt
             if stage == 'prepare':
-                request, _ = archive.first_reply(stage)
-                catalog = json.loads(request['prompt'].partition(INPUT_SEPARATOR)[2])['available_guidelines']
+                request, _ = archive.full_reply(stage, attempt=replay_attempt)
+                catalog = request_context(request['prompt'])['available_guidelines']
             elif stage == 'revise':
                 bindings = archive.read('roles/revise/references.json')
                 label = next((label for label, path in bindings['targets'].items() if path == 'report'), '')

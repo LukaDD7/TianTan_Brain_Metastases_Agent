@@ -622,6 +622,7 @@ class ModelRequest(ModelCallRecord):
     provider_request_id: str | None = None
     completion_id: str | None = None
     provider_envelope_sha256: str | None = None
+    provider_receipt_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
     provider_cost: float | None = None
     provider_cost_currency: str | None = None
     logical_request_id: str | None = None

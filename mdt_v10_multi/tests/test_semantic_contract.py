@@ -155,10 +155,12 @@ def test_grouped_molecular_report_copies_only_visible_source_lines_in_record_ord
     assert separate.p_refs == ['P0004'] and separate.statement == independent
     assert output.assessment[0].statement == assessment['statement']
     assert output.specialty_details.results == []
-    for invalid in ('P9999', 'P0002'):
-        raw['patient_findings'] = [{'p_refs': ['P0002', invalid]}]
-        with pytest.raises(OutputValidationError):
-            recovery.submit(raw)
+    raw['patient_findings'] = [{'p_refs': ['P0002', 'P0003', 'P0002']}]
+    [group] = recovery.submit(raw).patient_findings
+    assert group.p_refs == ['P0002', 'P0003'] and group.statement == f'{report}\n{detail}'
+    raw['patient_findings'] = [{'p_refs': ['P0002', 'P9999', 'P0002']}]
+    with pytest.raises(OutputValidationError):
+        recovery.submit(raw)
 
 
 def rx_target(name):
@@ -204,53 +206,14 @@ def test_empty_treatment_episode_is_isolated_without_removing_documented_sibling
     assert recovery.attempts[-1]['status'] == 'partial'
 
 
-@pytest.mark.parametrize('text,names,accept', [
-    ('使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
-    ('暂停虚构丁药，具体：虚构甲药80mg ivgtt d1++虚构乙药50mg d1+虚构丙药。',
-     ('虚构甲药', '虚构乙药', '虚构丙药'), True),
-    ('尚未使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('暂缓使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('暂停使用虚构丁药，实际使用虚构甲药80mg ivgtt d1++虚构乙药。', ('虚构甲药', '虚构乙药'), True),
-    ('昨日已使用虚构甲药80mg ivgtt d1+虚构乙药，今日暂停使用。', ('虚构甲药', '虚构乙药'), True),
-    ('已使用虚构甲药+虚构乙药，随后另行使用虚构丙药。', ('虚构甲药', '虚构乙药'), True),
-    ('记录虚构甲药+虚构乙药先后给药。', ('虚构甲药', '虚构乙药'), False),
-    ('暂停虚构甲药，开始使用虚构乙药。', ('虚构甲药',), False),
-    ('未暂停使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), True),
-    ('过敏史记录虚构甲药++虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('使用虚构甲药80mg ivgtt d1++随后另行虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('使用虚构甲药80mg d+虚构乙药4周期。', ('虚构甲药', '虚构乙药'), True),
-    ('使用虚构甲药80mg d，随后另行虚构乙药4周期。', ('虚构甲药', '虚构乙药'), False),
-    ('使用虚构甲药80mg ivgtt d1，随后改用虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('尚未使用虚构甲药80mg ivgtt d1+虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('MDT拟使用虚构甲药80mg d+虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-    ('使用虚构甲药2联合虚构乙药。', ('虚构甲药', '虚构乙药'), False),
-])
-def test_episode_combination_respects_documented_dose_and_regimen_boundary(text, names, accept):
-    value = {'specialty_details': {'episodes': [
-        {'p_refs': ['P0001'], 'components': [{'name': name} for name in names]}]}}
-    problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}]))
-    assert bool(problems) is not accept
-
-
-@pytest.mark.parametrize('text,names,dates,accept', [
-    ('2026-01-03已使用虚构甲药80mg ivgtt d1+虚构乙药，2026-02-05暂停使用。',
-     ('虚构甲药', '虚构乙药'), ['2026-02-05'], False),
-    ('2026-01-03已使用虚构甲药+虚构乙药，随后于2026-02-05暂停使用。',
-     ('虚构甲药', '虚构乙药'), ['2026-02-05'], False),
-    ('2026-01-03已使用虚构甲药，2026-02复查。',
-     ('虚构甲药',), ['2026-02'], False),
-    ('2026-01-03尚未使用虚构甲药，2026-02-05已使用虚构乙药。',
-     ('虚构乙药',), ['2026-02-05'], True),
-    ('分别于2026-01-03，2026-02-05使用虚构甲药。',
-     ('虚构甲药',), ['2026-01-03', '2026-02-05'], True),
-])
-def test_episode_dates_stay_with_the_reported_course(text, names, dates, accept):
+def test_episode_date_can_be_documented_in_a_separate_passage():
+    spans = [{'id': 'P0001', 'text': '已给药，组分为虚构甲药与虚构乙药。'},
+             {'id': 'P0002', 'text': '给药记录：上段联合方案给药日为2026年1月3日。'}]
     value = {'specialty_details': {'episodes': [{
-        'p_refs': ['P0001'], 'components': [{'name': name} for name in names],
-        'administration_dates_as_reported': dates,
+        'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}, {'name': '虚构乙药'}],
+        'administration_dates_as_reported': ['2026年1月3日'],
     }]}}
-    problems = list(treatment_episode_problems(value, [{'id': 'P0001', 'text': text}], require_reported_line=True))
-    assert bool(problems) is not accept
+    assert not list(treatment_episode_problems(value, spans, focused=True))
 
 
 def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
@@ -261,7 +224,8 @@ def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
         'assessment': [{'statement': '病历记录先后两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
         'specialty_details': {'episodes': [
             {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}]},
-            {'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}, {'name': '虚构乙药'}]},
+            {'p_refs': ['P0002'], 'components': [{'name': '虚构乙药'}],
+             'administration_dates_as_reported': ['未记录']},
         ]},
     }
     with pytest.raises(LocalError):
@@ -275,20 +239,20 @@ def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
 
 
 @pytest.mark.parametrize('invalid_dates', [
-    ['2026-02-03'], ['2026-01'], ['2026-02-04'], ['2026-02-05'], ['2026-02-05', '未记载', 2026],
+    ['2026-02-03'], ['2026-01'], ['2026-02-04'], ['2026-02-05', '未记载', 2026],
 ])
 def test_focused_episode_date_requires_the_reported_value_in_its_sources(invalid_dates):
     spans = [{'id': 'P0001', 'text': '2026-01-03使用虚构甲药。2026-02-05复查影像。'},
              {'id': 'P0002', 'text': '2026-02-04使用虚构乙药。'}]
     rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
                             {'patient_spans': spans, 'evidence': []}, focused=True)
-    course = {'p_refs': ['P0001', 'P0002'], 'components': [{'name': '虚构甲药'}]}
+    course = {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}]}
     raw = {'assessment': [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
            'specialty_details': {'episodes': [{**course, 'administration_dates_as_reported': [
                '2026-01-03', *invalid_dates]}]}}
-    with pytest.raises(LocalError, match='Copy administration dates as written'):
+    with pytest.raises(LocalError, match='Copy the administration dates as written'):
         rec.submit(raw)
-    assert 'only ["2026-01-03"] are matched' in rec.repair.issues[0].reason
+    assert rec.repair.issues[0].path == ('specialty_details', 'episodes', 0, 'administration_dates_as_reported')
     correct = rec.submit({'edit_1': ['2026-01-03']}, repair=rec.repair, last=True)
     assert correct.specialty_details.episodes[0].administration_dates_as_reported == ['2026-01-03']
     assert correct.assessment[0].statement == raw['assessment'][0]['statement']
@@ -307,7 +271,7 @@ def test_unrepaired_episode_metadata_preserves_sourced_siblings():
     raw = {'assessment': assessment, 'specialty_details': {'episodes': [bad, good]}}
     with pytest.raises(OutputValidationError, match='reference outside the visible source view'):
         recovery.submit({**raw, 'specialty_details': {'episodes': [{**bad, 'p_refs': ['P9999']}, good]}})
-    with pytest.raises(LocalError, match='Copy administration dates as written'):
+    with pytest.raises(LocalError, match='Copy the administration dates as written'):
         recovery.submit(raw)
     result = recovery.retain_valid_candidate('no_progress')
     assert result is not None
@@ -325,14 +289,14 @@ def test_episode_repairs_clear_unrecorded_metadata_without_replacing_the_course(
                             {'patient_spans': spans, 'evidence': []}, focused=True)
     good = {'p_refs': ['P0001'], 'components': [{'name': '虚构甲药'}],
             'administration_dates_as_reported': ['2026-01-03']}
-    course = {'p_refs': ['P0002'], 'components': [{'name': '虚构乙药'}]}
+    course = {'p_refs': ['P0002'], 'components': [{'name': '虚构乙药'}], 'treatment_line': '一线'}
     raw = {'assessment': [{'statement': '病历记录两次独立的药物暴露。', 'p_refs': ['P0001', 'P0002']}],
-           'specialty_details': {'episodes': [good, {**course, 'treatment_line': '一线',
+           'specialty_details': {'episodes': [good, {**course,
                'stop_reason': '未记载', 'administration_dates_as_reported': ['2026-02-05', '未记载']}]}}
     with pytest.raises(LocalError):
         rec.submit(raw)
     repair = rec.repair
-    fields = {'treatment_line': None, 'stop_reason': None, 'administration_dates_as_reported': []}
+    fields = {'stop_reason': None, 'administration_dates_as_reported': []}
     assert {issue.path for issue in repair.issues} == {('specialty_details', 'episodes', 1, f) for f in fields}
     edits = {f'edit_{i}': fields[issue.path[-1]] for i, issue in enumerate(repair.issues, 1)}
     result = rec.submit(edits, repair=repair)

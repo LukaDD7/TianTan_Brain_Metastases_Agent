@@ -337,6 +337,30 @@ class CandidateRecovery:
     def request_schema(self):
         return self.revision_scope.schema if self.revision_scope is not None else self.contract.schema
 
+    def _deduplicate_sources(self, schema, raw):
+        domains = {self.contract.domains['p_refs']: self.contract.patient,
+                   self.contract.domains['e_refs']: self.contract.evidence}
+        changes = []
+        for path, annotation, refs in typed_locations(schema, raw):
+            if not isinstance(refs, list) or len(refs) < 2:
+                continue
+            while get_origin(annotation) is Annotated:
+                annotation = get_args(annotation)[0]
+            if get_origin(annotation) is not list:
+                continue
+            allowed = domains.get(get_args(annotation)[0])
+            if allowed is None or not all(isinstance(ref, str) and ref in allowed for ref in refs):
+                continue
+            distinct = list(dict.fromkeys(refs))
+            if len(distinct) < len(refs):
+                changes.append((path, distinct, len(refs) - len(distinct)))
+        if not changes:
+            return raw, 0
+        normalized = deepcopy(raw)
+        for path, distinct, _ in changes:
+            at(normalized, path[:-1])[path[-1]] = distinct
+        return normalized, sum(count for _, _, count in changes)
+
     def _semantic_input(self, candidate):
         """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
         value = deepcopy(candidate)
@@ -736,7 +760,7 @@ class CandidateRecovery:
             issues.extend(specialist_content_problems(semantic, self.stage))
             if self.stage == 'primary_oncology':
                 issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans'],
-                                                         require_reported_line=self.contract.focused))
+                                                         focused=self.contract.focused))
             if self.contract.focused and self.stage == 'molecular_pathology':
                 for i, row in list_rows(decoded.get('specialty_details'), 'results'):
                     if isinstance(row, dict):
@@ -925,6 +949,9 @@ class CandidateRecovery:
                 raw = self.revision_scope.expand(raw, self.contract.schema)
             if not repair and not expanded:
                 self.original_candidate = deepcopy(raw) if self.revision_scope is not None else self.submitted
+            raw, removed = self._deduplicate_sources(repair.schema if repair else self.contract.schema, raw)
+            if removed:
+                record['duplicate_source_references_removed'] = removed
             semantic_chair = issubclass(self.schema, ChairSynthesis)
             if not semantic_chair or repair is not None:
                 self.contract.validate_sources(raw, check_duplicates=repair is not None)

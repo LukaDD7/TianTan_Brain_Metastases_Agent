@@ -221,30 +221,32 @@ def test_chair_overview_binds_only_visible_patient_and_evidence_references():
             rec.contract.schema.model_validate(invalid_row)
 
 
-@pytest.mark.parametrize('evidence,patient_refs,evidence_refs,fixed_evidence', [
-    (False, ['P0001', 'P0001'], ['E0001'], []),
-    (True, ['P9999'], ['E9999'], ['E0001']),
-    (True, ['P0001', 'P0001'], ['E0001', 'E0001'], ['E0001']),
+@pytest.mark.parametrize('evidence,patient_refs,evidence_refs,expected_repairs,fixed_evidence', [
+    (False, ['P0001', 'P0001'], ['E0001'], {'e_refs'}, []),
+    (True, ['P9999'], ['E9999'], {'p_refs', 'e_refs'}, ['E0001']),
+    (True, ['P0001', 'P0001'], ['E0001', 'E0001'], set(), ['E0001']),
 ])
-def test_chair_repairs_references_without_reopening_unrelated_fields(evidence, patient_refs, evidence_refs, fixed_evidence):
+def test_chair_repairs_references_without_reopening_unrelated_fields(
+        evidence, patient_refs, evidence_refs, expected_repairs, fixed_evidence):
     raw = synthesis()
     overview = raw['overall_assessment']
     overview.update(p_refs=patient_refs, e_refs=evidence_refs)
     original = deepcopy(raw)
     rec = recovery(evidence=evidence)
-    patient_path = ('overall_assessment', 'p_refs')
-    evidence_path = ('overall_assessment', 'e_refs')
-
-    with pytest.raises(LocalError) as caught:
-        rec.submit(raw)
-    assert paths(caught) == {patient_path, evidence_path}
-    edits = {problem.path: f'edit_{i}' for i, problem in enumerate(rec.repair.issues, 1)}
-    result = rec.submit({edits[patient_path]: ['P0001'], edits[evidence_path]: fixed_evidence},
-                        repair=rec.repair, last=True)
+    fixed = {'p_refs': ['P0001'], 'e_refs': fixed_evidence}
+    if expected_repairs:
+        with pytest.raises(LocalError) as caught:
+            rec.submit(raw)
+        assert paths(caught) == {('overall_assessment', field) for field in expected_repairs}
+        edits = {f'edit_{i}': fixed[problem.path[-1]] for i, problem in enumerate(rec.repair.issues, 1)}
+        result = rec.submit(edits, repair=rec.repair, last=True)
+    else:
+        result = rec.submit(raw)
+        assert rec.attempts[0]['duplicate_source_references_removed'] == 2
 
     expected = deepcopy(original)
     expected['overall_assessment'].update(p_refs=['P0001'], e_refs=fixed_evidence)
-    assert rec.merged == expected and raw == original
+    assert rec.merged == expected and raw == rec.submitted == original
     assert result.current_status[0].p_refs == ['P0001']
     assert result.current_status[0].e_refs == fixed_evidence
 

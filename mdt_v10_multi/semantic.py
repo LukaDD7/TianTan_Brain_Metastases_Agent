@@ -35,23 +35,6 @@ INCOMPLETE_PROCEDURE = re.compile(
     r'(?:开颅)?(?:手术|肿瘤|病灶)?切|(?:a )?series of)'
 )
 PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
-EPISODE_CLAUSE = re.compile(r'[。；;！!？?\n]|\.(?=\s|$)')
-EPISODE_DATE = r'\d{4}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?|年\d{1,2}月(?:\d{1,2}日)?)(?!\d)'
-DATED_EPISODE_BOUNDARY = re.compile(rf',\s*(?=(?:随后)?(?:于)?\s*{EPISODE_DATE})')
-EPISODE_DATE_END = re.compile(rf'{EPISODE_DATE}\s*$')
-REPORTED_DOSE = r'\d+(?:\.\d+)?\s*(?:mg|mcg|[μµu]g|g|ml|iu|u|毫克|微克|克|毫升)(?![a-z])'
-REGIMEN_ADMINISTRATION = re.compile(
-    rf'^{REPORTED_DOSE}(?:\s*(?:ivgtt|iv|po|im|sc|静脉滴注|静滴|口服)(?![a-z]))?'
-    r'(?:\s*d(?:\s*\d+(?:\s*[-–]\s*d?\s*\d+)?|(?=\s*\+)))?\s*(?:\+(?=\+$))?')
-REGIMEN_LINK = re.compile(r'\+|联合(?:使用)?|合用|联用|plus|(?:was |were )?(?:combined with|co-administered with)|in combination with')
-REGIMEN_LIST_SEPARATOR = re.compile(r',|、|和|与|及|and')
-REGIMEN_LIST_END = re.compile(r'\s*(?:联合(?:使用|给药|治疗|方案)|联用|合用|(?:were |was )?(?:administered|given) together\b)')
-SEPARATE_COURSES = re.compile(r'先后|改用|另行|\b(?:instead|followed by|separate courses?)\b')
-HELD_REGIMEN_PREFIX = re.compile(r'(?<!未)(?:暂缓|暂停)(?:使用|服用|给药|联合)?\s*$')
-EPISODE_NON_ADMINISTRATION = re.compile(
-    r'(?:未曾|尚未|从未|未实际|未|拟|计划|建议)(?:使用|服用|接受|给药|开始|启动|联合|合用|联用)|并非联合|'
-    r'\b(?:never|not(?: yet)?) (?:used|taken|given|administered|started|received|combined)\b|'
-    r'\b(?:proposed|planned) (?:use|treatment|regimen|only|but (?:deferred|withheld))\b')
 UNRECORDED_EPISODE_VALUE = re.compile(r'(?:未记录|未记载|无记录|未记录的(?:用药|药物)|not (?:recorded|documented))(?:[(:].*)?')
 
 
@@ -260,135 +243,56 @@ def _normalized(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
 
 
-def _reported_component_pattern(name):
-    # Parentheses can include a reported alias and another descriptor in the source.
-    base, _, alias = name.partition('(')
-    if not base.strip() or alias and not alias.endswith(')'):
-        return re.compile(r'(?<![a-z0-9])' + re.escape(name) + r'(?![a-z0-9])')
-    base = base.rstrip()
-    # A Chinese drug name can abut a documented dose or course count.
-    suffix = (r'(?![a-z0-9])' if base[-1].isascii()
-              else rf'(?:(?![a-z0-9])|(?={REPORTED_DOSE}|\d+\s*周期))')
-    base = r'(?<![a-z0-9])' + re.escape(base) + suffix
-    if alias:
-        return re.compile(base + r'\s*\(\s*' + re.escape(alias[:-1].strip()) + r'\s*(?:,[^()]*)?\)')
-    return re.compile(base + r'(?:\s*\([^()]*\))?')
-
-
-def _records_combination(clause, matches):
-    occurrences = sorted((match.start(), match.end(), index)
-                         for index, group in enumerate(matches) for match in group)
-    size = len(matches)
-    for i in range(len(occurrences) - size + 1):
-        adjacent = occurrences[i:i + size]
-        if len({row[2] for row in adjacent}) != size:
-            continue
-        end = adjacent[-1][1]
-        if SEPARATE_COURSES.search(clause[:end] + clause[end:].partition(',')[0]):
-            continue
-        links = [REGIMEN_ADMINISTRATION.sub('', clause[left[1]:right[0]].strip())
-                 for left, right in zip(adjacent, adjacent[1:])]
-        if (all(REGIMEN_LINK.fullmatch(link) for link in links)
-                or all(REGIMEN_LIST_SEPARATOR.fullmatch(link) for link in links)
-                and REGIMEN_LIST_END.match(clause, adjacent[-1][1])):
-            return True
-    return False
-
-
-def _episode_clauses(source):
-    for text in EPISODE_CLAUSE.split(source):
-        clause, *following = DATED_EPISODE_BOUNDARY.split(_normalized(text))
-        for later in following:
-            if EPISODE_DATE_END.search(clause):
-                # A list of dates can belong to the same administration sentence.
-                clause += ', ' + later
-            else:
-                yield clause
-                clause = later
-        yield clause
-
-
 def _missing_episode_value(value):
     text = _normalized(value).rstrip('。.!?').strip()
     return not identified_name(text) or UNRECORDED_EPISODE_VALUE.fullmatch(text) is not None
 
 
-def treatment_episode_problems(value, patient_spans, *, require_reported_line=False):
-    """Require documented medication identities and explicitly linked regimens in the cited spans."""
+def treatment_episode_problems(value, patient_spans, *, focused=False):
+    """Check fields used for source lookup. Clinical attribution belongs to the specialists and auditor."""
     details = value.get('specialty_details')
     episodes = details.get('episodes') if isinstance(details, dict) else None
     if not isinstance(episodes, list):
         return
-    sources = {span['id']: span['text'] for span in patient_spans if isinstance(span.get('text'), str)}
+    sources = {span['id']: _normalized(span['text']) for span in patient_spans
+               if isinstance(span.get('text'), str)}
     for index, episode in enumerate(episodes):
         if not isinstance(episode, dict):
             continue
         path = ('specialty_details', 'episodes', index)
-        # Preserve independent judgments, while an isolated course still blocks full handoff.
-        scope = path if require_reported_line else None
-        dates = episode.get('administration_dates_as_reported', [])
-        dates = dates if isinstance(dates, list) else []
+        scope = path if focused else None
+        for field, label in (('treatment_line', 'line'), ('stop_reason', 'stop reason')):
+            field_value = episode.get(field)
+            if isinstance(field_value, str) and _missing_episode_value(field_value):
+                yield Problem((*path, field), f'Use the documented {label} or JSON null.',
+                              str | None, isolate=scope, category='episode_source')
+        components = episode.get('components')
+        if isinstance(components, list) and any(
+                isinstance(row, dict) and isinstance(row.get('name'), str) and _missing_episode_value(row['name'])
+                for row in components):
+            yield Problem(path, 'Identify the administered components. Record unknown drugs in limitations or decision gaps.',
+                          isolate=scope, category='episode_source')
+        dates = episode.get('administration_dates_as_reported')
+        if not isinstance(dates, list) or not dates:
+            continue
+        date_path = (*path, 'administration_dates_as_reported')
+        if focused and not components:
+            yield Problem(date_path, 'Administration dates require an identified medication component. '
+                          'Record other dated observations separately.', list[str], isolate=scope,
+                          category='episode_source')
+            continue
         refs = episode.get('p_refs')
         source_texts = [sources[ref] for ref in refs if isinstance(ref, str) and ref in sources] if isinstance(refs, list) else []
-        line = episode.get('treatment_line')
-        if isinstance(line, str) and (_missing_episode_value(line) or (
-                require_reported_line and source_texts
-                and not any(_normalized(line) in _normalized(source) for source in source_texts))):
-            yield Problem((*path, 'treatment_line'),
-                          'Quote the documented line for this course or return JSON null without quotes.',
-                          str | None, isolate=scope, category='episode_source')
-        stop_reason = episode.get('stop_reason')
-        if isinstance(stop_reason, str) and _missing_episode_value(stop_reason):
-            yield Problem((*path, 'stop_reason'),
-                          'Quote the documented stop reason or return JSON null without quotes.',
-                          str | None, isolate=scope, category='episode_source')
-        date_problem = Problem((*path, 'administration_dates_as_reported'),
-                               'Copy administration dates as written for this medication course. '
-                               'Return [] when no documented dates can be kept.',
-                               list[str], isolate=scope, category='episode_source')
-        date_strings = [date for date in dates if isinstance(date, str)]
-        reported_dates = [date for date in date_strings if not _missing_episode_value(date)]
-        components = episode.get('components')
-        valid_components = isinstance(components, list) and all(
-            isinstance(row, dict) and isinstance(row.get('name'), str) for row in components)
-        if require_reported_line and dates and not components:
-            yield Problem(date_problem.path, 'This entry has no medication component. Return [] for '
-                          'administration_dates_as_reported. Keep the separately sourced historical observations.',
-                          list[str], isolate=scope, category='episode_source')
-        elif reported_dates != date_strings and (not require_reported_line or not source_texts or not valid_components):
-            yield date_problem
-        if not components or not valid_components:
-            continue  # The wire validator identifies missing or wrongly typed component fields.
-        if any(_missing_episode_value(row['name']) for row in components):
-            yield Problem(path, 'Use only identified, documented components. Put missing information in limitations or decision gaps.',
-                          isolate=scope, category='episode_source')
-            continue
-        patterns = [_reported_component_pattern(_normalized(row['name'])) for row in components]
-        if not source_texts:
-            continue  # Request-local reference validation handles missing/invalid P.
-        clauses = (clause for source in source_texts for clause in _episode_clauses(source))
-        matched = [(clause, [[match for match in pattern.finditer(clause)
-                              if not HELD_REGIMEN_PREFIX.search(clause[:match.start()])]
-                             for pattern in patterns])
-                   for clause in clauses if not EPISODE_NON_ADMINISTRATION.search(clause)]
-        course_clauses = [clause for clause, groups in matched if all(groups)
-                          and (len(patterns) == 1 or _records_combination(clause, groups))]
-        if not all(any(groups[i] for _, groups in matched) for i in range(len(patterns))):
-            yield Problem(path, 'Use medication names as documented in the cited passages that record the treatment course.',
-                          isolate=scope, category='episode_source')
-        elif not course_clauses:
-            yield Problem(path, 'Group components only when a cited original passage explicitly records one combination regimen.',
-                          isolate=scope, category='episode_source')
-        elif require_reported_line and dates:
-            supported_dates = [date for date in reported_dates if any(
-                re.search(r'(?<!\d)(?<!\d[-./])' + re.escape(_normalized(date)) + r'(?!\d|[-./]\d)', clause)
-                for clause in course_clauses)]
-            if supported_dates != dates:
-                supported = json.dumps(supported_dates, ensure_ascii=False)
-                yield Problem(date_problem.path, f'Copy administration dates as written for this medication course. '
-                              f'Of the submitted dates only {supported} are matched to this course. '
-                              'Keep those dates and clear the unsupported values.',
-                              list[str], isolate=scope, category='episode_source')
+        for date in dates:
+            if not isinstance(date, str):
+                continue  # The wire schema diagnoses wrongly typed entries.
+            if _missing_episode_value(date) or (focused and source_texts and not any(
+                    re.search(r'(?<![\d])(?<!\d[-./])' + re.escape(_normalized(date)) + r'(?!\d|[-./]\d)', text)
+                    for text in source_texts)):
+                yield Problem(date_path, 'Copy the administration dates as written in the cited passages for this course. '
+                              'Use [] if the date is undocumented.', list[str], isolate=scope,
+                              category='episode_source')
+                break
 
 
 def _duplicate_actions(value, findings):

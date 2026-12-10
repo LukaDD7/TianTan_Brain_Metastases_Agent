@@ -285,7 +285,7 @@ def action_replacements():
 
 
 @pytest.mark.parametrize("field,reference", [("p_refs", "P0001"), ("e_refs", "E0001")])
-def test_reference_duplicates_fail_wire_and_runtime(field, reference):
+def test_reference_duplicates_are_normalized_only_for_visible_sources(field, reference):
     draft = MDTDraft.model_validate({
         "current_status": [{"statement": "Sourced synthetic status", "p_refs": ["P0001"]}],
     })
@@ -300,11 +300,15 @@ def test_reference_duplicates_fail_wire_and_runtime(field, reference):
     }]}
     validator = Draft202012Validator(recovery.contract.schema.model_json_schema())
     assert not validator.is_valid(answer)
-    with pytest.raises(OutputValidationError, match="duplicate"):
+    unknown = reference[0] + "9999"
+    answer["findings"][0][field] = [unknown, unknown]
+    with pytest.raises(OutputValidationError, match="outside the visible source view"):
         recovery.submit(answer)
-    answer["findings"][0][field].pop()
-    assert validator.is_valid(answer)
-    assert recovery.submit(answer).findings[0].target == "current_status/0"
+    answer["findings"][0][field] = [reference, reference]
+    result = recovery.submit(answer)
+    assert result.findings[0].target == "current_status/0"
+    assert getattr(result.findings[0], field) == [reference]
+    assert answer["findings"][0][field] == [reference, reference]
 
 
 def test_scoped_revision_rejects_multiple_out_of_scope_fields_atomically():

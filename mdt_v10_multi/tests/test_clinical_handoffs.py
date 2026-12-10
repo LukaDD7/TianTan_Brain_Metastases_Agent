@@ -65,8 +65,8 @@ class ComplexFixture(PlannedProvider):
         if stage == 'evidence_auditor':
             assert all(row['opinion'] for row in context['upstream_opinions'])
             result['findings'] = [{'severity': 'minor', 'category': 'omission', 'target': 'report',
-                                   'description': 'Fixture editorial point.', 'p_refs': [], 'e_refs': [],
-                                   'required_change': 'Fixture copy edit.', 'repairable_with_current_sources': True}]
+                                   'description': 'Original irradiation plan is unavailable.', 'p_refs': [], 'e_refs': [],
+                                   'required_change': 'Obtain the plan.', 'repairable_with_current_sources': False}]
         return result
 
 

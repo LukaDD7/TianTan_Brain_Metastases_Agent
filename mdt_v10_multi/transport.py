@@ -49,33 +49,161 @@ def safe_id(value, credential=None):
     return value if re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', value) else None
 
 
-def tool_reply_fields(envelope):
-    """Read the same completion and function fields during intake and archive verification."""
+def _reply_message(envelope):
     choices = envelope.get('choices')
     first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
     message = first.get('message')
     if not isinstance(message, dict):
         message = {}
-    calls = message.get('tool_calls')
-    tool = calls[0] if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict) else {}
-    function = tool.get('function')
-    if not isinstance(function, dict):
-        function = {}
     ambiguous = (
         (isinstance(choices, list) and len(choices) > 1)
-        or message.get('function_call') is not None
         or message.get('role') not in (None, 'assistant')
         or message.get('refusal') not in (None, '')
     )
     finish = first.get('finish_reason')
     if finish not in (None, 'stop', 'tool_calls', 'length', 'content_filter', 'function_call'):
         finish = 'other'
-    return message, function, ambiguous, finish
+    return message, ambiguous, finish
+
+
+def tool_reply_fields(envelope):
+    """Reproduce the projection written by historical tool-only adapters."""
+    message, ambiguous, finish = _reply_message(envelope)
+    calls = message.get('tool_calls')
+    tool = calls[0] if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict) else {}
+    function = tool.get('function')
+    if not isinstance(function, dict):
+        function = {}
+    return message, function, ambiguous or message.get('function_call') is not None, finish
 
 
 def has_tool_name_markup(expected, returned):
     return (isinstance(returned, str) and returned.startswith(expected)
             and re.fullmatch(r'</[A-Za-z_][A-Za-z0-9_-]*>', returned[len(expected):]) is not None)
+
+
+def _truncated_object(raw, error):
+    text = raw.strip()
+    if not text.startswith('{'):
+        return False
+    remainder = raw[error.pos:].strip()
+    return (not remainder or error.msg.startswith('Unterminated string')
+            or error.msg == 'Expecting value'
+            and any(literal.startswith(remainder) for literal in ('true', 'false', 'null')))
+
+
+@dataclass(frozen=True)
+class StructuredReply:
+    format: str | None
+    finish: str | None
+    name: object = None
+    raw: object = None
+    value: dict | None = None
+    error: str | None = None
+    unexpected_tool_call: bool = False
+    malformed_tool_name: bool = False
+
+    @property
+    def invalid_arguments(self):
+        return self.format in ('tool_calls', 'function_call') and self.error in ('truncated_json', 'invalid_json')
+
+
+def structured_reply(envelope, expected):
+    """Decode one response to the current POST. Leave Schema and reference binding to the caller."""
+    message, ambiguous, finish = _reply_message(envelope)
+    calls, legacy, content = (message.get(field) for field in ('tool_calls', 'function_call', 'content'))
+    has_calls = calls not in (None, [])
+    json_content = isinstance(content, str) and content.lstrip().startswith(('{', '['))
+    if message.get('refusal') not in (None, '') or finish == 'content_filter':
+        return StructuredReply(None, finish, error='refused')
+    if json_content and (has_calls or legacy is not None):
+        try:
+            competing_candidate = isinstance(decode_json(content), (dict, list))
+        except (ValueError, RecursionError):
+            competing_candidate = False
+        ambiguous = ambiguous or competing_candidate
+    if ambiguous or (has_calls and legacy is not None):
+        return StructuredReply(None, finish, error='ambiguous_reply', unexpected_tool_call=True)
+
+    if has_calls:
+        tool = calls[0] if isinstance(calls, list) and len(calls) == 1 else None
+        if not isinstance(tool, dict) or tool.get('type') not in (None, 'function'):
+            return StructuredReply(None, finish, error='unexpected_tool_call', unexpected_tool_call=True)
+        format_name, function = 'tool_calls', tool.get('function')
+    elif legacy is not None:
+        format_name, function = 'function_call', legacy
+    else:
+        format_name, function = None, None
+
+    name = None
+    if format_name is not None:
+        function = function if isinstance(function, dict) else {}
+        name, raw = function.get('name'), function.get('arguments')
+        if name != expected:
+            return StructuredReply(format_name, finish, name, raw, error='unexpected_tool_call',
+                                   unexpected_tool_call=True, malformed_tool_name=(
+                                       finish in ('stop', 'tool_calls', 'function_call')
+                                       and has_tool_name_markup(expected, name)))
+    elif json_content:
+        format_name, raw = 'content', content
+    else:
+        return StructuredReply(None, finish, error='missing_candidate')
+
+    try:
+        value = decode_json(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError as exc:
+        error = 'truncated_json' if _truncated_object(raw, exc) else 'invalid_json'
+    except (ValueError, RecursionError):
+        error = 'invalid_json'
+    else:
+        if isinstance(value, dict):
+            if finish == 'stop' or finish == format_name and format_name != 'content':
+                return StructuredReply(format_name, finish, name, raw, value)
+            return StructuredReply(format_name, finish, name, raw, error='incomplete_finish')
+        error = 'invalid_json'
+    return StructuredReply(format_name, finish, name, raw, error=error)
+
+
+def structured_error(reply, schema_name):
+    if reply.error == 'refused':
+        return 'provider refused or filtered the structured response'
+    if reply.finish == 'length' and not reply.unexpected_tool_call:
+        return ('provider generation reached the output limit; preserve distinct sourced findings and '
+                'required fields, avoid repeating prose, and finish the complete tool arguments')
+    return {
+        'missing_candidate': f'return one complete {schema_name} tool call or JSON object',
+        'ambiguous_reply': 'provider returned ambiguous structured submissions',
+        'unexpected_tool_call': f'return the expected {schema_name} tool call',
+        'truncated_json': 'provider returned truncated JSON; submit the complete structured result',
+        'invalid_json': 'return valid JSON tool arguments or one complete JSON object',
+        'incomplete_finish': 'provider did not finish with a complete structured response',
+    }.get(reply.error)
+
+
+def structured_projection(reply, credential=None):
+    return {
+        'structured_format': reply.format, 'structured_error': reply.error,
+        'returned_function': safe_id(reply.name, credential), 'wire_arguments': reply.raw,
+        'finish_reason': reply.finish,
+        **{name: True for name in ('invalid_arguments', 'unexpected_tool_call', 'malformed_tool_name')
+           if getattr(reply, name)},
+    }
+
+
+def verify_structured_projection(receipt, reply):
+    return all(receipt.get(name) == value for name, value in structured_projection(reply).items()) and all(
+        bool(receipt.get(name)) == getattr(reply, name)
+        for name in ('invalid_arguments', 'unexpected_tool_call', 'malformed_tool_name')
+    )
+
+
+def matches_structured_receipt(call, receipt, attempt):
+    expected = call.get('provider_receipt_sha256')
+    physical_id = receipt.get('physical_attempt_id')
+    return bool(expected and physical_id and physical_id == attempt.get('attempt_id')
+                and 'structured_format' in receipt and 'structured_error' in receipt
+                and attempt.get('finish_reason') == call.get('finish_reason')
+                and fingerprint(receipt) == expected)
 
 
 class TransportAttempt(StrictModel):
@@ -350,7 +478,7 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
             raise BudgetExhausted('stage deadline before first HTTP attempt')
         wire_timeout = remaining if math.isfinite(remaining) else None
         attempt = TransportAttempt(number=number, timeouts=http.timeout_settings(wire_timeout),
-                                   duplicate_possible=bool(attempts))
+                                   duplicate_possible=any(a.post_observed_or_uncertain for a in attempts))
         attempts.append(attempt)
         transition(call, 'IN_PROGRESS')
         try:
@@ -428,9 +556,10 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
             attempt.elapsed_ms = round((time.monotonic() - started) * 1000, 3)
             checkpoint()
 
-        if failure.kind == 'transport_inactivity':
+        stalled = failure.kind == 'transport_inactivity'
+        if stalled and any(previous.failure_kind == failure.kind for previous in attempts[:-1]):
             stop('no_transport_progress')
-        if not failure.retries and not (observe and failure.kind == 'total_timeout'):
+        if not failure.retries and not (observe and (stalled or failure.kind == 'total_timeout')):
             stop('non_retryable')
         if not observe and number > failure.retries:
             stop('attempt_limit')
@@ -438,9 +567,15 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
         if reason:
             stop(reason)
         if observe:
+            if stalled:
+                # The quiet window has elapsed. Give this POST one fresh window,
+                # preserving the original attempt's delivery and billing uncertainty.
+                progress = RetryProgress()
             delay = progress.pause(attempt)
             if delay is None:
                 stop('no_transport_progress')
+            if delay >= ledger.retry_seconds():
+                stop('deadline')
         else:
             delay = backoff(number, attempt.response_headers.get('retry-after'))
             if not math.isfinite(delay) or delay >= dispatch_window(number + 1):

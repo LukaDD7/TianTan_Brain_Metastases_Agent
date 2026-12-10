@@ -112,7 +112,7 @@ def test_transient_fault_then_one_candidate(tmp_path, monkeypatch, fault, kind, 
     assert call.transport_states == ['PENDING','IN_PROGRESS','RETRYING','IN_PROGRESS','COMPLETED']
     assert a.retry_decision == 'retry' and gateway.delays == [a.retry_delay]
     assert 0.25 <= a.retry_delay <= 0.5
-    assert b.duplicate_possible and b.phase == 'VALIDATED'
+    assert b.duplicate_possible is unknown and b.phase == 'VALIDATED'
     assert b.response_received and b.usage_received and b.provider_request_id == 'gateway-synthetic'
     assert b.completion_id == 'completion-synthetic' and b.finish_reason == 'tool_calls'
     usage = run.budget.observed_usage()
@@ -214,7 +214,7 @@ def test_observe_stops_repair_when_the_same_fields_remain_invalid(tmp_path, monk
 
 
 @pytest.mark.parametrize('operation', ['model', 'evidence'])
-def test_observe_does_not_resend_after_a_full_quiet_window(tmp_path, monkeypatch, operation):
+def test_observe_stops_after_repeated_post_inactivity(tmp_path, monkeypatch, operation):
     run = fixture_run(tmp_path, budget_mode='observe', request_timeout_seconds=None)
     sent = []
 
@@ -227,12 +227,16 @@ def test_observe_does_not_resend_after_a_full_quiet_window(tmp_path, monkeypatch
         raise AssertionError('The inactive HTTP request should have been cancelled')
 
     monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', 0.1)
+    monkeypatch.setattr(transport, 'backoff', lambda *args: 0.01)
+    monkeypatch.setattr(transport.time, 'sleep', lambda _: None)
     monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
     if operation == 'model':
         output, record = imaging(run)
         assert output is None and record.transport_status == 'OUTCOME_UNKNOWN'
-        attempt, = run.budget.calls[0].transport_attempts
-        assert sent == ['POST']
+        first, attempt = run.budget.calls[0].transport_attempts
+        assert sent == ['POST', 'POST']
+        assert first.status == 'OUTCOME_UNKNOWN' and first.retry_decision == 'retry'
+        assert attempt.duplicate_possible
     else:
         with pytest.raises(http.HTTPInactivityError):
             HTTPBudget(run.budget, 'prepare').run_tool('synthetic_read', lambda timeout: http.request(
@@ -486,9 +490,9 @@ def test_kimi_auto_rejects_unbound_field_repair(tmp_path, monkeypatch, defect):
         assert all(row['status'] == 'rejected' for row in run.llm.candidates)
 
 
-@pytest.mark.parametrize('reply_kind', ['plain_text', 'stale_name', 'legacy_call', 'multiple_calls',
-                                        'non_assistant', 'refusal'])
-def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, monkeypatch, reply_kind):
+@pytest.mark.parametrize('reply_kind', ['content', 'plain_text', 'stale_name', 'function_call', 'multiple_calls',
+                                        'mixed', 'tool_with_prose', 'non_assistant', 'refusal'])
+def test_observe_binds_structured_patches_to_the_current_request(tmp_path, monkeypatch, reply_kind):
     run = fixture_run(tmp_path, model_name='kimi-k3.1-pro', budget_mode='observe')
     assessment = {'statement': 'Synthetic source observation.', 'p_refs': ['P0001']}
 
@@ -503,12 +507,19 @@ def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, m
         answer = returned(body, patch).json()
         choice, = answer['choices']
         choice['finish_reason'] = 'stop'
-        if reply_kind == 'plain_text':
+        if reply_kind == 'content':
             choice['message'] = {'content': json.dumps(patch, ensure_ascii=False)}
+        elif reply_kind == 'plain_text':
+            choice['message'] = {'content': 'Unstructured reply.'}
         elif reply_kind == 'stale_name':
             choice['message']['tool_calls'][0]['function']['name'] = gateway.requests[0]['tools'][0]['function']['name']
-        elif reply_kind == 'legacy_call':
+        elif reply_kind == 'function_call':
             choice['message']['function_call'] = choice['message'].pop('tool_calls')[0]['function']
+            choice['finish_reason'] = 'function_call'
+        elif reply_kind == 'mixed':
+            choice['message']['content'] = json.dumps(patch)
+        elif reply_kind == 'tool_with_prose':
+            choice['message']['content'] = '[note] Synthetic context for the tool call.'
         elif reply_kind == 'multiple_calls':
             choice['message']['tool_calls'] *= 2
         elif reply_kind == 'non_assistant':
@@ -520,6 +531,15 @@ def test_observe_rescues_valid_items_after_only_a_missing_tool_patch(tmp_path, m
     gateway = Gateway(monkeypatch, handle)
     output, record = imaging(run)
     assert len(gateway.requests) == 2
+    if reply_kind in ('content', 'function_call', 'tool_with_prose'):
+        expected_format = 'tool_calls' if reply_kind == 'tool_with_prose' else reply_kind
+        assert run.provider.responses[-1]['structured_format'] == expected_format
+        assert run.budget.calls[-1].status == 'completed'
+        assert run.llm.candidates[-1]['status'] == 'accepted'
+        assert record.candidate_integrity == 'full'
+        assert output.assessment[0].statement == assessment['statement']
+        assert output.proposed_actions[0].rationale == '根据临床变化决定复查时机。'
+        return
     assert run.budget.calls[-1].status == 'failed'
     assert run.llm.candidates[-1]['status'] == 'rejected'
     if reply_kind == 'plain_text':
@@ -759,10 +779,15 @@ def test_freeze_pairs_legacy_transport_receipts_by_function_name(tmp_path, monke
     wire, = run.provider.responses
     assert matches_completion(call, wire)
 
-    old_wire = {key: value for key, value in wire.items() if key != 'logical_request_id'}
+    old_wire = {key: value for key, value in wire.items()
+                if key not in {'logical_request_id', 'physical_attempt_id', 'structured_format', 'structured_error'}}
     assert not matches_completion(call, old_wire)
+    assert not matches_completion(call, wire | {'physical_attempt_id': 'other'})
+    assert not matches_completion(call, wire | {'structured_format': 'content'})
+    assert not matches_completion(call, wire | {'response': wire['response'] | {'usage': {}}})
 
-    old_call = {key: value for key, value in call.items() if key != 'provider_envelope_sha256'}
+    old_call = {key: value for key, value in call.items()
+                if key not in {'provider_envelope_sha256', 'provider_receipt_sha256'}}
     assert matches_completion(old_call, old_wire)
     assert not matches_completion(old_call, old_wire | {'expected_function': 'wrong_dispatch'})
     assert not matches_completion(old_call, old_wire | {'logical_request_id': 'wrong_dispatch'})

@@ -281,8 +281,9 @@ class StructuredLLM(Generic[T]):
                         context = tuple(last.get('added_context', ())) if last.get('mode') == 'context_expansion' else ()
                         if not response or response.invalid_reason:
                             context = ()
-                        signature = ('submission', response.finish_reason if response and response.invalid_reason else
-                                     type(exc), context, bool(response and response.invalid_reason))
+                        failure = (response.invalid_kind or response.finish_reason
+                                   if response and response.invalid_reason else type(exc))
+                        signature = ('submission', failure, context, bool(response and response.invalid_reason))
                         advancing = signature not in diagnosed and not repair
                     if not advancing:
                         retained = recovery.retain_valid_candidate('no_progress') if recovery and problems else None

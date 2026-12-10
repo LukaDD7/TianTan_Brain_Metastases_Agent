@@ -310,78 +310,40 @@ class StageBoyue(BoyueProvider):
         if input_tokens is not None and output_tokens is not None:
             usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens,
                                reasoning_tokens=_token(details, 'reasoning_tokens'), text_tokens=_token(details, 'text_tokens'))
-        message, function, ambiguous, finish_reason = transport.tool_reply_fields(envelope)
-        arguments = function.get('arguments')
         expected = body['tools'][0]['function']['name']
-        returned_name = function.get('name')
-        matched = not ambiguous and bool(self.execution_id) and returned_name == expected
-        usable = matched
-        invalid_reason = None if usable else f'return one complete {response_model.__name__} tool call'
-        invalid_arguments = False
-        value = arguments
-        if usable:
-            try:
-                output = transport.decode_json(arguments) if isinstance(arguments, str) else arguments
-            except (ValueError, RecursionError):
-                output = None
-            usable = isinstance(output, dict)
-            if usable:
-                value = output
-            else:
-                invalid_arguments = True
-                invalid_reason = 'return valid JSON tool arguments'
-        # A malformed suffix on this exact name permits a new scoped request.
-        # The original response still fails exact function identity validation.
-        malformed_tool_name = (not ambiguous and bool(self.execution_id) and not matched
-                               and finish_reason in {'stop', 'tool_calls'}
-                               and transport.has_tool_name_markup(expected, returned_name))
+        reply = transport.structured_reply(envelope, expected)
         attempt.completion_id = transport.safe_id(envelope.get('id'), self.api_key)
-        attempt.finish_reason = finish_reason
+        attempt.finish_reason = reply.finish
         attempt.usage_received = input_tokens is not None or output_tokens is not None
-        receipt = {'stage': stage, 'logical_request_id': self.execution_id,
-                   'response': {'id': attempt.completion_id, 'usage': usage_data},
-                   'provider_envelope': envelope,
-                   'expected_function': expected, 'returned_function': transport.safe_id(returned_name, self.api_key),
-                   'wire_arguments': arguments, 'finish_reason': finish_reason}
-        if invalid_arguments:
-            receipt['invalid_arguments'] = True
+        receipt = {'stage': stage, 'logical_request_id': self.execution_id, 'physical_attempt_id': attempt.attempt_id,
+                   'response': {'id': attempt.completion_id, 'usage': usage_data}, 'provider_envelope': envelope,
+                   'expected_function': expected, **transport.structured_projection(reply, self.api_key)}
         if invalid_envelope:
             receipt['invalid_envelope'] = True
-        if ambiguous or not matched and message.get('tool_calls') not in (None, []):
-            receipt['unexpected_tool_call'] = True
-        if malformed_tool_name:
-            receipt['malformed_tool_name'] = True
+        message, _, _ = transport._reply_message(envelope)
         if isinstance(message.get('content'), str):
             receipt['assistant_text'] = message['content']
+        repeated = None
+        if self.config.budget_mode == 'observe' and not invalid_envelope and (
+                reply.value is not None or reply.name == expected or reply.malformed_tool_name
+                or reply.format == 'content'):
+            repeated = repeating_reference_list(reply.value if reply.value is not None else reply.raw)
+            if repeated:
+                receipt['repeating_reference_list'] = repeated
         self.responses.append(receipt)
-        if finish_reason == 'length':
-            invalid_reason = ('provider generation reached the output limit; preserve distinct sourced findings and '
-                              'required fields, avoid repeating prose, and finish the complete tool arguments')
-        elif finish_reason not in {'tool_calls', 'stop'}:
-            invalid_reason = 'provider did not finish with a completed tool response' if finish_reason is None else (
-                f'provider stopped before a complete structured response ({finish_reason})')
-        repeated_references = None
-        if self.config.budget_mode == 'observe' and (matched or malformed_tool_name):
-            repeated_references = repeating_reference_list(value)
-            if repeated_references:
-                receipt['repeating_reference_list'] = repeated_references
-                if usable and not invalid_reason:
-                    # Completed replies can preserve the distinct references exactly.
-                    # Keep the provider envelope intact and validate the resulting candidate normally.
-                    value = deepcopy(value)
-                    repeating_reference_list(value, collapse=True)
-                    receipt['source_references_collapsed'] = True
-                else:
-                    invalid_reason = 'provider repeated source references at scale; use a smaller structured submission'
-        model = envelope.get('model')
-        return ProviderResponse(value=value if usable and not invalid_reason else None, usage=usage,
-                                model_name=transport.safe_id(model, self.api_key), finish_reason=finish_reason,
-                                invalid_reason=invalid_reason, stop_recovery=bool(repeated_references and invalid_reason),
-                                malformed_tool_name=malformed_tool_name,
-                                unusable_patch_arguments=arguments if malformed_tool_name else None)
+        return ProviderResponse(
+            value=reply.value, usage=usage, model_name=transport.safe_id(envelope.get('model'), self.api_key),
+            finish_reason=reply.finish,
+            invalid_reason=transport.structured_error(reply, response_model.__name__),
+            invalid_kind='invalid_envelope' if invalid_envelope else reply.error,
+            stop_recovery=reply.error == 'refused' or bool(repeated and reply.value is None),
+            malformed_tool_name=reply.malformed_tool_name,
+            unusable_patch_arguments=reply.raw if reply.malformed_tool_name else None,
+        )
 
 
 def repeating_reference_list(value, *, collapse=False):
+    """Detect repetition. The historical adapter used collapse for archive verification."""
     if isinstance(value, str):
         try:
             value = from_json(value, allow_partial=True)
@@ -732,7 +694,9 @@ class GlobalBudget(RequestBudget):
         if self.config.budget_mode == 'observe':
             retries = len(call.transport_attempts) - 1
             limit = self.config.max_transport_retries
-            return 'request_retry_limit' if limit is not None and retries >= limit else None
+            # The validation baseline recovered after eight pre-dispatch TLS failures.
+            # Bound observed POST retries per request while retaining that recovery.
+            return 'request_retry_limit' if retries >= (8 if limit is None else limit) else None
         if self.tripped:
             return 'model_or_token_budget'
         if self.transport_retries >= self.config.max_transport_retries:

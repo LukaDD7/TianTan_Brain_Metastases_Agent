@@ -399,7 +399,7 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
         original_row = (getattr(initial, field)[int(index)]
                         if field in DRAFT_SECTIONS and index.isdecimal()
                         and int(index) < len(getattr(initial, field)) else None)
-        source_binding = (former.severity == 'minor' and former.scope == 'decision' and former.category == 'evidence'
+        source_binding = (former.scope == 'decision' and former.category == 'evidence'
                           and getattr(original_row, 'source_status', None) == 'unresolved')
         if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
             unresolved.append(former.model_copy(update={'scope': 'decision'}))
@@ -509,10 +509,14 @@ def revision_row_keys(draft, *, previous=None, edits=None, round_number=0):
     return keys
 
 
-def material_issue_keys(row_keys, findings):
+def finding_issue_keys(row_keys, findings):
     topics = set()
     for finding in findings:
         field, _, index = finding.target.partition('/')
         target = (field, *row_keys[field][int(index)]) if index and field in row_keys else finding.target
         topics.add((target, _finding_correction(finding)))
     return topics
+
+
+def finding_topics(issue_keys):
+    return {(target, scope, category) for target, (scope, category, _) in issue_keys}

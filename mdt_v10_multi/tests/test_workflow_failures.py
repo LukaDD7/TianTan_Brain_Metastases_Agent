@@ -405,7 +405,7 @@ def test_freeze_cannot_mark_a_valid_envelope_unusable(tmp_path, monkeypatch):
     wires = read(run, 'roles/imaging/provider_outputs.json')
     wires[0]['invalid_arguments'] = True
     (directory / 'provider_outputs.json').write_text(json.dumps(wires))
-    with pytest.raises(ValueError, match='projection differs from the Provider envelope'):
+    with pytest.raises(ValueError, match='receipt does not match local dispatch'):
         list(entries(run.run_dir, {'imaging'}))
 
 

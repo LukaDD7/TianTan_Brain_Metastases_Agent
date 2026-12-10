@@ -192,13 +192,14 @@ def test_episode_audit_isolates_the_target_and_binds_the_repeated_fact(tmp_path,
     assert receipt['wire_schema_matches']
 
 
-@pytest.mark.parametrize(('failure', 'detail'), [
-    ('missing_message', 'did not complete the expected tool call'),
-    ('unknown_finish', 'did not complete the expected tool call'),
-    ('ambiguous_choices', 'did not complete the expected tool call'),
-    ('unfinished_references', 'did not complete the expected tool call'),
+@pytest.mark.parametrize(('failure', 'error', 'detail'), [
+    ('missing_message', 'missing_candidate', 'tool call or JSON object'),
+    ('unknown_finish', 'incomplete_finish', 'did not finish with a complete structured response'),
+    ('ambiguous_choices', 'ambiguous_reply', 'ambiguous structured submissions'),
+    ('unfinished_references', 'incomplete_finish', 'reached the output limit'),
+    ('truncated_stop', 'truncated_json', 'returned truncated JSON'),
 ])
-def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failure, detail):
+def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failure, error, detail):
     def reply(stage, number, body, _context, value):
         if stage != 'imaging' or number != 1:
             return None
@@ -214,6 +215,9 @@ def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failur
             response['choices'].append(first)
         elif failure == 'unfinished_references':
             first['finish_reason'] = 'length'
+        elif failure == 'truncated_stop':
+            first['finish_reason'] = 'stop'
+            first['message']['tool_calls'][0]['function']['arguments'] = '{"assessment":[{"statement":"Synthetic'
         return httpx.Response(200, json=response)
 
     gateway = WorkflowGateway(monkeypatch, reply)
@@ -229,6 +233,7 @@ def test_replay_records_an_unusable_original_reply(tmp_path, monkeypatch, failur
     assert replay.execution_status == 'failed' and replay.output_sha256 is None
     assert detail in replay.detail
     wire, = json.loads((directory / 'roles/imaging/provider_outputs.json').read_bytes())
+    assert wire['structured_error'] == error
     assert wire == archive.read('roles/imaging/provider_outputs.json')[0]
 
 
@@ -252,12 +257,16 @@ def test_completed_repeated_refs_keep_raw_reply_and_revalidate_sources(tmp_path,
     record = archive.read('roles/imaging/record.json')
     assert len(gateway.bodies) == dispatched
     assert wire['repeating_reference_list']['items'] == 40
-    assert wire['source_references_collapsed']
     assert json.loads((directory / 'roles/imaging/provider_outputs.json').read_bytes())[0] == wire
+    assert len(json.loads(wire['wire_arguments'])['assessment'][0]['p_refs']) == 40
+    recovery = json.loads((directory / 'roles/imaging/recovery.json').read_bytes())
+    attempt, = recovery['validation_attempts']
     if unknown_source:
+        assert 'duplicate_source_references_removed' not in attempt
         assert replay.execution_status == record['execution_status'] == 'failed'
         assert 'outside the visible source view' in replay.detail
     else:
+        assert attempt['duplicate_source_references_removed'] == 39
         assert replay.output_sha256 == record['output_sha256']
         refs = archive.read('roles/imaging/output.json')['assessment'][0]['p_refs']
         assert len(refs) == 1

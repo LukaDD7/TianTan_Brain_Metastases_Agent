@@ -1,10 +1,14 @@
+import asyncio
 import json
 
 import httpx
 import pytest
 
+from mdt_v10 import http
 from mdt_v10.models import EvidenceItem
+from mdt_v10_multi import transport
 from mdt_v10_multi.fields import evidence_handoff
+from mdt_v10_multi.models import ClinicalRoles
 from mdt_v10_multi.pipeline import digest
 from workflow_gateway import FIXTURES, LESION, WorkflowGateway, add_chair_target, run_fixture
 
@@ -36,6 +40,55 @@ def test_guideline_locator_projection_preserves_original(locator, shown):
 def complete_run(tmp_path, monkeypatch):
     gateway = WorkflowGateway(monkeypatch)
     return run_fixture(tmp_path), gateway
+
+
+@pytest.mark.parametrize('stage_at_risk', ['imaging', 'orchestrator'])
+def test_sent_post_inactivity_recovers_within_the_original_workflow(tmp_path, monkeypatch, stage_at_risk):
+    def minor_fact(stage, _number, _body, _context, value):
+        if stage == 'evidence_auditor':
+            value['findings'][0].update(severity='minor', category='patient_fact')
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, minor_fact)
+    stalled = []
+
+    async def handle(request):
+        body = json.loads(request.content)
+        instruction = body['messages'][0]['content']
+        if not stalled and any(
+                stage == stage_at_risk and prompt in instruction for prompt, stage in gateway.prompts.items()):
+            stalled.append(body)
+            await request.extensions['trace']('http11.send_request_body.complete', {})
+            await asyncio.sleep(2)
+            pytest.fail('The request should have been cancelled by the inactivity watchdog')
+        return await gateway.handle(request)
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(handle))
+    monkeypatch.setattr(http, 'IDLE_TIMEOUT_SECONDS', 0.15)
+    monkeypatch.setattr(transport, 'backoff', lambda *args: 0.01)
+    result = run_fixture(tmp_path)
+    ledger = read(result, 'execution.json')
+    call, = [row for row in ledger['model_calls'] if row['stage'] == stage_at_risk]
+    body, = [body for stage, body, _ in gateway.bodies if stage == stage_at_risk]
+    assert stalled == [body] and transport.fingerprint(body) == call['request_fingerprint']
+    first, second = call['transport_attempts']
+    assert (first['phase'], first['failure_kind'], first['status'], first['retry_decision']) == (
+        'REQUEST_SENT', 'transport_inactivity', 'OUTCOME_UNKNOWN', 'retry')
+    assert first['outcome_unknown'] and not first['usage_received']
+    assert first['attempt_id'] != second['attempt_id'] and second['duplicate_possible']
+    assert second['status'] == call['transport_status'] == 'COMPLETED'
+    assert all(gateway.counts[stage] == 1 for stage in ('prepare', *ClinicalRoles, 'orchestrator',
+                                                        'evidence_auditor', 'revise', 're_review'))
+    assert all(row.opinion for row in result.report.specialists)
+    assert ledger['observed_usage']['provider_usage_unknown_posts'] == 1
+    original = read(result, 'drafts/initial.json')
+    revised = read(result, 'drafts/revision.json')
+    review = read(result, 'drafts/revision_review.json')
+    assert original['current_status'] != revised['current_status']
+    assert original['timeline'] == revised['timeline']
+    assert review['resolved_prior_findings'] == [0]
+    assert review['draft_sha256'] == digest(revised) == result.report.selected_draft_sha256
+    assert result.report.status == 'complete' and result.report.selected_review_stage == 're_review'
 
 
 def test_local_evidence_path_remains_only_in_canonical_provenance(complete_run):
@@ -357,12 +410,12 @@ def test_worse_revision_keeps_prior_draft_review_and_pharmacy_scope(tmp_path, mo
     assert run.report.status == 'complete' and run.report.decision is not None
 
 
-@pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation'])
+@pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation', 'restated_issue'])
 def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, monkeypatch, kind):
-    recurs = kind != 'new_issue'
+    recurs = kind in ('same_correction', 'same_observation')
 
     def finding(target, issue):
-        return {'severity': 'major', 'category': 'patient_fact', 'target': target,
+        return {'severity': 'minor' if kind == 'restated_issue' else 'major', 'category': 'patient_fact', 'target': target,
                 'description': f'合成记录的{issue}有误。', 'required_change': f'核对{issue}。',
                 'p_refs': ['P0005'], 'repairable_with_current_sources': True}
 
@@ -377,7 +430,7 @@ def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, 
             return {'current_status': [{'target_id': target, 'finding_ids': [label],
                                         'reason': '核对日期来源。',
                                         'replacement': {'statement': statement, 'p_refs': ['P0005']}}]}
-        if stage == 're_review' and number == 1:
+        if stage == 're_review' and (number == 1 or kind == 'restated_issue'):
             target = context['draft']['current_status'][0]['target_id']
             issue = finding(target, '症状日期' if recurs else '扫描日期')
             if kind == 'same_correction':
@@ -385,6 +438,10 @@ def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, 
                 issue['p_refs'] = ['P0005', 'P0006']
             if kind == 'same_observation':
                 issue['required_change'] = '查对病历中的症状日期。'
+            if kind == 'restated_issue':
+                assert number <= 2
+                issue.update(description=f'第{number}轮仍需核对症状日期。',
+                             required_change=f'第{number}轮请以原记录的症状日期为准。')
             value['findings'] = [issue]
         return value
 
@@ -393,6 +450,8 @@ def test_revision_distinguishes_findings_in_the_same_row_and_category(tmp_path, 
     review = read(run, 'drafts/revisions/round_001/review.json')
     assert review['resolved_prior_findings'] == ([] if recurs else [0])
     assert gateway.counts['re_review'] == (1 if recurs else 2)
+    if kind == 'restated_issue':
+        assert read(run, 'drafts/revision_rounds.json')[-1]['status'] == 'reviewed_without_progress'
     assert run.report.status == 'complete'
 
 

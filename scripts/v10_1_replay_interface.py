@@ -810,10 +810,9 @@ def replay_specialist(run, prepared, folder, stage, control=None):
     if not (call['stage'] == wire['stage'] == original['stage'] == stage and call['attempt'] == original['attempt'] == 1
             and call['prompt_sha256'] == hashlib.sha256(request['prompt'].encode()).hexdigest()
             and call['schema_sha256'] == hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest()
-            and wire['returned_function'] and wire['returned_function'] == wire['expected_function']
-            and wire['finish_reason'] in ('tool_calls', 'stop') and matches_completion(call, wire)
-            and digest(json.loads(wire['wire_arguments'])) == digest(original['value'])):
+            and matches_completion(call, wire) and original['value'] is not None):
         raise ValueError('archived request, candidate and provider receipt must match')
+    verify_arguments(original, wire)
     context = stage_context(run, prepared, folder, stage, request=request)
     source_view = json.loads(request['prompt'].split(INPUT_SEPARATOR, 1)[1])
     if source_view != request_view(context['prompt']):
@@ -823,7 +822,7 @@ def replay_specialist(run, prepared, folder, stage, control=None):
         recovery.submit(original['value'])
     except ValueError:
         pass  # submit retained the outcome and every allowed edit in its receipt.
-    receipt = {'source_wire_sha256': hashlib.sha256(wire['wire_arguments'].encode()).hexdigest(),
+    receipt = {'source_wire_sha256': argument_sha(wire),
                'historical_status': original['status'], 'submission_only': recovery.attempts[-1],
                'provider_requests': len(run.budget.calls)}
     if control is not None:

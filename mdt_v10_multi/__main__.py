@@ -23,7 +23,8 @@ def main(argv=None):
     execution.add_argument('--from-stage', choices=INITIAL_STAGES, help='从指定阶段继续执行主流程')
     archive = parser.add_mutually_exclusive_group()
     archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
-    archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的原始首答')
+    archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的完整提交')
+    parser.add_argument('--replay-attempt', type=int, help='离线回放的逻辑提交序号，默认 1，支持完整重生成')
     parser.add_argument('--model', help='覆盖模型。新运行默认使用 kimi-k3.1-pro，续跑沿用归档模型。')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'))
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
@@ -55,6 +56,8 @@ def main(argv=None):
     stage = args.stage or args.from_stage
     if args.replay and not args.stage:
         parser.error('--replay 需要 --stage')
+    if args.replay_attempt is not None and (not args.replay or args.replay_attempt < 1):
+        parser.error('--replay-attempt 需要 --replay 和正整数序号')
     if args.reuse and (not stage or stage == 'prepare'):
         parser.error('--reuse 需要一个 Prepare 之后的阶段')
     if (args.from_stage and args.from_stage != 'prepare' or stage in {'evidence_auditor', 'revise'}) and not (args.reuse or args.replay):
@@ -94,7 +97,8 @@ def main(argv=None):
         boundaries = dict(clinical_as_of=args.clinical_as_of, knowledge_cutoff=args.knowledge_cutoff)
         if stage and (args.stage or args.from_stage != 'prepare'):
             directory, result = run_target(input_bytes, config, out=args.out, stage=stage, archive=archived,
-                                           continuation=bool(args.from_stage), replay=bool(args.replay), **boundaries)
+                                           continuation=bool(args.from_stage), replay=bool(args.replay),
+                                           replay_attempt=args.replay_attempt or 1, **boundaries)
             if args.stage:
                 print(f'{stage}  {result.execution_status}  {result.candidate_integrity or "no_candidate"}')
                 print(directory)

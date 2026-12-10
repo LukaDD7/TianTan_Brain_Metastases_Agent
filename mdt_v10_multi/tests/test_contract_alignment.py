@@ -32,14 +32,9 @@ def oncology_boundary(evidence=()):
             {'id': 'P0001', 'text': 'FixtureA plus FixtureB started as the protocol regimen.'},
             {'id': 'P0002', 'text': 'Local irradiation was performed. FixtureC was used separately.'},
             {'id': 'P0003', 'text': 'Chest lesion smaller on interval imaging.'},
-            {'id': 'P0004', 'text': 'FixtureA and FixtureC were given in separate courses.'},
+            {'id': 'P0004', 'text': 'The protocol regimen is recorded as first-line systemic therapy.'},
             {'id': 'P0005', 'text': '未记录用药成分。'},
-            {'id': 'P0006', 'text': 'FixtureA was stopped, and FixtureC was administered plus supportive therapy.'},
-            {'id': 'P0007', 'text': 'FixtureA was discussed and was never used.'},
             {'id': 'P0008', 'text': '试验甲片（FixtureA，口服片剂）联合试验乙片（FixtureB）启动。'},
-            {'id': 'P0009', 'text': 'FixtureA plus FixtureB was not administered.'},
-            {'id': 'P0010', 'text': 'FixtureA plus FixtureB was planned but deferred.'},
-            {'id': 'P0011', 'text': 'FixtureA was not yet administered.'},
         ],
         'evidence': [{'id': ref} for ref in evidence],
     })
@@ -84,22 +79,10 @@ def test_treatment_episode_wire_is_flat_and_each_level_owns_its_source():
     assert accepted.p_refs == ['P0001'] and accepted.responses[0].p_refs == ['P0003']
 
 
-@pytest.mark.parametrize(('names', 'refs'), [
-    (['FixtureA', 'FixtureC'], ['P0001', 'P0002']),
-    (['FixtureA', 'FixtureC'], ['P0004']),
-    (['FixtureA', 'FixtureC'], ['P0006']),
-    (['FixtureA'], ['P0007']),
-    (['FixtureA', 'FixtureB'], ['P0009']),
-    (['FixtureA', 'FixtureB'], ['P0010']),
-    (['FixtureA'], ['P0011']),
-    (['FixtureA', 'Local irradiation'], ['P0001', 'P0002']),
-    (['FixtureA'], ['P0002']),
-    (['未记录'], ['P0005']),
-])
-def test_unbound_or_unrelated_episode_requires_its_own_correction(names, refs):
+def test_unidentified_episode_component_requires_its_own_correction():
     rec = oncology_boundary()
     good = {'components': [{'name': 'FixtureC'}], 'p_refs': ['P0002']}
-    bad = {'components': [{'name': name} for name in names], 'p_refs': refs}
+    bad = {'components': [{'name': '未记录'}], 'p_refs': ['P0005']}
     raw = oncology_answer(good, bad)
     assert Draft202012Validator(provider_parameters(rec)).is_valid(raw)
     with pytest.raises(LocalError):
@@ -119,6 +102,16 @@ def test_documented_combination_preserves_reported_component_names_and_aliases()
     assert [component.name for component in episode.components] == names
 
 
+def test_episode_preserves_clinical_line_and_aliases_from_distinct_passages():
+    rec = oncology_boundary()
+    episode = {'components': [{'name': '试验甲片（FixtureA）'}, {'name': '试验乙片（FixtureB）'}],
+               'treatment_line': '一线', 'p_refs': ['P0001', 'P0004', 'P0008']}
+    raw = oncology_answer(episode)
+    assert Draft202012Validator(provider_parameters(rec)).is_valid(raw)
+    [accepted] = rec.submit(raw).specialty_details.episodes
+    assert accepted.model_dump(exclude_defaults=True) == episode
+
+
 @pytest.mark.parametrize('values', [
     {'administration_dates_as_reported': ['未记录']},
     {'treatment_line': '未记载', 'stop_reason': 'Not documented'},
@@ -135,7 +128,7 @@ def test_source_reference_and_missing_value_text_do_not_establish_an_episode(val
 def test_episode_repair_reuses_the_frozen_vocabulary_and_preserves_the_other_episode():
     rec = oncology_boundary()
     preserved = {'components': [{'name': 'FixtureC'}], 'p_refs': ['P0002']}
-    bad = {'components': [{'name': 'FixtureA'}, {'name': 'FixtureC'}], 'p_refs': ['P0004']}
+    bad = {'components': [{'name': '未记录'}], 'p_refs': ['P0005']}
     raw = oncology_answer(preserved, bad)
     with pytest.raises(LocalError):
         rec.submit(raw)
@@ -159,9 +152,9 @@ def test_missing_source_in_scoped_replacement_preserves_a_valid_sibling_edit():
         'evidence': [],
     }, focused=True)
     preserved = {'components': [{'name': 'FixtureA'}], 'p_refs': ['P0001']}
-    unrelated = {'components': [{'name': 'FixtureB'}], 'p_refs': ['P0001']}
+    missing_component = {'components': [{'name': '未记录'}], 'p_refs': ['P0001']}
     assessment = {'statement': 'FixtureA was administered in a documented course.', 'p_refs': ['P0001']}
-    raw = oncology_answer(preserved, unrelated, unrelated) | {'assessment': [assessment]}
+    raw = oncology_answer(preserved, missing_component, missing_component) | {'assessment': [assessment]}
     with pytest.raises(LocalError):
         rec.submit(raw)
     repair = rec.repair

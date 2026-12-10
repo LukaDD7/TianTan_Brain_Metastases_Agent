@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 from mdt_v10_multi.budget import repeating_reference_list
-from mdt_v10_multi.transport import decode_json, fingerprint, has_tool_name_markup, safe_id, tool_reply_fields
+from mdt_v10_multi.transport import (decode_json, fingerprint, has_tool_name_markup, matches_structured_receipt, safe_id,
+                                    structured_reply, tool_reply_fields, verify_structured_projection)
 
 
 def read(path):
@@ -27,8 +29,9 @@ def matches_completion(call, wire):
     if identifier != wire['response']['id']:
         return False
     dispatch = call.get('logical_request_id')
+    structured = bool(call.get('provider_receipt_sha256')) or 'structured_format' in wire or 'physical_attempt_id' in wire
     if not dispatch:
-        return bool(identifier) and not wire.get('logical_request_id')
+        return not structured and bool(identifier) and not wire.get('logical_request_id')
     # The first transport ledgers embedded dispatch identity in the function
     # name before the wire projection gained its own identity and hash.
     legacy_dispatch = 'provider_envelope_sha256' not in call and 'logical_request_id' not in wire
@@ -42,6 +45,11 @@ def matches_completion(call, wire):
             or last['completion_id'] != identifier or wire['finish_reason'] != call['finish_reason']):
         return False
     envelope = wire.get('provider_envelope')
+    if structured:
+        if (not matches_structured_receipt(call, wire, last)
+                or not isinstance(envelope, dict) or safe_id(envelope.get('id')) != identifier):
+            return False
+        legacy_dispatch = False
     if legacy_dispatch:
         return (last.get('finish_reason') == call['finish_reason']
                 and isinstance(envelope, dict) and safe_id(envelope.get('id')) == identifier)
@@ -51,17 +59,28 @@ def matches_completion(call, wire):
 
 def argument_sha(wire):
     raw = wire['wire_arguments']
-    return hashlib.sha256(raw.encode()).hexdigest() if isinstance(raw, str) else None
+    if isinstance(raw, str):
+        return hashlib.sha256(raw.encode()).hexdigest()
+    return fingerprint(raw) if 'structured_format' in wire and raw is not None else None
 
 
-def verify_arguments(candidate, wire):
+def archived_arguments(wire):
+    """Recover the value recorded by the adapter that wrote the receipt."""
     raw = wire['wire_arguments']
-    value = candidate['value']
+    envelope = wire.get('provider_envelope')
+    if 'structured_format' in wire or 'physical_attempt_id' in wire:
+        if not isinstance(envelope, dict):
+            raise ValueError('invalid archived Provider envelope receipt')
+        reply = structured_reply(envelope, wire['expected_function'])
+        if (not verify_structured_projection(wire, reply)
+                or wire.get('invalid_envelope') and envelope):
+            raise ValueError('saved structured projection differs from the Provider envelope receipt')
+        return reply.value
+
     try:
         submitted = decode_json(raw) if isinstance(raw, str) else raw
     except (ValueError, RecursionError):
         submitted = None
-    envelope = wire.get('provider_envelope')
     finish = wire.get('finish_reason')
     usable_finish = finish in {'tool_calls', 'stop'}
     if envelope is not None:
@@ -85,16 +104,29 @@ def verify_arguments(candidate, wire):
                 or repeated and (not (matched or malformed)
                                  or repeated != repeating_reference_list(submitted if submitted is not None else raw))):
             raise ValueError('saved tool call projection differs from the Provider envelope receipt')
-        unusable = not usable_finish or not matched or not isinstance(submitted, dict) or bool(repeated)
+        unusable = not usable_finish or not matched or not isinstance(submitted, dict)
+        if wire.get('source_references_collapsed'):
+            if unusable or not repeated:
+                raise ValueError('reference normalization lacks a completed legacy submission')
+            submitted = deepcopy(submitted)
+            repeating_reference_list(submitted, collapse=True)
+        elif repeated:
+            unusable = True
     else:
         # Legacy receipts can predate the complete Provider envelope.
         unusable = (not usable_finish or wire.get('returned_function') != wire.get('expected_function')
                     or not isinstance(submitted, dict))
+    return None if unusable else submitted
+
+
+def verify_arguments(candidate, wire):
+    submitted = archived_arguments(wire)
+    value = candidate['value']
     if value is None:
-        if candidate['status'] != 'rejected' or not candidate['error'] or not unusable:
+        if candidate['status'] != 'rejected' or not candidate['error'] or submitted is not None:
             raise ValueError('empty candidate lacks an unusable wire response receipt')
         return
-    if unusable:
+    if submitted is None:
         raise ValueError('parsed candidate lacks a usable wire response receipt')
     if not isinstance(submitted, dict) or not isinstance(value, dict):
         raise ValueError('archived wire arguments and parsed candidate must be objects')

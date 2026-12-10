@@ -17,9 +17,9 @@ from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_sp
 
 from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
 from .chair_assembly import disputed_observation
-from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, episode_response_targets, material_issue_keys,
-                       repeated_source_assertions, revision_problems, revision_row_keys, revision_view, specialist_object,
-                       unresolved_findings, validate_dispositions)
+from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, episode_response_targets, finding_issue_keys,
+                       finding_topics, repeated_source_assertions, revision_problems, revision_row_keys, revision_view,
+                       specialist_object, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
 from .contract import attached_sources
 from .fields import (PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff,
@@ -125,18 +125,25 @@ def unavailable_patch_reason(exc, call, replies):
         # A non-Boyue adapter may provide a length receipt without a wire envelope.
         return 'truncated_patch' if call.provider != 'boyue' and call.finish_reason == 'length' else None
     reply = replies[-1]
-    expected, returned = reply['expected_function'], reply['returned_function']
+    attempts = call.transport_attempts
     if (reply.get('unexpected_tool_call') or reply.get('invalid_envelope') or reply['stage'] != call.stage
             or reply['logical_request_id'] != call.logical_request_id
             or reply['finish_reason'] != call.finish_reason
-            or not expected.endswith('_' + call.logical_request_id)):
+            or call.transport_status != 'COMPLETED' or not attempts
+            or reply.get('physical_attempt_id') != attempts[-1].attempt_id):
         return None
-    if call.finish_reason == 'length' and returned in (None, expected):
+    error = reply['structured_error']
+    finish, form = call.finish_reason, reply['structured_format']
+    if finish == 'length' and error in {'truncated_json', 'invalid_json', 'incomplete_finish', 'missing_candidate'}:
         return 'truncated_patch'
-    if returned is None and call.finish_reason == 'stop' and isinstance(reply.get('assistant_text'), str):
-        return 'missing_tool_patch'
-    if returned == expected and call.finish_reason in {'stop', 'tool_calls'} and reply.get('invalid_arguments'):
+    if finish != 'stop' and (form not in {'tool_calls', 'function_call'} or finish != form):
+        return None
+    if error == 'truncated_json':
+        return 'truncated_patch'
+    if error == 'invalid_json':
         return 'malformed_patch'
+    if error == 'missing_candidate' and isinstance(reply.get('assistant_text'), str):
+        return 'missing_tool_patch'
     return None
 
 
@@ -265,11 +272,15 @@ class Run:
                             if row['logical_request_id'] == call.logical_request_id), None)
             if (request is None or receipt.get('logical_request_id') != call.logical_request_id
                     or receipt['expected_function'] != request['body']['tools'][0]['function']['name']
+                    or not call.transport_attempts
+                    or receipt.get('physical_attempt_id') != call.transport_attempts[-1].attempt_id
                     or request['request_sha256'] != digest(request['body'])):
                 raise RuntimeError('provider receipt does not belong to the reserved request')
         self._response_start = len(raw)
         if 'provider_envelope' in raw[-1]:
             call.provider_envelope_sha256 = digest(raw[-1]['provider_envelope'])
+        if call.logical_request_id and 'structured_format' in raw[-1]:
+            call.provider_receipt_sha256 = digest(raw[-1])
         response = raw[-1].get('response') or {}
         arguments = raw[-1].get('wire_arguments')
         if arguments is None:
@@ -470,7 +481,7 @@ class Run:
                     suppressed_patch = str(exc)
                     detail = '定点补丁未派发，已重验最近完整稿并保留独立有效条目。'
                 elif reason == 'missing_tool_patch':
-                    detail = '定点修复未返回工具结果。已重验前一份候选并保留有效条目。'
+                    detail = '定点修复缺少结构化结果。已重验前一份候选并保留有效条目。'
                 retained_candidate.update(status='partial', accepted_after=reason,
                     isolated_locations=[item.location for item in recovery.isolated])
             self.last_submission = recovery.accepted_input
@@ -997,8 +1008,8 @@ class Run:
 
     def revise_and_reaudit(self, prepared, initial, review):
         def revision_findings(review):
-            return [*review.material_findings, *(finding for finding in [*review.findings, *review.unresolved_prior_findings]
-                    if finding.severity == 'minor' and finding.scope == 'decision' and finding.category == 'evidence')]
+            return [finding for finding in [*review.findings, *review.unresolved_prior_findings]
+                    if is_revision_finding(finding)]
 
         row_keys = revision_row_keys(initial) if initial is not None else {}
         if not self.audit_matches(initial, review):
@@ -1016,12 +1027,10 @@ class Run:
             return initial, review, row_keys
         draft = initial
         seen_drafts = {digest(draft)}
-        seen_issues = material_issue_keys(row_keys, review.material_findings)
+        seen_issues = finding_issue_keys(row_keys, pending)
+        revisited_topics = set()
         rounds = []
         while pending:
-            if not any(is_revision_finding(item) for item in pending):
-                self.skip('revise', 'orchestrator', '待修订条目需要补充资料或证据。')
-                break
             directory = f'drafts/revisions/round_{len(rounds) + 1:03d}'
             receipt = {'original_sha256': review.draft_sha256, 'prior_review_sha256': digest(review)}
             rounds.append(receipt)
@@ -1058,33 +1067,38 @@ class Run:
                 if paired:
                     seen_drafts.add(identifier)
                     before, after = review.material_findings, reassessment.material_findings
-                    closed_material = any(findings[i] in before
-                                          for i in reassessment.resolved_prior_findings)
                     revised_keys = revision_row_keys(revision, previous=row_keys, edits=self.revision_edits,
                                                      round_number=len(rounds))
-                    previous_issues = material_issue_keys(row_keys, before)
-                    issues = material_issue_keys(revised_keys, after)
                     old_risk, risk = (
-                        (len(material_issue_keys(keys, [item for item in rows if item.severity == 'critical'])),
-                         count, len(unresolved_draft_sources(candidate)))
-                        for keys, rows, count, candidate in ((row_keys, before, len(previous_issues), draft),
-                                                             (revised_keys, after, len(issues), revision))
+                        (len(finding_issue_keys(keys, [item for item in rows if item.severity == 'critical'])),
+                         len(finding_issue_keys(keys, rows)), len(unresolved_draft_sources(candidate)))
+                        for keys, rows, candidate in ((row_keys, before, draft), (revised_keys, after, revision))
                     )
+                    next_pending = revision_findings(reassessment)
+                    previous_issues = finding_issue_keys(row_keys, pending)
+                    issues = finding_issue_keys(revised_keys, next_pending)
+                    closed = finding_issue_keys(row_keys, [findings[i] for i in reassessment.resolved_prior_findings
+                                                           if is_revision_finding(findings[i])])
                     new_issues = issues - previous_issues
-                    advancing = risk < old_risk or (risk == old_risk and closed_material and bool(new_issues)
-                                                    and new_issues.isdisjoint(seen_issues))
+                    revisited = finding_topics(new_issues) & finding_topics(seen_issues)
+                    advancing = risk < old_risk or (
+                        risk == old_risk and bool(closed - issues)
+                        and new_issues.isdisjoint(seen_issues)
+                        and (len(issues) < len(previous_issues) or revisited.isdisjoint(revisited_topics)))
+                    if advancing and risk == old_risk:
+                        # Allow a distinct correction on the same row. Repeated restatements
+                        # need an audited reduction in unresolved issues to extend the loop.
+                        revisited_topics.update(revisited)
                     if risk <= old_risk:
                         if len(rounds) > 1:
                             self.write('drafts/revision.json', revision)
                             self.write('drafts/revision_review.json', reassessment)
                         seen_issues.update(issues)
                         draft, review, row_keys = revision, reassessment, revised_keys
-                        pending = revision_findings(review)
+                        pending = next_pending
                         receipt['status'] = 'reviewed' if advancing or not observe else 'reviewed_without_progress'
                         self.write('drafts/revision_rounds.json', rounds)
-                        closed_evidence = any(findings[i].severity == 'minor' and findings[i].category == 'evidence'
-                                              for i in reassessment.resolved_prior_findings)
-                        if observe and (advancing or closed_evidence):
+                        if observe and advancing:
                             continue
                         break
                     receipt['status'] = 'reviewed_without_progress'
