@@ -75,7 +75,7 @@ def test_complex_synthetic_handoffs_and_rendered_role_contents(tmp_path):
     settings = config(guideline_manifest=str(manifest(tmp_path / 'corpora', 'complex')))
     result = run_mdt(CASE, settings, output_root=tmp_path, provider=provider)
     assert result.report.status == 'complete'
-    assert result.model_requests == 9
+    assert result.model_requests == 11
     assert tuple(run.record.role for run in result.report.specialists) == ClinicalRoles
     markdown = (result.run_dir / 'report.md').read_text()
     for fragment in ('同次一处增大、一处缩小', '既往获益后恶化', '疑似脑膜受累', '未取得分子报告',

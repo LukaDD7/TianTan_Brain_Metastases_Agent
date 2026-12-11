@@ -43,7 +43,7 @@ V9 普通批次会记录选定模型，续跑沿用该记录。旧批次若已�
 | `--from-stage radiation --reuse "$run_dir"` | 从放疗开始完成后续阶段，标记为 `continued`。 |
 | `--stage primary_oncology --replay "$run_dir"` | 将保存的原始首答交给当前校验器，记录 Schema 是否相同。离线回放产生零次 Provider 调用。原回复的模型以归档的 Provider 回执为准。 |
 | `--stage evidence_auditor --reuse "$run_dir"` | 对已有运行的已接纳稿件发起独立审核。 |
-| `--stage revise --reuse "$run_dir"` | 对配对的初稿和初审进行修订调试。有现有来源可处理的决策 Finding 时派发，跳过时保存原因。 |
+| `--stage revise --reuse "$run_dir"` | 对配对的初稿和初审进行修订调试。决策 Finding 可触发修订。当前来源不足时，启用主动补证的观察模式先针对该 Finding 检索。 |
 | `--revision-interface replacement` | 在受控对照中使用整条替换对象。默认 `local` 用字段改动表达。 |
 
 六科请求分别提供原始病历 P、适用性需核实的 E 和可纠正的上游 S。药学可依据 P 在结构化交接中修正已有暴露。常规修订同时提供完整稿件、原始 P、可用 E、相关上游意见与独审发现，只提交实际修改的字段。历史稀疏请求按其原始可见范围回放。

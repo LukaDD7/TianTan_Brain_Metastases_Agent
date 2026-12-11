@@ -469,6 +469,8 @@ def revision_replay_input(payload, wire_schema, archived_view):
     fields = wire_schema.get('properties', {})
     local = 'edits' in fields
     historical_context = None
+    if local and 'action_kinds' not in archived_view:
+        payload = {**payload, 'archived_revision_scope': True}
     if local and 'context_request' in fields:
         historical_context = set(HISTORICAL_CONTEXT) - set(archived_view['available_context'])
     if historical_context is not None or 'revision_focus' in archived_view:
@@ -488,6 +490,11 @@ class ReplayRun(Run):
         self.active_stage = stage
         refs = refs if refs is not None else LocalReferences()
         archived_context = request_context(request['prompt'])
+        if 'medication_exposure_note' in payload and 'medication_exposure_note' not in archived_context:
+            # Older requests treated unverified exposure as a readiness blocker.
+            payload = {key: value for key, value in payload.items() if key != 'medication_exposure_note'}
+            if archived_context.get('synthesis_mode') == 'provisional' and payload.get('synthesis_mode') == 'final':
+                payload['synthesis_mode'] = 'provisional'
         if stage == 'orchestrator' and 'prepared' in payload and 'prepared' not in archived_context:
             payload = {key: value for key, value in payload.items() if key != 'prepared'}
             refs.chair_binding.pop('prepared', None)

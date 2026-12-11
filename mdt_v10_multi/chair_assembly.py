@@ -6,6 +6,7 @@ import json
 from typing import Literal
 
 from .chair_schema import ChairAction, ChairAdoptedAction, ChairSynthesis, CoordinatedAction
+from .semantic import action_identity_findings
 from .models import (
     AssessmentItem,
     DraftAssessment,
@@ -111,7 +112,7 @@ def chair_binding(payload):
     return objects, _judgments(payload, objects, source_paths, completed_roles)
 
 
-def chair_binding_problems(candidate, judgments):
+def chair_binding_problems(candidate, judgments, sources):
     """Check independently readable submitted relationships against the frozen registry."""
     dispositions = candidate.get('specialist_dispositions')
     seen_judgments = set()
@@ -157,6 +158,12 @@ def chair_binding_problems(candidate, judgments):
                           isolate=path, category='assembly')
         else:
             seen_proposals.add(judgment['path'])
+            source = judgment['source_ref']
+            for finding in action_identity_findings(sources[source]):
+                if finding['status'] == 'REJECT':
+                    yield Problem((*path, 'adopt_judgment_key'),
+                                  f"Adopted source {source} has malformed {finding['path']}.",
+                                  isolate=path, category=finding['code'])
 
 
 def _action_graph(actions):
@@ -304,7 +311,7 @@ def _inherited_timeline(payload, visible_sources):
 def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
     synthesis = synthesis if isinstance(synthesis, ChairSynthesis) else ChairSynthesis.model_validate(synthesis)
     objects, judgments = chair_binding(payload)
-    if problem := next(chair_binding_problems(synthesis.model_dump(mode='python'), judgments), None):
+    if problem := next(chair_binding_problems(synthesis.model_dump(mode='python'), judgments, objects), None):
         raise ValueError(problem.reason)
     dependencies = _action_graph(synthesis.actions)
     action_mapping = {action.action_key: f'A{index}' for index, action in enumerate(synthesis.actions, 1)}
@@ -323,6 +330,8 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
         if isinstance(action, ChairAdoptedAction):
             source = judgments[action.adopt_judgment_key]
             row = _original_values(objects[source['source_ref']])
+            # Handoff omits defaults. Preserve the accepted scope rather than applying a legacy default.
+            row.setdefault('pharmacy_procedure', None)
             adopted_from[formal_id] = source['path']
             provenance[f'actions/{index}'] = 'inherited'
         else:

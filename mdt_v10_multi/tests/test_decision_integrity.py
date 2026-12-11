@@ -143,43 +143,75 @@ def test_audit_preserves_raw_opinion_and_withholds_unbound_action(tmp_path, flag
 
 
 @pytest.mark.parametrize('location', ['actions/0', 'actions', 'report'])
-def test_aggregation_cannot_hide_same_clinical_error(location):
+def test_closure_requires_applied_linked_change_but_may_add_an_action_anywhere(location):
     option = MDTAction.model_validate(action(candidate(), action_id='A1'))
-    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}], actions=[option])
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
+                   actions=[option])
+    prior = [AuditFinding.model_validate({**MAJOR, 'target': location, 'category': 'omission'})]
+    audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
     edit = DraftRevision(actions=[{'index': 0, 'reason': 'Reordered', 'finding_indices': [0],
                                    'replacement': option.model_copy(update={'priority': 'preferred'})}])
-    prior = [AuditFinding.model_validate({**MAJOR, 'target': location})]
-    audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
     assert unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
-    edit.actions[0].replacement.action = 'Corrected fixture option'
-    assert not unresolved_findings(old, apply_revision(old, edit), prior, audit, edit)
+
     added = option.model_copy(update={'action_id': 'A2', 'action': 'Retrieve a separate record'})
     append = DraftRevision(actions=[{'index': None, 'replacement': added, 'reason': 'New option',
-                                   'finding_indices': [0]}])
-    assert unresolved_findings(old, apply_revision(old, append), prior, audit, append)
-    if location in ('actions', 'report'):
-        omission = prior[0].model_copy(update={'category': 'omission',
-                                               'description': 'The separate records request is missing.',
-                                               'required_change': 'Add a distinct action to request the records.'})
-        assert bool(unresolved_findings(old, apply_revision(old, append), [omission], audit, append)) == (
-            location == 'report')
-        redundant = append.model_copy(deep=True)
-        redundant.actions[0].replacement = option.model_copy(update={'action_id': 'A2', 'p_refs': ['P0002']})
-        assert unresolved_findings(old, apply_revision(old, redundant), [omission], audit, redundant)
-        empty = old.model_copy(update={'actions': [], 'no_action_reason': 'Awaiting an option'})
-        assert bool(unresolved_findings(empty, apply_revision(empty, append), [omission], audit, append)) == (
-            location == 'report')
-    if location == 'report':
-        unrelated_append = DraftRevision(uncertainties=[{'index': None, 'finding_indices': [0],
-            'reason': 'Track a separate concern', 'replacement': 'Separate question to verify.'}])
-        assert unresolved_findings(old, apply_revision(old, unrelated_append), [omission], audit, unrelated_append)
-        safety = prior[0].model_copy(update={'category': 'clinical_safety'})
-        unrelated = DraftRevision(current_status=[{'index': 0, 'finding_indices': [0],
-            'reason': 'Refine a different observation',
-            'replacement': {'statement': 'Separate fixture observation', 'p_refs': ['P0001']}}])
-        assert unresolved_findings(old, apply_revision(old, unrelated), [safety], audit, unrelated)
-        with_two_actions = apply_revision(old, append)
-        assert unresolved_findings(with_two_actions, apply_revision(with_two_actions, edit), [safety], audit, edit)
+                                     'finding_indices': [0]}])
+    revised = apply_revision(old, append)
+    assert not unresolved_findings(old, revised, prior, audit, append)
+    assert unresolved_findings(old, old, prior, audit, append)
+    assert unresolved_findings(old, revised, prior, audit, DraftRevision())
+
+    redundant = append.model_copy(deep=True)
+    redundant.actions[0].replacement = option.model_copy(update={'action_id': 'A2', 'p_refs': ['P0002']})
+    assert unresolved_findings(old, apply_revision(old, redundant), prior, audit, redundant)
+    append.actions[0].finding_indices = []
+    assert unresolved_findings(old, revised, prior, audit, append)
+
+
+
+def test_same_finding_reported_again_on_linked_new_action_remains_open():
+    option = MDTAction.model_validate(action(candidate(), action_id='A1'))
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
+                   actions=[option])
+    new = option.model_copy(update={'action_id': 'A2', 'action': 'Retrieve another specified record'})
+    edits = DraftRevision(actions=[{'index': None, 'replacement': new, 'reason': 'Add the missing records request',
+                                    'finding_indices': [0]}])
+    initial = AuditFinding.model_validate({**MAJOR, 'target': 'actions/0', 'category': 'omission'})
+    repeated = initial.model_copy(update={'target': 'actions/1', 'severity': 'minor'})
+    audit = ReReviewOutput(findings=[repeated], resolved_prior_findings=[0])
+    verified = set()
+    assert unresolved_findings(old, apply_revision(old, edits), [initial], audit, edits, verified=verified) == [initial]
+    assert not verified
+
+
+def test_repeated_finding_on_replacement_of_withdrawn_action_remains_editable():
+    option = MDTAction.model_validate(action(candidate(), action_id='A1'))
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
+                   actions=[option])
+    new = option.model_copy(update={'action_id': 'A2', 'action': 'Retrieve another specified record'})
+    edits = DraftRevision(actions=[{'index': 0, 'replacement': None, 'reason': 'Withdraw the original',
+                                    'finding_indices': [0]},
+                                   {'index': None, 'replacement': new, 'reason': 'Try a new option',
+                                    'finding_indices': [0]}])
+    initial = AuditFinding.model_validate({**MAJOR, 'target': 'actions/0', 'category': 'omission'})
+    revised = apply_revision(old, edits)
+    audit = ReReviewOutput(findings=[initial.model_copy(update={'severity': 'minor'})])
+    assert unresolved_findings(old, revised, [initial], audit, edits) == [initial]
+
+
+def test_replayed_effective_changes_ignore_pharmacy_field_restoration():
+    option = MDTAction.model_validate({**action(candidate(), action_id='A1'),
+                                      'pharmacy_conditions': ['Confirm a matching protocol.']})
+    old = MDTDraft(current_status=[{'statement': 'Current synthetic patient status', 'p_refs': ['P0001']}],
+                   actions=[option])
+    replacement = MDTAction.model_validate(option.model_dump(exclude={'pharmacy_conditions'}))
+    edits = DraftRevision(
+        actions=[{'index': 0, 'replacement': replacement, 'reason': 'Repeat action content', 'finding_indices': [0]}],
+        uncertainties=[{'index': None, 'replacement': 'Confirm independently recorded data.', 'reason': 'Other edit'}],
+    )
+    finding = AuditFinding.model_validate({**MAJOR, 'target': 'actions/0'})
+    audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])
+    assert unresolved_findings(old, apply_revision(old, edits), [finding], audit, edits)
 
 
 def test_changed_source_disposition_needs_reverification():
@@ -224,7 +256,7 @@ def test_existing_disputed_specialist_correction_needs_a_real_change():
         prior = [AuditFinding.model_validate({**MAJOR, 'target': target})]
         assert unresolved_findings(old, apply_revision(old, edit), prior, review, edit)
         unrelated = DraftRevision(uncertainties=[{'index': None, 'replacement': 'Check administrative context.',
-                                                  'reason': 'Unrelated addition', 'finding_indices': [0]}])
+                                                  'reason': 'Unrelated addition'}])
         assert unresolved_findings(old, apply_revision(old, unrelated), prior, review, unrelated)
 
 
@@ -258,7 +290,7 @@ def test_withdrawal_and_unrelated_changes_cannot_close_an_action_finding(target,
     edits = DraftRevision(actions=[{'index': 0, 'replacement': None, 'reason': 'Withdraw'},
                                   {'index': None, 'replacement': additional, 'reason': 'Add a separate option'}],
                           sequence=[{'index': 0, 'replacement': None, 'reason': 'Remove withdrawn dependency'}])
-    link = edits.sequence[0] if linked_section == 'sequence' else edits.actions[-1]
+    link = edits.sequence[0] if linked_section == 'sequence' else edits.actions[0]
     link.finding_indices = [0]
     finding = AuditFinding.model_validate({**MAJOR, 'target': target, 'category': 'clinical_safety'})
     audit = ReReviewOutput(findings=[], resolved_prior_findings=[0])

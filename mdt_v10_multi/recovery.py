@@ -19,11 +19,11 @@ from .fields import FOCUSED_JUDGMENT_ROLES, NARRATIVE_SCHEMA, TIMING, WireModel,
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairDisposition, ChairNarrative, ChairSynthesis
-from .semantic import action_identity_findings, documented_medication_names, treatment_episode_problems, validate_semantics
+from .semantic import documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
 from .decision import DRAFT_SECTIONS
-from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
+from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceQuery, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
                      ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
 from .scoped_revision import RevisionScope
@@ -151,6 +151,9 @@ def model_type(annotation, raw=None):
     return None
 
 
+QUERY_SECTIONS = {'evidence_tasks': EvidenceTask, 'queries': EvidenceQuery}
+
+
 def revision_status_replacement(path):
     return len(path) >= 3 and path[0] == 'current_status' and path[2] == 'replacement'
 
@@ -168,11 +171,10 @@ def typed_locations(schema, value, path=(), *, check_shape=False, repair_sources
                                        repair_sources=repair_sources)
     elif isinstance(value, dict):
         model = model_type(schema, value)
-        if model is None and check_shape and path[:1] == ('evidence_tasks',) and len(path) == 2:
-            # A typo in the discriminator may be repaired, but a task with no known
-            # branch must not carry arbitrary tool parameters into a second request.
-            if value.keys() <= {'provider', 'query', 'role', 'p_refs'}:
-                model = EvidenceTask
+        if check_shape and len(path) == 2 and path[0] in QUERY_SECTIONS:
+            if model is None or value.get('provider') not in get_args(model.model_fields['provider'].annotation):
+                # A single offered branch cannot supply fields for a different provider.
+                model = (QUERY_SECTIONS[path[0]] if value.keys() <= {'provider', 'query', 'role', 'p_refs'} else None)
         if check_shape and (model is None or value.keys() - model.model_fields.keys()):
             raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema')
         if model:
@@ -378,13 +380,14 @@ class CandidateRecovery:
                 if isinstance(row, dict):
                     for field in MOLECULAR_RESULT_RUNTIME_FIELDS:
                         row.pop(field, None)
-        for _, task in list_rows(value, 'evidence_tasks'):
-            provider = task.get('provider') if isinstance(task, dict) else None
-            if not isinstance(provider, str) or provider not in TOOL_ARGUMENTS:
-                continue
-            for key in set().union(*TOOL_ARGUMENTS.values()) - TOOL_ARGUMENTS[provider]:
-                if key in task:
-                    discard_legacy_field(task, key, EvidenceTask)
+        for section, model in QUERY_SECTIONS.items():
+            for _, task in list_rows(value, section):
+                provider = task.get('provider') if isinstance(task, dict) else None
+                if not isinstance(provider, str) or provider not in TOOL_ARGUMENTS:
+                    continue
+                for key in set().union(*TOOL_ARGUMENTS.values()) - TOOL_ARGUMENTS[provider]:
+                    if key in task:
+                        discard_legacy_field(task, key, model)
         field = 'proposed_actions' if self.stage in ClinicalRoles else 'actions'
         for _, row in list_rows(value, field):
             if isinstance(row, dict) and self.stage == 'revise':
@@ -441,7 +444,12 @@ class CandidateRecovery:
         next_number = max((int(a[1:]) for a in original_ids), default=0) + 1
         seen = set()
         unnamed = []
-        for i, submitted in list_rows(value, 'actions'):
+        actions = list(list_rows(value, 'actions'))
+        archived = self.revision_scope is not None and self.revision_scope.archived_scope
+        single_addition = (self.revision_scope is not None and not archived
+                           and sum(isinstance(edit, dict) and edit.get('target_id') is None
+                                   for _, edit in actions) == 1)
+        for i, submitted in actions:
             if not isinstance(submitted, dict):
                 continue
             target = submitted.get('target_id') if revision else None
@@ -459,7 +467,9 @@ class CandidateRecovery:
             row['action_id'] = formal
             alias = row.pop('action_key', None)
             if isinstance(alias, str):
-                if alias in seen or alias in contract.actions:
+                reserved = (self.revision_scope is not None and not archived and alias == 'new_actions'
+                            and (not single_addition or target is not None))
+                if alias in seen or alias in contract.actions or reserved:
                     problems.append(Problem((*path, 'action_key'), 'use a distinct semantic key for each action', ActionKey | None))
                 else:
                     seen.add(alias)
@@ -476,7 +486,7 @@ class CandidateRecovery:
                 ids = row.pop('action_refs', [])
                 path = (section, i, 'replacement', 'action_refs') if revision else (section, i, 'action_refs')
                 if (not isinstance(ids, list) or any(not isinstance(key, str) or key not in aliases for key in ids)
-                        or len(ids) != len(set(ids)) or section == 'sequence' and not ids):
+                        or archived and len(ids) != len(set(ids)) or section == 'sequence' and not ids):
                     if not aliases and not unnamed and not revision:
                         raise OutputValidationError('sequence requires a sourced decision in actions before it can refer to that decision')
                     if unnamed:
@@ -486,7 +496,7 @@ class CandidateRecovery:
                     problems.append(Problem(path, 'link distinct actions present in this submission; timing requires an action',
                                             list[link_type]))
                 else:
-                    row['action_ids'] = [aliases[key] for key in ids]
+                    row['action_ids'] = list(dict.fromkeys(aliases[key] for key in ids))
 
     def _decode(self, value):
         value = deepcopy(value)
@@ -569,9 +579,10 @@ class CandidateRecovery:
                             original = self.revision_scope.items[token]
                             replacement = edit.get('replacement')
                             if (isinstance(replacement, dict) and original.get('source_status') == 'unresolved'
-                                    and replacement.get('statement') == original['statement']
+                                    and (not self.revision_scope.archived_scope
+                                         or replacement.get('statement') == original['statement'])
                                     and not (replacement.get('p_refs') or replacement.get('e_refs'))):
-                                # A link edit preserves the existing unresolved claim.
+                                # Existing unsourced synthesis stays explicitly unresolved until it has support.
                                 replacement['source_status'] = 'unresolved'
                     finding_ids(edit, 'finding_ids', 'finding_indices', (field,i))
             finding_ids(value, 'no_action_reason_finding_ids', 'no_action_reason_finding_indices', ())
@@ -609,7 +620,7 @@ class CandidateRecovery:
             return path[:3]
         if self.stage != 'revise' and not {'p_refs', 'e_refs'}.intersection(path):
             for i, part in enumerate(path[:-1]):
-                if part in ('evidence_tasks', 'proposed_actions', 'specialist_dispositions', 'checks') and isinstance(path[i+1], int):
+                if part in (*QUERY_SECTIONS, 'proposed_actions', 'specialist_dispositions', 'checks') and isinstance(path[i+1], int):
                     return path[:i+2]
         return None
 
@@ -621,10 +632,14 @@ class CandidateRecovery:
             path, reason = error['loc'], error['msg']
             if not path:
                 raise OutputValidationError(reason) from exc
-            if path[:1] == ('evidence_tasks',) and len(path) >= 2:
+            if path[0] in QUERY_SECTIONS and len(path) >= 2:
                 if error['type'].startswith('union_tag_'):
-                    issues.append(Problem((*path,'provider'), 'choose a provider for this task',
-                                          EvidenceTask.model_fields['provider'].annotation, path))
+                    if path[0] == 'evidence_tasks':
+                        issues.append(Problem((*path, 'provider'), 'choose a provider for this task',
+                                              EvidenceTask.model_fields['provider'].annotation, path))
+                    else:
+                        issues.append(Problem(path, 'Choose a provider and its matching search arguments.',
+                                              nodes[path][0], isolate=path))
                     continue
                 if len(path) > 2 and path[2] in TOOL_ARGUMENTS:
                     path = (*path[:2], *path[3:])
@@ -769,9 +784,11 @@ class CandidateRecovery:
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
         issues.extend(stage_content_problems(semantic, self.stage, patient_text=self.patient))
-        for i, task in list_rows(semantic, 'evidence_tasks'):
-            if isinstance(task, dict):
-                issues.extend(task_problems(task, ('evidence_tasks', i), self.contract.corpora))
+        for section in QUERY_SECTIONS:
+            for i, task in list_rows(semantic, section):
+                if (isinstance(task, dict) and isinstance(task.get('provider'), str)
+                        and task['provider'] in self.contract.query_providers):
+                    issues.extend(task_problems(task, (section, i), self.contract.corpora))
         if self.stage in ('pharmacy_delta', 'oncology_pharmacy'):
             details = decoded.get('specialty_details', decoded)
             field = ('specialty_details', 'checks') if self.stage == 'oncology_pharmacy' else ('checks',)
@@ -1280,19 +1297,7 @@ class SemanticChairRecovery(CandidateRecovery):
         except (ValueError, TypeError, KeyError) as exc:
             raise OutputValidationError(f'invalid Chair binding snapshot: {exc}') from exc
         issues.extend(replace(issue, annotation=slots[issue.path][0])
-                      for issue in chair_binding_problems(semantic, judgments))
-        for path, (annotation, key) in slots.items():
-            if len(path) != 3 or path[0] != 'actions' or path[2] != 'adopt_judgment_key' or not isinstance(key, str):
-                continue
-            judgment = judgments.get(key)
-            if judgment is None or judgment['path'].split('/')[2:3] != ['proposed_actions']:
-                continue
-            for finding in action_identity_findings(sources[judgment['source_ref']]):
-                issues.append(Problem(
-                    path, f"Adopted source {judgment['source_ref']} has invalid {finding['path']}. "
-                          'Choose a complete independent proposal or omit this adoption.',
-                    annotation, path[:2], category=finding['code'],
-                ))
+                      for issue in chair_binding_problems(semantic, judgments, sources))
         if coverage := self._disposition_coverage(semantic, slots, issues, judgments):
             issues.append(coverage)
 

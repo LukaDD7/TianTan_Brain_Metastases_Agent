@@ -16,6 +16,7 @@ from mdt_v10_multi.pipeline import digest
 from mdt_v10_multi.recovery import CandidateRecovery
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.scoped_revision import ScopedActionRevision
+from mdt_v10_multi.validation import LocalError
 from scripts import v10_1_revision_closure as closure
 from workflow_gateway import envelope
 
@@ -82,7 +83,7 @@ def test_local_revision_repair_keeps_procedure_risk_and_inherited_inline_sources
         'target': 'new_actions', 'finding_ids': ['F001'], 'reason': 'Address the synthetic prerequisite.',
         'changes': {'pharmacy_review_status': 'reviewed', illegal_key: 'Value'},
     }]}
-    with pytest.raises(OutputValidationError, match='new_actions: remove .*pharmacy_review_status') as rejected:
+    with pytest.raises(OutputValidationError, match='new_actions: remove <non-field key>') as rejected:
         rec.submit(invalid)
     assert '<non-field key>' in str(rejected.value)
     assert illegal_key not in str(rejected.value)
@@ -274,6 +275,69 @@ def test_local_revision_edits_related_draft_items_from_one_request():
     assert revised.actions == [initial.actions[0].model_copy(update=reply['edits'][0]['changes'])]
     assert revised.current_status == [initial.current_status[0].model_copy(update=reply['edits'][1]['changes'])]
     assert revised.uncertainties == initial.uncertainties
+
+
+
+def test_single_added_action_binding_normalizes_refs_and_ignores_echoed_pharmacy_status():
+    initial = MDTDraft(current_status=[{'statement': 'Sourced status.', 'p_refs': ['P0001']}],
+                       actions=[{'action_id': 'A1', 'action': 'Review original scan.', 'rationale': 'Check the original.',
+                                 'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}])
+    refs = LocalReferences(draft=initial, revision=True)
+    findings = refs.findings_view([AuditFinding(
+        target='report', category='omission', severity='major', description='The comparison is missing.',
+        required_change='Request the original comparison.', repairable_with_current_sources=False)])
+    payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
+               'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': refs.draft_view(initial),
+               'findings': findings}
+    rec = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True,
+                            validate=lambda edits: apply_revision(initial, edits))
+    addition = {'target': 'new_actions', 'finding_ids': ['F001', 'F001'],
+                'changes': {'action': 'Compare the original reports.', 'rationale': 'Confirm directly comparable scans.',
+                            'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001'],
+                            'pharmacy_review_status': 'reviewed'}}
+    sequence = {'target': 'new_sequence', 'finding_ids': ['F001'], 'reason': 'Specify the assessment order.',
+                'changes': {'statement': 'Compare the reports as they become available.',
+                            'action_refs': ['new_actions', 'new_actions'], 'p_refs': ['P0001']}}
+    raw = {'edits': [addition, sequence]}
+    draft = rec.submit(raw)
+    assert draft.actions[0] == initial.actions[0]
+    assert draft.actions[1].pharmacy_review_status == 'unreviewed'
+    assert draft.sequence[0].action_ids == [draft.actions[1].action_id] == ['A2']
+    assert rec.accepted_input.actions[0].finding_indices == [0]
+    assert rec.accepted_input.actions[0].reason
+    assert rec.submitted == raw
+
+    collision = {'target': refs.by_path['actions/0'], 'finding_ids': ['F001'], 'reason': 'Refine the original.',
+                 'changes': {'action_key': 'new_actions'}}
+    with pytest.raises(LocalError, match='distinct semantic key'):
+        rec.submit({'edits': [collision, *raw['edits']]})
+    with pytest.raises(OutputValidationError, match='findings from this request'):
+        rec.submit({'edits': [{**addition, 'finding_ids': ['F002']}]})
+
+
+def test_existing_unsourced_timing_stays_explicitly_unresolved_after_revision():
+    initial = MDTDraft(current_status=[{'statement': 'Sourced status.', 'p_refs': ['P0001']}],
+                       actions=[{'action_id': 'A1', 'action': 'Review original scan.', 'rationale': 'Check the original.',
+                                 'kind': 'testing', 'intent': 'consider', 'p_refs': ['P0001']}],
+                       sequence=[{'action_ids': ['A1'], 'statement': 'Discuss the assessment tomorrow.',
+                                  'source_status': 'unresolved'}])
+    refs = LocalReferences(draft=initial, revision=True)
+    finding = AuditFinding(target='sequence/0', category='evidence', severity='major',
+                           description='Timing lacks supporting evidence.', required_change='Qualify the timing.',
+                           repairable_with_current_sources=False)
+    payload = {'patient_spans': [{'id': 'P0001', 'text': 'Synthetic patient record.'}], 'evidence': [],
+               'clinical_as_of': None, 'knowledge_cutoff': None, 'draft_to_revise': refs.draft_view(initial),
+               'findings': refs.findings_view([finding])}
+    rec = CandidateRecovery('revise', DraftRevision, refs, payload, local_revision=True,
+                            validate=lambda edits: apply_revision(initial, edits))
+    revised = rec.submit({'edits': [{'target': refs.by_path['sequence/0'], 'finding_ids': ['F001'],
+                          'changes': {'statement': 'Discuss timing after reviewing the scan.'}}]})
+    assert revised.sequence[0].source_status == 'unresolved' and not revised.sequence[0].p_refs
+    assert revised.actions == initial.actions
+    with pytest.raises(OutputValidationError, match='P or E'):
+        rec.submit({'edits': [{'target': 'new_sequence', 'finding_ids': ['F001'],
+                               'changes': {'statement': 'Consider another timeline.',
+                                           'action_refs': [refs.action_labels['A1']]}}]})
 
 
 def action_replacements():

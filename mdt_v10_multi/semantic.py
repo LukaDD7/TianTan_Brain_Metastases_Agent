@@ -30,11 +30,7 @@ DUPLICATE_ACTION_IGNORED = {
     'action_key', 'action_id', 'p_refs', 'e_refs', 'pharmacy_change', 'pharmacy_match',
     'pharmacy_review_status', 'prerequisites', 'risks', 'alternatives', 'pharmacy_conditions',
 }
-INCOMPLETE_PROCEDURE = re.compile(
-    r'(?:立体定向|(?:左|右|双)(?:侧|[额顶颞枕]叶)(?:病灶)?|'
-    r'(?:开颅)?(?:手术|肿瘤|病灶)?切|(?:a )?series of)'
-)
-PENDING_IDENTITY = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
+PENDING_MEDICATION = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
 UNRECORDED_EPISODE_VALUE = re.compile(r'(?:未记录|未记载|无记录|未记录的(?:用药|药物)|not (?:recorded|documented))(?:[(:].*)?')
 
 
@@ -120,21 +116,20 @@ def _check_identity(findings, path, value, schema_fields, medications, *, proced
     if not isinstance(value, str) or any(row['path'] == _path(path) for row in findings):
         return
     name = _normalized(value).rstrip('。.!！?？').strip()
-    if not identified_name(name) or name in {'未知药物', '未知操作'} or PENDING_IDENTITY.search(name):
-        _issue(findings, 'REJECT', path, 'placeholder_content', 'Supply the full identity for this field.')
+    if not identified_name(name) or name in {'未知药物', '未知操作'}:
+        _issue(findings, 'REJECT', path, 'placeholder_content', 'Supply the identity for this field.')
     elif any(name.count(left) != name.count(right) for left, right in ('()', '[]', '{}')):
         _issue(findings, 'REJECT', path, 'incomplete_fragment', 'The name has an unmatched delimiter.')
-    elif procedure and INCOMPLETE_PROCEDURE.fullmatch(name):
-        _issue(findings, 'REJECT', path, 'incomplete_procedure_name',
-               'Supply the operation name in addition to its technique or anatomical qualifier.')
-    elif not procedure and name not in medications and any(
+    elif not procedure and medications is not None and PENDING_MEDICATION.search(name):
+        _issue(findings, 'REJECT', path, 'placeholder_content', 'Supply the medication identity for this field.')
+    elif not procedure and medications is not None and name not in medications and any(
         label.startswith(name) or label.endswith(name) for label in medications
     ):
         _issue(findings, 'REJECT', path, 'truncated_medication_name',
                'The name is only a fragment of a medication identity in the cited original record.')
 
 
-def action_identity_findings(action, *, schema_fields=('procedure', 'components', 'name'), medications=(), path=()):
+def action_identity_findings(action, *, schema_fields=('procedure', 'components', 'name'), medications=None, path=()):
     findings = []
     if action.get('procedure') is not None:
         _check_identity(findings, (*path, 'procedure'), action['procedure'], schema_fields, medications, procedure=True)

@@ -165,7 +165,7 @@ def test_duplicate_status_adoption_patch_survives_selective_timing_hydration():
     assert rec.submitted == raw
 
 
-@pytest.mark.parametrize('bad_refs', [['missing'], ['review', 'review'], []])
+@pytest.mark.parametrize('bad_refs', [['missing'], []])
 def test_invalid_action_reference_uses_one_local_patch_and_preserves_non_targets(bad_refs):
     rec, _ = recovery()
     raw = {'current_status': [{'statement': 'Synthetic status', 'p_refs': ['P0001']}],

@@ -378,7 +378,6 @@ def task_problems(task, row, catalog):
     """Evaluate only rules whose operands are independently readable."""
     provider = task.get('provider')
     terms = task.get('external_terms', [])
-    fallback = task.get('fallback_terms', [])
     if provider == 'guideline':
         ids = task.get('corpus_ids', [])
         if isinstance(ids, list) and all(isinstance(key, str) for key in ids) and set(ids) - catalog:
@@ -386,11 +385,6 @@ def task_problems(task, row, catalog):
     if provider == 'pubmed':
         if not terms:
             yield Problem((*row, 'external_terms'), 'PubMed requires controlled search terms', list[SearchTerm], row)
-        purpose = task.get('fallback_purpose')
-        if fallback and isinstance(fallback, list) and isinstance(terms, list) and all(
-                isinstance(term, str) for term in [*terms, *fallback]):
-            if not isinstance(purpose, str) or not purpose.strip() or set(fallback) >= set(terms):
-                yield Problem((*row, 'fallback_terms'), 'Fallback requires a medical purpose and a reformulation beyond adding terms; omit unused fallback with []', list[SearchTerm], row)
     if provider == 'oncokb':
         if not task.get('molecular'):
             yield Problem((*row, 'molecular'), 'OncoKB requires an explicit sourced molecular result', MolecularEvidenceQuery, row)

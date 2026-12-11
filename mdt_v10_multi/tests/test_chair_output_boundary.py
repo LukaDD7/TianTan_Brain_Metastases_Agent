@@ -43,14 +43,14 @@ def test_no_action_condition_after_provider_omission():
         recovery().submit({**synthesis(), 'no_action_reason': candidate['no_action_reason']})
 
 
-@pytest.mark.parametrize('procedure', ['活检', 'SRS', 'MRI', '左顶叶病灶切除术'])
+@pytest.mark.parametrize('procedure', ['活检', 'SRS', 'MRI', '左顶叶病灶切除术',
+                                       '开颅切除术，手术靶区有待术前影像确定', '立体定向活检（标本部位尚待评估）'])
 def test_procedure_accepts_complete_short_names(procedure):
     assert validate_semantics({'actions': [{'procedure': procedure}]})['status'] == 'PASS'
 
 
 @pytest.mark.parametrize('procedure', [
-    '立', 'X', '[', '待定', '立体定向', '左侧', 'series of', '切除（左顶叶', '活检，活检',
-    '活检待补', '左额叶病灶', '病灶切', '开颅肿瘤切',
+    '立', 'X', '[', '待定', '切除（左顶叶', '活检，活检', '未知操作',
 ])
 def test_procedure_rejects_non_names(procedure):
     result = validate_semantics({'actions': [{'procedure': procedure}]})
@@ -124,6 +124,23 @@ def test_degenerate_adopted_identity_is_scoped_to_judgment_selection(source_chan
     assert problem.path == ('actions', 1, 'adopt_judgment_key')
     assert problem.isolate == ('actions', 1)
     assert all(proposal[key] == value for key, value in source_change.items())
+
+
+@pytest.mark.parametrize('scope', ['invasive', None])
+def test_adopted_conditional_procedure_keeps_specialist_conditions(scope):
+    rec = recovery()
+    proposal = rec.binding['upstream_opinions'][1]['opinion']['proposed_actions'][0]
+    proposal.update(kind='surgery', procedure='立体定向活检，取材部位待定',
+                    prerequisites=['由术前影像和功能定位确定取材对象。'])
+    if scope:
+        proposal['pharmacy_procedure'] = scope
+    else:
+        proposal.pop('pharmacy_procedure', None)
+    draft = rec.submit(synthesis())
+    assert draft.actions[1].procedure == proposal['procedure']
+    assert draft.actions[1].prerequisites == proposal['prerequisites']
+    assert draft.actions[1].pharmacy_procedure == scope
+    assert not rec.isolated
 
 
 def test_inherited_timeline_error_has_a_terminal_source_boundary():

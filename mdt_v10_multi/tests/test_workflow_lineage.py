@@ -217,7 +217,8 @@ def test_unresolved_assessment_does_not_move_to_an_unrelated_sibling(tmp_path, m
             return {'current_status': [edit(second['target_id'], 'Only assessment B changes.', 'P0006', ids[0])]}
         elif stage == 're_review':
             prior = context['prior_findings'][1 if number == 1 else 0]
-            return {'findings': [], 'resolved_finding_ids': [prior['finding_id']]}
+            repeated = [] if number == 1 else [finding(context['draft']['current_status'][0]['target_id'], 'A', 'P0005')]
+            return {'findings': repeated, 'resolved_finding_ids': [prior['finding_id']]}
         return value
 
     gateway = WorkflowGateway(monkeypatch, inject)
@@ -225,7 +226,8 @@ def test_unresolved_assessment_does_not_move_to_an_unrelated_sibling(tmp_path, m
     assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
     for index in (1, 2):
         review = read(result, f'drafts/revisions/round_{index:03d}/review.json')
-        assert [row['target'] for row in review['unresolved_prior_findings']] == ['current_status/0']
+        assert [row['target'] for row in [*review['findings'], *review['unresolved_prior_findings']]] == ['current_status/0']
+        assert review['resolved_prior_findings'] == ([1] if index == 1 else [])
     assert result.report.status == 'complete' and result.report.decision is not None
 
 

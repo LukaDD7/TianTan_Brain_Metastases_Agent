@@ -13,7 +13,7 @@
 合并会改变决策的取证主题。`evidence_tasks` 每项选一个工具 Schema 中的 `provider`，多科会使用的同一瘤种、区室、变异或干预证据优先合为 `role=shared` 的一项。按所选分支填写参数。
 
 - `guideline` 的 `corpus_ids` 从本次目录选择。
-- `pubmed` 的 `external_terms` 从允许值选择，兼顾癌种、区室和决策问题。确有临床意义的备选检索才填 `fallback_terms` 和 `fallback_purpose`，说明放宽或替换的检索维度及其用途。仅补几个关键词无需备用检索。
+- `pubmed` 的 `external_terms` 从允许值选择，兼顾癌种、区室和决策问题。需要备用检索时，在 `fallback_terms` 选较宽或替代的控词，首查为空才执行。
 - `oncokb` 将可核对的癌种和变异写在 `molecular`，在同一任务项的 `p_refs` 绑定原文。
 
 按本次工具 Schema 的字段名和嵌套结构一次交接。

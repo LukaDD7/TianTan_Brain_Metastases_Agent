@@ -47,7 +47,8 @@ from .models import (
 PROMPTS = Path(__file__).with_name('prompts')
 LOGGER = logging.getLogger(__name__)
 PREPARATION_UNAVAILABLE = '自动准备不可用，后续角色以原始病历为依据。'
-REVISION_NOT_NEEDED = '同稿审核没有可依据现有资料修订的决策问题。'
+REVISION_NOT_NEEDED = '同稿审核没有可进入修订的决策问题。'
+EXPOSURE_LIMITATION = '实际用药暴露范围仍待核对。涉及用药启停或围操作的决策须先完成用药对账。'
 SOURCE_FACTS = (
     'P 是患者原始记录，可能相互矛盾或缺失。E 是外部证据，须核实其对本病例和拟议路径的适用性。'
     'Prepare、专科意见 S 和药学目标 RX 是可核实的线索。对改变本专业判断的内容，回查原始 P/E，'
@@ -235,6 +236,7 @@ class Run:
         self.revision_original = None
         self.last_submission = None
         self.chair_readiness = None
+        self.medication_exposure_note = None
         self.synthesis_mode = 'not_run'
         self.execution_kind = 'fresh'
         self.origin = None
@@ -569,7 +571,8 @@ class Run:
                 or self.execution_kind == 'offline_replay' or not isinstance(self.provider, StageBoyue)):
             return set()
         catalog = [{'corpus_id': row['corpus_id'], 'title': row['title']} for row in self.retrieval.catalog]
-        providers = [provider for provider in self.config.external_tools if provider in {'pubmed', 'oncokb'}]
+        providers = [provider for provider in dict.fromkeys(self.config.external_tools)
+                     if provider in {'pubmed', 'oncokb'}]
         if catalog:
             providers.append('guideline')
         if not providers:
@@ -675,6 +678,8 @@ class Run:
                    'pharmacy_checks': refs.checks_view(checks, compact=previous is None),
                    'pharmacy_targets': refs.chair_pharmacy_view(targets, opinions),
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations(original)]}
+        if self.medication_exposure_note:
+            payload['medication_exposure_note'] = self.medication_exposure_note
         if previous is None and self.supplement_evidence(stage, 'orchestrator', payload):
             payload.update(self.context())
         semantic = previous is None and self.config.chair_interface == 'semantic'
@@ -705,6 +710,11 @@ class Run:
             draft = refs.draft_view(original)
             visible_findings = refs.findings_view(findings)
             payload.update(draft_to_revise=draft, draft_sha256=digest(previous), findings=visible_findings)
+            needs_sources = [row for finding, row in zip(findings, visible_findings, strict=True)
+                             if is_revision_finding(finding) and not finding.repairable_with_current_sources]
+            if needs_sources and self.supplement_evidence(stage, 'orchestrator', {
+                    **payload, 'draft': draft, 'findings': needs_sources}):
+                payload.update(self.context())
             if historical:
                 payload['historical_input'] = '旧稿已有行动分配了本报告内 ID。补齐旧时序的行动链接，优先保留有效行动。'
 
@@ -1118,6 +1128,7 @@ class Run:
         identifier = digest(draft)
         record = review.execution
         if (record.role != 'evidence_auditor' or record.stage not in {'evidence_auditor', 're_review'}
+                or record.candidate_integrity == 'partial' or record.isolated_items
                 or record.execution_status != 'completed' or review.findings is None or record.draft_sha256 != identifier
                 or review.draft_sha256 != identifier or review.run_id != self.run_dir.name
                 or self.review_digests.get(self.review_key(record)) != digest(review)):
@@ -1132,7 +1143,7 @@ class Run:
         preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
                                      for record in self.stages)
         status = 'incomplete' if affected or preparation_failed or draft is None else 'complete'
-        limitations = []
+        limitations = [self.medication_exposure_note] if self.medication_exposure_note else []
         if affected:
             names = '、'.join(ROLE_NAMES[role] for role in sorted(affected))
             limitations.append(f'缺少{names}评估。依赖这些意见的判断需相应科室复核。')
@@ -1220,6 +1231,7 @@ class Run:
             (medication_review.status == 'extracted' and exposures)
             or (medication_review.status == prepared.medication_coverage == 'no_relevant_exposure' and not exposures)
         ))
+        self.medication_exposure_note = None if exposure_verified else EXPOSURE_LIMITATION
         checks = self.base_pharmacy_checks()
         self.write('roles/oncology_pharmacy/reconciliation.json', {'targets': self.pharmacy_targets,
                    'checks': checks, 'upstream_missing': missing_upstream,
@@ -1230,7 +1242,6 @@ class Run:
         self.chair_readiness = assess_chair_readiness(
             self.specialists, self.pharmacy_targets, checks,
             authorized_not_applicable=self.config.authorized_not_applicable_roles,
-            medication_exposure_verified=exposure_verified,
         )
         self.synthesis_mode = 'final' if self.chair_readiness.final_ready else 'provisional'
         self.write('chair_readiness.json', self.chair_readiness)

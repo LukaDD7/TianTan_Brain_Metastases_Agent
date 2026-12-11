@@ -30,6 +30,13 @@ def test_focused_pharmacy_verifies_exposure_from_original_sources(
         if stage == 'neurosurgery':
             value.pop('specialty_details')
             value.update(proposed_actions=[], decision_gaps=[])
+        if stage == 'orchestrator' and expected_verified:
+            pharmacy = next(row['opinion'] for row in context['upstream_opinions'] if row['role'] == 'oncology_pharmacy')
+            check, = pharmacy['specialty_details']['checks']
+            value['specialist_dispositions'].append({
+                'target': check['source_id'], 'disposition': 'conditional',
+                'statement': check['assessment'], 'p_refs': check['p_refs'],
+            })
         if stage == 'oncology_pharmacy':
             assert context['pharmacy_targets'] == []
             assert any(row['id'] == 'P0007' for row in context['patient_spans'])
@@ -50,14 +57,18 @@ def test_focused_pharmacy_verifies_exposure_from_original_sources(
     result = run_fixture(tmp_path, settings=settings)
     receipt = json.loads((result.run_dir / 'roles/oncology_pharmacy/reconciliation.json').read_bytes())
     assert receipt['exposure_verified'] is expected_verified
-    blocker_codes = {row.code for row in result.report.chair_readiness.blockers}
-    assert ('medication_exposure_unverified' in blocker_codes) == (not expected_verified)
+    assert not result.report.chair_readiness.blockers
+    assert result.report.synthesis_mode == 'final' and result.report.decision is not None
     if expected_verified:
         target, = receipt['targets']
         check, = receipt['checks']
         assert target['p_refs'] == ['P0007'] and check['status'] == 'unreviewed'
     else:
-        assert result.report.synthesis_mode == 'provisional' and result.report.decision is not None
+        clause = '实际用药暴露范围仍待核对'
+        assert any(clause in limitation for limitation in result.report.limitations)
+        chair_input = next(context for stage, _, context in gateway.bodies if stage == 'orchestrator')
+        assert clause in chair_input['medication_exposure_note']
+        assert clause in (result.run_dir / 'report.md').read_text()
 
 
 @pytest.mark.parametrize('model', ['deepseek-v4-pro', 'kimi-k3.1-pro'])

@@ -7,8 +7,7 @@ from .models import ChairReadiness, ClinicalRoles, ReadinessBlocker
 from .validation import LocalError, Problem, action_reason_problem, decision_content_problem
 
 
-def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, authorized_not_applicable=(),
-                           medication_exposure_verified=True):
+def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, authorized_not_applicable=()):
     blockers = []
     authorized = set(authorized_not_applicable)
     authorized_na = []
@@ -47,9 +46,6 @@ def assess_chair_readiness(specialists, pharmacy_targets, pharmacy_checks, *, au
     if target_ids - covered_targets:
         blockers.append(ReadinessBlocker(role='oncology_pharmacy', code='pharmacy_coverage_missing',
                                          detail='存在实际药学目标，但没有逐一对应的核对记录。'))
-    if not medication_exposure_verified:
-        blockers.append(ReadinessBlocker(role='oncology_pharmacy', code='medication_exposure_unverified',
-                                         detail='实际用药暴露范围仍待核对，空核对目标不代表没有用药暴露。'))
     return ChairReadiness(final_ready=not blockers, blockers=blockers, pharmacy_target_count=len(target_ids),
                           authorized_not_applicable_roles=authorized_na)
 

@@ -159,7 +159,7 @@ SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
 OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
 CHAIR_INPUT = (*SOURCES, 'prepared', 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
                'upstream_opinions', 'independent_judgments', 'pharmacy_checks', 'pharmacy_targets',
-               'upstream_isolated_items')
+               'upstream_isolated_items', 'medication_exposure_note')
 AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions', 'source_opinion_targets',
                'eligible_pharmacy_action_ids', 'corrected_assertions_repeated_in_decision', 'pharmacy_targets',
                'pharmacy_checks')
@@ -169,7 +169,7 @@ SCOPED_RE_REVIEW_INPUT = (*AUDIT_INPUT, 'prior_findings', 'revision_edits', 'dra
 PROMPT_FIELDS = {
     'supplement_evidence': (*SOURCES, 'available_guidelines', 'available_providers', 'role_task',
                             'retrieval_coverage', 'prepared', 'upstream_opinions', 'draft',
-                            'pharmacy_targets', 'pharmacy_checks', 'clinical_questions'),
+                            'pharmacy_targets', 'pharmacy_checks', 'clinical_questions', 'findings'),
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
     'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),
@@ -218,17 +218,35 @@ def evidence_handoff(item):
     return row
 
 
+def rows_with_label(value, field):
+    if isinstance(value, list):
+        for item in value:
+            yield from rows_with_label(item, field)
+    elif isinstance(value, dict):
+        if field in value:
+            yield value[field], value
+        for item in value.values():
+            yield from rows_with_label(item, field)
+
+
 def evidence_planner_view(payload):
     """Keep retrieval questions and source locators in the planning request."""
     def select(row, fields):
         return {field: row[field] for field in fields if field in row}
 
     def actions_and_gaps(section, action_field):
-        action_fields = ('action', 'kind', 'intent', 'components', 'procedure', 'p_refs', 'e_refs')
+        action_fields = ('target_id', 'action', 'kind', 'intent', 'components', 'procedure', 'p_refs', 'e_refs')
         return {action_field: [select(row, action_fields) for row in section.get(action_field, ())],
                 'decision_gaps': section.get('decision_gaps', [])}
 
     view = select(payload, ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'draft_sha256', 'clinical_questions'))
+    if findings := payload.get('findings'):
+        targets = dict(rows_with_label(payload.get('upstream_opinions', []), 'source_id'))
+        targets.update(rows_with_label(payload.get('draft', {}), 'target_id'))
+        view['findings'] = [
+            {**row, 'affected_item': targets[row['target']]} if row['target'] in targets else row
+            for row in findings
+        ]
     view['evidence'] = [select(item, ('id', 'source_type', 'title', 'locator', 'publication_date'))
                         for item in payload['evidence']]
     if 'prepared' in payload:

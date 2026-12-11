@@ -10,7 +10,7 @@ from mdt_v10.llm import OutputValidationError
 from .chair_assembly import disputed_observation
 from .contract import attached_sources, distinct_list
 from .decision import DRAFT_SECTIONS, apply_revision
-from .fields import WireModel
+from .fields import WireModel, rows_with_label
 from .interface import episode_response_views, finding_id
 from .models import DraftAssessment, DraftEdit, DraftRevision, MDTAction, MDTDraft, PatientFinding
 from .validation import INLINE_REF
@@ -20,7 +20,7 @@ class RevisionEdit(WireModel):
     target: str = Field(description='Copy an item target_id or a literal new_ key, for example new_actions.')
     finding_ids: list[str] = Field(min_length=1)
     changes: dict[str, Any] | None = Field(description='Only the changed fields. Null withdraws an existing item.')
-    reason: str = Field(min_length=1)
+    reason: str | None = Field(default=None, min_length=1, description='Additional clinical rationale, if needed.')
 
 
 class LocalRevision(WireModel):
@@ -30,16 +30,20 @@ class LocalRevision(WireModel):
 HISTORICAL_CONTEXT = ('draft', 'patient_spans', 'evidence', 'specialist_opinions', 'pharmacy')
 
 # Only used to verify and decode historical replies.
+ArchivedRevisionEdit = create_model('RevisionEdit', __base__=RevisionEdit, reason=(str, Field(min_length=1)))
+ArchivedLocalRevision = create_model(
+    'LocalRevision', __base__=WireModel, edits=(list[ArchivedRevisionEdit], Field(min_length=1)),
+)
 HistoricalLocalRevision = create_model(
     'LocalRevision', __base__=WireModel,
-    edits=(list[RevisionEdit], Field(default_factory=list)),
+    edits=(list[ArchivedRevisionEdit], Field(default_factory=list)),
     context_request=(list[Literal['patient_spans', 'evidence', 'draft', 'specialist_opinions', 'pharmacy']],
                      Field(default_factory=list, description='Request supporting context before submitting any edits.')),
 )
 
 
 def is_revision_finding(finding):
-    return finding.scope == 'decision' and finding.repairable_with_current_sources
+    return finding.scope == 'decision' and not finding.target.startswith('withdrawn/')
 
 
 class RevisionScope:
@@ -48,7 +52,9 @@ class RevisionScope:
     def __init__(self, payload, refs, *, historical_context=None):
         self.payload, self.refs = deepcopy(payload), refs
         historical = historical_context is not None
-        self.schema = HistoricalLocalRevision if historical else LocalRevision
+        self.archived_scope = historical or self.payload.get('archived_revision_scope', False)
+        self.schema = (HistoricalLocalRevision if historical
+                       else ArchivedLocalRevision if self.archived_scope else LocalRevision)
         draft = self.payload['draft_to_revise']
         for action in draft['actions']:
             risk = action.pop('pharmacy_procedure', None)
@@ -57,7 +63,8 @@ class RevisionScope:
         self.items = {row['target_id']: row for section in DRAFT_SECTIONS for row in draft[section]}
         self.additions = {f'new_{section}': section for section in DRAFT_SECTIONS}
         self.findings = [row for row in self.payload['findings'] if row['scope'] == 'decision'
-                         and row['repairable_with_current_sources']]
+                         and (row['repairable_with_current_sources'] if self.archived_scope
+                              else row['target'] in refs.by_id)]
         self.no_action = refs.by_path['no_action_reason']
         self.view = self._historical_view(historical_context) if historical else self._full_view()
 
@@ -77,13 +84,13 @@ class RevisionScope:
             **{name: self.payload[name] for name in (
                 'clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence', 'upstream_opinions',
                 'pharmacy_targets', 'pharmacy_checks', 'prepare_limitations', 'missing_opinions',
-                'upstream_isolated_items', 'synthesis_mode') if name in self.payload},
+                'upstream_isolated_items', 'synthesis_mode', 'medication_exposure_note') if name in self.payload},
         }
 
     def _historical_view(self, expanded):
         """Rebuild the archived sparse view for the specific dispatch being replayed."""
         draft = self.payload['draft_to_revise']
-        upstream = dict(_rows_with_label(self.payload['upstream_opinions'], 'source_id'))
+        upstream = dict(rows_with_label(self.payload['upstream_opinions'], 'source_id'))
         active = {row['finding_id'] for row in self.findings}
         focus = [row for row in self.payload['revision_focus'] if row['finding_id'] in active]
         items, opinions, targets, checks, associations = {}, {}, {}, {}, []
@@ -152,8 +159,10 @@ class RevisionScope:
     def request_view(self, full_wire):
         action = self.replacement_model('actions', full_wire)
         parameter, = get_args(action.model_fields['parameters'].annotation)
+        action_choices = {} if self.archived_scope else {'action_kinds': list(get_args(action.model_fields['kind'].annotation))}
         return {
             **self.view,
+            **action_choices,
             'editable_fields': {section: sorted(self.fields_for(section, full_wire)) for section in DRAFT_SECTIONS},
             'action_parameter_fields': {
                 name: {'required': field.is_required(), 'description': field.description}
@@ -205,8 +214,12 @@ class RevisionScope:
         seen, expanded, errors = set(), {}, []
         for edit in submission.edits:
             target, changes = edit.target, edit.changes
-            if not set(edit.finding_ids) <= findings or len(set(edit.finding_ids)) != len(edit.finding_ids):
+            if self.archived_scope and len(set(edit.finding_ids)) != len(edit.finding_ids):
                 errors.append(f'{target}: use distinct findings from this request')
+                continue
+            finding_ids = list(dict.fromkeys(edit.finding_ids))
+            if not set(finding_ids) <= findings:
+                errors.append(f'{target}: use findings from this request')
                 continue
             if target in seen:
                 errors.append(f'{target}: combine changes to this item in one edit')
@@ -217,7 +230,7 @@ class RevisionScope:
                 if not changes or set(changes) != {'statement'} or not changes['statement']:
                     errors.append(f'{target}: supply a changed statement')
                     continue
-                expanded.update(no_action_reason=changes['statement'], no_action_reason_finding_ids=edit.finding_ids)
+                expanded.update(no_action_reason=changes['statement'], no_action_reason_finding_ids=finding_ids)
                 continue
             original = self.items[target] if target in visible else None
             section = self.refs.by_id[target].split('/')[0] if original else self.additions.get(target)
@@ -226,6 +239,10 @@ class RevisionScope:
                 continue
             replacement = None
             if changes is not None:
+                if not self.archived_scope and section == 'actions' and changes.get('pharmacy_review_status') in get_args(
+                        MDTAction.model_fields['pharmacy_review_status'].annotation):
+                    # Older replies can echo a valid status. Pharmacy recomputes it after merging.
+                    changes = {key: val for key, val in changes.items() if key != 'pharmacy_review_status'}
                 allowed = self.fields_for(section, full_wire)
                 if extra_fields := changes.keys() - allowed:
                     keys = sorted({key if key.isascii() and key.isidentifier() and len(key) <= 48
@@ -251,22 +268,26 @@ class RevisionScope:
                         continue
                 if section == 'uncertainties':
                     replacement = replacement['value']
+            reason = edit.reason if edit.reason is not None else '已关联本次独立审核的修订要求。'
             expanded.setdefault(section, []).append({'target_id': target if original else None, 'replacement': replacement,
-                                                      'finding_ids': edit.finding_ids, 'reason': edit.reason})
+                                                      'finding_ids': finding_ids, 'reason': reason})
         if errors:
             raise OutputValidationError('; '.join(errors))
+        if self.archived_scope:
+            return expanded
+        added_actions = [edit['replacement'] for edit in expanded.get('actions', ()) if edit['target_id'] is None]
+        if len(added_actions) == 1:
+            action, = added_actions
+            key = action.get('action_key')
+            if key is None:
+                action['action_key'] = 'new_actions'
+            elif isinstance(key, str):
+                for section in ('sequence', 'decision_gaps'):
+                    for edit in expanded.get(section, ()):
+                        replacement = edit['replacement']
+                        if replacement and isinstance(refs := replacement.get('action_refs'), list):
+                            replacement['action_refs'] = [key if ref == 'new_actions' else ref for ref in refs]
         return expanded
-
-
-def _rows_with_label(value, field):
-    if isinstance(value, list):
-        for item in value:
-            yield from _rows_with_label(item, field)
-    elif isinstance(value, dict):
-        if field in value:
-            yield value[field], value
-        for item in value.values():
-            yield from _rows_with_label(item, field)
 
 
 def _sources_in(value):
@@ -285,8 +306,8 @@ def _sources_in(value):
 
 def revision_focus(draft, findings, context):
     """Place exact targets next to their dependencies using the existing request labels."""
-    rows = dict(_rows_with_label(draft, 'target_id'))
-    upstream = dict(_rows_with_label(context['upstream_opinions'], 'source_id'))
+    rows = dict(rows_with_label(draft, 'target_id'))
+    upstream = dict(rows_with_label(context['upstream_opinions'], 'source_id'))
     labeled_responses = {row['source_id']: PatientFinding.model_validate(
         {key: value for key, value in row.items() if key != 'source_id'})
         for row in episode_response_views(context) if 'source_id' in row}

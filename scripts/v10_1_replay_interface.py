@@ -340,7 +340,8 @@ def archived_revision(run, prepared, folder, ledger, position, *, request=None):
     view.synthesis_mode = 'final' if view.chair_readiness.final_ready else 'provisional'
     view.revision_reference_prefix = report_label.removesuffix('report')
     review = ReviewRecord.model_validate(prior)
-    view.evidence = archived_evidence(view, review.execution.e_refs)
+    view.evidence = archived_evidence(view, [row['id'] for row in visible['evidence']])
+    view.medication_exposure_note = visible.get('medication_exposure_note')
     context = capture(view, lambda: view.chair(prepared, previous=MDTDraft.model_validate(draft),
                                                findings=[*review.findings, *review.unresolved_prior_findings],
                                                historical='historical_input' in visible), revision_request=request or first)

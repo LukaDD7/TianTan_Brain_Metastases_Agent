@@ -179,7 +179,7 @@ class ImagingDetails(StrictModel):
 class TreatmentEpisode(StrictModel):
     treatment_line: str | None = None
     components: list[DrugComponent] = Field(default_factory=list)
-    administration_dates_as_reported: list[str] = Field(default_factory=list)
+    administration_dates_as_reported: list[str] = Field(default_factory=list, description='从 p_refs 所支持的本疗程实际给药记录逐字复制日期，保留原精度。未记录或归属不明确时用空列表。')
     responses: list[PatientFinding] = Field(default_factory=list)
     stop_reason: str | None = None
     p_refs: list[PRef] = Field(min_length=1)
@@ -353,7 +353,7 @@ SearchTerm = TypeAliasType('SearchTerm', PublicTerm | PublicPaper | Literal[
 
 
 class EvidenceQuery(StrictModel):
-    query: str = Field(min_length=1, max_length=350)
+    query: NonEmpty
     provider: Literal['guideline', 'pubmed', 'oncokb']
     corpus_ids: list[str] = Field(default_factory=list, max_length=3)
     external_terms: list[SearchTerm] = Field(default_factory=list, max_length=6)
@@ -372,6 +372,7 @@ class EvidenceQuery(StrictModel):
 
 
 class EvidenceTask(EvidenceQuery):
+    query: str = Field(min_length=1, max_length=350)
     role: ClinicalRole | Literal['shared']
 
 

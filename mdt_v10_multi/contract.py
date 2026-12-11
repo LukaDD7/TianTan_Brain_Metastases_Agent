@@ -19,7 +19,7 @@ from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA,
                      WireModel, WireNarrative, fields_for, handoff_dump)
 from .interface import finding_id
 from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, ChairStatus, ChairStatusAdoption,
-                     ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceTask, MDTAction, MDTDraft,
+                     ChairTimelineAdoption, ClinicalRoles, DraftRevision, DrugComponent, EvidenceQuery, EvidenceTask, MDTAction, MDTDraft,
                      MolecularEvidenceQuery, MolecularResult, PatientFinding, PharmacyCheck, PharmacyDetails, Preparation,
                      Procedure, RadiationDetails, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
@@ -86,7 +86,9 @@ class RequestContract:
         self.evidence = frozenset(row['id'] for row in visible['evidence'])
         self.revision_targets = None if revision_view is None else {row['target_id'] for row in visible['items']}
         self.corpora = frozenset(row['corpus_id'] for row in payload.get('available_guidelines', []))
-        findings = payload.get('prior_findings', payload.get('findings', []))
+        self.query_providers = payload.get('available_providers', TOOL_ARGUMENTS) if stage == 'supplement_evidence' else TOOL_ARGUMENTS
+        findings = (payload.get('prior_findings', payload.get('findings', []))
+                    if stage in {'revise', 're_review'} else ())
         self.action_revision = refs.action_revision
         if self.action_revision is not None and (stage != 'revise' or schema is not DraftRevision):
             raise ValueError('action replacement scope belongs to a revision request')
@@ -209,19 +211,28 @@ class RequestContract:
             return annotation
         raise TypeError('Unreviewed model-facing field type')
 
-    def _task(self):
+    def _task(self, model):
         branches = []
-        for provider, applicable in TOOL_ARGUMENTS.items():
-            names = {'provider', 'query', 'role', 'p_refs'} | applicable
-            fields = self._fields(EvidenceTask, names=names)
+        for provider in self.query_providers:
+            names = {'provider', 'query', 'role', 'p_refs'} | TOOL_ARGUMENTS[provider]
+            fields = self._fields(model, names=names)
             fields['provider'] = (Literal[provider], ...)
-            fields['role'] = (TaskRole, ...)
+            if 'role' in fields:
+                fields['role'] = (TaskRole, ...)
+            task = issubclass(model, EvidenceTask)
+            if not task:
+                query = ('本地指南检索使用简短的临床关键词。' if provider == 'guideline'
+                         else '记录这次查证要回答的临床问题。')
+                fields['query'] = (WireNarrative, Field(description=query))
             if provider == 'pubmed':
                 fields['external_terms'] = (fields['external_terms'][0], Field(min_length=1, max_length=6))
+                if not task:
+                    fields['external_terms'][1].description = '选取本次要实际提交给 PubMed 的控词，至少一项。'
             elif provider == 'oncokb':
                 fields['molecular'] = (self._model(MolecularEvidenceQuery), ...)
                 fields['p_refs'] = (distinct_list(self.domains['p_refs']), Field(min_length=1))
-            branches.append(create_model(provider.title() + 'Task', __base__=WireModel, **fields))
+            kind = 'Task' if task else 'Query'
+            branches.append(create_model(provider.title() + kind, __base__=WireModel, **fields))
         return Annotated[Union[tuple(branches)], Field(discriminator='provider')]
 
     def _model(self, model, section=None):
@@ -231,8 +242,8 @@ class RequestContract:
             bound = {'role'} if issubclass(model, SpecialistAssessment) else set()
             if any(f.is_required() and k not in allowed and k not in bound for k, f in model.model_fields.items()):
                 raise TypeError(f'Missing runtime binding for a required internal field on {model.__name__}')
-            if issubclass(model, EvidenceTask):
-                self._models[key] = self._task()
+            if issubclass(model, EvidenceQuery):
+                self._models[key] = self._task(model)
             else:
                 name = section.title().replace('_', '') + 'Edit' if section else model.__name__
                 created = create_model(name, __base__=WireModel, **self._fields(model, section=section))
@@ -339,8 +350,6 @@ class RequestContract:
                 definition.description = '仅在 difference 有正文时填写其他涉事专科的判断键，否则留空。'
             elif name == 'depends_on' and issubclass(model, (ChairAction, ChairAdoptedAction)) or name == 'action_keys' and issubclass(model, UnresolvedIssue):
                 annotation = list[SemanticKey]
-                if name == 'depends_on':
-                    definition.description = '只有明确的前置行动才填写本答复的行动键，同时在 coordination 写明顺序或触发条件。'
             elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]
                 annotation = list[self._model(item, section=name)]

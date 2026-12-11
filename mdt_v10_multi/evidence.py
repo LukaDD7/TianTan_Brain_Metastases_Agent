@@ -596,9 +596,10 @@ class RunEvidence:
         role = role or task.role
         row = self._record(role, task.provider, task.query, phase, lambda: operation(task, phase),
                            params=params, p_refs=task.p_refs, search_terms=task.external_terms if task.provider == 'pubmed' else ())
-        if task.provider == 'pubmed' and row.outcome == 'empty' and task.fallback_terms:
+        if (task.provider == 'pubmed' and row.outcome == 'empty' and task.fallback_terms
+                and set(task.fallback_terms) != set(task.external_terms)):
             alternate = task.model_copy(update={'external_terms': task.fallback_terms, 'fallback_terms': [],
-                                                'query': task.fallback_purpose, 'fallback_purpose': None})
+                                                'query': task.fallback_purpose or task.query, 'fallback_purpose': None})
             return self._task(alternate, phase, role=role)
         return row
 

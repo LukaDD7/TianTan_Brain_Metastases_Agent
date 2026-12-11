@@ -266,91 +266,73 @@ def apply_revision(initial, revision):
     return initial.model_copy(update=updates)
 
 
-def _reviewed_value(field, item, category):
-    if not isinstance(item, BaseModel):
-        return item
-    ignore = {'priority', 'action_id', 'pharmacy_change', 'source_status'}
-    if category != 'pharmacy':
-        ignore.update({'pharmacy_review_status', 'pharmacy_match'})
-    return item.model_dump(exclude=ignore)
+PHARMACY_RECEIPT_FIELDS = {'pharmacy_review_status', 'pharmacy_match'}
 
 
-def _clinical_content(value, references, path=()):
-    if isinstance(value, dict):
-        result = {}
-        for key, item in value.items():
+def _revision_content(item, references, path=()):
+    if isinstance(item, BaseModel):
+        item = item.model_dump(exclude=PHARMACY_RECEIPT_FIELDS | {
+            'priority', 'action_id', 'pharmacy_change', 'source_status',
+        })
+    if isinstance(item, dict):
+        content = {}
+        for key, value in item.items():
             if key in {'p_refs', 'e_refs'}:
-                references[(*path, key)] = set(item)
+                references[(*path, key)] = set(value)
             else:
-                result[key] = _clinical_content(item, references, (*path, key))
-        return result
-    if isinstance(value, list):
-        return [_clinical_content(item, references, (*path, i)) for i, item in enumerate(value)]
-    if isinstance(value, str):
-        return ' '.join(value.split())
-    return value
+                content[key] = _revision_content(value, references, (*path, key))
+        return content
+    if isinstance(item, list):
+        return [_revision_content(value, references, (*path, i)) for i, value in enumerate(item)]
+    return ' '.join(item.split()) if isinstance(item, str) else item
 
 
-def _substantive_change(field, before, after, category):
-    if after is None:
-        return False
-    before_refs, after_refs = {}, {}
-    former = _clinical_content(_reviewed_value(field, before, category), before_refs)
-    current = _clinical_content(_reviewed_value(field, after, category), after_refs)
-    return former != current or any(refs - before_refs.get(path, set()) for path, refs in after_refs.items())
+def _linked_revision_changes(initial, draft, edits):
+    """Return findings linked to applied additions, replacements or newly bound sources."""
+    if edits is None:
+        return {}
+    try:
+        applied = apply_revision(revision_view(initial), edits)
+    except OutputValidationError:
+        return {}
+    # Pharmacy receipts and recovery notices are produced outside the accepted edits.
+    exclude = {'actions': {'__all__': PHARMACY_RECEIPT_FIELDS}, 'unresolved_items': True}
+    if draft.model_dump(exclude=exclude) != applied.model_dump(exclude=exclude):
+        return {}
 
-
-def _edit_changes(field, before, after, edit, category):
-    if edit.index is None:
-        if edit.replacement is None:
-            return False
-        appended = _clinical_content(_reviewed_value(field, edit.replacement, category), {})
-        return all(_clinical_content(_reviewed_value(field, item, category), {}) != appended
-                   for item in before)
-    original = before[edit.index]
-    if any(not _substantive_change(field, original, item, category) for item in after):
-        return False
-    if edit.replacement is None:
-        # A withdrawn action needs a visible clinical disposition to close its finding.
-        return field != 'actions'
-    current = edit.replacement
-    if field == 'actions':
-        current = next((item for item in after if item.action_id == current.action_id), None)
-    return _substantive_change(field, original, current, category)
-
-
-def _section_changed(field, initial, draft, category):
-    before = [_reviewed_value(field, row, category) for row in getattr(initial, field)]
-    after = [_reviewed_value(field, row, category) for row in getattr(draft, field)]
-    if field == 'actions':
-        # Reordering an action list can leave every clinical proposal identical.
-        for item in before:
-            if item not in after:
-                return True
-            after.remove(item)
-        return bool(after)
-    return before != after
-
-
-def _linked_change(field, initial, draft, edits, finding_index, category, *, existing_only=False):
-    if edits is None or not _section_changed(field, initial, draft, category):
-        return False
-    before, after = getattr(initial, field), getattr(draft, field)
-    return any(finding_index in edit.finding_indices and (not existing_only or edit.index is not None)
-               and _edit_changes(field, before, after, edit, category)
-               for edit in getattr(edits, field))
-
-
-def _withdrawal_obscures_target(initial, field, index, withdrawn):
-    if not withdrawn:
-        return False
-    if field == 'report' or (field == 'actions' and not index):
-        return True
-    if field in ('sequence', 'decision_gaps'):
-        rows = getattr(initial, field)
-        affected = [rows[int(index)]] if index else rows
-        return any(withdrawn.intersection(row.action_ids) for row in affected)
-    return False
+    changed = {}
+    for field in DRAFT_SECTIONS:
+        original = getattr(initial, field)
+        section_edits = getattr(edits, field)
+        rows = getattr(applied, field)
+        next_append = len(rows) - sum(edit.index is None for edit in section_edits)
+        for edit in section_edits:
+            if edit.replacement is None:
+                continue
+            if edit.index is None:
+                position = next_append
+                next_append += 1
+            else:
+                position = _retained_row_position(edit.index, section_edits)
+            if not edit.finding_indices:
+                continue
+            after_refs = {}
+            current = _revision_content(rows[position], after_refs)
+            if edit.index is None:
+                actual_change = all(current != _revision_content(row, {}) for row in original)
+            else:
+                before_refs = {}
+                former = _revision_content(original[edit.index], before_refs)
+                actual_change = former != current or any(
+                    refs - before_refs.get(path, set()) for path, refs in after_refs.items())
+            if actual_change:
+                for index in edit.finding_indices:
+                    changed.setdefault(index, set()).add(f'{field}/{position}')
+    if (edits.no_action_reason_finding_indices and applied.no_action_reason
+            and _revision_content(applied.no_action_reason, {}) != _revision_content(initial.no_action_reason, {})):
+        for index in edits.no_action_reason_finding_indices:
+            changed.setdefault(index, set()).add('no_action_reason')
+    return changed
 
 
 def _retained_row_position(index, section_edits):
@@ -380,120 +362,63 @@ def unresolved_findings(initial, draft, prior_findings, audit, edits=None, *, re
     if not audit:
         return []
     unresolved = []
-    resolved = set(audit.resolved_prior_findings)
+    reported = set(audit.resolved_prior_findings)
     verified = verified if verified is not None else set()
     continuing = [finding for finding in audit.findings if finding.scope == 'decision']
-    corrections_reported = {(finding.target, _finding_correction(finding)) for finding in continuing}
-    observations_reported = {(finding.target, _finding_observation(finding)) for finding in continuing}
-    corrections = corrective_targets(draft)
-    new_corrections = {row.target for row in draft.specialist_dispositions
-                       if row.target in corrections and all(
-                           _substantive_change('specialist_dispositions', old, row, 'specialist_coverage')
-                           for old in initial.specialist_dispositions)}
-    reason_changed = _clinical_content(initial.no_action_reason, {}) != _clinical_content(draft.no_action_reason, {})
+    changed = _linked_revision_changes(initial, draft, edits) if reported or continuing else {}
     source_only = {finding.target for finding in audit.findings if finding.scope == 'source_opinion'}
-    action_positions = {action.action_id: position for position, action in enumerate(draft.actions)}
-    withdrawn = {action.action_id for action in initial.actions} - action_positions.keys()
     for finding_index, former in enumerate(prior_findings):
-        field, _, index = former.target.partition('/')
-        original_row = (getattr(initial, field)[int(index)]
-                        if field in DRAFT_SECTIONS and index.isdecimal()
-                        and int(index) < len(getattr(initial, field)) else None)
-        source_binding = (former.scope == 'decision' and former.category == 'evidence'
-                          and getattr(original_row, 'source_status', None) == 'unresolved')
+        if former.target.startswith('withdrawn/'):
+            unresolved.append(former)
+            continue
         if any(path == former.target or path.startswith(former.target + '/') for path in repeated):
             unresolved.append(former.model_copy(update={'scope': 'decision'}))
             continue
         if former.scope == 'source_opinion':
+            if former.target in source_only:
+                continue
             retained = any(row in initial.specialist_dispositions and row.target == former.target
                            and row.disposition in CORRECTIVE_DISPOSITIONS for row in draft.specialist_dispositions)
-            if retained or former.target in source_only:
-                if finding_index in resolved:
-                    verified.add(finding_index)
+            if retained:
                 continue
             former = former.model_copy(update={'scope': 'decision'})
-        recurrence_target = former.target
-        section_edits = getattr(edits, field, ())
-        retained_position = None
-        if index and field in DRAFT_SECTIONS:
-            original_index = int(index)
-            original = getattr(initial, field)[original_index]
-            retained_position = (action_positions.get(original.action_id) if field == 'actions' and original.action_id
-                                 else _retained_row_position(original_index, section_edits))
-            if retained_position is not None and retained_position < len(getattr(draft, field)):
-                recurrence_target = f'{field}/{retained_position}'
+
+        field, _, index = former.target.partition('/')
+        target = former.target
+        removed_target = None
+        missing_binding = False
+        withdrawal_linked = True
+        if field in DRAFT_SECTIONS and index.isdecimal() and int(index) < len(getattr(initial, field)):
+            original = getattr(initial, field)[int(index)]
+            section_edits = getattr(edits, field, ())
+            position = _retained_row_position(int(index), section_edits)
+            if position is None or position >= len(getattr(draft, field)):
+                withdrawal_linked = any(edit.index == int(index) and edit.replacement is None
+                                        and finding_index in edit.finding_indices for edit in section_edits)
+                removed_target = (f'actions/{original.action_id}'
+                                  if field == 'actions' and original.action_id else former.target)
             else:
-                retained_position = None
-        if source_binding and retained_position is not None:
-            current = getattr(draft, field)[retained_position]
-            if getattr(current, 'source_status', None) == 'unresolved':
-                unresolved.append(former.model_copy(update={'target': recurrence_target}))
-                continue
-        action_scope = not index and field in ('report', 'actions') and former.category in {'clinical_safety', 'pharmacy'}
-        allows_missing_item = former.category in {'omission', 'specialist_coverage'}
-        if _withdrawal_obscures_target(initial, field, index, withdrawn):
-            unresolved.append(_withdrawn_finding(former, former.target))
-            continue
-        if action_scope and len(initial.actions) > 1:
-            # A broad finding cannot identify which existing action a revision had to correct.
-            unresolved.append(former)
-            continue
-        if field == 'specialists':
-            handled = former.target in corrections and any(
-                _linked_change(section, initial, draft, edits, finding_index, former.category, existing_only=True)
-                for section in ('current_status', 'timeline', 'actions', 'sequence', 'specialist_differences')
-            )
-            if not handled and edits is not None:
-                handled = any(finding_index in edit.finding_indices and edit.replacement is not None
-                              and edit.replacement.target in new_corrections
-                              and (edit.replacement.target == former.target
-                                   or edit.replacement.target.startswith(former.target + '/'))
-                              for edit in edits.specialist_dispositions)
-            targets = [] if finding_index in resolved and handled else [former.target]
-        elif field == 'report':
-            sections = ('actions',) if action_scope and initial.actions else DRAFT_SECTIONS
-            changed = (edits is not None and finding_index in edits.no_action_reason_finding_indices
-                       and reason_changed) or any(
-                _linked_change(section, initial, draft, edits, finding_index, former.category,
-                               existing_only=True)
-                for section in sections)
-            targets = [] if changed and finding_index in resolved else ['report']
-        elif field == 'no_action_reason':
-            linked = edits is not None and finding_index in edits.no_action_reason_finding_indices
-            targets = [] if linked and reason_changed and finding_index in resolved else [field]
-        elif field in DRAFT_SECTIONS:
-            before, after = getattr(initial, field), getattr(draft, field)
-            if not index:
-                changed = _linked_change(field, initial, draft, edits, finding_index, former.category,
-                                         existing_only=not allows_missing_item)
-                targets = [] if changed else [field]
-            else:
-                old = before[int(index)]
-                unchanged = [f'{field}/{position}' for position, item in enumerate(after)
-                             if not _substantive_change(field, old, item, former.category)]
-                linked = any(edit.index == int(index) and finding_index in edit.finding_indices
-                             and _edit_changes(field, before, after, edit, former.category)
-                             for edit in section_edits)
-                if unchanged:
-                    targets = unchanged
-                elif linked and finding_index in resolved:
-                    targets = []
-                elif retained_position is None:
-                    target = f'actions/{old.action_id}' if field == 'actions' and old.action_id else former.target
-                    unresolved.append(_withdrawn_finding(former, target))
-                    continue
-                else:
-                    targets = [recurrence_target]
-            if not targets and finding_index not in resolved:
-                targets = [field]
-        else:
-            targets = [former.target]
-        if not targets and ((recurrence_target, _finding_correction(former)) in corrections_reported
-                            or (recurrence_target, _finding_observation(former)) in observations_reported):
-            targets = [recurrence_target]
-        if not targets:
+                target = f'{field}/{position}'
+                current = getattr(draft, field)[position]
+                missing_binding = (former.category == 'evidence'
+                                   and getattr(original, 'source_status', None) == 'unresolved'
+                                   and getattr(current, 'source_status', None) == 'unresolved')
+
+        review_targets = changed.get(finding_index, set()) | ({target} if removed_target is None else set())
+        repeated_targets = {finding.target for finding in continuing
+                            if (finding.target == 'report' or any(
+                                item == finding.target or item.startswith(finding.target + '/') for item in review_targets))
+                            and (_finding_correction(finding) == _finding_correction(former)
+                                 or _finding_observation(finding) == _finding_observation(former))}
+        if (finding_index in reported and finding_index in changed and withdrawal_linked
+                and not (missing_binding or repeated_targets)):
             verified.add(finding_index)
-        for target in targets:
+        elif removed_target is not None and withdrawal_linked and repeated_targets:
+            current_target = next(iter(repeated_targets)) if len(repeated_targets) == 1 else 'report'
+            unresolved.append(former.model_copy(update={'target': current_target}))
+        elif removed_target is not None:
+            unresolved.append(_withdrawn_finding(former, removed_target))
+        else:
             unresolved.append(former.model_copy(update={'target': target}))
     return unresolved
 

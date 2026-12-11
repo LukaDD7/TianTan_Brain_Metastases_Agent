@@ -44,7 +44,7 @@ class CoordinationEvidence(StrictModel):
 
 class CoordinatedAction(StrictModel):
     action_key: SemanticKey
-    depends_on: list[SemanticKey] = Field(default_factory=list)
+    depends_on: list[SemanticKey] = Field(default_factory=list, description='只列决定本行动启动或切换的行动键，并同时填写 coordination。可并行事项不建立依赖。')
     coordination: ChairNarrative | None = Field(default=None, description='用一句临床正文说明前置结果如何影响下一步。')
     coordination_evidence: CoordinationEvidence | None = None
 
@@ -70,7 +70,7 @@ class ChairAction(CoordinatedAction):
     risks: list[str] = Field(default_factory=list)
     alternatives: list[str] = Field(default_factory=list)
     components: list[ChairMedicationIntent] = Field(default_factory=list)
-    procedure: ChairNarrative | None = Field(default=None, description='填写会影响该决策的完整操作名称。')
+    procedure: ChairNarrative | None = Field(default=None, description='填写所讨论的操作名称。靶区、侧别或实施资格尚待确认时，在 prerequisites 交代如何确定。')
     p_refs: list[PRef] = Field(default_factory=list, description='支持本病例采取此行动的 P。')
     e_refs: list[ERef] = Field(default_factory=list, description='直接支持本行动的外部原文。')
 

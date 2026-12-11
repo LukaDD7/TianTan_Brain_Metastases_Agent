@@ -305,8 +305,10 @@ def test_re_review_resolution_indices_reject_boolean_values():
 
 
 def test_scoped_audit_issue_preserves_other_specialty_interpretations(tmp_path):
-    provider = RevisingProvider({'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S002',
-                                'repairable_with_current_sources': False}]}]})
+    provider = RevisingProvider({
+        'evidence_auditor': [{'findings': [{**MAJOR, 'target': 'S002', 'repairable_with_current_sources': False}]}],
+        're_review': [{'findings': [], 'resolved_finding_ids': []}],
+    })
     result = run_mdt(PATIENT, config(), output_root=tmp_path, provider=provider)
     assert result.report.status == 'complete' and result.report.decision is not None
     assert result.report.review_status == 'major_findings'
