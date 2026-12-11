@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 import json
 import re
 import unicodedata
@@ -243,6 +244,55 @@ def _missing_episode_value(value):
     return not identified_name(text) or UNRECORDED_EPISODE_VALUE.fullmatch(text) is not None
 
 
+def _date_in_source(value, sources):
+    token = r'(?<![\d])(?<!\d[-./])' + re.escape(_normalized(value)) + r'(?!\d|[-./]\d)'
+    return any(re.search(token, text) for text in sources)
+
+
+def bind_episode_date_spellings(candidate, patient):
+    """Restore cited date spelling for an unambiguous change in numeric padding."""
+    details = candidate.get('specialty_details')
+    episodes = details.get('episodes') if isinstance(details, dict) else None
+    if not isinstance(episodes, list):
+        return []
+    field = 'administration_dates_as_reported'
+    changes = []
+    for index, episode in enumerate(episodes):
+        if not isinstance(episode, dict):
+            continue
+        dates, refs, components = (episode.get(key) for key in (field, 'p_refs', 'components'))
+        if not (isinstance(dates, list) and isinstance(refs, list) and isinstance(components, list) and components):
+            continue
+        if not refs or any(not isinstance(ref, str) or ref not in patient for ref in refs):
+            continue
+        cited = [patient[ref] for ref in refs]
+        normalized_sources = [_normalized(text) for text in cited]
+        for position, value in enumerate(dates):
+            if not isinstance(value, str):
+                continue
+            parts = value.split('-')
+            if (len(parts) != 3 or len(parts[0]) != 4 or not all(1 <= len(part) <= 2 for part in parts[1:])
+                    or not all(part.isascii() and part.isdecimal() for part in parts)):
+                continue
+            try:
+                day = date(*map(int, parts))
+            except ValueError:
+                continue
+            if _date_in_source(value, normalized_sources):
+                continue
+            spellings = {f'{day.year:04d}-{month}-{number}'
+                         for month in {str(day.month), f'{day.month:02d}'}
+                         for number in {str(day.day), f'{day.day:02d}'}}
+            # A candidate for rebinding must be a standalone date token, not part of a label.
+            matches = {spelling for spelling in spellings if any(re.search(
+                r'(?<![\da-zA-Z])(?<![\da-zA-Z][._/-])'
+                + re.escape(spelling) + r'(?![\da-zA-Z]|[._/-][\da-zA-Z])', text) for text in cited)}
+            if len(matches) == 1:
+                actual, = matches
+                changes.append((('specialty_details', 'episodes', index, field, position), actual))
+    return changes
+
+
 def treatment_episode_problems(value, patient_spans, *, focused=False):
     """Check fields used for source lookup. Clinical attribution belongs to the specialists and auditor."""
     details = value.get('specialty_details')
@@ -278,12 +328,10 @@ def treatment_episode_problems(value, patient_spans, *, focused=False):
             continue
         refs = episode.get('p_refs')
         source_texts = [sources[ref] for ref in refs if isinstance(ref, str) and ref in sources] if isinstance(refs, list) else []
-        for date in dates:
-            if not isinstance(date, str):
+        for reported in dates:
+            if not isinstance(reported, str):
                 continue  # The wire schema diagnoses wrongly typed entries.
-            if _missing_episode_value(date) or (focused and source_texts and not any(
-                    re.search(r'(?<![\d])(?<!\d[-./])' + re.escape(_normalized(date)) + r'(?!\d|[-./]\d)', text)
-                    for text in source_texts)):
+            if _missing_episode_value(reported) or (focused and source_texts and not _date_in_source(reported, source_texts)):
                 yield Problem(date_path, 'Copy the administration dates as written in the cited passages for this course. '
                               'Use [] if the date is undocumented.', list[str], isolate=scope,
                               category='episode_source')

@@ -29,6 +29,11 @@ from scripts.v10_1_freeze_candidates import argument_sha, matches_completion, ro
 
 
 EXTERNAL_PATCH_CLOSURES = {'unavailable_patch', 'undispatched_patch', 'malformed_patch', 'truncated_patch', 'missing_tool_patch'}
+ARCHIVED_EPISODE_DATE_DESCRIPTION = '从 p_refs 所支持的本疗程实际给药记录逐字复制日期，保留原精度。未记录或归属不明确时用空列表。'
+
+
+def episode_date_property(schema):
+    return schema.get('$defs', {}).get('TreatmentEpisode', {}).get('properties', {}).get('administration_dates_as_reported', {})
 
 
 def read(path):
@@ -699,9 +704,12 @@ def replays(run, prepared, folder, entries, *, source_run=None):
             context, first_prompt = preceding[:2]
             recovery = context['recovery']
             repair = recovery.repair
+            parameters = StageBoyue(run.config, api_key='offline')._parameters(repair.schema) if repair else {}
+            if context.get('archived_episode_date_spelling') and (date_property := episode_date_property(parameters)):
+                date_property['description'] = ARCHIVED_EPISODE_DATE_DESCRIPTION
             if (repair is None or [list(p.path) for p in repair.issues] != original.get('allowed_fields')
-                    or repair.prompt(revision_base_prompt(recovery, first_prompt)) != request['prompt']
-                    or StageBoyue(run.config, api_key='offline')._parameters(repair.schema) != request['schema']):
+                or repair.prompt(revision_base_prompt(recovery, first_prompt)) != request['prompt']
+                or parameters != request['schema']):
                 raise ValueError('archived field repair scope differs from the reconstructed contract')
         elif mode == 'regenerate' and is_next:
             context, first_prompt = preceding[:2]
@@ -731,6 +739,11 @@ def replays(run, prepared, folder, entries, *, source_run=None):
         if request is not None and preceding is None and stage != 'revise':
             if payload['evidence'] != request_view(first_prompt)['evidence']:
                 raise ValueError('archived evidence view differs from the reconstructed source snapshot')
+        if stage == 'primary_oncology' and request is not None and preceding is None:
+            if episode_date_property(request['schema']).get('description') == ARCHIVED_EPISODE_DATE_DESCRIPTION:
+                # Exact indexed replay must reproduce the archived initial rejection and patch scope.
+                recovery.bind_episode_dates = False
+                context['archived_episode_date_spelling'] = True
         if stage == 'revise' and request is not None:
             visible = request_view(request['prompt'])
             expected = request_view(revision_base_prompt(recovery, context['prompt']))

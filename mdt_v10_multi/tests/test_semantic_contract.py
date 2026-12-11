@@ -216,6 +216,51 @@ def test_episode_date_can_be_documented_in_a_separate_passage():
     assert not list(treatment_episode_problems(value, spans, focused=True))
 
 
+def test_focused_episode_binds_date_padding_to_the_cited_spelling():
+    spans = [{'id': 'P0001', 'text': '2026-1-03使用虚构甲药。'},
+             {'id': 'P0002', 'text': '2026-02-04使用虚构乙药。'}]
+    recovery = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                                 {'patient_spans': spans, 'evidence': []}, focused=True)
+    raw = {'assessment': [{'statement': '病历记录两次独立给药。', 'p_refs': ['P0001', 'P0002']}],
+           'specialty_details': {'episodes': [
+               {'components': [{'name': '虚构甲药'}], 'p_refs': ['P0001'],
+                'administration_dates_as_reported': ['2026-01-03']},
+               {'components': [{'name': '虚构乙药'}], 'p_refs': ['P0002'],
+                'administration_dates_as_reported': ['2026-02-04']},
+           ]}}
+    accepted = recovery.submit(raw)
+    first, second = accepted.specialty_details.episodes
+    assert first.administration_dates_as_reported == ['2026-1-03']
+    assert first.p_refs == ['P0001']
+    assert second.model_dump(exclude_defaults=True) == raw['specialty_details']['episodes'][1]
+    assert recovery.original_candidate == raw and recovery.repair is None
+    assert recovery.attempts[0]['episode_date_spelling_bindings'] == [
+        ['specialty_details', 'episodes', 0, 'administration_dates_as_reported', 0]]
+
+
+@pytest.mark.parametrize('source_text', [
+    '2026-1月使用虚构甲药。',
+    '2026-1-04使用虚构甲药。',
+    '记录含2026-1-3与2026-1-03。',
+    '记录号为12026-1-03。',
+    '记录为2026-1-03-2。',
+    '记录号为RX2026-1-03A。',
+    '记录号为RX-2026-1-03。',
+    '记录号为2026-1-03.RX。',
+])
+def test_focused_episode_spelling_cannot_add_precision_or_choose_a_different_date(source_text):
+    spans = [{'id': 'P0001', 'text': source_text},
+             {'id': 'P0002', 'text': '2026-1-03使用虚构乙药。'}]
+    recovery = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                                 {'patient_spans': spans, 'evidence': []}, focused=True)
+    raw = {'assessment': [{'statement': '需要核实给药时间。', 'p_refs': ['P0001']}],
+           'specialty_details': {'episodes': [{'components': [{'name': '虚构甲药'}], 'p_refs': ['P0001'],
+                                              'administration_dates_as_reported': ['2026-01-03']}]}}
+    with pytest.raises(LocalError, match='Copy the administration dates as written'):
+        recovery.submit(raw)
+    assert 'episode_date_spelling_bindings' not in recovery.attempts[0]
+
+
 def test_unsupported_focused_episode_can_be_isolated_after_repair_stops():
     spans = [{'id': 'P0001', 'text': '使用虚构甲药。'}, {'id': 'P0002', 'text': '另行使用虚构乙药。'}]
     rec = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),

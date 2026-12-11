@@ -19,7 +19,7 @@ from .fields import FOCUSED_JUDGMENT_ROLES, NARRATIVE_SCHEMA, TIMING, WireModel,
 from .chair_assembly import (assemble_chair_draft, chair_binding, chair_binding_problems,
                              dependency_isolation_closure)
 from .chair_schema import ChairDisposition, ChairNarrative, ChairSynthesis
-from .semantic import documented_medication_names, treatment_episode_problems, validate_semantics
+from .semantic import bind_episode_date_spellings, documented_medication_names, treatment_episode_problems, validate_semantics
 from .content import chair_content_problems, specialist_content_problems, stage_content_problems
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
 from .decision import DRAFT_SECTIONS
@@ -323,6 +323,7 @@ class CandidateRecovery:
         self.before_request = before_request
         self.repair = None
         self.focused = focused
+        self.bind_episode_dates = focused and stage == 'primary_oncology'
         self.grouped_molecular = grouped_molecular
         self.revision_scope = (
             RevisionScope(payload, refs, historical_context=historical_revision_context) if local_revision else None
@@ -987,6 +988,11 @@ class CandidateRecovery:
                 if self.guard:
                     self.guard(candidate)
                 self.applied_repair_paths.update(tuple(path) for path in repair.applied_fields)
+            if self.bind_episode_dates and (bindings := bind_episode_date_spellings(candidate, self.patient)):
+                candidate = deepcopy(candidate)
+                for path, spelling in bindings:
+                    at(candidate, path[:-1])[path[-1]] = spelling
+                record['episode_date_spelling_bindings'] = [list(path) for path, _ in bindings]
             self.merged = candidate
             try:
                 result = self._validated(candidate)

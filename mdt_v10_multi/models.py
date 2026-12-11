@@ -179,7 +179,7 @@ class ImagingDetails(StrictModel):
 class TreatmentEpisode(StrictModel):
     treatment_line: str | None = None
     components: list[DrugComponent] = Field(default_factory=list)
-    administration_dates_as_reported: list[str] = Field(default_factory=list, description='从 p_refs 所支持的本疗程实际给药记录逐字复制日期，保留原精度。未记录或归属不明确时用空列表。')
+    administration_dates_as_reported: list[str] = Field(default_factory=list, description='所引 P 明确属于本疗程的实给日期。保留原精度，优先沿用原文写法。未记录或归属不明确时用空列表。')
     responses: list[PatientFinding] = Field(default_factory=list)
     stop_reason: str | None = None
     p_refs: list[PRef] = Field(min_length=1)
