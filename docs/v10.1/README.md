@@ -2,6 +2,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
+| [Track A 语义接口与可靠性复验](TRACK_A_SEMANTIC_INTERFACES_CN.md) | 条件性行动采纳、Finding 闭合、定向补证及冻结版复验 |
 | [Track A 首跑可靠性与自主恢复](TRACK_A_AUTONOMOUS_RECOVERY_CN.md) | 结构化接纳、传输重试、Finding 修订及统一版本十例对照 |
 | [V10.1 最小可靠性修复验证](MINIMAL_RELIABILITY_CN.md) | Case 19、21、38 定点复验、同稿发布复演及回归结果 |
 | [V10.1 临床可靠性迭代](CLINICAL_RELIABILITY_CN.md) | 证据与药学修复、真实病例结果、同稿闭环及科研稿索引 |
