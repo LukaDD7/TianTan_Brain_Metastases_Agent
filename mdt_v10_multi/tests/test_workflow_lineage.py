@@ -8,8 +8,8 @@ from mdt_v10 import http
 from mdt_v10.models import EvidenceItem
 from mdt_v10_multi import transport
 from mdt_v10_multi.fields import evidence_handoff
-from mdt_v10_multi.models import ClinicalRoles
-from mdt_v10_multi.pipeline import digest
+from mdt_v10_multi.models import AuditFinding, ClinicalRoles, MDTDraft
+from mdt_v10_multi.pipeline import _new_material_review_findings, digest
 from workflow_gateway import FIXTURES, LESION, WorkflowGateway, add_chair_target, run_fixture
 
 
@@ -410,6 +410,163 @@ def test_worse_revision_keeps_prior_draft_review_and_pharmacy_scope(tmp_path, mo
     assert [item.statement for item in imaging.specialty_details.lesions] == [LESION, withheld_statement]
     assert '独审提示事实待核 · ' + LESION not in rendered
     assert run.report.status == 'complete' and run.report.decision is not None
+
+
+def test_re_review_finding_on_unchanged_action_is_carried_to_another_revision(tmp_path, monkeypatch):
+    def copy_action(action):
+        allowed = ('action', 'rationale', 'kind', 'intent', 'priority', 'prerequisites', 'risks',
+                   'alternatives', 'p_refs', 'e_refs', 'components', 'procedure',
+                   'pharmacy_conditions', 'parameters')
+        return {field: action[field] for field in allowed if field in action}
+
+    def inject(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['actions'][0]['e_refs'] = [context['evidence'][0]['id']]
+            value['actions'].append({
+                'action_key': 'second_step', 'action': '核对合成用药资料',
+                'rationale': '确认已有记录。', 'kind': 'testing', 'intent': 'consider',
+                'p_refs': ['P0006'],
+            })
+        elif stage == 'evidence_auditor':
+            target = context['draft']['actions'][1]['target_id']
+            return {'findings': [{
+                'severity': 'minor', 'category': 'evidence', 'target': target,
+                'description': '合成次要行动缺少外部依据。',
+                'required_change': '为该行动补充可见的适用外部依据。',
+                'p_refs': ['P0006'], 'repairable_with_current_sources': True,
+            }]}
+        elif stage == 'revise' and number == 1:
+            action = context['draft_to_revise']['actions'][1]
+            replacement = copy_action(action)
+            replacement['e_refs'] = [context['evidence'][0]['id']]
+            return {'actions': [{
+                'target_id': action['target_id'], 'replacement': replacement,
+                'reason': '补入已提供的外部依据。',
+                'finding_ids': [context['findings'][0]['finding_id']],
+            }]}
+        elif stage == 're_review' and number == 1:
+            target = context['draft']['actions'][0]['target_id']
+            return {
+                'findings': [{
+                    'severity': 'major', 'category': 'clinical_safety', 'target': target,
+                    'description': '合成首要行动缺少实施前提。',
+                    'required_change': '补充行动开始前需要核实的条件。',
+                    'p_refs': ['P0004', 'P0005'], 'e_refs': [context['evidence'][0]['id']],
+                    'repairable_with_current_sources': True,
+                }],
+                'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+            }
+        elif stage == 'revise' and number == 2:
+            action = context['draft_to_revise']['actions'][0]
+            finding, = context['findings']
+            replacement = copy_action(action)
+            replacement['prerequisites'] = [*replacement.get('prerequisites', []),
+                                            '先核实合成的实施条件。']
+            return {'actions': [{
+                'target_id': action['target_id'], 'replacement': replacement,
+                'reason': '核实新提出的行动条件。', 'finding_ids': [finding['finding_id']],
+            }]}
+        elif stage == 're_review' and number == 2:
+            return {'findings': [], 'resolved_finding_ids': [context['prior_findings'][0]['finding_id']]}
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    run = run_fixture(tmp_path)
+
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 2
+    rounds = read(run, 'drafts/revision_rounds.json')
+    assert rounds[0]['new_findings_on_unchanged_actions'][0]['target'] == 'actions/0'
+    assert [row['status'] for row in rounds] == ['reviewed', 'reviewed']
+    selected = read(run, 'drafts/revision.json')
+    assert selected['actions'][0]['action_id'] == 'A1'
+    assert selected['actions'][0]['prerequisites'] == ['先核实合成的实施条件。']
+    assert run.report.selected_draft_sha256 == digest(selected)
+    assert run.report.selected_review_stage == 're_review'
+    assert run.report.review_status == 'reviewed'
+
+
+def test_review_finding_signature_ignores_description_and_reference_order():
+    draft = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{
+            'action_id': 'A1', 'action': 'Review a synthetic plan.', 'rationale': 'Check its source.',
+            'kind': 'testing', 'intent': 'conditional', 'p_refs': ['P0001', 'P0002'],
+        }],
+    })
+    previous = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/0',
+        description='The plan needs a condition.', required_change='Add the clinical prerequisite.',
+        p_refs=['P0001', 'P0002'], e_refs=['E0001'], repairable_with_current_sources=True,
+    )
+    restated = previous.model_copy(update={
+        'description': 'A paraphrase of the same concern.', 'p_refs': ['P0002', 'P0001'],
+        'e_refs': ['E0001'],
+    })
+
+    new_findings, carried = _new_material_review_findings([previous], [restated], draft, draft)
+
+    assert new_findings == []
+    assert carried == []
+
+
+def test_review_finding_signature_keeps_different_source_bindings_distinct():
+    draft = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [{
+            'action_id': 'A1', 'action': 'Review a synthetic plan.', 'rationale': 'Check its source.',
+            'kind': 'testing', 'intent': 'conditional', 'p_refs': ['P0001', 'P0002'],
+        }],
+    })
+    previous = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/0',
+        description='The plan needs a neurological condition.', required_change='Add the clinical prerequisite.',
+        p_refs=['P0001'], e_refs=['E0001'], repairable_with_current_sources=True,
+    )
+    different_source = previous.model_copy(update={
+        'description': 'The plan needs a renal condition.', 'p_refs': ['P0002'], 'e_refs': ['E0002'],
+    })
+
+    new_findings, carried = _new_material_review_findings([previous], [different_source], draft, draft)
+
+    assert new_findings == [different_source]
+    assert carried == []
+
+
+def test_one_unchanged_action_finding_does_not_carry_another_changed_action_finding():
+    previous = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [
+            {'action_id': 'A1', 'action': 'Review one synthetic plan.', 'rationale': 'Check its source.',
+             'kind': 'testing', 'intent': 'conditional', 'p_refs': ['P0001']},
+            {'action_id': 'A2', 'action': 'Review another synthetic plan.', 'rationale': 'Check its source.',
+             'kind': 'testing', 'intent': 'conditional', 'p_refs': ['P0002']},
+        ],
+    })
+    candidate = previous.model_copy(update={'actions': [
+        previous.actions[0],
+        previous.actions[1].model_copy(update={'rationale': 'The revised synthetic rationale.'}),
+    ]})
+    old = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/1',
+        description='The second plan needs review.', required_change='Add a condition to the second plan.',
+        p_refs=['P0002'], repairable_with_current_sources=True,
+    )
+    on_unchanged = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/0',
+        description='The first plan needs review.', required_change='Add a condition to the first plan.',
+        p_refs=['P0001'], repairable_with_current_sources=True,
+    )
+    on_changed = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/1',
+        description='The revised second plan has a new defect.', required_change='Correct the changed second plan.',
+        p_refs=['P0002'], repairable_with_current_sources=True,
+    )
+
+    new_findings, carried = _new_material_review_findings([old], [on_unchanged, on_changed], previous, candidate)
+
+    assert new_findings == [on_unchanged, on_changed]
+    assert carried == [on_unchanged]
+    assert len(carried) != len(new_findings)
 
 
 @pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation', 'restated_issue'])

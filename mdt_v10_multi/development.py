@@ -549,7 +549,8 @@ class ReplayRun(Run):
                     'original_reply_sha256': digest(reply), 'original_attempt': self.replay_attempt,
                     'structured_format': parsed.format, 'structured_error': parsed.error,
                     'wire_schema_matches': wire == request['schema'],
-                    'validation_attempts': recovery.attempts, 'rejection_reason': detail})
+                    'validation_attempts': recovery.attempts, 'normalizations': recovery.normalizations,
+                    'rejection_reason': detail})
         if output is not None:
             self.last_submission = recovery.accepted_input
             self.write(f'roles/{stage}/output.json', output)

@@ -40,7 +40,7 @@ from .safety import (
 from .transport import TransportFailure
 from .models import (
     AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, EvidencePlan, Foundation, Local, MDTDraft, MDTReport,
-    PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
+    MedicationCoverage, PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun, TreatmentEpisode,
 )
 
@@ -61,6 +61,82 @@ SOURCE_FACTS = (
     '接口提供 parameters 且确需拟执行量值时，保留适用证据支持的原单位和区间。'
     '量值待定时写明核对资料及其影响的决策。'
 )
+
+
+def _review_finding_signature(finding, draft):
+    target = finding.target
+    parts = target.split('/')
+    if len(parts) == 2 and parts[0] == 'actions':
+        token = parts[1]
+        if token.isdecimal():
+            position = int(token)
+            action = draft.actions[position] if position < len(draft.actions) else None
+        else:
+            action = next((item for item in draft.actions if item.action_id == token), None)
+        if action is not None and action.action_id:
+            target = ('actions', action.action_id)
+    return (target, finding.severity, finding.scope, finding.category,
+            ' '.join(finding.required_change.split()), frozenset(finding.p_refs),
+            frozenset(finding.e_refs))
+
+
+def _finding_matches_unchanged_action(finding, previous, candidate):
+    """Match a same-draft review finding to a retained, byte-for-byte unchanged action."""
+    parts = finding.target.split('/')
+    if len(parts) != 2 or parts[0] != 'actions':
+        return False
+
+    token = parts[1]
+    current_actions = candidate.actions
+    if token.isdecimal():
+        position = int(token)
+        if position >= len(current_actions):
+            return False
+        current = current_actions[position]
+    else:
+        current = next((item for item in current_actions if item.action_id == token), None)
+        if current is None:
+            return False
+
+    if not current.action_id:
+        return False
+    original = next((item for item in previous.actions if item.action_id == current.action_id), None)
+    if original is None or original.model_dump(mode='json', exclude={'action_id'}) != current.model_dump(
+            mode='json', exclude={'action_id'}):
+        return False
+
+    cited_patient = set(finding.p_refs)
+    cited_evidence = set(finding.e_refs)
+    return bool(cited_patient or cited_evidence) and cited_patient <= set(current.p_refs) \
+        and cited_evidence <= set(current.e_refs)
+
+
+def _new_material_review_findings(previous_findings, revised_findings, previous, candidate):
+    previous_signatures = {_review_finding_signature(item, previous) for item in previous_findings}
+    new_findings = [item for item in revised_findings
+                    if _review_finding_signature(item, candidate) not in previous_signatures]
+    carried = [item for item in new_findings if _finding_matches_unchanged_action(item, previous, candidate)]
+    return new_findings, carried
+
+
+def medication_coverage_problem(details, effective_targets):
+    coverage = details.medication_coverage
+    if coverage is None:
+        return None
+    status = coverage.status
+    exposures = any(target.kind == 'actual_medication' for target in effective_targets)
+    gaps = any(row.entry_kind == 'information_gap' for row in details.reconciled_medications)
+    if status == 'extracted' and not exposures:
+        reason = ('No actual medication exposure target was assembled from the sourced records. '
+                  'Use insufficient_information when the submitted information_gap leaves exposure scope unresolved, '
+                  'or no_relevant_exposure only when the record supports that conclusion.')
+    elif status == 'no_relevant_exposure' and (exposures or gaps):
+        reason = ('Align this status with the medication exposure targets assembled from sourced patient records. '
+                  'Use extracted when a relevant medication exposure is established, or '
+                  'insufficient_information when the record leaves the exposure scope unresolved.')
+    else:
+        return None
+    return Problem(('specialty_details', 'medication_coverage', 'status'), reason, MedicationCoverage)
 
 
 def _json_value(value):
@@ -533,6 +609,7 @@ class Run:
                        'validation_attempts': recovery.attempts, 'final_status': status,
                        'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {},
                        'provenance': getattr(recovery, 'provenance', {}) if output is not None else {},
+                       'normalizations': recovery.normalizations,
                        **({'patch_admission_denial': suppressed_patch} if suppressed_patch else {}),
                        **({'adopted_from': assembly.adopted_from} if assembly else {})})
             if isinstance(self.provider, StageBoyue):
@@ -624,11 +701,9 @@ class Run:
             if opinion.execution_status == 'completed' and details.reconciled_medications:
                 effective_targets, details.checks = supplement_reconciliation(
                     prepared, upstream, details, self.pharmacy_targets, {item.id: item for item in evidence})
-            if self.config.upstream_interface == 'focused' and details.medication_coverage:
-                status = details.medication_coverage.status
-                exposures = any(target.kind == 'actual_medication' for target in effective_targets)
-                if (status == 'extracted' and not exposures) or (status == 'no_relevant_exposure' and exposures):
-                    raise OutputValidationError('reconcile medication exposure coverage with the sourced exposure records')
+            if self.config.upstream_interface == 'focused':
+                if problem := medication_coverage_problem(details, effective_targets):
+                    raise LocalError(problem)
             return opinion
 
         check = validate_opinion
@@ -1091,6 +1166,16 @@ class Run:
                                                            if is_revision_finding(findings[i])])
                     new_issues = issues - previous_issues
                     revisited = finding_topics(new_issues) & finding_topics(seen_issues)
+                    new_material_findings, carried_findings = _new_material_review_findings(
+                        before, after, draft, revision)
+                    carried_review_knowledge = (
+                        bool(new_material_findings)
+                        and len(carried_findings) == len(new_material_findings)
+                        and risk[2] <= old_risk[2]
+                        and risk[0] - old_risk[0] <= sum(item.severity == 'critical' for item in carried_findings)
+                        and risk[1] - old_risk[1] <= len(finding_issue_keys(
+                            revised_keys, carried_findings) - finding_issue_keys(row_keys, before))
+                    )
                     advancing = risk < old_risk or (
                         risk == old_risk and bool(closed - issues)
                         and new_issues.isdisjoint(seen_issues)
@@ -1099,16 +1184,22 @@ class Run:
                         # Allow a distinct correction on the same row. Repeated restatements
                         # need an audited reduction in unresolved issues to extend the loop.
                         revisited_topics.update(revisited)
-                    if risk <= old_risk:
+                    if risk <= old_risk or carried_review_knowledge:
                         if len(rounds) > 1:
                             self.write('drafts/revision.json', revision)
                             self.write('drafts/revision_review.json', reassessment)
+                        if carried_review_knowledge:
+                            receipt['new_findings_on_unchanged_actions'] = [
+                                {'target': item.target, 'p_refs': item.p_refs, 'e_refs': item.e_refs}
+                                for item in carried_findings]
                         seen_issues.update(issues)
                         draft, review, row_keys = revision, reassessment, revised_keys
                         pending = next_pending
-                        receipt['status'] = 'reviewed' if advancing or not observe else 'reviewed_without_progress'
+                        receipt['status'] = ('reviewed' if advancing or carried_review_knowledge or not observe
+                                             else 'reviewed_without_progress')
                         self.write('drafts/revision_rounds.json', rounds)
-                        if observe and advancing:
+                        if ((carried_review_knowledge and self.budget.can_reserve(recovery))
+                                or observe and advancing):
                             continue
                         break
                     receipt['status'] = 'reviewed_without_progress'

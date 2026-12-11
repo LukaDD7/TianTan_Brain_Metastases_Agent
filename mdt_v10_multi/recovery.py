@@ -1,6 +1,7 @@
 """Recover typed fields relative to the preceding candidate and its original request."""
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -24,10 +25,21 @@ from .content import chair_content_problems, specialist_content_problems, stage_
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
 from .decision import DRAFT_SECTIONS
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceQuery, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
-                     ObservationTiming, PatientFinding, TOOL_ARGUMENTS, TreatmentEpisode)
+                     ObservationTiming, PatientFinding, PharmacyDetails, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
 from .scoped_revision import RevisionScope
 from .transport import decode_json
+
+
+def _json_object_without_duplicate_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f'duplicate JSON object key: {key}')
+        value[key] = item
+    return value
+
+
 from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
                          action_reason_problem, bind_molecular_result_excerpt, decision_content_problem,
                          dependent_edit_problem, disposition_problems, location, molecular_result_problems,
@@ -335,6 +347,7 @@ class CandidateRecovery:
         self.evidence = {row['id']: row for row in payload['evidence']}
         self.findings = self.contract.findings
         self.action_mapping = {}
+        self.normalizations = []
 
     @property
     def request_schema(self):
@@ -367,6 +380,22 @@ class CandidateRecovery:
     def _semantic_input(self, candidate):
         """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
         value = deepcopy(candidate)
+        if self.stage == 'oncology_pharmacy' and isinstance(value.get('specialty_details'), str):
+            encoded_details = value['specialty_details']
+            try:
+                parsed_details = json.loads(encoded_details, object_pairs_hook=_json_object_without_duplicate_keys)
+                PharmacyDetails.model_validate(parsed_details)
+            except (TypeError, ValueError, ValidationError):
+                pass
+            else:
+                value['specialty_details'] = parsed_details
+                normalization = {
+                    'path': ['specialty_details'],
+                    'operation': 'json_object_string_to_schema_object',
+                    'original_sha256': hashlib.sha256(encoded_details.encode('utf-8')).hexdigest(),
+                }
+                if normalization not in self.normalizations:
+                    self.normalizations.append(normalization)
         if self.stage in ClinicalRoles:
             value.pop('role', None)  # submit already checked the claimed role
             if 'execution_status' in value:

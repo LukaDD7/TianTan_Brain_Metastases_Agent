@@ -26,6 +26,84 @@ def boundary(stage, schema, refs=None, **extra):
     return CandidateRecovery(stage, schema, refs or LocalReferences(), payload)
 
 
+def test_pharmacy_json_object_string_is_normalized_only_when_it_matches_the_schema():
+    rec = boundary('oncology_pharmacy', PharmacyAssessment)
+    encoded = json.dumps({'reconciled_medications': [], 'checks': []})
+    normalized = rec._semantic_input({'specialty_details': encoded})
+    assert normalized['specialty_details'] == {'reconciled_medications': [], 'checks': []}
+    assert rec.normalizations[0]['path'] == ['specialty_details']
+    assert rec.normalizations[0]['operation'] == 'json_object_string_to_schema_object'
+    assert len(rec.normalizations[0]['original_sha256']) == 64
+
+    invalid = json.dumps({'reconciled_medications': [], 'unreviewed_extra': 'must stay visible'})
+    preserved = rec._semantic_input({'specialty_details': invalid})
+    assert preserved['specialty_details'] == invalid
+    assert len(rec.normalizations) == 1
+
+    valid_prefix_with_trailing_fields = encoded + ', "assessment": ["keep this clinical content"]'
+    preserved = rec._semantic_input({'specialty_details': valid_prefix_with_trailing_fields})
+    assert preserved['specialty_details'] == valid_prefix_with_trailing_fields
+    assert len(rec.normalizations) == 1
+
+
+@pytest.mark.parametrize('encoded', [
+    '{"reconciled_medications":[{"component":{"name":"Drug A"}}],'
+    '"reconciled_medications":[],"checks":[]}',
+    '{"reconciled_medications":[{"component":{"name":"Drug A","name":"Drug B"}}],"checks":[]}',
+])
+def test_pharmacy_json_object_string_with_duplicate_keys_is_preserved(encoded):
+    rec = boundary('oncology_pharmacy', PharmacyAssessment)
+
+    normalized = rec._semantic_input({'specialty_details': encoded})
+
+    assert normalized['specialty_details'] == encoded
+    assert rec.normalizations == []
+
+
+@pytest.mark.parametrize('initial_status', ['extracted', 'no_relevant_exposure'])
+def test_pharmacy_coverage_conflict_repairs_the_status_field_in_place(initial_status):
+    from mdt_v10_multi.pipeline import medication_coverage_problem
+
+    targets = []
+
+    def validate(opinion):
+        if problem := medication_coverage_problem(opinion.specialty_details, targets):
+            raise LocalError(problem)
+        return opinion
+
+    rec = CandidateRecovery(
+        'oncology_pharmacy', PharmacyAssessment, LocalReferences(),
+        {'patient_spans': [{'id': 'P0001', 'text': 'A source records a prior regimen with no identifiable components.'}],
+         'evidence': [], 'pharmacy_targets': [], 'upstream_opinions': []},
+        focused=True, validate=validate,
+    )
+    candidate = {
+        'applicability': 'applicable',
+        'specialty_details': {
+            'reconciled_medications': [{
+                'component': {'name': 'Unspecified historical treatment'},
+                'status': 'historical', 'actual_use': 'The source does not identify the regimen components.',
+                'p_refs': ['P0001'], 'entry_kind': 'information_gap',
+            }],
+            'checks': [],
+            'medication_coverage': {
+                'status': initial_status, 'statement': 'A prior regimen was recorded.', 'p_refs': ['P0001'],
+            },
+        },
+    }
+
+    with pytest.raises(LocalError) as rejected:
+        rec.submit(candidate)
+
+    assert [problem.path for problem in rejected.value.problems] == [
+        ('specialty_details', 'medication_coverage', 'status')]
+    fixed = rec.submit({'edit_1': 'insufficient_information'}, repair=rec.repair, last=True)
+    assert fixed.specialty_details.medication_coverage.status == 'insufficient_information'
+    assert fixed.specialty_details.reconciled_medications[0].entry_kind == 'information_gap'
+    assert rec.attempts[-1]['applied_fields'] == [
+        ['specialty_details', 'medication_coverage', 'status']]
+
+
 def test_first_repair_collects_24_bad_references_and_linked_date_without_rewriting_siblings():
     targets = [PharmacyTarget(id=f'local/{i}', kind='procedure', context='Fixture', p_refs=['P0001'])
                for i in range(24)]
