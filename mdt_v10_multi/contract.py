@@ -77,6 +77,11 @@ class RequestContract:
             raise TypeError(f"Unreviewed stage/schema pairing: {stage}, {schema.__name__}")
         self.stage = stage
         self.focused = focused
+        self.specialist_role = None
+        if stage == 'supplement_evidence' and payload.get('role_task') is not None:
+            specialist_role = payload['role_task']
+            if specialist_role in ClinicalRoles:
+                self.specialist_role = specialist_role
         self.grouped_molecular = focused and stage == 'molecular_pathology' and grouped_molecular
         self.legacy_chair = legacy_chair
         self.paths = dict(refs.by_id)
@@ -170,6 +175,9 @@ class RequestContract:
         self._models = {}
         self.schema = self.action_revision.wire_model(self) if self.action_revision else self._model(schema)
 
+    def _projection_stage(self):
+        return self.specialist_role or self.stage
+
     def validate_sources(self, value, *, check_duplicates=True):
         visible = handoff_dump(value) if isinstance(value, BaseModel) else value
         validate_refs(visible, self.patient, self.evidence, patient_text=self.patient_text,
@@ -248,7 +256,7 @@ class RequestContract:
                 name = section.title().replace('_', '') + 'Edit' if section else model.__name__
                 created = create_model(name, __base__=WireModel, **self._fields(model, section=section))
                 if (issubclass(model, AssessmentItem) and not issubclass(model, ChairStatus)
-                        and not (self.focused and self.stage in FOCUSED_JUDGMENT_ROLES)):
+                        and not (self.focused and self._projection_stage() in FOCUSED_JUDGMENT_ROLES)):
                     created.model_config = ConfigDict(extra='forbid', json_schema_extra=require_assessment_source)
                 self._models[key] = created
         return self._models[key]
@@ -260,6 +268,7 @@ class RequestContract:
             narratives.add('replacement')
         allowed = fields_for(model, OUTPUT)
         required = set()
+        projection_stage = self._projection_stage()
         if self.focused and model is Preparation:
             allowed = (*allowed, 'medication_coverage')
             required.update(allowed)
@@ -268,28 +277,28 @@ class RequestContract:
             required.add('assessment')
         elif self.grouped_molecular and model is PatientFinding:
             allowed = ('p_refs',)
-        elif self.focused and issubclass(model, SpecialistAssessment) and self.stage in FOCUSED_JUDGMENT_ROLES:
+        elif self.focused and issubclass(model, SpecialistAssessment) and projection_stage in FOCUSED_JUDGMENT_ROLES:
             duplicates = {'patient_findings'}
             required.add('assessment')
-            if self.stage == 'neurosurgery':
+            if projection_stage == 'neurosurgery':
                 duplicates.update(('specialty_details', 'evidence_uses'))
                 required.update(('proposed_actions', 'decision_gaps'))
-            elif self.stage == 'radiation' or not self.evidence:
+            elif projection_stage == 'radiation' or not self.evidence:
                 duplicates.add('evidence_uses')
             allowed = tuple(name for name in allowed if name not in duplicates)
-        elif self.focused and self.stage == 'oncology_pharmacy':
+        elif self.focused and projection_stage == 'oncology_pharmacy':
             if issubclass(model, SpecialistAssessment):
                 allowed = ('execution_status', 'specialty_details', 'decision_gaps', 'limitations')
             elif model is PharmacyDetails:
                 # Safety reasoning is attached to each checked exposure, regimen or procedure.
                 allowed = ('medication_coverage', 'reconciled_medications', 'checks')
                 required = set(allowed)
-        elif self.focused and self.stage == 'radiation' and model is RadiationDetails:
+        elif self.focused and projection_stage == 'radiation' and model is RadiationDetails:
             allowed = ('prior_irradiation',)
         elif self.focused and model is MolecularResult:
             allowed = tuple(name for name in allowed if name not in MOLECULAR_RESULT_RUNTIME_FIELDS)
             required.add('alteration')
-        if self.focused and self.stage in ClinicalRoles and not self.evidence:
+        if self.focused and projection_stage in ClinicalRoles and not self.evidence:
             if issubclass(model, SpecialistAssessment):
                 allowed = tuple(name for name in allowed if name != 'evidence_uses')
             elif model is ActionProposal:
@@ -301,7 +310,7 @@ class RequestContract:
             if field.alias or field.validation_alias or field.serialization_alias:
                 raise TypeError(f'Unreviewed field alias on {model.__name__}.{name}')
             definition = copy(field)
-            if name == 'execution_status' and self.stage in ClinicalRoles:
+            if name == 'execution_status' and projection_stage in ClinicalRoles:
                 name, annotation = 'applicability', Literal['applicable', 'not_applicable']
                 definition = Field(default='applicable', description='Clinical applicability of this specialty.')
             elif name in ('p_refs', 'e_refs', 'corpus_ids', 'confirmed_pharmacy_actions'):
@@ -317,11 +326,11 @@ class RequestContract:
                     annotation = Annotated[annotation, Field(max_length=0)]
                     definition.description = 'This draft has no eligible pharmacy actions. Omit this field or return [].'
                 elif name in ('p_refs', 'e_refs') and (
-                        self.stage == 'revise' or self.focused and self.stage in ClinicalRoles):
+                        self.stage == 'revise' or self.focused and projection_stage in ClinicalRoles):
                     size = len(self.patient if name == 'p_refs' else self.evidence)
                     annotation = Annotated[annotation, Field(max_length=size)]
                 if (model is AssessmentItem and name == 'p_refs' and self.focused
-                        and self.stage in FOCUSED_JUDGMENT_ROLES):
+                        and projection_stage in FOCUSED_JUDGMENT_ROLES):
                     definition = Field(min_length=1)
             elif issubclass(model, TreatmentEpisode) and name == 'components':
                 component = self._fields(DrugComponent)
@@ -331,7 +340,7 @@ class RequestContract:
                 annotation = Literal['positive', 'negative', 'pending', 'not_documented', 'not_performed',
                                      'uncertain', 'unavailable']
                 definition.description = 'Distinguish documented results, explicit non-performance, and absence of documentation.'
-            elif self.focused and self.stage == 'molecular_pathology' and model is PatientFinding and name == 'statement':
+            elif self.focused and projection_stage == 'molecular_pathology' and model is PatientFinding and name == 'statement':
                 annotation = WireNarrative | None
                 definition = Field(default=None, description='Sourced clinical observation. Omit to retain the complete original text of the cited report lines.')
             elif name == 'actions' and issubclass(model, ChairSynthesis):

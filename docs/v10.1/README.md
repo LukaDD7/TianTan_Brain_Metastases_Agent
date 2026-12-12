@@ -4,6 +4,7 @@
 | --- | --- |
 | [Track A 首跑可靠性与自主恢复](TRACK_A_AUTONOMOUS_RECOVERY_CN.md) | 结构化接纳、传输重试、Finding 修订及统一版本十例对照 |
 | [Track A 可靠性修复跟进](TRACK_A_RELIABILITY_FOLLOWUP_CN.md) | Case 26 药学覆盖、Case 34 疗程语义、Case 40 审核知识连续性及本轮升版判断 |
+| [Track A 解耦效率实验](TRACK_A_EFFICIENCY_EXPERIMENTS_CN.md) | 主动补证、上下文投影、病例内并行及固定证据与自主检索的对照口径 |
 | [V10.1 最小可靠性修复验证](MINIMAL_RELIABILITY_CN.md) | Case 19、21、38 定点复验、同稿发布复演及回归结果 |
 | [V10.1 临床可靠性迭代](CLINICAL_RELIABILITY_CN.md) | 证据与药学修复、真实病例结果、同稿闭环及科研稿索引 |
 | [V10.1 开发运行与真实复验](DEVELOPMENT_LOOP_CN.md) | 接口诊断、合成交接、修复和验收状态 |

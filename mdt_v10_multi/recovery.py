@@ -335,7 +335,6 @@ class CandidateRecovery:
         self.before_request = before_request
         self.repair = None
         self.focused = focused
-        self.bind_episode_dates = focused and stage == 'primary_oncology'
         self.grouped_molecular = grouped_molecular
         self.revision_scope = (
             RevisionScope(payload, refs, historical_context=historical_revision_context) if local_revision else None
@@ -343,6 +342,10 @@ class CandidateRecovery:
         view = self.revision_scope.view if self.revision_scope is not None else None
         self.contract = RequestContract(stage, schema, refs, payload, focused=focused,
                                         revision_view=view, grouped_molecular=grouped_molecular)
+        self.specialist_role = self.contract.specialist_role
+        self.bind_episode_dates = focused and (
+            stage == 'primary_oncology' or self.specialist_role == 'primary_oncology'
+        )
         self.patient = {row['id']: row['text'] for row in payload['patient_spans'] if 'text' in row}
         self.evidence = {row['id']: row for row in payload['evidence']}
         self.findings = self.contract.findings
@@ -380,33 +383,37 @@ class CandidateRecovery:
     def _semantic_input(self, candidate):
         """Narrow backwards-compatible spellings. Keep the authentic response in the receipt."""
         value = deepcopy(candidate)
-        if self.stage == 'oncology_pharmacy' and isinstance(value.get('specialty_details'), str):
-            encoded_details = value['specialty_details']
+        specialist = value if self.stage in ClinicalRoles else value.get('assessment')
+        specialist_role = self.stage if self.stage in ClinicalRoles else self.specialist_role
+        if specialist_role == 'oncology_pharmacy' and isinstance(specialist, dict) \
+                and isinstance(specialist.get('specialty_details'), str):
+            encoded_details = specialist['specialty_details']
             try:
                 parsed_details = json.loads(encoded_details, object_pairs_hook=_json_object_without_duplicate_keys)
                 PharmacyDetails.model_validate(parsed_details)
             except (TypeError, ValueError, ValidationError):
                 pass
             else:
-                value['specialty_details'] = parsed_details
+                specialist['specialty_details'] = parsed_details
                 normalization = {
-                    'path': ['specialty_details'],
+                    'path': (['specialty_details'] if self.stage in ClinicalRoles
+                             else ['assessment', 'specialty_details']),
                     'operation': 'json_object_string_to_schema_object',
                     'original_sha256': hashlib.sha256(encoded_details.encode('utf-8')).hexdigest(),
                 }
                 if normalization not in self.normalizations:
                     self.normalizations.append(normalization)
-        if self.stage in ClinicalRoles:
-            value.pop('role', None)  # submit already checked the claimed role
-            if 'execution_status' in value:
-                previous = value.pop('execution_status')
+        if specialist_role and isinstance(specialist, dict):
+            specialist.pop('role', None)  # submit already checked the claimed role
+            if 'execution_status' in specialist:
+                previous = specialist.pop('execution_status')
                 if previous not in ('completed', 'not_applicable'):
                     raise OutputValidationError('unexpected specialist execution status')
                 applicability = 'applicable' if previous == 'completed' else 'not_applicable'
-                if value.setdefault('applicability', applicability) != applicability:
+                if specialist.setdefault('applicability', applicability) != applicability:
                     raise OutputValidationError('conflicting submitted specialty applicability')
-        if self.contract.focused and self.stage == 'molecular_pathology':
-            for _, row in list_rows(value.get('specialty_details'), 'results'):
+        if self.contract.focused and specialist_role == 'molecular_pathology' and isinstance(specialist, dict):
+            for _, row in list_rows(specialist.get('specialty_details'), 'results'):
                 if isinstance(row, dict):
                     for field in MOLECULAR_RESULT_RUNTIME_FIELDS:
                         row.pop(field, None)
@@ -543,17 +550,19 @@ class CandidateRecovery:
                 else:
                     problems.append(Problem((*path, wire), 'use distinct original findings', list[contract.domains['findings']]))
 
-        if self.stage in ClinicalRoles:
-            value['role'] = self.stage
-            applicability = value.pop('applicability', 'applicable')
+        specialist = value if self.stage in ClinicalRoles else value.get('assessment')
+        specialist_role = self.stage if self.stage in ClinicalRoles else self.specialist_role
+        if specialist_role and isinstance(specialist, dict):
+            specialist['role'] = specialist_role
+            applicability = specialist.pop('applicability', 'applicable')
             if applicability in ('applicable', 'not_applicable'):
-                value['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
-            if self.contract.focused and self.stage == 'neurosurgery':
-                value['specialty_details'] = {}
+                specialist['execution_status'] = 'completed' if applicability == 'applicable' else 'not_applicable'
+            if self.contract.focused and specialist_role == 'neurosurgery':
+                specialist['specialty_details'] = {}
             if self.contract.grouped_molecular:
-                value['specialty_details'] = {}
-            if self.contract.focused and self.stage == 'molecular_pathology':
-                for _, row in list_rows(value, 'patient_findings'):
+                specialist['specialty_details'] = {}
+            if self.contract.focused and specialist_role == 'molecular_pathology':
+                for _, row in list_rows(specialist, 'patient_findings'):
                     if not isinstance(row, dict) or row.get('statement') is not None:
                         continue
                     refs = row.get('p_refs')
@@ -562,15 +571,28 @@ class CandidateRecovery:
                         row['p_refs'] = [ref for ref in self.patient if ref in selected]
                         row['statement'] = '\n'.join(self.patient[ref] for ref in row['p_refs'])
                         row['certainty'] = 'reported'
-                for _, row in list_rows(value.get('specialty_details'), 'results'):
+                for _, row in list_rows(specialist.get('specialty_details'), 'results'):
                     status = row.get('result_status') if isinstance(row, dict) else None
                     if isinstance(status, str) and status in MOLECULAR_STATUS_TEXT:
                         row['statement'] = MOLECULAR_STATUS_TEXT[status]
                         row['certainty'] = ('uncertain' if status in ('not_documented', 'uncertain', 'unavailable')
                                             else 'reported')
                         row['status_excerpt'] = bind_molecular_result_excerpt(row, self.patient)
-        if self.stage in ('oncology_pharmacy', 'pharmacy_delta'):
-            for _, check in list_rows(value.get('specialty_details', value), 'checks'):
+        elif self.specialist_role:
+            assessment = value.get('assessment')
+            if isinstance(assessment, dict):
+                assessment['role'] = self.specialist_role
+                applicability = assessment.pop('applicability', 'applicable')
+                if applicability in ('applicable', 'not_applicable'):
+                    assessment['execution_status'] = (
+                        'completed' if applicability == 'applicable' else 'not_applicable'
+                    )
+                if self.focused and self.specialist_role == 'neurosurgery':
+                    assessment['specialty_details'] = {}
+        if self.stage in ('oncology_pharmacy', 'pharmacy_delta') or specialist_role == 'oncology_pharmacy':
+            details = (value.get('specialty_details', value) if self.stage in ('oncology_pharmacy', 'pharmacy_delta')
+                       else specialist.get('specialty_details', {}))
+            for _, check in list_rows(details, 'checks'):
                 token = check.get('target') if isinstance(check, dict) else None
                 if isinstance(token, str) and token in contract.rx:
                     check['target'] = contract.paths[token]
@@ -781,9 +803,11 @@ class CandidateRecovery:
         issues = []
         if self.stage == 'orchestrator' and not semantic.get('current_status'):
             raise OutputValidationError('current patient status requires original P references')
-        if self.stage in ClinicalRoles and semantic.get('applicability') == 'not_applicable':
-            details = semantic.get('specialty_details')
-            if (not semantic.get('limitations') or semantic.get('proposed_actions')
+        specialist_role = self.stage if self.stage in ClinicalRoles else self.specialist_role
+        specialist = semantic if self.stage in ClinicalRoles else semantic.get('assessment')
+        if specialist_role and isinstance(specialist, dict) and specialist.get('applicability') == 'not_applicable':
+            details = specialist.get('specialty_details')
+            if (not specialist.get('limitations') or specialist.get('proposed_actions')
                     or isinstance(details, dict) and (details.get('plans') or details.get('checks'))):
                 raise OutputValidationError('not_applicable requires a reason and no proposed plans or actions')
         try:
@@ -801,15 +825,22 @@ class CandidateRecovery:
             differences = [row for _, row in list_rows(decoded, 'specialist_differences')]
             dispositions = [row for _, row in list_rows(decoded, 'specialist_dispositions')]
             issues.extend(disposition_problems(differences, dispositions, self.contract.active_roles, allowed))
-        elif self.stage in ClinicalRoles:
-            issues.extend(specialist_content_problems(semantic, self.stage))
-            if self.stage == 'primary_oncology':
-                issues.extend(treatment_episode_problems(semantic, self.payload['patient_spans'],
-                                                         focused=self.contract.focused))
-            if self.contract.focused and self.stage == 'molecular_pathology':
-                for i, row in list_rows(decoded.get('specialty_details'), 'results'):
+        elif specialist_role and isinstance(specialist, dict):
+            def prefix_problem(problem):
+                prefix = () if self.stage in ClinicalRoles else ('assessment',)
+                isolate = (*prefix, *problem.isolate) if problem.isolate else None
+                return replace(problem, path=(*prefix, *problem.path), isolate=isolate)
+
+            issues.extend(prefix_problem(problem) for problem in specialist_content_problems(specialist, specialist_role))
+            if specialist_role == 'primary_oncology':
+                issues.extend(prefix_problem(problem) for problem in treatment_episode_problems(
+                    specialist, self.payload['patient_spans'], focused=self.contract.focused))
+            if self.contract.focused and specialist_role == 'molecular_pathology':
+                decoded_specialist = decoded if self.stage in ClinicalRoles else decoded.get('assessment', {})
+                for i, row in list_rows(decoded_specialist.get('specialty_details'), 'results'):
                     if isinstance(row, dict):
-                        path = ('specialty_details', 'results', i)
+                        path = (() if self.stage in ClinicalRoles else ('assessment',))
+                        path = (*path, 'specialty_details', 'results', i)
                         issues.extend(molecular_result_problems(row, path, self.patient, require_excerpt=True))
         elif self.stage == 'revise':
             issues.extend(self._revision_effects(semantic))
@@ -819,9 +850,15 @@ class CandidateRecovery:
                 if (isinstance(task, dict) and isinstance(task.get('provider'), str)
                         and task['provider'] in self.contract.query_providers):
                     issues.extend(task_problems(task, (section, i), self.contract.corpora))
-        if self.stage in ('pharmacy_delta', 'oncology_pharmacy'):
-            details = decoded.get('specialty_details', decoded)
-            field = ('specialty_details', 'checks') if self.stage == 'oncology_pharmacy' else ('checks',)
+        if self.stage == 'pharmacy_delta' or specialist_role == 'oncology_pharmacy':
+            if self.stage == 'pharmacy_delta':
+                details, field = decoded, ('checks',)
+            elif self.stage == 'oncology_pharmacy':
+                details, field = decoded.get('specialty_details', {}), ('specialty_details', 'checks')
+            else:
+                opinion = decoded.get('assessment', {})
+                details = opinion.get('specialty_details', {}) if isinstance(opinion, dict) else {}
+                field = ('assessment', 'specialty_details', 'checks')
             if isinstance(details, dict) and isinstance(details.get('checks'), list):
                 targets = {target.id: target for target in self.refs.pharmacy}
                 issues.extend(pharmacy_check_problems(details['checks'], targets, field))
@@ -916,9 +953,12 @@ class CandidateRecovery:
                 raise OutputValidationError('no relevant exposure conflicts with submitted medication entries')
             if coverage == 'insufficient_information' and not output.limitations:
                 raise OutputValidationError('explain which medication information could not be verified')
-        elif ((self.stage in FOCUSED_JUDGMENT_ROLES or self.contract.grouped_molecular)
-              and output.execution_status == 'completed' and not output.assessment):
-            raise OutputValidationError('an applicable specialty must supply its source-linked clinical judgment')
+        elif (self.stage in FOCUSED_JUDGMENT_ROLES or self.specialist_role in FOCUSED_JUDGMENT_ROLES
+              or self.contract.grouped_molecular):
+            opinion = output if self.stage in ClinicalRoles else getattr(output, 'assessment', None)
+            if (opinion is not None and opinion.execution_status == 'completed'
+                    and not opinion.assessment):
+                raise OutputValidationError('an applicable specialty must supply its source-linked clinical judgment')
 
     def _wire_scopes(self, issues, slots):
         result = []
@@ -1017,11 +1057,18 @@ class CandidateRecovery:
                 if self.guard:
                     self.guard(candidate)
                 self.applied_repair_paths.update(tuple(path) for path in repair.applied_fields)
-            if self.bind_episode_dates and (bindings := bind_episode_date_spellings(candidate, self.patient)):
-                candidate = deepcopy(candidate)
-                for path, spelling in bindings:
-                    at(candidate, path[:-1])[path[-1]] = spelling
-                record['episode_date_spelling_bindings'] = [list(path) for path, _ in bindings]
+            if self.bind_episode_dates:
+                opinion = candidate if self.stage == 'primary_oncology' else candidate.get('assessment')
+                bindings = bind_episode_date_spellings(opinion, self.patient) if isinstance(opinion, dict) else []
+                if bindings:
+                    candidate = deepcopy(candidate)
+                    opinion = candidate if self.stage == 'primary_oncology' else candidate['assessment']
+                    for path, spelling in bindings:
+                        at(opinion, path[:-1])[path[-1]] = spelling
+                    record['episode_date_spelling_bindings'] = [
+                        (['assessment', *path] if self.stage != 'primary_oncology' else list(path))
+                        for path, _ in bindings
+                    ]
             self.merged = candidate
             try:
                 result = self._validated(candidate)
