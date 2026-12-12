@@ -189,8 +189,9 @@ def prepare_review_input(value: dict, *, deduplicate_shared_sections=True) -> tu
     normalized_arms = {}
     bindings = []
     evidence_origins = {key: {'origin_arms': [], 'arm_source_refs': {'X': [], 'Y': []}}
-                        for key in evidence_ids}
-    for arm_name, arm in arms.items():
+                        for key in sorted(evidence_ids)}
+    for arm_name in ('X', 'Y'):
+        arm = arms[arm_name]
         if not isinstance(arm, dict) or not isinstance(arm.get('decision'), dict):
             raise ValueError(f'arm {arm_name} requires a structured decision')
         evidence_index = arm.get('evidence_index')
@@ -364,7 +365,7 @@ X 与 Y 表示报告臂。finding.arm 表示主要涉及哪份报告，不限制
 
 区分有来源支持的临床实质差异、证据适用性差异、审核连续性不足和无法由当前材料确定的问题。不要把自动审核关闭数量当作正确率，也不要把本次比较写成医生签核。保留会改变实施的依赖、时效、具体药学条件及替代路径。仅指出可由当前可见材料定位的问题。"""
     context = _review_context(prepared, provenance)
-    serialized = json.dumps(context, ensure_ascii=False, separators=(',', ':'))
+    serialized = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return f'{instructions}\n\n配对评审输入 JSON\n{serialized}'
 
 

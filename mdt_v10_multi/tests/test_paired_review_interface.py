@@ -51,6 +51,14 @@ def paired_input():
     }
 
 
+def reverse_mapping_key_order(value):
+    if isinstance(value, dict):
+        return {key: reverse_mapping_key_order(value[key]) for key in reversed(value)}
+    if isinstance(value, list):
+        return [reverse_mapping_key_order(item) for item in value]
+    return value
+
+
 def test_pair_review_binds_both_arm_aliases_into_shared_evidence_namespace():
     original = paired_input()
     prepared, provenance = prepare_review_input(original)
@@ -66,6 +74,24 @@ def test_pair_review_binds_both_arm_aliases_into_shared_evidence_namespace():
     assert provenance['evidence_origins']['W001']['origin_arms'] == ['X']
     assert provenance['evidence_origins']['W002']['origin_arms'] == ['Y']
     assert 'reviewer_visible' in review_prompt(prepared, provenance)
+
+
+def test_pair_review_orders_shared_evidence_origins_deterministically():
+    original = paired_input()
+    reordered = reverse_mapping_key_order(original)
+    prepared_original, provenance_original = prepare_review_input(original)
+    prepared_reordered, provenance_reordered = prepare_review_input(reordered)
+
+    assert list(provenance_original['evidence_origins']) == ['W001', 'W002']
+    assert list(provenance_reordered['evidence_origins']) == ['W001', 'W002']
+    assert provenance_reordered == provenance_original
+    assert review_prompt(prepared_reordered, provenance_reordered) == review_prompt(
+        prepared_original, provenance_original)
+    for arm in ('X', 'Y'):
+        original_row = prepared_original['arms'][arm]['decision']['current_status'][0]
+        reordered_row = prepared_reordered['arms'][arm]['decision']['current_status'][0]
+        assert reordered_row['p_refs'] == original_row['p_refs']
+        assert reordered_row['e_refs'] == original_row['e_refs']
 
 
 def test_pair_review_allows_visible_other_arm_evidence_and_records_its_origin():
