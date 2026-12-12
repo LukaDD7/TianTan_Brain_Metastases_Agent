@@ -321,7 +321,8 @@ class CandidateRecovery:
         return super().__new__(cls)
 
     def __init__(self, stage, schema, refs, payload, guard=None, validate=None, before_request=None, *,
-                 focused=False, local_revision=False, historical_revision_context=None, grouped_molecular=False):
+                 focused=False, local_revision=False, historical_revision_context=None, grouped_molecular=False,
+                 directed_sequence=None):
         self.stage, self.schema, self.refs = stage, schema, refs
         self.payload, self.guard, self.validate = payload, guard, validate
         self.submitted = self.accepted_input = self.merged = None
@@ -341,7 +342,8 @@ class CandidateRecovery:
         )
         view = self.revision_scope.view if self.revision_scope is not None else None
         self.contract = RequestContract(stage, schema, refs, payload, focused=focused,
-                                        revision_view=view, grouped_molecular=grouped_molecular)
+                                        revision_view=view, grouped_molecular=grouped_molecular,
+                                        directed_sequence=directed_sequence)
         self.specialist_role = self.contract.specialist_role
         self.bind_episode_dates = focused and (
             stage == 'primary_oncology' or self.specialist_role == 'primary_oncology'
@@ -627,14 +629,18 @@ class CandidateRecovery:
                         if token in seen:
                             problems.append(Problem((field,i,'target_id'), 'an original item can be edited only once'))
                         seen.add(token)
-                        if field == 'sequence' and self.revision_scope is not None:
-                            original = self.revision_scope.items[token]
+                        if field == 'sequence':
+                            original = (self.revision_scope.items[token] if self.revision_scope is not None
+                                        else self.payload['draft_to_revise']['sequence'][edit['index']])
                             replacement = edit.get('replacement')
-                            if (isinstance(replacement, dict) and original.get('source_status') == 'unresolved'
-                                    and (not self.revision_scope.archived_scope
-                                         or replacement.get('statement') == original['statement'])
+                            can_retain = (original.get('directed') is True if self.revision_scope is None else
+                                          not self.revision_scope.archived_scope
+                                          or isinstance(replacement, dict)
+                                          and replacement.get('statement') == original['statement'])
+                            if (can_retain and isinstance(replacement, dict)
+                                    and original.get('source_status') == 'unresolved'
                                     and not (replacement.get('p_refs') or replacement.get('e_refs'))):
-                                # Existing unsourced synthesis stays explicitly unresolved until it has support.
+                                # A changed step with no direct source remains unresolved.
                                 replacement['source_status'] = 'unresolved'
                     finding_ids(edit, 'finding_ids', 'finding_indices', (field,i))
             finding_ids(value, 'no_action_reason_finding_ids', 'no_action_reason_finding_indices', ())
@@ -1262,11 +1268,17 @@ class SemanticChairRecovery(CandidateRecovery):
         if section in mapping:
             return (mapping[section], *path[1:])
         if section in ('specialist_differences', 'sequence'):
-            source, field = (('specialist_dispositions', 'difference') if section == 'specialist_differences'
-                             else ('actions', 'coordination'))
-            rows = [i for i, row in enumerate(semantic[source]) if row.get(field) is not None]
-            if len(path) > 1 and isinstance(path[1], int) and path[1] < len(rows):
-                return (source, rows[path[1]], field)
+            if section == 'specialist_differences':
+                rows = [i for i, row in enumerate(semantic['specialist_dispositions']) if row.get('difference') is not None]
+                if len(path) > 1 and isinstance(path[1], int) and path[1] < len(rows):
+                    return ('specialist_dispositions', rows[path[1]], 'difference')
+            if section == 'sequence':
+                rows = [i for i, row in enumerate(semantic['actions']) if (relation := row.get('dependency'))
+                        and (relation.get('condition') or relation.get('after'))]
+                if len(path) > 1 and isinstance(path[1], int) and path[1] < len(rows):
+                    field = path[2] if len(path) > 2 else None
+                    field = {'action_ids': 'after', 'p_refs': 'p_refs', 'e_refs': 'e_refs'}.get(field, 'condition')
+                    return ('actions', rows[path[1]], 'dependency', field)
         if section == 'specialist_dispositions' and len(path) > 2 and path[2] == 'statement':
             return ('specialist_dispositions', path[1], 'rationale')
         if section == 'actions' and len(path) > 1 and 'adopt_judgment_key' in semantic['actions'][path[1]]:
@@ -1289,7 +1301,6 @@ class SemanticChairRecovery(CandidateRecovery):
                                 'judgment keys. If there is no material disagreement, use null and [].',
                            correction, members=members, category='related_fields')
         targets = (
-            ('depends_on requires coordination', (*loc, 'coordination')),
             ('no_action_reason must be null when actions are present', ('no_action_reason',)),
             ('empty actions requires an explicit no_action_reason', ('no_action_reason',)),
         )
@@ -1430,8 +1441,9 @@ class SemanticChairRecovery(CandidateRecovery):
         for action in actions:
             if isinstance(action, dict) and isinstance(key := action.get('action_key'), str):
                 dependencies = graph.setdefault(key, set())
-                if isinstance(action.get('depends_on'), list):
-                    dependencies.update(ref for ref in action['depends_on'] if isinstance(ref, str))
+                relation = action.get('dependency')
+                if isinstance(relation, dict) and isinstance(parents := relation.get('after'), list):
+                    dependencies.update(ref for ref in parents if isinstance(ref, str))
         while True:
             available = [i for i in range(len(actions)) if ('actions', i) not in removed]
             for problem in problems:

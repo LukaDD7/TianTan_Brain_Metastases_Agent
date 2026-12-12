@@ -104,8 +104,7 @@ def synthesis():
             {
                 "action_key": "review",
                 "adopt_judgment_key": "radiation_proposal",
-                "depends_on": ["collect"],
-                "coordination": "Review after the source record is available",
+                "dependency": {"after": ["collect"], "condition": "Review after the source record is available"},
             },
         ],
         "unresolved_issues": [{
@@ -151,6 +150,7 @@ def test_normal_assembly_binds_sources_identity_coordination_and_provenance():
     assert result.adopted_from == {"A2": "specialists/radiation/proposed_actions/0"}
     assert result.draft.sequence[0].statement == "Review after the source record is available"
     assert result.draft.sequence[0].action_ids == ["A2", "A1"]
+    assert result.draft.sequence[0].directed
     assert result.draft.sequence[0].p_refs == result.draft.sequence[0].e_refs == []
     assert result.draft.decision_gaps[0].action_ids == ["A2"]
     assert result.draft.specialist_dispositions[0].target == "specialists/imaging/assessment/0"
@@ -267,8 +267,7 @@ def test_authored_disposition_rationale_has_no_automatic_evidence_inheritance(di
 def test_invalid_dag_edges_are_rejected(depends_on, error):
     raw = synthesis()
     raw["actions"] = [raw["actions"][0]]
-    raw["actions"][0]["depends_on"] = depends_on
-    raw["actions"][0]["coordination"] = "Synthetic coordination"
+    raw["actions"][0]["dependency"] = {"after": depends_on}
     raw["unresolved_issues"] = []
     with pytest.raises(ValueError, match=error):
         assemble_chair_draft(raw, payload())
@@ -276,16 +275,65 @@ def test_invalid_dag_edges_are_rejected(depends_on, error):
 
 def test_dependency_cycle_is_rejected():
     raw = synthesis()
-    raw["actions"][0].update(depends_on=["review"], coordination="Synthetic cycle")
+    raw["actions"][0]["dependency"] = {"after": ["review"]}
     with pytest.raises(ValueError, match="cycle"):
         assemble_chair_draft(raw, payload())
 
 
-def test_dependency_requires_coordination():
+def test_dependency_retains_link_and_adopted_conditions_without_repeated_prose():
     raw = synthesis()
-    raw["actions"][1]["coordination"] = None
-    with pytest.raises(ValidationError, match="depends_on requires coordination"):
-        ChairSynthesis.model_validate(raw)
+    raw["actions"][1]["dependency"] = {"after": ["collect"]}
+    binding = payload()
+    source = binding["upstream_opinions"][1]["opinion"]["proposed_actions"][0]
+    source["prerequisites"] = ["Verify the original synthetic record before choosing treatment."]
+    raw["actions"][1]["dependency"]["p_refs"] = ["P0001"]
+    draft = assemble_chair_draft(raw, binding).draft
+    assert draft.actions[1].prerequisites == source["prerequisites"]
+    assert draft.actions[1].rationale == source["rationale"]
+    assert draft.sequence[0].action_ids == ["A2", "A1"]
+    assert draft.sequence[0].statement == "依据前置结果及各项实施条件，决定后续行动的启动或转向。"
+    assert draft.sequence[0].directed
+    assert draft.sequence[0].p_refs == ["P0001"]
+
+
+def test_revision_cannot_create_a_cycle_between_directed_steps():
+    from mdt_v10_multi.decision import apply_revision
+    from mdt_v10_multi.models import DraftRevision
+    from mdt_v10_multi.validation import LocalError
+
+    draft = assemble_chair_draft(synthesis(), payload()).draft
+    step = draft.sequence[0].model_copy(update={'action_ids': ['A1', 'A2']})
+    revision = DraftRevision(sequence=[{'index': None, 'reason': 'Change timing', 'replacement': step}])
+    with pytest.raises(LocalError, match='dependency cycle'):
+        validate_draft_structure(apply_revision(draft, revision))
+
+    step = step.model_copy(update={'directed': False, 'action_ids': ['A2']})
+    edit = DraftRevision(sequence=[{'index': 0, 'reason': 'Remove the dependency', 'replacement': step}])
+    restored = DraftRevision.model_validate_json(edit.model_dump_json())
+    revised = apply_revision(draft, restored)
+    assert revised.sequence[0].directed is False
+    validate_draft_structure(revised)
+
+
+@pytest.mark.parametrize('prior_direction', [None, True])
+def test_re_review_requires_substantive_change_to_verify_direction_edit(prior_direction):
+    from mdt_v10_multi.decision import apply_revision, unresolved_findings
+    from mdt_v10_multi.models import AuditFinding, DraftRevision, ReReviewOutput
+
+    draft = assemble_chair_draft(synthesis(), payload()).draft
+    step = draft.sequence[0].model_copy(update={'directed': prior_direction})
+    draft = draft.model_copy(update={'sequence': [step]})
+    finding = AuditFinding(target='sequence/0', category='clinical_safety', severity='major',
+                           description='Timing does not match the documented synthetic plan.',
+                           required_change='Reassess the timing and its prerequisites.',
+                           repairable_with_current_sources=True)
+    edits = DraftRevision(sequence=[{'index': 0, 'reason': 'Clarify timing', 'finding_indices': [0],
+                                    'replacement': step.model_copy(update={'directed': False})}])
+    verified = set()
+    pending = unresolved_findings(draft, apply_revision(draft, edits), [finding],
+                                  ReReviewOutput(findings=[], resolved_prior_findings=[0]),
+                                  edits, verified=verified)
+    assert (not pending, verified) == ((True, {0}) if prior_direction is True else (False, set()))
 
 
 def test_dependency_isolation_closure_keeps_independent_siblings_and_never_implies_no_action():
@@ -296,8 +344,7 @@ def test_dependency_isolation_closure_keeps_independent_siblings_and_never_impli
         "rationale": "This depends on the synthetic review",
         "kind": "followup",
         "intent": "conditional",
-        "depends_on": ["review"],
-        "coordination": "After the synthetic review",
+        "dependency": {"after": ["review"], "condition": "After the synthetic review"},
     }
     sibling = {
         "action_key": "sibling",
@@ -445,7 +492,7 @@ def test_specialist_proposal_inherits_its_parameter_evidence_without_disposition
 def test_chair_records_explicit_sources_for_separate_clinical_judgments():
     raw = synthesis()
     raw["actions"][0].update(p_refs=["P0001"], e_refs=["E0001"])
-    raw["actions"][1]["coordination_evidence"] = {"p_refs": ["P0001"]}
+    raw["actions"][1]["dependency"]["p_refs"] = ["P0001"]
     raw["specialist_dispositions"][0]["e_refs"] = ["E0001"]
     result = assemble_chair_draft(raw, payload())
     assert result.provenance["actions/0"] == "direct"

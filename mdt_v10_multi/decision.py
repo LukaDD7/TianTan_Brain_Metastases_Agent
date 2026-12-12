@@ -183,7 +183,11 @@ def revision_problems(initial, edits, problems):
             result[path] = dependent_edit_problem(field, {*previous_rows, positions[tail[0]]})
         else:
             path = (field, edit, 'replacement', *tail[1:])
-            result[path] = Problem(path, issue.reason, issue.annotation,
+            reason = issue.reason
+            if issue.category == 'dependency_cycle':
+                path = path[:-1]
+                reason += ' Correct this submitted timing relationship and its supporting text and sources.'
+            result[path] = Problem(path, reason, issue.annotation,
                                    isolate=(field, edit) if issue.isolate is not None else None,
                                    members=issue.members, category=issue.category,
                                    dependent_rows=issue.dependent_rows)
@@ -253,6 +257,8 @@ def apply_revision(initial, revision):
                 raise LocalError(Problem((field, j, 'replacement', 'action_id'), 'an action replacement must preserve its original action_id'))
             if field == 'actions' and replacement is not None:
                 replacement = _carry_pharmacy_scope(original[index], replacement, edit.reason)
+            if field == 'sequence' and replacement is not None and replacement.directed is None:
+                replacement = replacement.model_copy(update={'directed': original[index].directed})
             replacements[index] = replacement
         if replacements or appended:
             updates[field] = [replacements.get(i, value) for i, value in enumerate(original)
@@ -279,7 +285,7 @@ def _revision_content(item, references, path=()):
         for key, value in item.items():
             if key in {'p_refs', 'e_refs'}:
                 references[(*path, key)] = set(value)
-            else:
+            elif key != 'directed' or value is True:
                 content[key] = _revision_content(value, references, (*path, key))
         return content
     if isinstance(item, list):

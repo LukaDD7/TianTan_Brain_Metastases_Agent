@@ -445,6 +445,9 @@ class MDTAction(ActionProposal):
 
 class SequenceStep(DraftAssessment):
     action_ids: list[ActionID] = Field(default_factory=list, description='Existing actions organized by this timing, dependency, parallelism or trigger.')
+    directed: StrictBool | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description='有向依赖。关联列表的首项为受影响行动，其余各项提供前置结果。')
 
 
 class MDTDecisionGap(DecisionGap):

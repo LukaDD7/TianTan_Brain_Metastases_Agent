@@ -82,8 +82,8 @@ def synthesis():
                 'kind': 'testing', 'intent': 'consider', 'priority': 'preferred',
             },
             {
-                'action_key': 'review', 'adopt_judgment_key': 'radiation_proposal', 'depends_on': ['collect'],
-                'coordination': '取得既往放疗记录后评估放射治疗',
+                'action_key': 'review', 'adopt_judgment_key': 'radiation_proposal',
+                'dependency': {'after': ['collect'], 'condition': '取得既往放疗记录后评估放射治疗'},
             },
         ],
         'unresolved_issues': [{
@@ -160,7 +160,7 @@ def test_dynamic_schema_limits_sources_and_judgment_keys_and_preserves_local_act
     ]
     assert schema['$defs']['AdoptableProposal']['const'] == 'radiation_proposal'
     action = schema['$defs']['ChairAction']['properties']
-    assert 'enum' not in json.dumps(action['depends_on'])
+    assert 'enum' not in json.dumps(schema['$defs']['ChairDependency']['properties']['after'])
     assert 'enum' not in json.dumps(schema['$defs']['UnresolvedIssue']['properties']['action_keys'])
     assert set(schema['$defs']['OverallAssessment']['properties']) == {'statement', 'p_refs', 'e_refs'}
     assert {'p_refs', 'e_refs'} <= action.keys()
@@ -255,7 +255,7 @@ def test_simultaneous_dynamic_dag_and_degenerate_errors_are_all_located():
     raw = synthesis()
     raw['overall_assessment']['statement'] = None
     raw['specialist_dispositions'][0]['judgment_key'] = 'stale_judgment'
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     raw['actions'][0]['rationale'] = '调'
     raw['actions'][1]['adopt_judgment_key'] = 'radiation_judgment'
     raw['unresolved_issues'][0]['action_keys'] = ['missing']
@@ -268,7 +268,7 @@ def test_simultaneous_dynamic_dag_and_degenerate_errors_are_all_located():
     assert {
         ('overall_assessment', 'statement'),
         ('specialist_dispositions', 0, 'judgment_key'),
-        ('actions', 1, 'depends_on'),
+        ('actions', 1, 'dependency', 'after'),
         ('actions', 0, 'rationale'),
         ('actions', 1, 'adopt_judgment_key'),
         ('unresolved_issues', 0, 'action_keys'),
@@ -302,14 +302,14 @@ def test_proposal_repair_uses_same_snapshot_and_cannot_move_between_requests():
 
 def test_targeted_action_repair_preserves_non_target_action_and_issue():
     raw = synthesis()
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     untouched_action = deepcopy(raw['actions'][0])
     untouched_issue = deepcopy(raw['unresolved_issues'][0])
     rec = recovery()
     with pytest.raises(LocalError):
         rec.submit(raw)
     edit = next(f'edit_{i}' for i, problem in enumerate(rec.repair.issues, 1)
-                if problem.path == ('actions', 1, 'depends_on'))
+                if problem.path == ('actions', 1, 'dependency', 'after'))
     result = rec.submit({edit: ['collect']}, repair=rec.repair, last=True)
     assert rec.accepted_input.actions[0].model_dump(exclude_defaults=True, exclude_none=True) == untouched_action
     assert rec.accepted_input.unresolved_issues[0].model_dump() == untouched_issue
@@ -324,7 +324,7 @@ def test_last_resort_isolation_removes_dependency_closure_and_stale_issue_links_
             'action_key': 'downstream', 'action': '复核局部治疗实施条件',
             'rationale': '在放射治疗评估后核对实施条件', 'kind': 'followup',
             'intent': 'conditional',
-            'depends_on': ['review'], 'coordination': '放射治疗评估后复核实施条件',
+            'dependency': {'after': ['review'], 'condition': '放射治疗评估后复核实施条件'},
         },
         {
             'action_key': 'sibling', 'action': '复查脑部增强磁共振',
@@ -359,11 +359,11 @@ def test_last_resort_isolation_removes_dependency_closure_and_stale_issue_links_
 
 def test_last_resort_isolation_removes_unknown_dependency_and_its_descendants():
     raw = synthesis()
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     raw['actions'].append({
         'action_key': 'downstream', 'action': '复核局部治疗实施条件',
         'rationale': '在放射治疗评估后核对实施条件', 'kind': 'followup', 'intent': 'conditional',
-        'depends_on': ['review'], 'coordination': '放射治疗评估后复核实施条件',
+        'dependency': {'after': ['review'], 'condition': '放射治疗评估后复核实施条件'},
     })
     raw['unresolved_issues'][0]['action_keys'] = ['downstream', 'collect']
     original = deepcopy(raw)
@@ -382,7 +382,7 @@ def test_last_resort_isolation_removes_unknown_dependency_and_its_descendants():
 
 def test_chair_isolation_preserves_issue_links_across_validation_passes():
     raw = synthesis()
-    raw['actions'][1].update(depends_on=[], coordination=None)
+    raw['actions'][1]['dependency'] = None
     raw['actions'].extend([
         {**raw['actions'][0], 'action': '核对记录中报告的照射范围'},
         {**raw['actions'][0], 'action_key': 'comparison', 'action': '调取对照影像'},
@@ -452,7 +452,7 @@ def test_chair_preserves_quantities_in_adopted_risks_and_coordination():
     proposal['risks'] = [risk]
     raw = synthesis()
     coordination = '比较两次相隔6周的影像，核对既往照射记录后评估。'
-    raw['actions'][1]['coordination'] = coordination
+    raw['actions'][1]['dependency']['condition'] = coordination
 
     result = rec.submit(raw)
 
@@ -465,7 +465,7 @@ def test_chair_preserves_quantities_in_adopted_risks_and_coordination():
 
 @pytest.mark.parametrize('target,invalid,replacement', [
     (('overall_assessment', 'statement'), None, '影像变化仍需结合既往治疗记录综合判断。'),
-    (('actions', 1, 'coordination'), None, '取得既往放疗记录后评估放射治疗'),
+    (('actions', 1, 'dependency', 'condition'), '调', '取得既往放疗记录后评估放射治疗'),
 ])
 def test_contract_errors_have_one_shot_targeted_repairs(target, invalid, replacement):
     raw = synthesis()
@@ -535,10 +535,10 @@ def test_incomplete_difference_can_be_completed_or_cleared(difference, keys, mis
     assert rec.merged == expected
 
 
-def test_missing_summary_and_adopted_action_coordination_are_repaired_together():
+def test_missing_summary_and_invalid_dependency_condition_are_repaired_together():
     raw = synthesis()
     raw['overall_assessment']['statement'] = None
-    raw['actions'][1]['coordination'] = None
+    raw['actions'][1]['dependency']['condition'] = '调'
     original = deepcopy(raw)
     rec = recovery()
 
@@ -546,18 +546,18 @@ def test_missing_summary_and_adopted_action_coordination_are_repaired_together()
         rec.submit(raw)
     assert {
         ('overall_assessment', 'statement'),
-        ('actions', 1, 'coordination'),
+        ('actions', 1, 'dependency', 'condition'),
     } <= paths(caught)
     edits = {problem.path: f'edit_{i}' for i, problem in enumerate(rec.repair.issues, 1)}
     result = rec.submit({
         edits[('overall_assessment', 'statement')]: synthesis()['overall_assessment']['statement'],
-        edits[('actions', 1, 'coordination')]: '取得既往放疗记录后评估放射治疗',
+        edits[('actions', 1, 'dependency', 'condition')]: '取得既往放疗记录后评估放射治疗',
     }, repair=rec.repair, last=True)
 
     assert isinstance(result, MDTDraft)
     expected = deepcopy(original)
     expected['overall_assessment']['statement'] = synthesis()['overall_assessment']['statement']
-    expected['actions'][1]['coordination'] = '取得既往放疗记录后评估放射治疗'
+    expected['actions'][1]['dependency']['condition'] = '取得既往放疗记录后评估放射治疗'
     assert rec.merged == expected
 
 
@@ -565,7 +565,9 @@ def test_missing_summary_and_adopted_action_coordination_are_repaired_together()
 def test_chair_coordination_patch_requires_prose_and_preserves_independent_action(wrapper):
     raw = synthesis()
     action = raw['actions'][1]
-    coordination = action.pop('coordination')
+    relation = action['dependency']
+    coordination = relation['condition']
+    relation['condition'] = '调'
     original = deepcopy(raw)
     rec = recovery()
 
@@ -573,13 +575,13 @@ def test_chair_coordination_patch_requires_prose_and_preserves_independent_actio
         rec.submit(raw)
     alternatives = rec.repair.schema.model_json_schema()['properties']['edit_1']['anyOf']
     assert {item['type'] for item in alternatives} == {'string', 'null'}
-    serialized = json.dumps({**action, 'coordination': f'＂{coordination}＂'}, ensure_ascii=False)
+    serialized = json.dumps({**action, 'condition': f'＂{coordination}＂'}, ensure_ascii=False)
     if wrapper == '﹛{}﹜':
-        serialized = json.dumps({**action, 'coordination': coordination}, ensure_ascii=False)[1:-1]
+        serialized = json.dumps({**action, 'condition': coordination}, ensure_ascii=False)[1:-1]
     invalid_prose = wrapper.format(serialized) if wrapper else json.dumps(serialized, ensure_ascii=False)
     with pytest.raises(LocalError) as caught:
         rec.submit({'edit_1': invalid_prose}, repair=rec.repair)
-    assert paths(caught) == {('actions', 1, 'coordination')}
+    assert paths(caught) == {('actions', 1, 'dependency', 'condition')}
     assert caught.value.problems[0].category == 'non_narrative_content'
 
     result = rec.submit({'edit_1': coordination}, repair=rec.repair, last=True)
@@ -593,7 +595,7 @@ def test_chair_coordination_patch_requires_prose_and_preserves_independent_actio
 def test_wrong_kind_proposal_and_invalid_dependency_are_collected_together():
     raw = synthesis()
     raw['actions'][1]['adopt_judgment_key'] = 'radiation_judgment'
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     rec = recovery()
 
     with pytest.raises(LocalError) as caught:
@@ -601,11 +603,11 @@ def test_wrong_kind_proposal_and_invalid_dependency_are_collected_together():
 
     assert {
         ('actions', 1, 'adopt_judgment_key'),
-        ('actions', 1, 'depends_on'),
+        ('actions', 1, 'dependency', 'after'),
     } <= paths(caught)
     edits = {problem.path: f'edit_{i}' for i, problem in enumerate(rec.repair.issues, 1)}
     result = rec.submit({
-        edits[('actions', 1, 'depends_on')]: ['collect'],
+        edits[('actions', 1, 'dependency', 'after')]: ['collect'],
         edits[('actions', 1, 'adopt_judgment_key')]: 'radiation_proposal',
     }, repair=rec.repair, last=True)
     assert isinstance(result, MDTDraft)
@@ -615,18 +617,18 @@ def test_wrong_kind_proposal_and_invalid_dependency_are_collected_together():
 def test_dependency_repair_does_not_reopen_matching_assessment_text():
     raw = synthesis()
     raw['overall_assessment']['statement'] = 'missing'
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     original = deepcopy(raw)
     rec = recovery()
 
     with pytest.raises(LocalError) as caught:
         rec.submit(raw)
 
-    assert paths(caught) == {('actions', 1, 'depends_on')}
+    assert paths(caught) == {('actions', 1, 'dependency', 'after')}
     result = rec.submit({'edit_1': ['collect']}, repair=rec.repair, last=True)
     assert isinstance(result, MDTDraft)
     expected = deepcopy(original)
-    expected['actions'][1]['depends_on'] = ['collect']
+    expected['actions'][1]['dependency']['after'] = ['collect']
     assert rec.merged == expected
     assert raw == original
 
@@ -635,7 +637,7 @@ def test_disposition_binding_issues_survive_independently_invalid_fields():
     raw = synthesis()
     raw['specialist_dispositions'][0]['related_judgment_keys'] = ['imaging_judgment']
     raw['specialist_dispositions'][1]['judgment_key'] = 'imaging_judgment'
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
     raw['unresolved_issues'][0]['why_it_matters'] = None
     original = deepcopy(raw)
     rec = recovery()
@@ -646,7 +648,7 @@ def test_disposition_binding_issues_survive_independently_invalid_fields():
     replacements = {
         ('specialist_dispositions', 0, 'related_judgment_keys'): ['radiation_judgment'],
         ('specialist_dispositions', 1, 'judgment_key'): 'radiation_judgment',
-        ('actions', 1, 'depends_on'): ['collect'],
+        ('actions', 1, 'dependency', 'after'): ['collect'],
         ('unresolved_issues', 0, 'why_it_matters'): '影响局部治疗的可行性和风险判断',
     }
     assert paths(caught) == replacements.keys()
@@ -656,7 +658,7 @@ def test_disposition_binding_issues_survive_independently_invalid_fields():
     expected = deepcopy(original)
     expected['specialist_dispositions'][0]['related_judgment_keys'] = ['radiation_judgment']
     expected['specialist_dispositions'][1]['judgment_key'] = 'radiation_judgment'
-    expected['actions'][1]['depends_on'] = ['collect']
+    expected['actions'][1]['dependency']['after'] = ['collect']
     expected['unresolved_issues'][0]['why_it_matters'] = replacements[('unresolved_issues', 0, 'why_it_matters')]
     assert rec.merged == expected
     assert raw == original
@@ -664,8 +666,8 @@ def test_disposition_binding_issues_survive_independently_invalid_fields():
 
 def test_cycle_repair_does_not_open_unrelated_action_rows():
     raw = synthesis()
-    raw['actions'][0].update(depends_on=['review'], coordination='放疗评估后核对既往照射资料。')
-    raw['actions'][1]['coordination'] = '协调当前放疗评估和照射记录审核。'
+    raw['actions'][0]['dependency'] = {'after': ['review'], 'condition': '放疗评估后核对既往照射资料。'}
+    raw['actions'][1]['dependency']['condition'] = '协调当前放疗评估和照射记录审核。'
     raw['actions'].append({
         'action_key': 'sibling', 'action': '安排独立影像复查',
         'rationale': '随访病灶变化以更新影像评估', 'kind': 'followup', 'intent': 'consider',
@@ -676,12 +678,12 @@ def test_cycle_repair_does_not_open_unrelated_action_rows():
     with pytest.raises(LocalError) as caught:
         rec.submit(raw)
 
-    assert paths(caught) == {('actions', 1, 'depends_on')}
+    assert paths(caught) == {('actions', 1, 'dependency', 'after')}
     assert rec.repair.issues[0].category == 'dependency_cycle'
     result = rec.submit({'edit_1': []}, repair=rec.repair, last=True)
     assert isinstance(result, MDTDraft)
     expected = deepcopy(original)
-    expected['actions'][1]['depends_on'] = []
+    expected['actions'][1]['dependency']['after'] = []
     assert rec.merged == expected
     assert raw == original
 
@@ -690,7 +692,7 @@ def test_corrupt_judgment_registry_blocks_candidate_admission_and_repair():
     rec = recovery()
     rec.binding['independent_judgments'][0]['source_ref'] = 'unavailable_source'
     raw = synthesis()
-    raw['actions'][1]['depends_on'] = ['missing']
+    raw['actions'][1]['dependency']['after'] = ['missing']
 
     with pytest.raises(OutputValidationError, match='invalid Chair binding snapshot'):
         rec.submit(raw)
@@ -703,12 +705,12 @@ def test_corrupt_judgment_registry_blocks_candidate_admission_and_repair():
 
 def test_cycle_quarantine_preserves_independent_action_and_its_issue_link():
     raw = synthesis()
-    raw['actions'][0].update(depends_on=['review'], coordination='放疗评估后核对既往照射资料。')
+    raw['actions'][0]['dependency'] = {'after': ['review'], 'condition': '放疗评估后核对既往照射资料。'}
     raw['actions'].append({
         'action_key': 'dependent', 'action': '核对后续局部治疗实施条件',
         'rationale': '基于取得的既往资料核对后续局部治疗的实施条件',
-        'kind': 'followup', 'intent': 'conditional', 'depends_on': ['collect'],
-        'coordination': '在既往资料核对后复核实施条件。',
+        'kind': 'followup', 'intent': 'conditional',
+        'dependency': {'after': ['collect'], 'condition': '在既往资料核对后复核实施条件。'},
     })
     raw['actions'].append({
         'action_key': 'sibling', 'action': '安排独立影像复查',

@@ -19,7 +19,7 @@ def test_chair_provider_hides_nonempty_keywords_but_preserves_binding_and_blank_
     assert schema['$defs']['OverallAssessment']['properties']['statement']['type'] == 'string'
     assert set(schema['$defs']['OverallAssessment']['properties']['statement']).isdisjoint({'minLength', 'pattern'})
     action = schema['$defs']['ChairAction']['properties']
-    assert action['action_key']['pattern'] and action['depends_on']['items']['pattern']
+    assert action['action_key']['pattern'] and schema['$defs']['ChairDependency']['properties']['after']['items']['pattern']
     assert schema['$defs']['IndependentJudgment']['enum']
     assert schema['additionalProperties'] is False
     assert 'no_action_reason' not in schema['required']

@@ -12,7 +12,7 @@ from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.interface import LocalReferences
 from mdt_v10_multi.models import AuditFinding, AuditorOutput, DraftRevision, MDTDraft
 from mdt_v10_multi.pharmacy import delta_targets
-from mdt_v10_multi.pipeline import digest
+from mdt_v10_multi.pipeline import PROMPTS, Run, digest, submission_prompt
 from mdt_v10_multi.recovery import CandidateRecovery
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.scoped_revision import ScopedActionRevision
@@ -215,6 +215,70 @@ def test_local_revision_exposes_and_checks_dependents_before_withdrawal():
     assert revised.sequence[0] == initial.sequence[0]
     assert [row.action_ids for row in revised.sequence[1:]] == [['A2'], ['A4']]
     assert revised.current_status == initial.current_status
+
+
+@pytest.mark.parametrize('existing_dependency', [False, True])
+def test_local_revision_can_add_directed_timing_and_repairs_only_the_new_cycle(tmp_path, existing_dependency):
+    sequence = [{'statement': 'Review the records after they have been retrieved.',
+                 'action_ids': ['A2', 'A1'], 'directed': True, 'p_refs': ['P0001']}]
+    initial = MDTDraft.model_validate({
+        'current_status': [{'statement': 'The synthetic record needs review.', 'p_refs': ['P0001']}],
+        'actions': [
+            {'action_id': key, 'action': action, 'kind': 'testing', 'intent': 'consider',
+             'rationale': 'The original record needs to be verified.', 'p_refs': ['P0001'],
+             'pharmacy_review_status': 'not_applicable'}
+            for key, action in [('A1', 'Retrieve the original record.'), ('A2', 'Review the original record.')]
+        ],
+        'sequence': sequence if existing_dependency else [],
+    })
+    finding = AuditFinding(target='actions/0', category='omission', severity='major',
+                           description='The synthetic workflow is incomplete.',
+                           required_change='Clarify the plan and its prerequisites.',
+                           repairable_with_current_sources=True)
+    config = MultiConfig(api_base='https://workflow.invalid/v1', external_tools=[], revision_interface='local')
+    run = Run(config, tmp_path, None, input_bytes=b'Synthetic patient record.', clinical_as_of='2031-04-04',
+              knowledge_cutoff='2031-04-04')
+    refs = LocalReferences(draft=initial, revision=True)
+    payload = {**run.context(), 'draft_to_revise': refs.draft_view(initial), 'findings': refs.findings_view([finding])}
+    recovery = run.candidate_recovery('revise', DraftRevision, refs, payload,
+                                      run.chair_validator([], [], [], original=initial, findings=[finding]))
+    provider = StageBoyue(config, api_key='offline')
+    prompt = submission_prompt((PROMPTS / 'revise_local.md').read_text(), payload, 'revise', refs, recovery,
+                               focused=False)
+    first = provider._body(recovery.request_schema, prompt)
+    context = json.loads(first['messages'][1]['content'])
+    assert 'directed' in context['editable_fields']['sequence']
+    a1, a2 = refs.action_labels.values()
+    timing = {'statement': 'Complete the current review before requesting the original record.',
+              'directed': True, 'action_refs': [a1, a2], 'p_refs': ['P0001']}
+    new_reason = 'Use the archive for verifying the original record.'
+    answer = {'edits': [
+        {'target': a1, 'finding_ids': ['F001'], 'changes': {'rationale': new_reason}},
+        {'target': 'new_sequence', 'finding_ids': ['F001'], 'changes': timing},
+    ]}
+    if existing_dependency:
+        with pytest.raises(LocalError, match='dependency cycle') as rejected:
+            recovery.submit(answer)
+        repair = recovery.repair
+        assert [issue.path for issue in rejected.value.problems] == [('sequence', 0, 'replacement')]
+        patch_body = provider._body(repair.schema, repair.prompt(prompt))
+        repair_user = patch_body['messages'][1]['content']
+        _, offset = json.JSONDecoder().raw_decode(repair_user)
+        repair_task = json.loads(repair_user[offset:].splitlines()[-1])['allowed_fields']['edit_1']
+        assert repair_task['target'] == 'new_sequence'
+        assert repair_task['value'] == timing
+        correction = {**timing, 'directed': False, 'statement': 'Request confirmation from the archive in parallel.'}
+        parameters = patch_body['tools'][0]['function']['parameters']
+        wire = Draft202012Validator(parameters)
+        assert not wire.is_valid({'edit_1': {**correction, 'p_refs': ['P9999']}})
+        wire.validate({'edit_1': correction})
+        revised = recovery.submit({'edit_1': correction}, repair=repair, last=True)
+        assert revised.sequence[0] == initial.sequence[0] and revised.sequence[1].directed is False
+    else:
+        revised = recovery.submit(answer)
+        assert revised.sequence[0].directed is True and revised.sequence[0].action_ids == ['A1', 'A2']
+    assert revised.actions[0].rationale == new_reason
+    assert revised.actions[1] == initial.actions[1] and revised.current_status == initial.current_status
 
 
 def test_local_revision_edits_related_draft_items_from_one_request():

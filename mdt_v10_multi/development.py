@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from mdt_v10.dates import latest_date
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 
+from .chair_schema import ChairSynthesis, upgrade_chair_dependencies, uses_archived_chair_dependencies
 from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, StageBoyue,
                      _compact_schema, tool_choice_matches)
 from .evidence import EvidenceAccess
@@ -545,6 +547,8 @@ class RunArchive:
 def revision_replay_input(payload, wire_schema, archived_view):
     fields = wire_schema.get('properties', {})
     local = 'edits' in fields
+    sequence_fields = (archived_view.get('editable_fields', {}).get('sequence', ()) if local else
+                       wire_schema.get('$defs', {}).get('SequenceStep', {}).get('properties', {}))
     historical_context = None
     if local and 'action_kinds' not in archived_view:
         payload = {**payload, 'archived_revision_scope': True}
@@ -553,7 +557,8 @@ def revision_replay_input(payload, wire_schema, archived_view):
     if historical_context is not None or 'revision_focus' in archived_view:
         focus = revision_focus(payload['draft_to_revise'], payload['findings'], payload)
         payload = {'revision_focus': focus, **payload}
-    return payload, {'local_revision': local, 'historical_revision_context': historical_context}
+    return payload, {'local_revision': local, 'historical_revision_context': historical_context,
+                     'directed_sequence': 'directed' in sequence_fields}
 
 
 class ReplayRun(Run):
@@ -612,7 +617,11 @@ class ReplayRun(Run):
             parsed = structured_reply(reply['provider_envelope'], reply['expected_function'])
             if parsed.value is None:
                 raise OutputValidationError(structured_error(parsed, recovery.request_schema.__name__))
-            output = recovery.submit(parsed.value, last=True)
+            candidate = parsed.value
+            if schema is ChairSynthesis and uses_archived_chair_dependencies(request['schema']):
+                candidate = upgrade_chair_dependencies(
+                    candidate, validate_sources=recovery.contract.validate_sources)
+            output = recovery.submit(candidate, last=True)
         except (OutputValidationError, ValueError, RecursionError) as exc:
             detail = str(exc)
         record = RoleExecutionRecord(role=role, stage=stage, elapsed_seconds=0,

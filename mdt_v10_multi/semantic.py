@@ -17,7 +17,7 @@ from .validation import Problem
 SCALAR_NARRATIVE_FIELDS = {
     'action', 'rationale', 'statement', 'assessment', 'missing_information', 'why_it_matters',
     'how_to_obtain', 'decision_branch', 'responsible_specialty', 'no_action_reason',
-    'coordination', 'difference',
+    'condition', 'coordination', 'difference',
 }
 LIST_NARRATIVE_FIELDS = {
     'prerequisites', 'risks', 'alternatives', 'pharmacy_conditions', 'conditions',
@@ -25,7 +25,7 @@ LIST_NARRATIVE_FIELDS = {
 }
 REFERENCE_FIELDS = {
     'p_refs', 'e_refs', 'basis_refs', 'action_refs', 'action_ids', 'action_keys',
-    'depends_on', 'related_judgment_keys',
+    'after', 'depends_on', 'related_judgment_keys',
 }
 DUPLICATE_ACTION_IGNORED = {
     'action_key', 'action_id', 'p_refs', 'e_refs', 'pharmacy_change', 'pharmacy_match',
@@ -448,13 +448,29 @@ def _dependency_checks(value, findings):
                         for key in dependencies:
                             if isinstance(key, str) and key in keys:
                                 graph[target][key] = (*path, 'depends_on')
+            if section == 'sequence' and row.get('directed') is True:
+                linked = row.get('action_ids')
+                if isinstance(linked, list) and len(linked) >= 2:
+                    dependent, *prerequisites = linked
+                    if isinstance(dependent, str) and dependent in graph:
+                        for prerequisite in prerequisites:
+                            if isinstance(prerequisite, str) and prerequisite in keys:
+                                graph[dependent][prerequisite] = (*path, 'action_ids')
 
     for index, action in enumerate(actions):
-        if not isinstance(action, dict) or not isinstance(action.get('depends_on'), list):
+        if not isinstance(action, dict):
             continue
-        key = action.get('action_key') or action.get('action_id')
-        dependencies = action['depends_on']
-        path = ('actions', index, 'depends_on')
+        relation = action.get('dependency')
+        if not isinstance(relation, dict):
+            continue
+        if (not relation.get('after') and relation.get('condition') is None
+                and (relation.get('p_refs') or relation.get('e_refs'))):
+            _issue(findings, 'REJECT', ('actions', index, 'dependency'), 'missing_dependency_meaning',
+                   'Attach these sources to a preceding action or a clinical condition, or omit the empty relation.')
+        if not isinstance(dependencies := relation.get('after'), list):
+            continue
+        key = action.get('action_key')
+        path = ('actions', index, 'dependency', 'after')
         if any(not isinstance(row, str) for row in dependencies):
             _issue(findings, 'REJECT', path, 'invalid_action_reference',
                    'Every action dependency must be a request-local string reference.')
@@ -473,29 +489,42 @@ def _dependency_checks(value, findings):
                 if dependency in keys and dependency != key:
                     graph[key][dependency] = path
 
-    # DFS back edges identify dependency fields that can break each detected cycle.
-    # The explicit stack keeps the diagnostics bounded by the graph size.
+    for dependency, path in dependency_back_edges(graph):
+        _issue(findings, 'REJECT', path, 'dependency_cycle',
+               f'Depending on {dependency!r} closes an action dependency cycle.')
+
+
+def dependency_back_edges(graph, *, previous_edges=frozenset()):
+    """Locate cycle edges, preferring a new dependency over a retained one."""
     visited = set()
     for root in graph:
         if root in visited:
             continue
-        active = {root}
+        active = {root: 0}
         stack = [(root, iter(graph[root].items()))]
+        path_edges = []
         while stack:
             key, edges = stack[-1]
             edge = next(edges, None)
             if edge is None:
                 stack.pop()
-                active.remove(key)
+                active.pop(key)
                 visited.add(key)
+                if stack:
+                    path_edges.pop()
                 continue
             dependency, path = edge
             if dependency in active:
-                _issue(findings, 'REJECT', path, 'dependency_cycle',
-                       f'Depending on {dependency!r} closes an action dependency cycle.')
+                if (key, dependency) in previous_edges:
+                    for source, target, new_path in reversed(path_edges[active[dependency]:]):
+                        if (source, target) not in previous_edges:
+                            dependency, path = target, new_path
+                            break
+                yield dependency, path
             elif dependency not in visited:
-                active.add(dependency)
+                active[dependency] = len(stack)
                 stack.append((dependency, iter(graph[dependency].items())))
+                path_edges.append((key, dependency, path))
 
 
 def validate_semantics(value, *, schema=None, documented_medications=()):

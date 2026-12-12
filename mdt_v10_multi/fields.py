@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from mdt_v10.models import EvidenceItem, StrictModel
 from . import models as m
-from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis, CoordinationEvidence,
+from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDependency, ChairDisposition, ChairSynthesis,
                            ChairMedicationIntent, OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
 
@@ -85,17 +85,17 @@ OUTPUT = {
     m.SpecialistDifference: (*ASSESSMENT, 'roles'), m.SpecialistDisposition: (*ASSESSMENT, 'target', 'disposition'),
     OverallAssessment: ('statement', 'p_refs', 'e_refs'),
     ChairDisposition: ('judgment_key', 'disposition', 'rationale', 'difference', 'related_judgment_keys', 'p_refs', 'e_refs'),
-    CoordinationEvidence: ('p_refs', 'e_refs'),
+    ChairDependency: ('after', 'condition', 'p_refs', 'e_refs'),
     ChairMedicationIntent: ('name',),
     ChairAction: ('action_key', 'action', 'rationale', 'kind', 'intent', 'priority',
-                  'prerequisites', 'risks', 'alternatives', 'depends_on', 'coordination', 'components',
-                  'procedure', 'p_refs', 'e_refs', 'coordination_evidence'),
-    ChairAdoptedAction: ('action_key', 'adopt_judgment_key', 'depends_on', 'coordination', 'coordination_evidence'),
+                  'prerequisites', 'risks', 'alternatives', 'dependency', 'components',
+                  'procedure', 'p_refs', 'e_refs'),
+    ChairAdoptedAction: ('action_key', 'adopt_judgment_key', 'dependency'),
     UnresolvedIssue: ('missing_information', 'why_it_matters', 'how_to_obtain', 'responsible_specialty',
                       'decision_branch', 'action_keys'),
     ChairSynthesis: ('overall_assessment', 'specialist_dispositions', 'actions', 'unresolved_issues', 'no_action_reason'),
     m.ChairStatusAdoption: ('source_ref',), m.ChairTimelineAdoption: ('source_ref',),
-    m.MDTAction: (*ACTION, 'action_id', 'pharmacy_change'), m.SequenceStep: (*ASSESSMENT, 'action_ids'),
+    m.MDTAction: (*ACTION, 'action_id', 'pharmacy_change'), m.SequenceStep: (*ASSESSMENT, 'action_ids', 'directed'),
     m.MDTDecisionGap: (*GAP, 'action_ids'), m.MDTDraft: SECTIONS, m.ChairDraft: SECTIONS,
     m.DraftEdit: ('index', 'replacement', 'reason', 'finding_indices'),
     m.DraftRevision: (*SECTIONS, 'no_action_reason_finding_indices'),

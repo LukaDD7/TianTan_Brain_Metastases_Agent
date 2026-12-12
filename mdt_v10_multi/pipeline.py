@@ -474,7 +474,7 @@ class Run:
         return f'roles/{stage}' if occurrence == 1 else f'roles/{stage}/round_{occurrence:03d}'
 
     def candidate_recovery(self, stage, schema, refs, payload, check, before_request=None, *,
-                           local_revision=None, historical_revision_context=None):
+                           local_revision=None, historical_revision_context=None, directed_sequence=None):
         if local_revision is None:
             local_revision = self.config.revision_interface == 'local'
         local = (stage == 'revise' and schema is DraftRevision and local_revision
@@ -482,7 +482,8 @@ class Run:
         return CandidateRecovery(stage, schema, refs, payload, validate=check, before_request=before_request,
                                  focused=self.config.upstream_interface == 'focused', local_revision=local,
                                  historical_revision_context=historical_revision_context,
-                                 grouped_molecular=self.grouped_molecular)
+                                 grouped_molecular=self.grouped_molecular,
+                                 directed_sequence=directed_sequence)
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
         self.last_submission = None
@@ -846,7 +847,8 @@ class Run:
             draft = apply_revision(revision_base, value) if revision_base is not None else value
             problems = []
             for validator in (lambda d: validate_dispositions(d, specialists),
-                              lambda d: validate_draft_structure(d, patient_text=patient)):
+                              lambda d: validate_draft_structure(d, patient_text=patient,
+                                                                 previous=revision_base)):
                 try:
                     validator(draft)
                 except LocalError as exc:

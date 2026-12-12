@@ -1,6 +1,7 @@
 """Request-local Chair semantics without canonical storage or execution fields."""
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Annotated, Literal
 
 from pydantic import Field, WithJsonSchema, model_validator
@@ -37,23 +38,51 @@ class ChairDisposition(StrictModel):
         return self
 
 
-class CoordinationEvidence(StrictModel):
-    p_refs: list[PRef] = Field(default_factory=list)
-    e_refs: list[ERef] = Field(default_factory=list)
+class ChairDependency(StrictModel):
+    after: list[SemanticKey] = Field(default_factory=list, description='其结果决定本行动启动或转向的本次行动键。')
+    condition: ChairNarrative | None = Field(
+        default=None, description='补充跨行动触发、转向或并行安排。药物或操作的实施条件归入受影响行动。')
+    p_refs: list[PRef] = Field(default_factory=list, description='直接支持该关系或新增病例判断的 P。')
+    e_refs: list[ERef] = Field(default_factory=list, description='直接支持该关系或新增医学判断的 E。')
 
 
 class CoordinatedAction(StrictModel):
     action_key: SemanticKey
-    depends_on: list[SemanticKey] = Field(default_factory=list, description='只列决定本行动启动或切换的行动键，并同时填写 coordination。可并行事项不建立依赖。')
-    coordination: ChairNarrative | None = Field(default=None, description='用一句临床正文说明前置结果如何影响下一步。')
-    coordination_evidence: CoordinationEvidence | None = None
+    dependency: ChairDependency | None = Field(
+        default=None, description='关联当前行动的前置结果和新增分支条件。没有时序约束或新增交接时省略。')
 
-    @model_validator(mode='after')
-    def dependency_has_coordination(self):
-        if self.depends_on and self.coordination is None:
-            raise ValueError('depends_on requires coordination. Describe in one clinical sentence how the '
-                             'prerequisite result affects the next action.')
-        return self
+
+def uses_archived_chair_dependencies(schema):
+    fields = schema.get('$defs', {}).get('ChairAction', {}).get('properties', {})
+    return {'depends_on', 'coordination'} <= fields.keys()
+
+
+def upgrade_chair_dependencies(candidate, *, validate_sources=None):
+    """Translate archived dependency fields without changing the original reply."""
+    if not isinstance(candidate, dict):
+        return candidate
+    candidate = deepcopy(candidate)
+    actions = candidate.get('actions')
+    if not isinstance(actions, list):
+        return candidate
+    for action in actions:
+        if not isinstance(action, dict) or 'dependency' in action:
+            continue
+        if not action.keys() & {'depends_on', 'coordination', 'coordination_evidence'}:
+            continue
+        parents = action.pop('depends_on', [])
+        condition = action.pop('coordination', None)
+        sources = action.pop('coordination_evidence', None)
+        relation = {'after': parents, 'condition': condition}
+        if sources is not None:
+            if not isinstance(sources, dict) or sources.keys() - {'p_refs', 'e_refs'}:
+                raise ValueError('invalid archived coordination evidence')
+            relation.update(sources)
+        if parents != [] or condition is not None or sources is not None:
+            action['dependency'] = relation
+    if validate_sources is not None:
+        validate_sources(candidate)
+    return candidate
 
 
 class ChairMedicationIntent(StrictModel):

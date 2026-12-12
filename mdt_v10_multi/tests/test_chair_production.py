@@ -141,9 +141,10 @@ def test_semantic_report_preserves_candidates_conditions_and_sequence(tmp_path, 
                 output['actions'] = [{'action_key': key, 'action': statement, 'kind': 'testing', 'intent': 'consider',
                     'rationale': (unsafe_instruction if not safe and key == held.get(variant, 'interval')
                                   else 'The original fixture record can clarify the documented assessment.'),
-                    'depends_on': dependencies,
-                    'coordination': (coordination if key == 'interval' else
-                                     'The interval comparison informs the extent assessment.' if dependencies else None),
+                    'dependency': {'after': dependencies,
+                                   'condition': (coordination if key == 'interval' else
+                                                 'The interval comparison informs the extent assessment.')}
+                    if dependencies else None,
                 } for key, statement, dependencies in actions]
                 branch = {'repeated_action_in_gap': second_action, 'unsafe_gap': unsafe_instruction}.get(variant, condition)
                 output['unresolved_issues'] = [{
@@ -436,8 +437,8 @@ def test_missing_specialty_judgment_and_unknown_dependency_are_reported_together
             if stage == 'orchestrator':
                 result['specialist_dispositions'].pop()
                 result['actions'][0].update(
-                    depends_on=['missing'],
-                    coordination='Review after retrieving the specified synthetic source.',
+                    dependency={'after': ['missing'],
+                                'condition': 'Review after retrieving the specified synthetic source.'},
                 )
             return result
 
@@ -448,7 +449,7 @@ def test_missing_specialty_judgment_and_unknown_dependency_are_reported_together
     first = receipt['validation_attempts'][0]
     assert first['status'] == 'rejected'
     assert {tuple(row['path']) for row in first['detected_problems']} == {
-        ('specialist_dispositions',), ('actions', 0, 'depends_on'),
+        ('specialist_dispositions',), ('actions', 0, 'dependency', 'after'),
     }
 
 

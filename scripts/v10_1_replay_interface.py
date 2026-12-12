@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
+from mdt_v10_multi.chair_schema import (ChairNarrative, ChairSynthesis, SemanticKey, upgrade_chair_dependencies,
+                                        uses_archived_chair_dependencies)
 from mdt_v10_multi.development import RunArchive, revision_replay_input
 from mdt_v10_multi.evidence import EvidenceAccess
 from mdt_v10_multi.interface import LocalReferences, has_episode_response_ids
@@ -24,7 +26,8 @@ from mdt_v10_multi.models import (ChairReadiness, ClinicalRoles, DraftRevision, 
                                  SPECIALTY_MODELS, SpecialistRun)
 from mdt_v10_multi.pharmacy import PharmacyTarget, collect_targets, supplement_reconciliation
 from mdt_v10_multi.pipeline import PROMPTS, Run, digest, submission_prompt
-from mdt_v10_multi.recovery import LocalError, at
+from mdt_v10_multi.recovery import LocalError, Repair, at
+from mdt_v10_multi.validation import Problem
 from scripts.v10_1_freeze_candidates import argument_sha, matches_completion, role_directories, verify_arguments
 
 
@@ -621,7 +624,29 @@ def indexed_reply(entry, directory=None):
     return original, wire
 
 
-def offline_answer(context, entry, *, original=None, repair=None, last=None):
+def archived_chair_repair(config, previous, prompt, correction, fields, current_repair):
+    """Match the archived fields to the recovered scope, including unchanged fields."""
+    types = {'coordination': ChairNarrative | None, 'depends_on': list[SemanticKey]}
+    descriptions = correction['schema'].get('properties', {})
+    current = {issue.path: issue for issue in current_repair.issues} if current_repair else {}
+    issues = []
+    for index, field in enumerate(fields, 1):
+        path = tuple(field)
+        if len(path) == 3 and path[0] == 'actions' and path[-1] in types:
+            reason = descriptions[f'edit_{index}']['description']
+            issues.append(Problem(path, reason, types[path[-1]]))
+        elif path in current:
+            issues.append(current[path])
+        else:
+            raise ValueError('archived dependency repair differs from the current correction scope')
+    repair = Repair(previous, issues)
+    if (repair.prompt(prompt) != correction['prompt']
+            or StageBoyue(config, api_key='offline')._parameters(repair.schema) != correction['schema']):
+        raise ValueError('archived dependency repair scope differs from its dispatch')
+    return repair
+
+
+def offline_answer(context, entry, *, original=None, repair=None, archived_chair=False, archived_repair=None, last=None):
     recovery = context['recovery']
     if recovery.stage != entry['stage']:
         raise ValueError('archived stage does not match the replay contract')
@@ -639,10 +664,19 @@ def offline_answer(context, entry, *, original=None, repair=None, last=None):
         return dict(result, result='unusable_reply'), None
     try:
         candidate = raw
-        if mode is None:
+        if archived_repair is not None:
+            candidate = archived_repair.apply(raw)
+            if any(issue.path[-1] == 'coordination' and at(candidate, issue.path) is None
+                   and at(candidate, issue.path[:-1]).get('depends_on') for issue in archived_repair.issues):
+                raise OutputValidationError('archived coordination repair did not provide each required explanation')
+            result['archived_dependency_repair_fields'] = archived_repair.applied_fields
+        elif mode is None:
             candidate, result['exact_id_imports'] = import_old(raw, context)
         elif mode == 'field_repair' and repair is None:
             raise ValueError('archived repair requires its original candidate and checked edit scope')
+        if archived_chair:
+            candidate = upgrade_chair_dependencies(candidate, validate_sources=recovery.contract.validate_sources)
+            result['archived_chair_dependencies'] = True
         terminal = entry['attempt'] == 2 if last is None else last
         output = recovery.submit(candidate, repair=repair, last=mode is None or terminal)
     except ValueError as exc:
@@ -698,19 +732,28 @@ def replays(run, prepared, folder, entries, *, source_run=None):
         preceding = previous.get(directory)
         is_next = preceding is not None and preceding[2] == entry['attempt'] - 1
         repair = None
+        archived_repair = None
         if mode == 'field_repair':
-            if not is_next or not preceding[3]:
+            if not is_next:
                 raise ValueError('indexed field repair has no paired preceding attempt')
             context, first_prompt = preceding[:2]
             recovery = context['recovery']
-            repair = recovery.repair
-            parameters = StageBoyue(run.config, api_key='offline')._parameters(repair.schema) if repair else {}
-            if context.get('archived_episode_date_spelling') and (date_property := episode_date_property(parameters)):
-                date_property['description'] = ARCHIVED_EPISODE_DATE_DESCRIPTION
-            if (repair is None or [list(p.path) for p in repair.issues] != original.get('allowed_fields')
-                or repair.prompt(revision_base_prompt(recovery, first_prompt)) != request['prompt']
-                or parameters != request['schema']):
-                raise ValueError('archived field repair scope differs from the reconstructed contract')
+            fields = original.get('allowed_fields') or []
+            if (archive := context.get('archived_chair_candidate')) and fields and any(
+                    len(path) == 3 and path[0] == 'actions' and path[2] in {'coordination', 'depends_on'}
+                    for path in fields):
+                archived_repair = archived_chair_repair(run.config, archive, first_prompt, request, fields, recovery.repair)
+            elif not preceding[3]:
+                raise ValueError('indexed field repair has no paired preceding attempt')
+            else:
+                repair = recovery.repair
+                parameters = StageBoyue(run.config, api_key='offline')._parameters(repair.schema) if repair else {}
+                if context.get('archived_episode_date_spelling') and (date_property := episode_date_property(parameters)):
+                    date_property['description'] = ARCHIVED_EPISODE_DATE_DESCRIPTION
+                if (repair is None or [list(p.path) for p in repair.issues] != fields
+                        or repair.prompt(revision_base_prompt(recovery, first_prompt)) != request['prompt']
+                        or parameters != request['schema']):
+                    raise ValueError('archived field repair scope differs from the reconstructed contract')
         elif mode == 'regenerate' and is_next:
             context, first_prompt = preceding[:2]
             scope = context['recovery'].revision_scope
@@ -757,7 +800,12 @@ def replays(run, prepared, folder, entries, *, source_run=None):
         closure = original.get('accepted_after')
         external_closure = closure in EXTERNAL_PATCH_CLOSURES
         last = entry['attempt'] > 1 and final_call and not external_closure
-        result, output = offline_answer(context, entry, original=original, repair=repair, last=last)
+        archived_chair = (archived_repair is not None or request is not None and recovery.schema is ChairSynthesis
+                          and uses_archived_chair_dependencies(request['schema']))
+        result, output = offline_answer(context, entry, original=original, repair=repair, last=last,
+                                        archived_chair=archived_chair, archived_repair=archived_repair)
+        if archived_chair and archived_repair is None and original['status'] == 'rejected':
+            context['archived_chair_candidate'] = original['value']
         can_repair = result['result'] == 'rejected' and recovery.repair is not None and recovery.repair is not repair
         if original.get('retry_decision') == 'resubmit_repair':
             if (repair is None or repair in retried_repairs or result['result'] != 'unusable_reply'

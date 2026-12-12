@@ -89,6 +89,8 @@ def _gap_line(gap):
 
 def _action_refs(item):
     ids = getattr(item, 'action_ids', ())
+    if getattr(item, 'directed', False) and len(ids) > 1:
+        return f'（后续行动 {ids[0]} · 前置行动 {"、".join(ids[1:])}）'
     return '（涉及 ' + '、'.join(ids) + '）' if ids else ''
 
 
@@ -373,14 +375,32 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
             lines.extend(_findings(source_findings))
         action_section_findings = [(number, finding) for number, finding in at('actions')
                                    if finding.target == 'actions' and _needs_clinical_resolution([(number, finding)])]
-        affected_actions = set()
-        for index, action in enumerate(decision.actions):
-            paths = (f'actions/{index}', f'actions/{action.action_id}')
-            action_findings = at(*paths)
-            displayed_findings.update(number for number, _ in action_findings)
-            if action.pharmacy_review_status == 'unsafe' or action_section_findings or _needs_clinical_resolution(action_findings):
-                affected_actions.add(action.action_id)
-            lines.extend(_action_lines(action, research=research, findings=action_findings, section_findings=action_section_findings))
+        action_findings = {
+            action.action_id: at(f'actions/{index}', f'actions/{action.action_id}')
+            for index, action in enumerate(decision.actions)
+        }
+        affected_actions = {action.action_id for action in decision.actions
+                            if action.pharmacy_review_status == 'unsafe' or action_section_findings
+                            or _needs_clinical_resolution(action_findings[action.action_id])}
+        pending = affected_actions | {action.action_id for action in decision.actions
+                                     if action.intent in {'avoid', 'defer'}}
+        dependencies = {}
+        for step in decision.sequence:
+            if step.directed and len(step.action_ids) > 1:
+                dependent, *prerequisites = step.action_ids
+                dependencies.setdefault(dependent, set()).update(prerequisites)
+        while True:
+            additional = {dependent for dependent, prerequisites in dependencies.items()
+                          if prerequisites & pending} - pending
+            if not additional:
+                break
+            pending.update(additional)
+        for action in decision.actions:
+            attached = action_findings[action.action_id]
+            displayed_findings.update(number for number, _ in attached)
+            lines.extend(_action_lines(action, research=research, findings=attached, section_findings=action_section_findings))
+            if prerequisites := sorted(dependencies.get(action.action_id, set()) & pending):
+                lines.append(f'  - 前置行动待核或暂缓（{"、".join(prerequisites)}）。实施前核对前置结果或替代路径。')
         if decision.no_action_reason:
             lines.extend(annotated(_entry(decision.no_action_reason), 'no_action_reason'))
         sequence_lines = []
@@ -392,6 +412,8 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
                     else '')
             if linked:
                 note += f'关联行动待复核（{"、".join(linked)}） · '
+            if step.directed and (prerequisites := [item for item in step.action_ids[1:] if item in pending]):
+                note += f'前置行动待核或暂缓（{"、".join(prerequisites)}） · '
             sequence_lines.append(_entry(note + step.statement + _action_refs(step) + _source_note(step),
                                          step.p_refs, step.e_refs))
             sequence_lines.extend('  ' + line for line in _findings(step_findings))

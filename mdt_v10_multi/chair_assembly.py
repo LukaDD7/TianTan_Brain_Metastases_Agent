@@ -5,8 +5,8 @@ from collections.abc import Iterable, Mapping
 import json
 from typing import Literal
 
-from .chair_schema import ChairAction, ChairAdoptedAction, ChairSynthesis, CoordinatedAction
-from .semantic import action_identity_findings
+from .chair_schema import ChairAction, ChairAdoptedAction, ChairDependency, ChairSynthesis, CoordinatedAction
+from .semantic import action_identity_findings, dependency_back_edges
 from .models import (
     AssessmentItem,
     DraftAssessment,
@@ -173,7 +173,7 @@ def _action_graph(actions):
     known = set(keys)
     dependencies = {}
     for action in actions:
-        deps = action.depends_on
+        deps = action.dependency.after if action.dependency else []
         if len(deps) != len(set(deps)):
             raise ValueError(f'duplicate dependency on {action.action_key}')
         if action.action_key in deps:
@@ -205,7 +205,8 @@ def _coerce_actions(actions):
     if isinstance(actions, Mapping):
         rows = []
         for key, dependencies in actions.items():
-            rows.append(CoordinatedAction.model_construct(action_key=key, depends_on=list(dependencies)))
+            relation = ChairDependency.model_construct(after=list(dependencies))
+            rows.append(CoordinatedAction.model_construct(action_key=key, dependency=relation))
         return rows
     return [action if isinstance(action, CoordinatedAction) else
             (ChairAdoptedAction if isinstance(action, dict) and 'adopt_judgment_key' in action else
@@ -335,7 +336,7 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
             adopted_from[formal_id] = source['path']
             provenance[f'actions/{index}'] = 'inherited'
         else:
-            row = action.model_dump(exclude={'action_key', 'depends_on', 'coordination', 'coordination_evidence'})
+            row = action.model_dump(exclude={'action_key', 'dependency'})
             if not action.p_refs:
                 row.update(e_refs=[], source_status='unresolved')
             if action.procedure:
@@ -348,15 +349,18 @@ def assemble_chair_draft(synthesis, payload) -> AssemblyResult:
 
     sequence = []
     for action in synthesis.actions:
-        if action.coordination is None:
+        dependency = action.dependency
+        if dependency is None or not (dependency.condition or dependency.after):
             continue
-        refs = action.coordination_evidence
-        has_refs = bool(refs and (refs.p_refs or refs.e_refs))
+        child = action_mapping[action.action_key]
+        parents = [action_mapping[key] for key in dependencies[action.action_key]]
+        statement = dependency.condition or '依据前置结果及各项实施条件，决定后续行动的启动或转向。'
+        has_refs = bool(dependency.p_refs or dependency.e_refs)
         step = SequenceStep(
-            statement=action.coordination,
-            p_refs=refs.p_refs if refs else [], e_refs=refs.e_refs if refs else [],
+            statement=statement,
+            p_refs=dependency.p_refs if has_refs else [], e_refs=dependency.e_refs if has_refs else [],
             source_status=None if has_refs else 'unresolved',
-            action_ids=[action_mapping[key] for key in [action.action_key, *dependencies[action.action_key]]],
+            action_ids=[child, *parents], directed=True if parents else None,
         )
         provenance[f'sequence/{len(sequence)}'] = 'direct' if has_refs else 'unresolved'
         sequence.append(step)

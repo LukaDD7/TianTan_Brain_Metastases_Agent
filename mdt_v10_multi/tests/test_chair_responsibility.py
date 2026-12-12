@@ -30,7 +30,7 @@ def test_actual_chair_tool_parameters_bound_overview_sources_and_exclude_action_
         elif isinstance(node, list):
             stack.extend(node)
     assert not properties & {
-        'basis_refs', 'pharmacy_conditions', 'pharmacy_change',
+        'coordination', 'coordination_evidence', 'depends_on', 'basis_refs', 'pharmacy_conditions', 'pharmacy_change',
         'pharmacy_risk', 'pharmacy_match', 'pharmacy_review_status', 'parameters', 'action_id',
     }
-    assert {'statement', 'judgment_key', 'action_key', 'depends_on', 'procedure', 'components'} <= properties
+    assert {'statement', 'judgment_key', 'action_key', 'dependency', 'after', 'condition', 'procedure', 'components'} <= properties

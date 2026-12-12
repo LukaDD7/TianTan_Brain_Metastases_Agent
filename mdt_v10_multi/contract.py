@@ -12,7 +12,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchem
 from pydantic_core import PydanticUndefined
 from typing_extensions import TypeAliasType
 
-from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDisposition, ChairSynthesis,
+from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDependency, ChairDisposition, ChairSynthesis,
                            SemanticKey, UnresolvedIssue)
 from .decision import specialist_object
 from .fields import (FOCUSED_JUDGMENT_ROLES, NARRATIVE_OUTPUT, NARRATIVE_SCHEMA, OUTPUT, STAGES,
@@ -70,7 +70,8 @@ def vocabulary(name, values):
 
 class RequestContract:
     """Use the same Pydantic field types for provider parameters, local intake and patches."""
-    def __init__(self, stage, schema, refs, payload, *, focused=False, revision_view=None, grouped_molecular=False):
+    def __init__(self, stage, schema, refs, payload, *, focused=False, revision_view=None, grouped_molecular=False,
+                 directed_sequence=None):
         legacy_chair = stage == 'orchestrator' and issubclass(schema, MDTDraft)
         owner = schema if legacy_chair else next((base for base in schema.__mro__ if base in STAGES.values()), None)
         if owner is None or (STAGES.get(stage) is not owner and not legacy_chair):
@@ -83,6 +84,7 @@ class RequestContract:
             if specialist_role in ClinicalRoles:
                 self.specialist_role = specialist_role
         self.grouped_molecular = focused and stage == 'molecular_pathology' and grouped_molecular
+        self.directed_sequence = stage == 'revise' and directed_sequence is not False
         self.legacy_chair = legacy_chair
         self.paths = dict(refs.by_id)
         visible = payload if revision_view is None else revision_view
@@ -306,6 +308,8 @@ class RequestContract:
         for name in allowed:
             if names is not None and name not in names:
                 continue
+            if name == 'directed' and not self.directed_sequence:
+                continue
             field = model.model_fields[name]
             if field.alias or field.validation_alias or field.serialization_alias:
                 raise TypeError(f'Unreviewed field alias on {model.__name__}.{name}')
@@ -357,7 +361,7 @@ class RequestContract:
             elif name == 'related_judgment_keys' and issubclass(model, ChairDisposition):
                 annotation = list[self.domains['judgment']]
                 definition.description = '仅在 difference 有正文时填写其他涉事专科的判断键，否则留空。'
-            elif name == 'depends_on' and issubclass(model, (ChairAction, ChairAdoptedAction)) or name == 'action_keys' and issubclass(model, UnresolvedIssue):
+            elif name == 'after' and issubclass(model, ChairDependency) or name == 'action_keys' and issubclass(model, UnresolvedIssue):
                 annotation = list[SemanticKey]
             elif issubclass(model, DraftRevision) and get_origin(field.annotation) is list and 'finding_indices' not in name:
                 item = get_args(field.annotation)[0]

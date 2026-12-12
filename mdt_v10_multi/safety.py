@@ -56,7 +56,7 @@ def unresolved_draft_sources(draft):
             for index, item in enumerate(getattr(draft, section)) if getattr(item, 'source_status', None) == 'unresolved']
 
 
-def validate_draft_structure(draft, *, patient_text=None):
+def validate_draft_structure(draft, *, patient_text=None, previous=None):
     if not draft.current_status or any(not item.p_refs and getattr(item, 'source_status', None) != 'unresolved'
                                        for item in draft.current_status):
         raise OutputValidationError('current patient status requires original P references')
@@ -70,11 +70,24 @@ def validate_draft_structure(draft, *, patient_text=None):
     for rule in (decision_content_problem, action_reason_problem):
         if issue := rule(ids, draft.no_action_reason):
             problems.append(issue)
+    graph = {action.action_id: {} for action in draft.actions}
     for field in ('sequence', 'decision_gaps'):
         for index, item in enumerate(getattr(draft, field)):
-            if (field == 'sequence' and not item.action_ids or set(item.action_ids) - ids
+            minimum = (2 if item.directed else 1) if field == 'sequence' else 0
+            if (len(item.action_ids) < minimum or set(item.action_ids) - ids
                     or len(set(item.action_ids)) != len(item.action_ids)):
                 problems.append(Problem((field, index, 'action_ids'), f'{field}/{index} links {item.action_ids}; '
-                    f'use distinct existing action IDs from {sorted(ids)}. Each sequence step needs a linked action.', list[str]))
+                    f'use distinct existing action IDs from {sorted(ids)}. '
+                    'A directed step links the affected action first, followed by at least one prerequisite.', list[str]))
+            elif minimum == 2:
+                dependent, *parents = item.action_ids
+                graph[dependent].update(dict.fromkeys(parents, (field, index, 'action_ids')))
+    previous_edges = ({(row.action_ids[0], parent) for row in previous.sequence if row.directed
+                       for parent in row.action_ids[1:]} if previous is not None else frozenset())
+    from .semantic import dependency_back_edges
+    for dependency, path in dependency_back_edges(graph, previous_edges=previous_edges):
+        problems.append(Problem(path, f'Depending on {dependency} closes an action dependency cycle. '
+                               'Link the affected action first and retain only valid prerequisites.',
+                               list[str], category='dependency_cycle'))
     if problems:
         raise LocalError(*problems)
