@@ -14,7 +14,7 @@ from mdt_v10_multi.decision import apply_revision
 from mdt_v10_multi.safety import validate_draft_structure
 from mdt_v10_multi.pharmacy import PharmacyTarget
 from mdt_v10_multi.recovery import CandidateRecovery, LocalError
-from mdt_v10_multi.semantic import treatment_episode_problems
+from mdt_v10_multi.semantic import bind_episode_date_spellings, treatment_episode_problems
 
 
 def fact(label, p='P0001'):
@@ -314,6 +314,66 @@ def test_focused_episode_binds_date_padding_to_the_cited_spelling():
     assert recovery.original_candidate == raw and recovery.repair is None
     assert recovery.attempts[0]['episode_date_spelling_bindings'] == [
         ['specialty_details', 'episodes', 0, 'administration_dates_as_reported', 0]]
+
+
+def test_focused_episode_does_not_bind_a_date_from_another_cited_source():
+    spans = [{'id': 'P0001', 'text': '虚构甲药于2026-1-03给药。'},
+             {'id': 'P0002', 'text': '虚构乙药于2026-1-4给药。'}]
+    value = {'specialty_details': {'episodes': [{
+        'components': [{'name': '虚构甲药'}], 'p_refs': ['P0001', 'P0002'],
+        'administration_dates_as_reported': ['2026-01-04'],
+    }]}}
+
+    assert bind_episode_date_spellings(value, {row['id']: row['text'] for row in spans}) == []
+
+    recovery = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                                 {'patient_spans': spans, 'evidence': []}, focused=True)
+    raw = {'assessment': [{'statement': '需要核实各疗程的实际给药日期。', 'p_refs': ['P0001', 'P0002']}],
+           **value}
+    with pytest.raises(LocalError, match='Copy the administration dates as written'):
+        recovery.submit(raw)
+    assert 'episode_date_spelling_bindings' not in recovery.attempts[0]
+
+
+def test_focused_episode_does_not_collapse_same_date_across_multiple_sources():
+    spans = [{'id': 'P0001', 'text': '虚构甲药于2026-1-03给药。'},
+             {'id': 'P0002', 'text': '虚构乙药于2026-1-03给药。'}]
+    value = {'specialty_details': {'episodes': [{
+        'components': [{'name': '虚构甲药'}], 'p_refs': ['P0001', 'P0002'],
+        'administration_dates_as_reported': ['2026-01-03'],
+    }]}}
+
+    assert bind_episode_date_spellings(value, {row['id']: row['text'] for row in spans}) == []
+
+
+def test_focused_episode_binds_same_calendar_date_with_other_dates_in_one_source():
+    text = '虚构甲药于2026-1-03给药，后复查于2026-1-04，虚构乙药于2026-1-05给药。'
+    spans = [{'id': 'P0001', 'text': text}]
+    recovery = CandidateRecovery('primary_oncology', OncologyAssessment, LocalReferences(),
+                                 {'patient_spans': spans, 'evidence': []}, focused=True)
+    episode = {'p_refs': ['P0001'], 'components': [{'name': '虚构乙药'}],
+               'treatment_line': '一线后续阶段', 'administration_dates_as_reported': ['2026-01-05']}
+    raw = {'assessment': [{'statement': '记录了两个不同给药阶段。', 'p_refs': ['P0001']}],
+           'specialty_details': {'episodes': [episode]}}
+
+    accepted = recovery.submit(raw, last=True)
+
+    assert accepted.specialty_details.episodes[0].administration_dates_as_reported == ['2026-1-05']
+    assert accepted.specialty_details.episodes[0].components[0].name == '虚构乙药'
+    assert accepted.specialty_details.episodes[0].treatment_line == '一线后续阶段'
+    assert recovery.attempts[0]['episode_date_spelling_bindings'] == [
+        ['specialty_details', 'episodes', 0, 'administration_dates_as_reported', 0]]
+
+
+def test_focused_episode_keeps_cross_source_date_attribution_ambiguous():
+    spans = [{'id': 'P0001', 'text': '虚构甲药于2026-1-03给药。'},
+             {'id': 'P0002', 'text': '虚构乙药于2026-1-4给药。'}]
+    value = {'specialty_details': {'episodes': [{
+        'components': [{'name': '虚构甲药'}], 'p_refs': ['P0001', 'P0002'],
+        'administration_dates_as_reported': ['2026-01-04'],
+    }]}}
+
+    assert bind_episode_date_spellings(value, {row['id']: row['text'] for row in spans}) == []
 
 
 @pytest.mark.parametrize('source_text', [

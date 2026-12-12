@@ -82,10 +82,14 @@ class BoyueProvider:
         self.responses.append({"stage": stage, "response": response})
         raw_usage = response.get("usage") or {}
         usage = None
-        if isinstance(raw_usage.get("prompt_tokens"), int) and isinstance(raw_usage.get("completion_tokens"), int):
+        input_tokens = raw_usage.get("prompt_tokens")
+        output_tokens = raw_usage.get("completion_tokens")
+        input_tokens = input_tokens if type(input_tokens) is int and input_tokens >= 0 else None
+        output_tokens = output_tokens if type(output_tokens) is int and output_tokens >= 0 else None
+        if input_tokens is not None or output_tokens is not None:
             details = raw_usage.get("completion_tokens_details") or {}
             usage = TokenUsage(
-                input_tokens=raw_usage["prompt_tokens"], output_tokens=raw_usage["completion_tokens"],
+                input_tokens=input_tokens, output_tokens=output_tokens,
                 reasoning_tokens=details.get("reasoning_tokens"), text_tokens=details.get("text_tokens"),
             )
         # Returning malformed values to the common validator preserves actual usage

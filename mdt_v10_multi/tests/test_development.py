@@ -3,15 +3,126 @@ import json
 import httpx
 import pytest
 
+from mdt_v10.models import EvidenceItem, SourceSpan
 from mdt_v10_multi import development
 from mdt_v10_multi.budget import INPUT_SEPARATOR, MultiConfig, StageBoyue
 from mdt_v10_multi.development import RunArchive, run_target
 from mdt_v10_multi.evidence import EvidenceRegistry
+from mdt_v10_multi.models import AuditFinding, MDTDraft, ReviewRecord, RoleExecutionRecord
 from mdt_v10_multi.pipeline import PROMPTS, digest
 from mdt_v10.models import EvidenceCandidate
 
 import workflow_gateway
 from workflow_gateway import CLOUDSAIL, FIXTURES, PAPERFOLD, WorkflowGateway, add_chair_target, envelope, run_fixture
+
+
+def test_historical_review_followup_requires_matching_sources_and_unchanged_action(tmp_path):
+    source = tmp_path / 'source'
+    draft = MDTDraft.model_validate({'actions': [{
+        'action_id': 'A1', 'action': 'Assess an urgent synthetic change.',
+        'rationale': 'Use the documented symptom trigger.', 'kind': 'urgent', 'intent': 'conditional',
+        'p_refs': ['P0001'], 'e_refs': ['E0001'],
+    }], 'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']} ]})
+    spans = [SourceSpan(id='P0001', text='Synthetic source observation.', start=0, end=29)]
+    evidence = EvidenceItem(id='E0001', source_type='guideline', title='Synthetic guidance', locator='E0001',
+                           excerpt='Synthetic evidence passage.', retrieved_at='2026-12-12',
+                           content_sha256='1' * 64)
+    unrecorded_evidence = EvidenceItem(
+        id='E0002', source_type='guideline', title='Unrecorded synthetic source', locator='E0002',
+        excerpt='This source was not visible to the historical auditor.', retrieved_at='2026-12-12',
+        content_sha256='2' * 64,
+    )
+    finding = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/0',
+        description='The unchanged action needs an urgent-care condition.', p_refs=['P0001'], e_refs=['E0001'],
+        required_change='State that urgent care is not delayed while routine checks are pending.',
+        repairable_with_current_sources=True,
+    )
+    unrecorded_finding = finding.model_copy(update={
+        'description': 'This finding cites evidence outside the recorded auditor context.',
+        'e_refs': ['E0002'],
+    })
+    execution = RoleExecutionRecord(
+        role='evidence_auditor', stage='re_review', execution_status='completed', call_indices=[1],
+        elapsed_seconds=1, output_sha256='2' * 64, draft_sha256=digest(draft), p_refs=['P0001'], e_refs=['E0001'],
+        candidate_integrity='full',
+    )
+    review = ReviewRecord(run_id='source-run', draft_sha256=digest(draft), execution=execution,
+                          findings=[finding, unrecorded_finding])
+    source.mkdir()
+    (source / 'drafts/revisions/round_001').mkdir(parents=True)
+    (source / 'sources').mkdir()
+    (source / 'drafts/revisions/round_001/draft.json').write_text(draft.model_dump_json(), encoding='utf-8')
+    (source / 'drafts/revisions/round_001/review.json').write_text(review.model_dump_json(), encoding='utf-8')
+    (source / 'sources/patient.json').write_text(json.dumps([spans[0].model_dump(mode='json')]), encoding='utf-8')
+    (source / 'sources/evidence.json').write_text(json.dumps([
+        evidence.model_dump(mode='json'), unrecorded_evidence.model_dump(mode='json'),
+    ]), encoding='utf-8')
+    source_ledger = {
+        'run_id': 'source-run', 'input_sha256': '3' * 64, 'clinical_as_of': None, 'knowledge_cutoff': None,
+        'stages': [execution.model_dump(mode='json')], 'review_sha256': {'re_review/1': digest(review)},
+    }
+    (source / 'execution.json').write_text(json.dumps(source_ledger), encoding='utf-8')
+    current = tmp_path / 'current'
+    current.mkdir()
+    (current / 'execution.json').write_text(json.dumps({
+        'run_id': 'current-run', 'input_sha256': '3' * 64, 'clinical_as_of': None, 'knowledge_cutoff': None,
+    }), encoding='utf-8')
+    current_archive = RunArchive(current)
+
+    imported = development.load_review_followups(
+        source / 'drafts/revisions/round_001/review.json', draft,
+        current_archive=current_archive, current_spans=spans,
+        current_evidence_items=[evidence, unrecorded_evidence],
+    )
+
+    assert len(imported) == 1
+    assert imported[0].source_run_id == 'source-run'
+    assert imported[0].target_action_id == 'A1'
+    assert imported[0].source_review_sha256 == digest(review)
+    assert imported[0].finding.description == finding.description
+
+    review_path = source / 'drafts/revisions/round_001/review.json'
+    execution_path = source / 'execution.json'
+    wrong_role_record = execution.model_copy(update={'role': 'orchestrator'})
+    wrong_role_review = review.model_copy(update={'execution': wrong_role_record})
+    review_path.write_text(wrong_role_review.model_dump_json(), encoding='utf-8')
+    source_ledger['stages'] = [wrong_role_record.model_dump(mode='json')]
+    source_ledger['review_sha256'] = {'re_review/1': digest(wrong_role_review)}
+    execution_path.write_text(json.dumps(source_ledger), encoding='utf-8')
+    with pytest.raises(ValueError, match='not a complete review'):
+        development.load_review_followups(
+            review_path, draft, current_archive=current_archive, current_spans=spans,
+            current_evidence_items=[evidence, unrecorded_evidence],
+        )
+
+    review_path.write_text(review.model_dump_json(), encoding='utf-8')
+    partial_ledger_record = execution.model_copy(update={'candidate_integrity': 'partial'})
+    source_ledger['stages'] = [partial_ledger_record.model_dump(mode='json')]
+    source_ledger['review_sha256'] = {'re_review/1': digest(review)}
+    execution_path.write_text(json.dumps(source_ledger), encoding='utf-8')
+    with pytest.raises(ValueError, match='execution-ledger receipt'):
+        development.load_review_followups(
+            review_path, draft, current_archive=current_archive, current_spans=spans,
+            current_evidence_items=[evidence],
+        )
+
+    source_ledger['stages'] = [execution.model_dump(mode='json')]
+    execution_path.write_text(json.dumps(source_ledger), encoding='utf-8')
+    changed = draft.model_copy(deep=True)
+    changed.actions[0].action += ' Do not wait for a routine visit.'
+    with pytest.raises(ValueError, match='no major decision finding on an unchanged action'):
+        development.load_review_followups(
+            source / 'drafts/revisions/round_001/review.json', changed,
+            current_archive=current_archive, current_spans=spans, current_evidence_items=[evidence],
+        )
+    changed_evidence = evidence.model_copy(update={'excerpt': 'A different evidence passage.'})
+    with pytest.raises(ValueError, match='no major decision finding on an unchanged action'):
+        development.load_review_followups(
+            source / 'drafts/revisions/round_001/review.json', draft,
+            current_archive=current_archive, current_spans=spans,
+            current_evidence_items=[changed_evidence, unrecorded_evidence],
+        )
 
 
 @pytest.mark.parametrize(('prepared_coverage', 'review_status', 'expected_verified'), [

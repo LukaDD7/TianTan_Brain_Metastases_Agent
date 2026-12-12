@@ -33,6 +33,9 @@ DUPLICATE_ACTION_IGNORED = {
 }
 PENDING_MEDICATION = re.compile(r'(?:待定|待补|待补充|待核实|不详|未明确)$')
 UNRECORDED_EPISODE_VALUE = re.compile(r'(?:未记录|未记载|无记录|未记录的(?:用药|药物)|not (?:recorded|documented))(?:[(:].*)?')
+_HYPHENATED_DATE = re.compile(
+    r'(?<![\da-zA-Z])(?<![\da-zA-Z][._/-])\d{4}-\d{1,2}-\d{1,2}'
+    r'(?![\da-zA-Z]|[._/-][\da-zA-Z])')
 
 
 def _path(path):
@@ -263,7 +266,12 @@ def bind_episode_date_spellings(candidate, patient):
         dates, refs, components = (episode.get(key) for key in (field, 'p_refs', 'components'))
         if not (isinstance(dates, list) and isinstance(refs, list) and isinstance(components, list) and components):
             continue
-        if not refs or any(not isinstance(ref, str) or ref not in patient for ref in refs):
+        # A date spelling is a formatting fact only when the episode points to
+        # one source span. With multiple spans there is no deterministic way to
+        # tell which course or event owns the same calendar date. Leave those
+        # cases for the specialist's cited correction instead of inferring
+        # treatment attribution from nearby text.
+        if (len(refs) != 1 or any(not isinstance(ref, str) or ref not in patient for ref in refs)):
             continue
         cited = [patient[ref] for ref in refs]
         normalized_sources = [_normalized(text) for text in cited]
@@ -283,10 +291,15 @@ def bind_episode_date_spellings(candidate, patient):
             spellings = {f'{day.year:04d}-{month}-{number}'
                          for month in {str(day.month), f'{day.month:02d}'}
                          for number in {str(day.day), f'{day.day:02d}'}}
-            # A candidate for rebinding must be a standalone date token, not part of a label.
-            matches = {spelling for spelling in spellings if any(re.search(
-                r'(?<![\da-zA-Z])(?<![\da-zA-Z][._/-])'
-                + re.escape(spelling) + r'(?![\da-zA-Z]|[._/-][\da-zA-Z])', text) for text in cited)}
+            # Normalize only the candidate's existing calendar date to a spelling
+            # found in its one cited passage. This confirms date precision and text,
+            # not ownership of the date by a particular drug or treatment episode.
+            # Episode attribution remains the specialist's clinical judgment.
+            matches = set()
+            for text in cited:
+                for match in _HYPHENATED_DATE.finditer(text):
+                    if match.group(0) in spellings:
+                        matches.add(match.group(0))
             if len(matches) == 1:
                 actual, = matches
                 changes.append((('specialty_details', 'episodes', index, field, position), actual))

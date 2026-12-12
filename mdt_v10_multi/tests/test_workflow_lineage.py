@@ -9,7 +9,7 @@ from mdt_v10.models import EvidenceItem
 from mdt_v10_multi import transport
 from mdt_v10_multi.fields import evidence_handoff
 from mdt_v10_multi.models import AuditFinding, ClinicalRoles, MDTDraft
-from mdt_v10_multi.pipeline import _new_material_review_findings, digest
+from mdt_v10_multi.pipeline import _new_material_review_findings, _unchanged_action_for_finding, digest
 from workflow_gateway import FIXTURES, LESION, WorkflowGateway, add_chair_target, run_fixture
 
 
@@ -485,6 +485,342 @@ def test_re_review_finding_on_unchanged_action_is_carried_to_another_revision(tm
     assert run.report.review_status == 'reviewed'
 
 
+@pytest.mark.parametrize('second_revision', [
+    'accepted', 'changed_unreaffirmed', 'unchanged_unreaffirmed', 'unavailable', 'fresh_review_worse',
+])
+def test_mixed_re_review_findings_keep_only_unchanged_action_knowledge(
+        tmp_path, monkeypatch, second_revision):
+    revision_contexts = []
+
+    def copy_action(action):
+        allowed = ('action', 'rationale', 'kind', 'intent', 'priority', 'prerequisites', 'risks',
+                   'alternatives', 'p_refs', 'e_refs', 'components', 'procedure',
+                   'pharmacy_conditions', 'parameters')
+        return {field: action[field] for field in allowed if field in action}
+
+    def inject(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['actions'][0]['e_refs'] = [context['evidence'][0]['id']]
+            value['actions'].append({
+                'action_key': 'second_step', 'action': '核对合成次要行动',
+                'rationale': '确认已有记录。', 'kind': 'testing', 'intent': 'consider',
+                'p_refs': ['P0006'],
+            })
+        elif stage == 'evidence_auditor':
+            target = context['draft']['actions'][1]['target_id']
+            return {'findings': [{
+                'severity': 'minor', 'category': 'evidence', 'target': target,
+                'description': '初稿次要行动缺少外部依据。',
+                'required_change': '补充本次可见的适用外部依据。',
+                'p_refs': ['P0006'], 'repairable_with_current_sources': True,
+            }]}
+        elif stage == 'revise' and number == 1:
+            revision_contexts.append(context)
+            action = context['draft_to_revise']['actions'][1]
+            replacement = copy_action(action)
+            replacement['e_refs'] = [context['evidence'][0]['id']]
+            return {'actions': [{
+                'target_id': action['target_id'], 'replacement': replacement,
+                'reason': '补入已提供的外部依据。',
+                'finding_ids': [context['findings'][0]['finding_id']],
+            }]}
+        elif stage == 're_review':
+            first_action, changed_action = context['draft']['actions']
+            if number > 1:
+                carried, = context['carried_review_findings']
+                assert carried['finding']['target'] == first_action['target_id'] == 'A1'
+                assert 'source_review_sha256' not in carried and 'source_draft_sha256' not in carried
+                if second_revision == 'fresh_review_worse':
+                    if number > 2:
+                        return {
+                            'findings': [],
+                                'resolved_finding_ids': [item['finding_id'] for item in context['prior_findings']],
+                        }
+                    return {
+                        'findings': [
+                            {'severity': 'major', 'category': 'clinical_safety',
+                             'target': first_action['target_id'],
+                             'description': '合成首要行动缺少实施前提。',
+                             'required_change': '补充行动开始前需要核实的条件。',
+                             'p_refs': ['P0004'], 'e_refs': [context['evidence'][0]['id']],
+                             'repairable_with_current_sources': number == 1},
+                            {'severity': 'major', 'category': 'omission',
+                             'target': changed_action['target_id'],
+                             'description': '重修稿次要行动存在新的合成问题。',
+                             'required_change': '核对重修后次要行动的临床条件。',
+                             'p_refs': ['P0006'], 'e_refs': [context['evidence'][0]['id']],
+                             'repairable_with_current_sources': True},
+                        ],
+                        'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+                    }
+                return {
+                    'findings': [],
+                    'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+                }
+            return {
+                'findings': [
+                    {'severity': 'major', 'category': 'clinical_safety',
+                     'target': first_action['target_id'],
+                     'description': '合成首要行动缺少实施前提。',
+                     'required_change': '补充行动开始前需要核实的条件。',
+                     'p_refs': ['P0004'], 'e_refs': [context['evidence'][0]['id']],
+                     'repairable_with_current_sources': True},
+                    {'severity': 'major', 'category': 'omission',
+                     'target': changed_action['target_id'],
+                     'description': '新修订的次要行动存在另一项合成问题。',
+                     'required_change': '核对修改后次要行动的实施条件。',
+                     'p_refs': ['P0006'], 'e_refs': [context['evidence'][0]['id']],
+                     'repairable_with_current_sources': True},
+                ],
+                'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+            }
+        elif stage == 'revise' and number == 2:
+            revision_contexts.append(context)
+            if second_revision == 'unavailable':
+                return httpx.Response(401)
+            actions = context['draft_to_revise']['actions']
+            findings = context['findings']
+            assert any('合成首要行动缺少实施前提' in item['description'] for item in findings)
+            assert not any('新修订的次要行动存在另一项合成问题' in item['description'] for item in findings)
+            first_action, second_action = actions
+            second_finding = next(item for item in findings if item['target'] == second_action['target_id'])
+            first_replacement = copy_action(first_action)
+            if second_revision == 'accepted':
+                first_replacement['prerequisites'] = ['先核实合成的实施条件。']
+            elif second_revision == 'changed_unreaffirmed':
+                first_replacement['prerequisites'] = ['已按历史异议补充急症实施条件。']
+            second_replacement = copy_action(second_action)
+            second_replacement['e_refs'] = [context['evidence'][0]['id']]
+            second_replacement['rationale'] += ' 第二轮核对后再确认。'
+            actions_to_change = []
+            if second_revision in {'accepted', 'changed_unreaffirmed'}:
+                first_finding = next(item for item in findings if item['target'] == first_action['target_id'])
+                actions_to_change.append(
+                    {'target_id': first_action['target_id'], 'replacement': first_replacement,
+                     'reason': '补充首要行动的核实条件。', 'finding_ids': [first_finding['finding_id']]})
+            actions_to_change.append(
+                {'target_id': second_action['target_id'], 'replacement': second_replacement,
+                 'reason': '核对并保留次要行动的来源问题。',
+                 'finding_ids': [second_finding['finding_id']]})
+            return {'actions': actions_to_change}
+        elif stage == 'revise' and number == 3 and second_revision == 'fresh_review_worse':
+            revision_contexts.append(context)
+            first_action, second_action = context['draft_to_revise']['actions']
+            first_finding = next(item for item in context['findings']
+                                 if item['target'] == first_action['target_id'])
+            second_finding = next(item for item in context['findings']
+                                  if item['target'] == second_action['target_id'])
+            first_replacement = copy_action(first_action)
+            first_replacement['prerequisites'] = ['先核实合成首要行动条件。']
+            second_replacement = copy_action(second_action)
+            second_replacement['e_refs'] = [context['evidence'][0]['id']]
+            return {'actions': [
+                {'target_id': first_action['target_id'], 'replacement': first_replacement,
+                 'reason': '补充首要行动的临床前提。', 'finding_ids': [first_finding['finding_id']]},
+                {'target_id': second_action['target_id'], 'replacement': second_replacement,
+                 'reason': '补齐次要行动的外部来源。', 'finding_ids': [second_finding['finding_id']]},
+            ]}
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    run = run_fixture(tmp_path)
+    rounds = read(run, 'drafts/revision_rounds.json')
+    first_review = read(run, 'drafts/revisions/round_001/review.json')
+    assert '未选稿' in ' '.join(first_review['verification_notes'])
+    assert rounds[0]['status'] == 'reviewed_with_carried_findings'
+    assert '新修订的次要行动存在另一项合成问题' not in json.dumps(rounds[0]['unselected_review_findings'])
+
+    if second_revision == 'accepted':
+        selected = read(run, 'drafts/revision.json')
+        final_review = read(run, 'drafts/revision_review.json')
+        assert gateway.counts['revise'] == 2 and gateway.counts['re_review'] == 2
+        assert gateway.counts['evidence_auditor'] == 1
+        assert selected['actions'][0]['prerequisites'] == ['先核实合成的实施条件。']
+        assert run.report.selected_draft_sha256 == digest(selected) == final_review['draft_sha256']
+        assert run.report.review_followups == []
+        assert final_review['execution']['stage'] == 're_review'
+        execution = read(run, 'execution.json')
+        assert execution['selected_review_sha256'] == digest(final_review)
+        assert execution['review_sha256']['evidence_auditor'] == digest(read(run, 'drafts/initial_review.json'))
+        assert any(key.startswith('re_review/') for key in execution['review_sha256'])
+    elif second_revision == 'changed_unreaffirmed':
+        selected = read(run, 'drafts/revision.json')
+        final_review = read(run, 'drafts/revision_review.json')
+        assert gateway.counts['revise'] == 2 and gateway.counts['re_review'] == 2
+        assert selected['actions'][0]['prerequisites'] == ['已按历史异议补充急症实施条件。']
+        assert final_review['findings'] == []
+        assert run.report.review_followups == []
+        assert run.report.selected_draft_sha256 == digest(selected) == final_review['draft_sha256']
+    elif second_revision == 'unchanged_unreaffirmed':
+        selected = read(run, 'drafts/revision.json')
+        final_review = read(run, 'drafts/revision_review.json')
+        followup, = run.report.review_followups
+        assert gateway.counts['revise'] == 2 and gateway.counts['re_review'] == 2
+        assert selected['actions'][0]['prerequisites'] == []
+        assert final_review['draft_sha256'] == digest(selected)
+        assert followup.status == 'not_reaffirmed_on_selected_draft'
+        assert followup.selected_draft_sha256 == digest(selected)
+        assert run.report.selected_review_stage == 're_review'
+    elif second_revision == 'fresh_review_worse':
+        selected = read(run, 'drafts/revision.json')
+        final_review = read(run, 'drafts/revision_review.json')
+        assert gateway.counts['revise'] == gateway.counts['re_review'] == 3
+        assert revision_contexts[2]['findings']
+        first_target = revision_contexts[2]['draft_to_revise']['actions'][0]['target_id']
+        carried_a1 = next(item for item in revision_contexts[2]['findings']
+                          if item['target'] == first_target)
+        assert carried_a1['repairable_with_current_sources'] is False
+        refreshed, = rounds[1]['unselected_review_findings']
+        assert refreshed['finding']['repairable_with_current_sources'] is False
+        assert refreshed['source_review_sha256'] == rounds[1]['review_sha256']
+        assert refreshed['source_draft_sha256'] == rounds[1]['draft_sha256']
+        assert refreshed['selected_draft_sha256'] == rounds[1]['original_sha256']
+        round_review = read(run, 'drafts/revisions/round_002/review.json')
+        assert round_review['draft_sha256'] == refreshed['source_draft_sha256']
+        execution = read(run, 'execution.json')
+        review_key = f"re_review/{round_review['execution']['call_indices'][0]}"
+        assert execution['review_sha256'][review_key] == digest(round_review)
+        assert selected['actions'][0]['prerequisites'] == ['先核实合成首要行动条件。']
+        assert run.report.selected_draft_sha256 == digest(selected) == final_review['draft_sha256']
+        assert run.report.review_followups == []
+        assert final_review['findings'] == []
+    else:
+        initial = read(run, 'drafts/initial.json')
+        assert run.report.selected_draft_sha256 == digest(initial)
+        assert len(run.report.review_followups) == 1
+        followup = run.report.review_followups[0]
+        assert followup.target_action_id == initial['actions'][0]['action_id'] == 'A1'
+        assert followup.finding.description == '合成首要行动缺少实施前提。'
+        assert followup.selected_draft_sha256 == digest(initial)
+        assert followup.source_draft_sha256 == rounds[0]['draft_sha256']
+        assert followup.source_review_sha256 == digest(first_review)
+        assert run.report.audit_findings[0].description == '初稿次要行动缺少外部依据。'
+        selected_review = read(run, 'drafts/initial_review.json')
+        execution = read(run, 'execution.json')
+        assert run.report.selected_review_stage == 'evidence_auditor'
+        assert execution['selected_review_sha256'] == digest(selected_review)
+        assert execution['review_sha256']['evidence_auditor'] == digest(selected_review)
+        selected_review_key = f"evidence_auditor/{selected_review['execution']['call_indices'][0]}"
+        assert execution['review_sha256'][selected_review_key] == digest(selected_review)
+        if second_revision == 'fresh_review_worse':
+            assert gateway.counts['evidence_auditor'] == 1
+            assert gateway.counts['re_review'] == 2
+            assert len(run.report.review_followups) == 1
+            assert run.report.review_followups[0].finding.description == '合成首要行动缺少实施前提。'
+            assert any(row.startswith('re_review/') for row in execution['review_sha256'])
+        for name in ('report.md', 'drafts/research_review.md'):
+            rendered = (run.run_dir / name).read_text()
+            assert '未选稿审核提示' in rendered
+            assert '尚未由针对当前选稿的配对独审确认' in rendered
+            assert '合成首要行动缺少实施前提' in rendered
+            assert 'P0004' in rendered and 'E0001' in rendered
+
+
+def test_not_reaffirmed_followup_tracks_later_selected_drafts(tmp_path, monkeypatch):
+    def copy_action(action):
+        fields = ('action', 'rationale', 'kind', 'intent', 'priority', 'prerequisites', 'risks',
+                  'alternatives', 'p_refs', 'e_refs', 'components', 'procedure',
+                  'pharmacy_conditions', 'parameters')
+        return {field: action[field] for field in fields if field in action}
+
+    def inject(stage, number, _body, context, value):
+        if stage == 'orchestrator':
+            value['actions'][0]['e_refs'] = [context['evidence'][0]['id']]
+            value['actions'].extend([
+                {'action_key': 'second_step', 'action': '核对合成次要行动',
+                 'rationale': '确认已有记录。', 'kind': 'testing', 'intent': 'consider',
+                 'p_refs': ['P0006']},
+                {'action_key': 'third_step', 'action': '核对合成第三行动',
+                 'rationale': '检查后续临床条件。', 'kind': 'testing', 'intent': 'consider',
+                 'p_refs': ['P0007']},
+            ])
+            value['actions'][2]['e_refs'] = [context['evidence'][0]['id']]
+        elif stage == 'evidence_auditor':
+            return {'findings': [{
+                'severity': 'minor', 'category': 'evidence',
+                'target': context['draft']['actions'][1]['target_id'],
+                'description': '初稿次要行动缺少外部依据。',
+                'required_change': '补充本次可见的适用外部依据。',
+                'p_refs': ['P0006'], 'repairable_with_current_sources': True,
+            }]}
+        elif stage == 'revise' and number == 1:
+            action = context['draft_to_revise']['actions'][1]
+            replacement = copy_action(action)
+            replacement['e_refs'] = [context['evidence'][0]['id']]
+            return {'actions': [{'target_id': action['target_id'], 'replacement': replacement,
+                                 'reason': '补入来源。', 'finding_ids': [context['findings'][0]['finding_id']]}]}
+        elif stage == 're_review' and number == 1:
+            first, second, _ = context['draft']['actions']
+            return {
+                'findings': [
+                    {'severity': 'major', 'category': 'clinical_safety', 'target': first['target_id'],
+                     'description': '合成首要行动缺少实施前提。',
+                     'required_change': '补充行动开始前需要核实的条件。',
+                     'p_refs': ['P0004'], 'e_refs': [context['evidence'][0]['id']],
+                     'repairable_with_current_sources': True},
+                    {'severity': 'major', 'category': 'omission', 'target': second['target_id'],
+                     'description': '首次修订后的次要行动仍有问题。',
+                     'required_change': '核对次要行动的实施条件。',
+                     'p_refs': ['P0006'], 'e_refs': [context['evidence'][0]['id']],
+                     'repairable_with_current_sources': True},
+                ],
+                'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+            }
+        elif stage == 'revise' and number == 2:
+            assert any('合成首要行动缺少实施前提' in finding['description'] for finding in context['findings'])
+            action = context['draft_to_revise']['actions'][1]
+            replacement = copy_action(action)
+            replacement['e_refs'] = [context['evidence'][0]['id']]
+            replacement['rationale'] += ' 第二轮再次核对。'
+            second_finding = next(item for item in context['findings'] if item['target'] == action['target_id'])
+            return {'actions': [{'target_id': action['target_id'], 'replacement': replacement,
+                                 'reason': '再次核对次要行动。',
+                                 'finding_ids': [second_finding['finding_id']]}]}
+        elif stage == 're_review' and number == 2:
+            carried, = context['carried_review_findings']
+            assert carried['finding']['target'] == context['draft']['actions'][0]['target_id'] == 'A1'
+            third = context['draft']['actions'][2]
+            return {
+                'findings': [{'severity': 'major', 'category': 'omission', 'target': third['target_id'],
+                              'description': '第三行动仍有待核实施条件。',
+                              'required_change': '补充第三行动开始前需要核实的条件。',
+                              'p_refs': ['P0007'], 'e_refs': [context['evidence'][0]['id']],
+                              'repairable_with_current_sources': True}],
+                'resolved_finding_ids': [context['prior_findings'][0]['finding_id']],
+            }
+        elif stage == 'revise' and number == 3:
+            carried = [finding for finding in context['findings']
+                       if finding['target'] == context['draft_to_revise']['actions'][0]['target_id']]
+            assert any('合成首要行动缺少实施前提' in finding['description'] for finding in carried)
+            assert any('第三行动仍有待核实施条件' in finding['description'] for finding in context['findings'])
+            action = context['draft_to_revise']['actions'][2]
+            replacement = copy_action(action)
+            replacement['prerequisites'] = ['先核实第三行动条件。']
+            third_finding = next(item for item in context['findings'] if item['target'] == action['target_id'])
+            return {'actions': [{'target_id': action['target_id'], 'replacement': replacement,
+                                 'reason': '补充第三行动的实施前提。',
+                                 'finding_ids': [third_finding['finding_id']]}]}
+        elif stage == 're_review' and number == 3:
+            carried, = context['carried_review_findings']
+            assert carried['finding']['target'] == context['draft']['actions'][0]['target_id'] == 'A1'
+            return {'findings': [],
+                    'resolved_finding_ids': [item['finding_id'] for item in context['prior_findings']]}
+        return value
+
+    gateway = WorkflowGateway(monkeypatch, inject)
+    run = run_fixture(tmp_path)
+
+    assert gateway.counts['revise'] == gateway.counts['re_review'] == 3
+    selected = read(run, 'drafts/revision.json')
+    final_review = read(run, 'drafts/revision_review.json')
+    followup, = run.report.review_followups
+    assert selected['actions'][2]['prerequisites'] == ['先核实第三行动条件。']
+    assert run.report.selected_draft_sha256 == digest(selected) == final_review['draft_sha256']
+    assert followup.target_action_id == 'A1'
+    assert followup.status == 'not_reaffirmed_on_selected_draft'
+    assert followup.selected_draft_sha256 == digest(selected)
+
+
 def test_review_finding_signature_ignores_description_and_reference_order():
     draft = MDTDraft.model_validate({
         'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
@@ -523,7 +859,7 @@ def test_review_finding_signature_keeps_different_source_bindings_distinct():
         p_refs=['P0001'], e_refs=['E0001'], repairable_with_current_sources=True,
     )
     different_source = previous.model_copy(update={
-        'description': 'The plan needs a renal condition.', 'p_refs': ['P0002'], 'e_refs': ['E0002'],
+        'description': 'The plan needs a renal condition.', 'p_refs': ['P0003'], 'e_refs': ['E0002'],
     })
 
     new_findings, carried = _new_material_review_findings([previous], [different_source], draft, draft)
@@ -554,7 +890,7 @@ def test_one_unchanged_action_finding_does_not_carry_another_changed_action_find
     on_unchanged = AuditFinding(
         severity='major', category='clinical_safety', target='actions/0',
         description='The first plan needs review.', required_change='Add a condition to the first plan.',
-        p_refs=['P0001'], repairable_with_current_sources=True,
+        p_refs=['P0001'], e_refs=['E0002'], repairable_with_current_sources=True,
     )
     on_changed = AuditFinding(
         severity='major', category='clinical_safety', target='actions/1',
@@ -567,6 +903,35 @@ def test_one_unchanged_action_finding_does_not_carry_another_changed_action_find
     assert new_findings == [on_unchanged, on_changed]
     assert carried == [on_unchanged]
     assert len(carried) != len(new_findings)
+
+
+def test_action_index_finding_maps_by_source_action_id_after_reordering():
+    previous = MDTDraft.model_validate({
+        'current_status': [{'statement': 'Synthetic status.', 'p_refs': ['P0001']}],
+        'actions': [
+            {'action_id': 'A1', 'action': 'Assess synthetic urgent change.', 'rationale': 'Review the trigger.',
+             'kind': 'urgent', 'intent': 'conditional', 'p_refs': ['P0001']},
+            {'action_id': 'A2', 'action': 'Review synthetic follow-up.', 'rationale': 'Check its timing.',
+             'kind': 'followup', 'intent': 'consider', 'p_refs': ['P0001']},
+        ],
+    })
+    candidate = previous.model_copy(update={'actions': list(reversed(previous.actions))})
+    finding = AuditFinding(
+        severity='major', category='clinical_safety', target='actions/0',
+        description='The urgent action needs a prerequisite.',
+        required_change='State the urgent action can proceed without waiting for routine checks.',
+        p_refs=['P0001'], e_refs=['E0001'], repairable_with_current_sources=True,
+    )
+
+    mapped = _unchanged_action_for_finding(finding, previous, candidate, finding_draft='previous')
+
+    assert mapped is not None
+    assert mapped.action_id == 'A1'
+
+    current_order_finding = finding.model_copy(update={'target': 'actions/1'})
+    mapped_current = _unchanged_action_for_finding(current_order_finding, previous, candidate)
+    assert mapped_current is not None
+    assert mapped_current.action_id == 'A1'
 
 
 @pytest.mark.parametrize('kind', ['new_issue', 'same_correction', 'same_observation', 'restated_issue'])

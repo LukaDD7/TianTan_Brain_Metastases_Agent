@@ -605,6 +605,19 @@ class ReviewRecord(StrictModel):
                 if finding.scope == 'decision' and finding.severity in {'critical', 'major'}]
 
 
+class ReviewFollowup(StrictModel):
+    """A finding from another draft that maps to an unchanged selected action."""
+
+    source_run_id: str
+    source_review_sha256: str
+    source_draft_sha256: str
+    selected_draft_sha256: str
+    target_action_id: ActionID
+    finding: AuditFinding
+    status: Literal['awaiting_selected_draft_review', 'not_reaffirmed_on_selected_draft'] = (
+        'awaiting_selected_draft_review')
+
+
 class ModelRequest(ModelCallRecord):
     attempt: int = Field(ge=1)
     prompt_sha256: str
@@ -670,6 +683,7 @@ class MDTReport(StrictModel):
     specialist_dispositions: list[SpecialistDisposition] = Field(default_factory=list)
     pharmacy_delta_checks: list[PharmacyCheck] = Field(default_factory=list)
     audit_findings: list[AuditFinding] | None = None
+    review_followups: list[ReviewFollowup] = Field(default_factory=list)
     audit_verification_notes: list[str] = Field(default_factory=list, exclude_if=lambda notes: not notes)
     review_history: list[ReviewRecord] = Field(default_factory=list)
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)

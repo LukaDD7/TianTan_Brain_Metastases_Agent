@@ -40,7 +40,7 @@ from .safety import (
 from .transport import TransportFailure
 from .models import (
     AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, EvidencePlan, Foundation, Local, MDTDraft, MDTReport,
-    MedicationCoverage, PatientFinding, PharmacyDeltaOutput, Preparation, SpecialistSection, SpecialistStatus,
+    MedicationCoverage, PatientFinding, PharmacyDeltaOutput, Preparation, ReviewFollowup, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun, TreatmentEpisode,
 )
 
@@ -80,35 +80,63 @@ def _review_finding_signature(finding, draft):
             frozenset(finding.e_refs))
 
 
-def _finding_matches_unchanged_action(finding, previous, candidate):
-    """Match a same-draft review finding to a retained, byte-for-byte unchanged action."""
+def _action_for_finding(finding, draft):
     parts = finding.target.split('/')
     if len(parts) != 2 or parts[0] != 'actions':
-        return False
+        return None
 
     token = parts[1]
-    current_actions = candidate.actions
     if token.isdecimal():
         position = int(token)
-        if position >= len(current_actions):
-            return False
-        current = current_actions[position]
+        return draft.actions[position] if position < len(draft.actions) else None
     else:
-        current = next((item for item in current_actions if item.action_id == token), None)
-        if current is None:
-            return False
+        return next((item for item in draft.actions if item.action_id == token), None)
 
-    if not current.action_id:
-        return False
-    original = next((item for item in previous.actions if item.action_id == current.action_id), None)
-    if original is None or original.model_dump(mode='json', exclude={'action_id'}) != current.model_dump(
+
+def _action_by_id(action_id, draft):
+    return next((item for item in draft.actions if item.action_id == action_id), None)
+
+
+def _finding_for_action(finding, action_id, draft):
+    index = next((i for i, action in enumerate(draft.actions) if action.action_id == action_id), None)
+    return finding.model_copy(update={'target': f'actions/{index}'}) if index is not None else None
+
+
+def _review_followup_signature(followup):
+    """Identify the clinical concern while allowing later reviews to refresh its details."""
+    finding = followup.finding
+    return (followup.target_action_id, finding.severity, finding.scope, finding.category,
+            ' '.join(finding.required_change.split()), frozenset(finding.p_refs), frozenset(finding.e_refs))
+
+
+def _unchanged_action_for_finding(finding, previous, candidate, *, finding_draft='candidate'):
+    """Resolve a finding's action identity across drafts with matching source scope."""
+    if finding_draft not in {'previous', 'candidate'}:
+        raise ValueError('finding_draft must identify the previous or candidate draft')
+    cited_action = _action_for_finding(finding, previous if finding_draft == 'previous' else candidate)
+    if cited_action is None or not cited_action.action_id:
+        return None
+
+    original = _action_by_id(cited_action.action_id, previous)
+    current = _action_by_id(cited_action.action_id, candidate)
+    if original is None or current is None:
+        return None
+    if original.model_dump(mode='json', exclude={'action_id'}) != current.model_dump(
             mode='json', exclude={'action_id'}):
-        return False
+        return None
 
     cited_patient = set(finding.p_refs)
     cited_evidence = set(finding.e_refs)
-    return bool(cited_patient or cited_evidence) and cited_patient <= set(current.p_refs) \
-        and cited_evidence <= set(current.e_refs)
+    if not (cited_patient or cited_evidence) or not cited_patient <= set(current.p_refs):
+        return None
+    # A new E citation can be the evidence the reviewer wants added to the
+    # unchanged action. Its validity and current-request visibility are checked
+    # at structured intake, so it need not already be attached to that action.
+    return current
+
+
+def _finding_matches_unchanged_action(finding, previous, candidate):
+    return _unchanged_action_for_finding(finding, previous, candidate) is not None
 
 
 def _new_material_review_findings(previous_findings, revised_findings, previous, candidate):
@@ -307,6 +335,7 @@ class Run:
         self.reconciliation_checks = None
         self.review_digests = {}
         self.review_history = []
+        self.review_followups = []
         self.disputed_observations = []
         self.revision_edits = None
         self.revision_original = None
@@ -986,7 +1015,8 @@ class Run:
 
         return payload, refs, check
 
-    def audit(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None, include_episode_responses=True):
+    def audit(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None,
+              include_episode_responses=True, carried_followups=()):
         if (initial is None) != (prior is None) or (prior is not None and not self.audit_matches(initial, prior)):
             raise ValueError('re-review requires the independently reviewed original from this run')
         if prior is not None and prior_pharmacy is None:
@@ -999,12 +1029,25 @@ class Run:
         payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits,
                                                 prior_pharmacy=prior_pharmacy,
                                                 include_episode_responses=include_episode_responses)
+        def carried_view(current_refs):
+            rows = []
+            for item in carried_followups:
+                target_id = current_refs.action_labels.get(item.target_action_id, 'report')
+                finding = item.finding.model_copy(update={'target': target_id}).model_dump(mode='json')
+                rows.append({'finding': finding})
+            return rows
+
+        if carried_followups:
+            payload['carried_review_findings'] = carried_view(refs)
         if self.supplement_evidence(stage, 'evidence_auditor', {
                 **payload, 'clinical_questions': [finding.required_change for finding in
-                                                 [*prior.findings, *prior.unresolved_prior_findings]] if prior else []}):
+                                                 [*(prior.findings + prior.unresolved_prior_findings if prior else []),
+                                                   *(item.finding for item in carried_followups)]]}):
             payload, refs, check = self.audit_inputs(draft, initial=initial, prior=prior, edits=edits,
                                                     prior_pharmacy=prior_pharmacy,
                                                     include_episode_responses=include_episode_responses)
+            if carried_followups:
+                payload['carried_review_findings'] = carried_view(refs)
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check, refs=refs)
         return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits)
 
@@ -1059,11 +1102,49 @@ class Run:
                             confirmed_pharmacy_actions=result.confirmed_pharmacy_actions if result else [],
                             resolved_prior_findings=sorted(verified))
         if result is not None and record.call_indices:
-            self.review_digests[self.review_key(record)] = digest(review)
+            review_digest = digest(review)
+            self.review_digests[self.review_key(record)] = review_digest
+            if record.stage == 'evidence_auditor':
+                self.review_digests.setdefault('evidence_auditor', review_digest)
             if self.audit_matches(draft, review):
                 self.record_disputed_observations(draft, review)
         self.review_history.append(review.model_copy(deep=True))
         return review
+
+    def retain_carried_review_findings(self, review, selected_draft, attempted_draft, findings):
+        mapped = []
+        for finding in findings:
+            if finding.scope != 'decision' or finding.severity not in {'critical', 'major'}:
+                continue
+            action = _unchanged_action_for_finding(finding, selected_draft, attempted_draft)
+            if action is not None:
+                mapped.append((finding, action.action_id))
+        if not mapped:
+            return review, []
+
+        details = '；'.join(
+            f"{action_id}（{finding.target}，P={'、'.join(finding.p_refs) or '无'}，"
+            f"E={'、'.join(finding.e_refs) or '无'}）"
+            for finding, action_id in mapped)
+        note = (f'本轮重审绑定未选稿 {review.draft_sha256}。问题 {details} 对应本轮未修改且仍保留在当前选稿中的行动，'
+                '所引 P/E 均仍属于该行动的来源范围。此项审核知识已作为定点修订输入，当前重审回执不构成所选稿的配对审核。')
+        updated = review.model_copy(update={'verification_notes': [*review.verification_notes, note]})
+        if not self.review_history or self.review_history[-1].draft_sha256 != review.draft_sha256:
+            raise ValueError('carried review finding must follow its recorded review')
+        self.review_history[-1] = updated
+        self.review_digests[self.review_key(updated.execution)] = digest(updated)
+        if updated.execution.stage == 'evidence_auditor':
+            self.review_digests.setdefault('evidence_auditor', digest(updated))
+        source_review_sha256 = digest(updated)
+        followups = [ReviewFollowup(
+            source_run_id=updated.run_id or self.run_dir.name,
+            source_review_sha256=source_review_sha256,
+            source_draft_sha256=updated.draft_sha256,
+            selected_draft_sha256=digest(selected_draft),
+            target_action_id=action_id,
+            finding=finding,
+        ) for finding, action_id in mapped]
+        return updated, followups
 
     def record_disputed_observations(self, draft, review):
         # Resolve indices against the draft and source opinions actually audited.
@@ -1087,8 +1168,6 @@ class Run:
 
     @staticmethod
     def review_key(record):
-        if record.stage == 'evidence_auditor':
-            return record.stage
         return f'{record.stage}/{record.call_indices[0]}' if record.call_indices else None
 
     def revise_and_reaudit(self, prepared, initial, review):
@@ -1099,7 +1178,12 @@ class Run:
         row_keys = revision_row_keys(initial) if initial is not None else {}
         if not self.audit_matches(initial, review):
             return initial, review, row_keys
+        carried_followups = [item for item in self.review_followups
+                             if _action_by_id(item.target_action_id, initial) is not None]
         pending = revision_findings(review)
+        pending.extend(item for followup in carried_followups
+                       if (item := _finding_for_action(followup.finding, followup.target_action_id, initial))
+                       is not None and item not in pending)
         if not pending:
             return initial, review, row_keys
         if not self.config.allow_revision:
@@ -1117,6 +1201,8 @@ class Run:
         rounds = []
         while pending:
             directory = f'drafts/revisions/round_{len(rounds) + 1:03d}'
+            selected_before_attempt = draft
+            active_carried_followups = carried_followups
             receipt = {'original_sha256': review.draft_sha256, 'prior_review_sha256': digest(review)}
             rounds.append(receipt)
             selected_edits = self.revision_edits, self.revision_original
@@ -1124,6 +1210,9 @@ class Run:
             selected_delta = self.delta_targets, self.delta_checks, self.delta_isolations, self.delta_missing
             prior_pharmacy = self.pharmacy_coverage()
             findings = [*review.findings, *review.unresolved_prior_findings]
+            findings.extend(item for followup in active_carried_followups
+                            if (item := _finding_for_action(followup.finding, followup.target_action_id, draft))
+                            is not None and item not in findings)
             self.write(f'{directory}/original.json', draft)
             self.write(f'{directory}/prior_review.json', review)
             revision = self.chair(prepared, previous=draft, findings=findings)
@@ -1141,7 +1230,8 @@ class Run:
                 receipt['status'] = 'draft_repeated'
             else:
                 reassessment = self.audit(revision, initial=draft, prior=review, edits=self.revision_edits,
-                                          prior_pharmacy=prior_pharmacy)
+                                          prior_pharmacy=prior_pharmacy,
+                                          carried_followups=active_carried_followups)
                 self.write(f'{directory}/review.json', reassessment)
                 receipt['review_sha256'] = digest(reassessment)
                 paired = self.audit_matches(revision, reassessment)
@@ -1166,15 +1256,15 @@ class Run:
                                                            if is_revision_finding(findings[i])])
                     new_issues = issues - previous_issues
                     revisited = finding_topics(new_issues) & finding_topics(seen_issues)
-                    new_material_findings, carried_findings = _new_material_review_findings(
+                    new_material_findings, new_carried_findings = _new_material_review_findings(
                         before, after, draft, revision)
                     carried_review_knowledge = (
                         bool(new_material_findings)
-                        and len(carried_findings) == len(new_material_findings)
+                        and len(new_carried_findings) == len(new_material_findings)
                         and risk[2] <= old_risk[2]
-                        and risk[0] - old_risk[0] <= sum(item.severity == 'critical' for item in carried_findings)
+                        and risk[0] - old_risk[0] <= sum(item.severity == 'critical' for item in new_carried_findings)
                         and risk[1] - old_risk[1] <= len(finding_issue_keys(
-                            revised_keys, carried_findings) - finding_issue_keys(row_keys, before))
+                            revised_keys, new_carried_findings) - finding_issue_keys(row_keys, before))
                     )
                     advancing = risk < old_risk or (
                         risk == old_risk and bool(closed - issues)
@@ -1191,9 +1281,34 @@ class Run:
                         if carried_review_knowledge:
                             receipt['new_findings_on_unchanged_actions'] = [
                                 {'target': item.target, 'p_refs': item.p_refs, 'e_refs': item.e_refs}
-                                for item in carried_findings]
+                                for item in new_carried_findings]
                         seen_issues.update(issues)
                         draft, review, row_keys = revision, reassessment, revised_keys
+                        if active_carried_followups:
+                            retained_followups = []
+                            for item in self.review_followups:
+                                if item not in active_carried_followups:
+                                    retained_followups.append(item)
+                                    continue
+                                prior_action = _action_by_id(item.target_action_id, selected_before_attempt)
+                                current_action = _action_by_id(item.target_action_id, revision)
+                                changed = (prior_action is not None and current_action is not None
+                                           and prior_action.model_dump(mode='json', exclude={'action_id'})
+                                           != current_action.model_dump(mode='json', exclude={'action_id'}))
+                                mapped_finding = item.finding.model_copy(
+                                    update={'target': f'actions/{item.target_action_id}'})
+                                current_finding = any(
+                                    _review_finding_signature(finding, revision)
+                                    == _review_finding_signature(mapped_finding, selected_before_attempt)
+                                    for finding in reassessment.findings or ())
+                                if current_action is not None and not changed and not current_finding:
+                                    retained_followups.append(item.model_copy(update={
+                                        'selected_draft_sha256': digest(revision),
+                                        'status': 'not_reaffirmed_on_selected_draft',
+                                    }))
+                            self.review_followups = retained_followups
+                            carried_followups = [item for item in retained_followups
+                                                 if item.target_action_id in {a.action_id for a in revision.actions}]
                         pending = next_pending
                         receipt['status'] = ('reviewed' if advancing or carried_review_knowledge or not observe
                                              else 'reviewed_without_progress')
@@ -1202,6 +1317,41 @@ class Run:
                                 or observe and advancing):
                             continue
                         break
+                    if new_carried_findings:
+                        reassessment, followups = self.retain_carried_review_findings(
+                            reassessment,
+                            selected_before_attempt,
+                            revision,
+                            new_carried_findings,
+                        )
+                        positions = {_review_followup_signature(item): index
+                                     for index, item in enumerate(self.review_followups)}
+                        refreshed_followups = []
+                        for item in followups:
+                            key = _review_followup_signature(item)
+                            index = positions.get(key)
+                            if index is None:
+                                positions[key] = len(self.review_followups)
+                                self.review_followups.append(item)
+                                refreshed_followups.append(item)
+                            elif self.review_followups[index] != item:
+                                self.review_followups[index] = item
+                                refreshed_followups.append(item)
+                        receipt['review_sha256'] = digest(reassessment)
+                        receipt['unselected_review_findings'] = [
+                            item.model_dump(mode='json') for item in refreshed_followups]
+                        if refreshed_followups:
+                            self.write(f'{directory}/review.json', reassessment)
+                            if len(rounds) == 1:
+                                self.write('drafts/revision_review.json', reassessment)
+                        if refreshed_followups and self.budget.can_reserve(recovery):
+                            selected_action_ids = {action.action_id for action in draft.actions}
+                            carried_followups = [item for item in self.review_followups
+                                                 if item.target_action_id in selected_action_ids]
+                            pending = [item.finding for item in carried_followups]
+                            receipt['status'] = 'reviewed_with_carried_findings'
+                            self.write('drafts/revision_rounds.json', rounds)
+                            continue
                     receipt['status'] = 'reviewed_without_progress'
                 else:
                     receipt['status'] = 'review_unavailable'
@@ -1287,6 +1437,8 @@ class Run:
             pharmacy_delta_checks=selected_delta_checks(draft.actions if draft else (), self.delta_targets,
                                                        self.delta_checks, confirmed),
             audit_findings=[*review.findings, *review.unresolved_prior_findings] if reviewed else None,
+            review_followups=[item.model_copy(deep=True) for item in self.review_followups
+                              if draft and _action_by_id(item.target_action_id, draft) is not None],
             audit_verification_notes=review.verification_notes if reviewed else [],
             chair_readiness=self.chair_readiness, synthesis_mode=self.synthesis_mode,
         )
@@ -1304,11 +1456,12 @@ class Run:
         self.write('report.json', report)
         atomic_write_text(self.run_dir / 'report.md', render_markdown(report, disputed_observations=self.disputed_observations))
         review_digests = dict(self.review_digests)
-        if report.selected_review_stage == 're_review':
+        if reviewed and report.selected_review_stage == 're_review':
             review_digests['re_review'] = review_digests[self.review_key(review.execution)]
         self.checkpoint(status, finished_at=_utc_now(), report_sha256=digest(report),
                         selected_draft_sha256=report.selected_draft_sha256, review_status=review_status,
-                        review_sha256=review_digests)
+                        review_sha256=review_digests,
+                        selected_review_sha256=digest(review) if reviewed else None)
         return RunResult(run_dir=self.run_dir, report=report, stages=self.stages, model_requests=self.budget.totals()[0],
                          tool_calls=len(self.budget.tool_operations))
 

@@ -48,6 +48,8 @@ def main(argv=None):
     parser.add_argument('--active-evidence', action=argparse.BooleanOptionalAction,
                         help='启用或关闭角色定向补证。续跑默认沿用归档设置。')
     parser.add_argument('--no-revision', action='store_true')
+    parser.add_argument('--review-followup', action='append', type=Path,
+                        help='导入历史审核，仅跟进来源仍可核验且行动内容未变的重大异议。')
     parser.add_argument('--authorize-not-applicable', nargs='*', choices=ClinicalRoles, default=[],
                         help='显式授权本次运行中可判为不适用的专科；药学仍只在无实际目标时自动允许。')
     parser.add_argument('--no-provisional-synthesis', action='store_true',
@@ -60,6 +62,8 @@ def main(argv=None):
         parser.error('--replay-attempt 需要 --replay 和正整数序号')
     if args.reuse and (not stage or stage == 'prepare'):
         parser.error('--reuse 需要一个 Prepare 之后的阶段')
+    if args.review_followup and (not args.reuse or not args.from_stage or args.from_stage != 'evidence_auditor'):
+        parser.error('--review-followup 需要 --reuse 与 --from-stage evidence_auditor')
     if (args.from_stage and args.from_stage != 'prepare' or stage in {'evidence_auditor', 'revise'}) and not (args.reuse or args.replay):
         parser.error('该阶段需要 --reuse 指定前序材料')
     if stage and args.budget_mode != 'observe':
@@ -98,7 +102,8 @@ def main(argv=None):
         if stage and (args.stage or args.from_stage != 'prepare'):
             directory, result = run_target(input_bytes, config, out=args.out, stage=stage, archive=archived,
                                            continuation=bool(args.from_stage), replay=bool(args.replay),
-                                           replay_attempt=args.replay_attempt or 1, **boundaries)
+                                           replay_attempt=args.replay_attempt or 1,
+                                           review_followup_paths=args.review_followup or (), **boundaries)
             if args.stage:
                 print(f'{stage}  {result.execution_status}  {result.candidate_integrity or "no_candidate"}')
                 print(directory)

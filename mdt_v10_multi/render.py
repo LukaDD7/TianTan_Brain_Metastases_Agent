@@ -224,6 +224,25 @@ def _findings(findings):
                      f'{finding.description}。{finding.required_change}', finding.p_refs, finding.e_refs)
 
 
+def _review_followups(followups):
+    severity = {'critical': '危急', 'major': '重大', 'minor': '轻微'}
+    for item in followups:
+        finding = item.finding
+        yield _entry(
+            f"来源运行 {item.source_run_id}、未选重审稿 {item.source_draft_sha256} 的 {severity[finding.severity]} "
+            f"{finding.category} 问题，目标为当前仍保留的行动 {item.target_action_id}。"
+            f"{finding.description} 需核查 {finding.required_change}",
+            finding.p_refs, finding.e_refs)
+        if item.status == 'awaiting_selected_draft_review':
+            status = '该行动及所引来源范围未被本轮修订。此项临床异议尚未由针对当前选稿的配对独审确认。'
+        else:
+            status = ('当前选稿的配对重审已收到此提示，但没有将同一问题作为当前稿 Finding 报告。'
+                      '这保留了原异议与其来源，供医生判断。')
+        yield _entry(
+            f'来源重审回执 {item.source_review_sha256}，来源稿 {item.source_draft_sha256}。'
+            f'当前选稿 {item.selected_draft_sha256}。{status}')
+
+
 def _specialty_lines(details, patient_line, assessment_line):
     if isinstance(details, ImagingDetails):
         for item in details.lesions:
@@ -478,6 +497,7 @@ def render_markdown(report, *, research=False, initial=None, revision_edits=None
                      _findings(enumerate(review.unresolved_prior_findings, len(review.findings or ()) + 1)))
         if not report.review_history and report.audit_findings is not None:
             _section(lines, '## 独立审核意见', _findings(findings))
+    _section(lines, '## 未选稿审核提示', _review_followups(report.review_followups))
     lines.extend(['', '## 重要证据及来源', ''])
     for item in report.evidence:
         lines.append(f'- <a id="{item.id.lower()}"></a> **{item.id}** · {text(item.title)} · {text(item.locator)}')

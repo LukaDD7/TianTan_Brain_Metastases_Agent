@@ -165,7 +165,7 @@ AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions'
                'pharmacy_checks')
 SCOPED_REVISION_INPUT = (*SOURCES, 'draft_to_revise', 'findings', 'pharmacy_checks')
 SCOPED_RE_REVIEW_INPUT = (*AUDIT_INPUT, 'prior_findings', 'revision_edits', 'draft_sha256', 'prior_draft_sha256',
-                          'prior_review', 'draft_defaults')
+                          'prior_review', 'draft_defaults', 'carried_review_findings')
 PROMPT_FIELDS = {
     'supplement_evidence': (*SOURCES, 'available_guidelines', 'available_providers', 'role_task',
                             'retrieval_coverage', 'prepared', 'upstream_opinions', 'draft',
@@ -176,7 +176,7 @@ PROMPT_FIELDS = {
     'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'revision_focus', 'historical_input'),
     'evidence_auditor': AUDIT_INPUT,
     're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits',
-                  'prior_pharmacy_targets', 'prior_pharmacy_checks'),
+                  'prior_pharmacy_targets', 'prior_pharmacy_checks', 'carried_review_findings'),
 }
 
 

@@ -307,7 +307,7 @@ class StageBoyue(BoyueProvider):
         details = details if isinstance(details, dict) else {}
         usage = None
         input_tokens, output_tokens = _token(usage_data, 'prompt_tokens'), _token(usage_data, 'completion_tokens')
-        if input_tokens is not None and output_tokens is not None:
+        if input_tokens is not None or output_tokens is not None:
             usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens,
                                reasoning_tokens=_token(details, 'reasoning_tokens'), text_tokens=_token(details, 'text_tokens'))
         expected = body['tools'][0]['function']['name']

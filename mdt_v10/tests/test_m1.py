@@ -157,6 +157,26 @@ def test_boyue_real_envelope_and_usage_are_preserved_for_malformed_structure_ret
     assert provider.estimate_input_tokens(response_model=ReviewerOutput, prompt="中文病例") > len("中文病例".encode())
 
 
+def test_boyue_preserves_partially_reported_usage(monkeypatch):
+    def respond(method, url, **kwargs):
+        return httpx.Response(200, json={
+            "model": kwargs["json"]["model"],
+            "usage": {"prompt_tokens": 123},
+            "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{"function": {
+                "name": "ReviewerOutput", "arguments": "{\"findings\":[]}",
+            }}]}}],
+        })
+
+    monkeypatch.setattr(http, "request", respond)
+    config = RunConfig(api_base="https://synthetic.example/v1")
+    llm = StructuredLLM(BoyueProvider(config, api_key="synthetic-key"), config)
+
+    assert llm.generate(stage="review", response_model=ReviewerOutput, prompt="Synthetic review").findings == []
+    assert len(llm.budget.calls) == 1
+    assert llm.budget.calls[0].input_tokens == 123
+    assert llm.budget.calls[0].output_tokens is None
+
+
 def test_http_total_deadline_ends_slow_transport_without_retry(monkeypatch):
     calls = []
     async def slow(request):

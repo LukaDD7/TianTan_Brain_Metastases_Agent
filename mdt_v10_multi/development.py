@@ -16,10 +16,11 @@ from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, Sta
 from .evidence import EvidenceAccess
 from .interface import LocalReferences, has_episode_response_ids
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
-                     RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
+                     ReviewFollowup, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
 from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
                        missing_check, supplement_reconciliation)
-from .pipeline import PROMPTS, PREPARATION_UNAVAILABLE, Run, digest, submission_prompt
+from .pipeline import (PROMPTS, PREPARATION_UNAVAILABLE, Run, _unchanged_action_for_finding, digest,
+                       submission_prompt)
 from .scoped_revision import HISTORICAL_CONTEXT, revision_focus
 from .transport import (matches_structured_receipt, safe_id, structured_error, structured_reply, tool_reply_fields,
                         verify_structured_projection)
@@ -30,6 +31,82 @@ def request_context(prompt):
     # A full regeneration appends feedback after the unchanged input object.
     context = prompt.partition(INPUT_SEPARATOR)[2]
     return json.JSONDecoder().raw_decode(context)[0]
+
+
+def _review_draft_path(review_path):
+    if review_path.parent.name.startswith('round_'):
+        draft_path = review_path.with_name('draft.json')
+    elif review_path.name == 'revision_review.json':
+        draft_path = review_path.with_name('revision.json')
+    elif review_path.name == 'initial_review.json':
+        draft_path = review_path.with_name('initial.json')
+    else:
+        raise ValueError('review follow-up path must identify a saved initial or revision review')
+    if not draft_path.is_file():
+        raise ValueError('review follow-up draft is missing beside the saved review')
+    return draft_path
+
+
+def load_review_followups(review_path, selected_draft, *, current_archive, current_spans, current_evidence_items):
+    """Import only source-verified major findings on unchanged actions."""
+    review_path = Path(review_path).resolve()
+    source_root = next((parent for parent in review_path.parents if (parent / 'execution.json').is_file()), None)
+    if source_root is None or not review_path.is_file():
+        raise ValueError('review follow-up must point to a saved review inside a completed run directory')
+    source = RunArchive(source_root)
+    if any(source.execution.get(key) != current_archive.execution.get(key)
+           for key in ('input_sha256', 'clinical_as_of', 'knowledge_cutoff')):
+        raise ValueError('review follow-up belongs to a different patient input or clinical time boundary')
+
+    source_review = ReviewRecord.model_validate(json.loads(review_path.read_bytes()))
+    source_draft = MDTDraft.model_validate(json.loads(_review_draft_path(review_path).read_bytes()))
+    record = source_review.execution
+    if (source_review.run_id != source.execution.get('run_id')
+            or record.role != 'evidence_auditor'
+            or record.stage not in {'evidence_auditor', 're_review'}
+            or record.execution_status != 'completed' or record.candidate_integrity != 'full'
+            or source_review.findings is None
+            or source_review.draft_sha256 != digest(source_draft)
+            or record.draft_sha256 != source_review.draft_sha256):
+        raise ValueError('review follow-up is not a complete review bound to its source draft')
+    key = f'{record.stage}/{record.call_indices[0]}' if record.call_indices else None
+    matching_ledger_record = record.model_dump(mode='json')
+    if (not key or source.execution.get('review_sha256', {}).get(key) != digest(source_review)
+            or not any(row == matching_ledger_record for row in source.execution.get('stages', []))):
+        raise ValueError('review follow-up is missing its matching execution-ledger receipt')
+
+    source_patient = {row['id']: row['text'] for row in source.source('sources/patient.json')}
+    current_patient = {row.id: row.text for row in current_spans}
+    source_evidence = {row['id']: row for row in source.source('sources/evidence.json')}
+    current_evidence = {row.id: row.model_dump(mode='json') for row in current_evidence_items}
+    eligible = []
+    for finding in source_review.findings:
+        if finding.scope != 'decision' or finding.severity not in {'critical', 'major'}:
+            continue
+        if (not set(finding.p_refs) <= set(record.p_refs)
+                or not set(finding.e_refs) <= set(record.e_refs)):
+            continue
+        if any(ref not in source_patient or current_patient.get(ref) != source_patient[ref]
+               for ref in finding.p_refs):
+            continue
+        if any(ref not in source_evidence or current_evidence.get(ref) != source_evidence[ref]
+               for ref in finding.e_refs):
+            continue
+        action = _unchanged_action_for_finding(
+            finding, source_draft, selected_draft, finding_draft='previous')
+        if action is None:
+            continue
+        eligible.append(ReviewFollowup(
+            source_run_id=source.execution['run_id'],
+            source_review_sha256=digest(source_review),
+            source_draft_sha256=source_review.draft_sha256,
+            selected_draft_sha256=digest(selected_draft),
+            target_action_id=action.action_id,
+            finding=finding,
+        ))
+    if not eligible:
+        raise ValueError('saved review has no major decision finding on an unchanged action with matching P/E sources')
+    return eligible
 
 
 class RunArchive:
@@ -560,7 +637,7 @@ class ReplayRun(Run):
 
 
 def run_target(input_bytes, config, *, out, stage, archive=None, continuation=False, replay=False,
-               replay_attempt=1, clinical_as_of=None, knowledge_cutoff=None):
+               replay_attempt=1, clinical_as_of=None, knowledge_cutoff=None, review_followup_paths=()):
     if archive:
         if clinical_as_of is None:
             clinical_as_of = archive.execution['clinical_as_of']
@@ -578,6 +655,16 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
                                              replay_attempt=replay_attempt) if archive else (None, set())
         initial = archive.initial_draft(run, replay=replay) if stage in {'evidence_auditor', 'revise'} else None
         prior = archive.initial_review(initial, replay=replay) if stage == 'revise' else None
+        if review_followup_paths:
+            if not continuation or stage != 'evidence_auditor' or replay or archive is None or initial is None:
+                raise ValueError('review follow-ups require continuation from evidence_auditor with a source archive')
+            imported = []
+            for path in review_followup_paths:
+                imported.extend(load_review_followups(
+                    path, initial, current_archive=archive, current_spans=run.spans,
+                    current_evidence_items=run.retrieval.registry.items))
+            run.review_followups.extend(imported)
+            run.write('review_followups/imported.json', [item.model_dump(mode='json') for item in imported])
         if stage == 'evidence_auditor' and not replay:
             targets, checks = run.pharmacy_coverage()
             initial = initial.model_copy(update={'actions': action_statuses(initial.actions, targets, checks)})
