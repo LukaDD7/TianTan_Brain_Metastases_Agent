@@ -58,7 +58,7 @@ def _safe_error_value(value, *, parameter=False):
     return value if re.fullmatch(pattern, value) else None
 
 
-def _provider_error_summary(status, raw, *, truncated):
+def _provider_error_summary(status, raw, *, truncated, credential=None):
     summary = {'http_status': status, 'response_body_bytes': len(raw),
                'response_body_sha256': _sha256(raw), 'response_body_truncated': truncated}
     if not 400 <= status < 600:
@@ -70,11 +70,20 @@ def _provider_error_summary(status, raw, *, truncated):
     error = value.get('error') if isinstance(value, dict) else None
     if not isinstance(error, dict):
         return summary
-    for field in ('code', 'type'):
-        if safe := _safe_error_value(error.get(field)):
+    request_id = next((identifier for source in (value, error)
+                       for field in ('request_id', 'requestId', 'request-id')
+                       if (identifier := safe_id(source.get(field), credential))), None)
+    if request_id is None and isinstance(error.get('message'), str):
+        match = re.search(r'\brequest[\s_-]?id\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})'
+                          r'(?![A-Za-z0-9_.:-])', error['message'], re.IGNORECASE)
+        if match:
+            request_id = safe_id(match.group(1).rstrip('.'), credential)
+    if request_id:
+        summary['provider_request_id'] = request_id
+    for field in ('code', 'type', 'param'):
+        safe = _safe_error_value(error.get(field), parameter=field == 'param')
+        if safe and not (credential and credential in safe):
             summary[f'provider_{field}'] = safe
-    if parameter := _safe_error_value(error.get('param'), parameter=True):
-        summary['provider_param'] = parameter
     message = error.get('message')
     if not isinstance(message, str):
         return summary
@@ -130,7 +139,11 @@ class RecordingBoyueProvider(BoyueProvider):
                 attempt.failure_kind = f'http_{status}'
             if not truncated:
                 attempt.mark('RESPONSE_BODY_RECEIVED')
-            response_metadata.update(_provider_error_summary(status, raw, truncated=truncated))
+            error_summary = _provider_error_summary(status, raw, truncated=truncated,
+                                                    credential=self.api_key)
+            if not attempt.provider_request_id and error_summary.get('provider_request_id'):
+                attempt.provider_request_id = error_summary['provider_request_id']
+            response_metadata.update(error_summary)
 
         observation = http.observation.set((attempt, capture_response, self.api_key, capture_response))
         try:
@@ -151,12 +164,15 @@ class RecordingBoyueProvider(BoyueProvider):
         finally:
             http.observation.reset(observation)
             attempt.elapsed_ms = round((time.monotonic() - started) * 1000, 3)
-            self.http_attempts.append({
+            receipt = {
                 **attempt.model_dump(mode='json'),
                 'stage': stage,
                 'request_sha256': request_sha256,
                 **response_metadata,
-            })
+            }
+            receipt['provider_request_id'] = (attempt.provider_request_id
+                                              or response_metadata.get('provider_request_id'))
+            self.http_attempts.append(receipt)
 
 
 def prepare_review_input(value: dict, *, deduplicate_shared_sections=True) -> tuple[dict, dict]:

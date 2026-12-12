@@ -333,6 +333,48 @@ def test_provider_error_classifier_does_not_call_generic_parameter_error_a_schem
     assert message not in json.dumps(summary)
 
 
+def test_provider_error_receipt_extracts_only_a_safe_request_id():
+    message = 'Invalid request. Request id: req_case29-42.part.'
+    raw = json.dumps({'error': {'message': message, 'type': 'invalid_request_error'}}).encode()
+
+    summary = _provider_error_summary(400, raw, truncated=False)
+
+    assert summary['provider_request_id'] == 'req_case29-42.part'
+    assert message not in json.dumps(summary)
+
+    credential_raw = json.dumps({'error': {'request_id': 'synthetic-secret',
+                                           'param': 'synthetic-secret'}}).encode()
+    credential_summary = _provider_error_summary(
+        400, credential_raw, truncated=False, credential='synthetic-secret')
+    assert 'provider_request_id' not in credential_summary
+    assert 'provider_param' not in credential_summary
+
+
+def test_recording_provider_uses_body_request_id_when_gateway_header_is_absent(monkeypatch):
+    from mdt_v10.models import RunConfig
+
+    response_body = {'error': {'message': 'Invalid parameter. Request id: req_case29_body-42.',
+                               'type': 'bad_response_status_code'}}
+
+    def respond(_request):
+        return httpx.Response(400, json=response_body)
+
+    monkeypatch.setenv('BOYU_API_KEY', 'synthetic-key')
+    monkeypatch.setenv('BOYU_API_BASE', 'https://api.example.test/v1')
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', lambda *, retries: httpx.MockTransport(respond))
+    provider = RecordingBoyueProvider(
+        RunConfig(model_name='kimi-k3.1-pro', max_output_tokens=1000), input_estimate=100)
+
+    with pytest.raises(http.HTTPRequestError, match='HTTP 400'):
+        provider.complete(stage='evidence_auditor', response_model=PairReviewOutput,
+                          prompt='Synthetic paired review.', timeout_seconds=10)
+
+    attempt, = provider.http_attempts
+    assert attempt['provider_request_id'] == 'req_case29_body-42'
+    assert attempt['request_sha256'] == _receipt_hash(provider.requests[0]['body'])
+    assert 'Invalid parameter.' not in json.dumps(attempt)
+
+
 @pytest.mark.parametrize(('status', 'outcome_unknown'), [
     (400, False), (408, True), (429, False), (500, True),
 ])
