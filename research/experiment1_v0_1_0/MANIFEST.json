@@ -1,0 +1,145 @@
+{
+  "experiment": "TTBM Experiment 1",
+  "protocol_version": "0.1.0",
+  "release_branch": "experiment-1-v0.1.0",
+  "provider_adapter_base_git_commit": "7894bee182b27ad8860eafb24dcd5b988bbd52ab",
+  "historical_extraction_revision": "uncommitted research code on the adapter base; original request and response receipts retained privately",
+  "published_analysis": "offline replay of the frozen historical pilot queue with the code in this release",
+  "analysis_unit": "case",
+  "independent_patient_count": null,
+  "clinical_validation": "NOT_CLINICALLY_VALIDATED",
+  "pi_review": "PENDING_PI_DOCTOR_REVIEW",
+  "provider": {
+    "name": "Boyue",
+    "requested_model_id": "deepseek-v4-pro",
+    "reasoning_effort": "high",
+    "temperature": 0.0,
+    "request_timeout_seconds": 480,
+    "synthetic_catalog_probe": {
+      "status": "verified",
+      "returned_model_id": "deepseek-v4-pro",
+      "input_tokens": 309,
+      "output_tokens": 82,
+      "reasoning_tokens": 34,
+      "elapsed_seconds": 2.854228,
+      "max_output_tokens": 512
+    },
+    "synthetic_full_wire": {
+      "status": "completed",
+      "returned_model_id": "deepseek-v4-pro",
+      "input_tokens": 10596,
+      "output_tokens": 434,
+      "reasoning_tokens": 181,
+      "elapsed_seconds": 7.661566,
+      "max_output_tokens": 1024
+    },
+    "synthetic_repair_wire": {
+      "status": "completed",
+      "returned_model_id": "deepseek-v4-pro",
+      "input_tokens": 699,
+      "output_tokens": 487,
+      "reasoning_tokens": 377,
+      "elapsed_seconds": 8.381793,
+      "max_output_tokens": 1024
+    }
+  },
+  "historical_stages": {
+    "smoke": {
+      "source_mode": "archive",
+      "source_frame_case_count": 10,
+      "seed": 20261213,
+      "selected_case_count": 5,
+      "completed_case_count": 5,
+      "failed_or_partial_case_count": 0,
+      "pass": true,
+      "provenance_entries": 151,
+      "valid_source_quote_entries": 151,
+      "provider_attempt_count": 24,
+      "exact_model_receipts": 23,
+      "targeted_local_repair_count": 18,
+      "input_tokens_reported": 111748,
+      "output_tokens_reported": 133563,
+      "reasoning_tokens_reported": 92206,
+      "input_tokens_unknown_attempts": 1,
+      "output_tokens_unknown_attempts": 1,
+      "reasoning_tokens_unknown_attempts": 1,
+      "elapsed_seconds_total": 2187.3498,
+      "monetary_cost": "UNKNOWN",
+      "observed_request_output_caps": {
+        "16000": 9,
+        "32000": 15
+      }
+    },
+    "pilot": {
+      "source_mode": "field_packets",
+      "source_frame_case_count": 55,
+      "seed": 20261213,
+      "selected_case_count": 45,
+      "completed_case_count": 31,
+      "failed_or_partial_case_count": 14,
+      "pass": false,
+      "provenance_entries": 1001,
+      "valid_source_quote_entries": 1001,
+      "provider_attempt_count": 185,
+      "exact_model_receipts": 166,
+      "targeted_local_repair_count": 125,
+      "input_tokens_reported": 788068,
+      "output_tokens_reported": 1241108,
+      "reasoning_tokens_reported": 829247,
+      "input_tokens_unknown_attempts": 19,
+      "output_tokens_unknown_attempts": 19,
+      "reasoning_tokens_unknown_attempts": 19,
+      "elapsed_seconds_total": 19476.332718,
+      "monetary_cost": "UNKNOWN",
+      "observed_request_output_caps": {
+        "32000": 184
+      },
+      "source_support_review": {
+        "critical_records_reviewed": 50,
+        "critical_records_with_support_issue": 40,
+        "fixed_windows_reviewed": 10,
+        "source_facts_reviewed": 96,
+        "facts_with_candidate": 65
+      }
+    }
+  },
+  "clinical_dispatch_status": {
+    "status": "paused_pending_hospital_approved_deidentified_sources_and_endpoint",
+    "field_packets_with_direct_identifier_fields": 55,
+    "historical_pilot_returned_receipts_with_identifier_in_request": 166,
+    "historical_pilot_unconfirmed_delivery_with_identifier_in_request": 18,
+    "historical_pilot_interruption_without_saved_body": 1
+  },
+  "full_cohort": "not_run",
+  "pilot_aggregate_row_count": 368,
+  "pilot_aggregate_rows_by_study": {
+    "S01": 48,
+    "S02": 57,
+    "S03": 59,
+    "S04": 40,
+    "S05": 16,
+    "S06": 10,
+    "S07": 31,
+    "S08": 10,
+    "S09": 56,
+    "S10": 41
+  },
+  "verification": {
+    "offline_tests_passed": 35,
+    "independent_audit_data_scope": "code and synthetic fixtures"
+  },
+  "sha256": {
+    "PROTOCOL_CN.md": "ce9f0361a6960b171383a1ac686782fa2a7510eaeb7c0eb7daf897b6faee7aee",
+    "clinical_extraction.schema.json": "721598c1c008492ec2c4c9f54710064a6fa8c6c6e4d9c572462fb351fb677a1d",
+    "prompts/extraction.md": "1691e56fb50bfa367bb6b0e50bcc3a4815f3b8779a2cea831c58dba1b5fd4942",
+    "pipeline.py": "8cb29f1c415479208fed98bcb73b05b60d94957fe190f2fe0e05083a2e31c17f",
+    "analysis.py": "b9eb29e688c06cdc6f3f1a0ded158a031f1f3c8370b180544bdbcc94087b00fe",
+    "tests/test_pipeline.py": "f7d2fa3b06cf995bba627ad7c922348fe855a3d5656c51ff88984b4dced47a2c",
+    "tests/test_review_boundaries.py": "99c6e2da6d6ca8da70d402e6cd7afa6b56a33083e6a1fa9219f0d8928127c90a",
+    "README.md": "d89951d3184774a96b4774a89e9d0aa29499738b0a8aa322a05568eaaa3c8b99",
+    "SOURCE_SCOPE.md": "ab16c4421aacab620d4fd324498b7f0f426d76317799ed530f2fe71fd902e09b",
+    "TECHNICAL_QC.md": "d786c5f5dccc85b9b13d5595d275c4707eac96c159c7095168b8605fa62abb36",
+    "outputs/pilot/experiment1_aggregates.csv": "5d1fa9ae8c3972a9868d6b824ad4b9adae0d4f53c13d0011c311b53b32219617",
+    "outputs/pilot/feasibility_report.md": "1f57c708d98eef844ebffad15d0eb4855eb30fea444fcb4d369bbda3186b5a91"
+  }
+}

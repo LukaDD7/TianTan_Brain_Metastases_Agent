@@ -1,0 +1,369 @@
+﻿study_id,metric,category,numerator_n,denominator_N,unknown_n,not_applicable_n,unit,denominator_definition,all_cohort_N,rate_assessable,rate_all_cohort,bootstrap_95ci_low,bootstrap_95ci_high,notes,source_frame_N
+S01,extraction_status,completed,31,45,,,case,all selected source cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S01,extraction_status,partial_failed,14,45,,,case,all selected source cases,45,0.3111111111111111,0.3111111111111111,,,,55
+S01,mapped_patient_keys,distinct_supplied_keys,33,45,,,patient_key,selected source cases,45,,,,,Manifest keys are counted as supplied.,55
+S01,cases_with_mapping_key,present_in_source_manifest,45,45,,,case,all cohort cases,45,1.0,1.0,,,,55
+S01,independent_patient_count,not_independently_verified,,45,45,,patient_key,all selected source cases,45,,,,,,55
+S01,cancer_record_distribution,breast|confirmed_documented,7,39,,,record,records in completed extraction cases,45,0.1794871794871795,,,,,55
+S01,cases_with_cancer_record,breast|confirmed_documented,5,31,14,,case,cases with at least one documented category and status,45,0.16129032258064516,0.1111111111111111,,,,55
+S01,cancer_record_distribution,lung|confirmed_documented,25,39,,,record,records in completed extraction cases,45,0.6410256410256411,,,,,55
+S01,cases_with_cancer_record,lung|confirmed_documented,20,31,14,,case,cases with at least one documented category and status,45,0.6451612903225806,0.4444444444444444,,,,55
+S01,cancer_record_distribution,lung|suspected_documented,2,39,,,record,records in completed extraction cases,45,0.05128205128205128,,,,,55
+S01,cases_with_cancer_record,lung|suspected_documented,2,31,14,,case,cases with at least one documented category and status,45,0.06451612903225806,0.044444444444444446,,,,55
+S01,cancer_record_distribution,melanoma|confirmed_documented,1,39,,,record,records in completed extraction cases,45,0.02564102564102564,,,,,55
+S01,cases_with_cancer_record,melanoma|confirmed_documented,1,31,14,,case,cases with at least one documented category and status,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,cancer_record_distribution,other|confirmed_documented,3,39,,,record,records in completed extraction cases,45,0.07692307692307693,,,,,55
+S01,cases_with_cancer_record,other|confirmed_documented,3,31,14,,case,cases with at least one documented category and status,45,0.0967741935483871,0.06666666666666667,,,,55
+S01,cancer_record_distribution,renal|confirmed_documented,1,39,,,record,records in completed extraction cases,45,0.02564102564102564,,,,,55
+S01,cases_with_cancer_record,renal|confirmed_documented,1,31,14,,case,cases with at least one documented category and status,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,case_field_coverage,cancer,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S01,disease_site_record_distribution,brain_parenchyma|confirmed_documented,47,133,,,record,records in completed extraction cases,45,0.3533834586466165,,,,,55
+S01,cases_with_disease_site_record,brain_parenchyma|confirmed_documented,24,31,14,,case,cases with at least one documented category and status,45,0.7741935483870968,0.5333333333333333,,,,55
+S01,disease_site_record_distribution,brain_parenchyma|suspected_documented,14,133,,,record,records in completed extraction cases,45,0.10526315789473684,,,,,55
+S01,cases_with_disease_site_record,brain_parenchyma|suspected_documented,14,31,14,,case,cases with at least one documented category and status,45,0.45161290322580644,0.3111111111111111,,,,55
+S01,disease_site_record_distribution,extracranial|confirmed_documented,38,133,,,record,records in completed extraction cases,45,0.2857142857142857,,,,,55
+S01,cases_with_disease_site_record,extracranial|confirmed_documented,24,31,14,,case,cases with at least one documented category and status,45,0.7741935483870968,0.5333333333333333,,,,55
+S01,disease_site_record_distribution,extracranial|explicit_negative,1,133,,,record,records in completed extraction cases,45,0.007518796992481203,,,,,55
+S01,cases_with_disease_site_record,extracranial|explicit_negative,1,31,14,,case,cases with at least one documented category and status,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,disease_site_record_distribution,extracranial|indeterminate_documented,8,133,,,record,records in completed extraction cases,45,0.06015037593984962,,,,,55
+S01,cases_with_disease_site_record,extracranial|indeterminate_documented,6,31,14,,case,cases with at least one documented category and status,45,0.1935483870967742,0.13333333333333333,,,,55
+S01,disease_site_record_distribution,extracranial|suspected_documented,16,133,,,record,records in completed extraction cases,45,0.12030075187969924,,,,,55
+S01,cases_with_disease_site_record,extracranial|suspected_documented,7,31,14,,case,cases with at least one documented category and status,45,0.22580645161290322,0.15555555555555556,,,,55
+S01,disease_site_record_distribution,leptomeningeal|confirmed_documented,3,133,,,record,records in completed extraction cases,45,0.022556390977443608,,,,,55
+S01,cases_with_disease_site_record,leptomeningeal|confirmed_documented,3,31,14,,case,cases with at least one documented category and status,45,0.0967741935483871,0.06666666666666667,,,,55
+S01,disease_site_record_distribution,leptomeningeal|suspected_documented,1,133,,,record,records in completed extraction cases,45,0.007518796992481203,,,,,55
+S01,cases_with_disease_site_record,leptomeningeal|suspected_documented,1,31,14,,case,cases with at least one documented category and status,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,disease_site_record_distribution,spinal_non_LM|suspected_documented,4,133,,,record,records in completed extraction cases,45,0.03007518796992481,,,,,55
+S01,cases_with_disease_site_record,spinal_non_LM|suspected_documented,2,31,14,,case,cases with at least one documented category and status,45,0.06451612903225806,0.044444444444444446,,,,55
+S01,disease_site_record_distribution,whole_body_unspecified|explicit_negative,1,133,,,record,records in completed extraction cases,45,0.007518796992481203,,,,,55
+S01,cases_with_disease_site_record,whole_body_unspecified|explicit_negative,1,31,14,,case,cases with at least one documented category and status,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,case_field_coverage,disease_site,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S01,case_field_coverage,histology_recorded,24,45,21,,case,all cohort cases,45,0.5333333333333333,0.5333333333333333,,,,55
+S01,case_field_coverage,biomarker_recorded,16,45,29,,case,all cohort cases,45,0.35555555555555557,0.35555555555555557,,,,55
+S01,case_field_coverage,age_recorded,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S01,case_field_coverage,sex_recorded,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S01,molecular_testing_records,documented,117,31,14,,record_count,completed extraction cases,45,,,,,,55
+S01,documented_sex,female,19,31,14,,case,cases with documented sex,45,0.6129032258064516,0.4222222222222222,,,,55
+S01,documented_sex,male,12,31,14,,case,cases with documented sex,45,0.3870967741935484,0.26666666666666666,,,,55
+S01,case_coverage_special_records,multiple_confirmed_primary_groups,1,31,14,,case,cases with completed extraction,45,0.03225806451612903,0.022222222222222223,,,,55
+S01,case_coverage_special_records,documented_conflict,5,31,14,,case,cases with completed extraction,45,0.16129032258064516,0.1111111111111111,,,,55
+S02,cases_with_sortable_event_date,any_known_calendar_date,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S02,sortable_events_per_case,5,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,6,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,7,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,8,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,9,3,31,14,,case,completed extraction cases,45,0.0967741935483871,0.06666666666666667,,,,55
+S02,sortable_events_per_case,10,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,12,3,31,14,,case,completed extraction cases,45,0.0967741935483871,0.06666666666666667,,,,55
+S02,sortable_events_per_case,13,3,31,14,,case,completed extraction cases,45,0.0967741935483871,0.06666666666666667,,,,55
+S02,sortable_events_per_case,14,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,20,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,22,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,23,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,24,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,40,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,41,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,51,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,59,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,sortable_events_per_case,60,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,sortable_events_per_case,74,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,event_date_precision,day,512,982,129,,record,event date fields in completed cases,45,0.5213849287169042,,,,,55
+S02,event_date_precision,month,248,982,129,,record,event date fields in completed cases,45,0.2525458248472505,,,,,55
+S02,event_date_precision,year,93,982,129,,record,event date fields in completed cases,45,0.09470468431771895,,,,,55
+S02,event_date_precision,relative,53,982,129,,record,event date fields in completed cases,45,0.0539714867617108,,,,,55
+S02,event_date_precision,unknown,76,982,129,,record,event date fields in completed cases,45,0.07739307535641547,,,,,55
+S02,document_availability_date,calendar_date_extracted,832,832,0,,record,extracted records in completed cases,45,1.0,,,,,55
+S02,cases_with_document_availability_date,calendar_date_extracted,31,45,14,,case,all cohort cases,45,0.6888888888888889,0.6888888888888889,,,,55
+S02,longitudinal_assessment_proxy,two_provably_distinct_dates,18,19,26,,case,completed cases with at least two calendar-dated assessments,45,0.9473684210526315,0.4,,,,55
+S02,first_last_observation_span_days_lower,median,1308,31,14,,days,completed cases with at least two calendar-dated event slots,45,,,,,,55
+S02,first_last_observation_span_days_upper,median,1614,31,14,,days,completed cases with at least two calendar-dated event slots,45,,,,,,55
+S02,assessment_count_per_case,1,10,31,14,,case,completed extraction cases,45,0.3225806451612903,0.2222222222222222,,,,55
+S02,assessment_count_per_case,2,4,31,14,,case,completed extraction cases,45,0.12903225806451613,0.08888888888888889,,,,55
+S02,assessment_count_per_case,3,5,31,14,,case,completed extraction cases,45,0.16129032258064516,0.1111111111111111,,,,55
+S02,assessment_count_per_case,4,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,assessment_count_per_case,5,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,assessment_count_per_case,6,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,assessment_count_per_case,9,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,assessment_count_per_case,10,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,assessment_count_per_case,12,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,assessment_count_per_case,14,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,assessment_count_per_case,15,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,assessment_count_per_case,27,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,0,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,actual_intervention_count_per_case,1,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,2,3,31,14,,case,completed extraction cases,45,0.0967741935483871,0.06666666666666667,,,,55
+S02,actual_intervention_count_per_case,3,4,31,14,,case,completed extraction cases,45,0.12903225806451613,0.08888888888888889,,,,55
+S02,actual_intervention_count_per_case,4,6,31,14,,case,completed extraction cases,45,0.1935483870967742,0.13333333333333333,,,,55
+S02,actual_intervention_count_per_case,5,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,6,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,actual_intervention_count_per_case,7,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,8,4,31,14,,case,completed extraction cases,45,0.12903225806451613,0.08888888888888889,,,,55
+S02,actual_intervention_count_per_case,9,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,10,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,12,2,31,14,,case,completed extraction cases,45,0.06451612903225806,0.044444444444444446,,,,55
+S02,actual_intervention_count_per_case,14,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,18,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S02,actual_intervention_count_per_case,19,1,31,14,,case,completed extraction cases,45,0.03225806451612903,0.022222222222222223,,,,55
+S03,treatment_delivery_status,administered,76,197,,,record,extracted treatment records in completed cases,45,0.38578680203045684,,,,,55
+S03,treatment_delivery_status,completed_documented,81,197,,,record,extracted treatment records in completed cases,45,0.41116751269035534,,,,,55
+S03,treatment_delivery_status,declined,1,197,,,record,extracted treatment records in completed cases,45,0.005076142131979695,,,,,55
+S03,treatment_delivery_status,ongoing_documented,14,197,,,record,extracted treatment records in completed cases,45,0.07106598984771574,,,,,55
+S03,treatment_delivery_status,stopped_documented,22,197,,,record,extracted treatment records in completed cases,45,0.1116751269035533,,,,,55
+S03,treatment_delivery_status,unknown,3,197,,,record,extracted treatment records in completed cases,45,0.015228426395939087,,,,,55
+S03,actual_treatment_pathway,intrathecal|intrathecal|not_stated,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,neurosurgery|resection|not_stated,23,193,,,record,actual-status treatment records in completed cases,45,0.11917098445595854,,,,,55
+S03,actual_treatment_pathway,neurosurgery|resection|other,5,193,,,record,actual-status treatment records in completed cases,45,0.025906735751295335,,,,,55
+S03,actual_treatment_pathway,neurosurgery|resection|salvage,6,193,,,record,actual-status treatment records in completed cases,45,0.031088082901554404,,,,,55
+S03,actual_treatment_pathway,other|other|not_stated,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,other|other_local|not_stated,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,other|resection|not_stated,9,193,,,record,actual-status treatment records in completed cases,45,0.046632124352331605,,,,,55
+S03,actual_treatment_pathway,other_local|other_local|salvage,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,other_local|resection|not_stated,9,193,,,record,actual-status treatment records in completed cases,45,0.046632124352331605,,,,,55
+S03,actual_treatment_pathway,radiotherapy|SRS|not_stated,9,193,,,record,actual-status treatment records in completed cases,45,0.046632124352331605,,,,,55
+S03,actual_treatment_pathway,radiotherapy|SRS|salvage,21,193,,,record,actual-status treatment records in completed cases,45,0.10880829015544041,,,,,55
+S03,actual_treatment_pathway,radiotherapy|other_radiotherapy|adjuvant,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,radiotherapy|other_radiotherapy|not_stated,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,radiotherapy|other_radiotherapy|salvage,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,radiotherapy|radiotherapy_unspecified|adjuvant,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,supportive|supportive|not_stated,7,193,,,record,actual-status treatment records in completed cases,45,0.03626943005181347,,,,,55
+S03,actual_treatment_pathway,systemic|antibody_ADC|maintenance,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|antibody_ADC|salvage,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|chemotherapy|adjuvant,11,193,,,record,actual-status treatment records in completed cases,45,0.05699481865284974,,,,,55
+S03,actual_treatment_pathway,systemic|chemotherapy|maintenance,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,systemic|chemotherapy|neoadjuvant,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,systemic|chemotherapy|not_stated,8,193,,,record,actual-status treatment records in completed cases,45,0.04145077720207254,,,,,55
+S03,actual_treatment_pathway,systemic|chemotherapy|salvage,4,193,,,record,actual-status treatment records in completed cases,45,0.02072538860103627,,,,,55
+S03,actual_treatment_pathway,systemic|combination|adjuvant,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|combination|induction,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|combination|maintenance,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,systemic|combination|neoadjuvant,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,systemic|combination|not_stated,5,193,,,record,actual-status treatment records in completed cases,45,0.025906735751295335,,,,,55
+S03,actual_treatment_pathway,systemic|combination|salvage,13,193,,,record,actual-status treatment records in completed cases,45,0.06735751295336788,,,,,55
+S03,actual_treatment_pathway,systemic|endocrine|adjuvant,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,systemic|endocrine|maintenance,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|endocrine|salvage,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,systemic|immunotherapy|maintenance,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|immunotherapy|not_stated,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|adjuvant,2,193,,,record,actual-status treatment records in completed cases,45,0.010362694300518135,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|maintenance,3,193,,,record,actual-status treatment records in completed cases,45,0.015544041450777202,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|neoadjuvant,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|not_stated,17,193,,,record,actual-status treatment records in completed cases,45,0.08808290155440414,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|other,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,actual_treatment_pathway,systemic|targeted|salvage,1,193,,,record,actual-status treatment records in completed cases,45,0.0051813471502590676,,,,,55
+S03,cases_with_documented_actual_pathway,systemic,24,30,15,,case,cases with at least one treatment record,45,0.8,0.5333333333333333,,,,55
+S03,cases_with_documented_actual_pathway,systemic_combination,6,30,15,,case,cases with at least one treatment record,45,0.2,0.13333333333333333,,,,55
+S03,cases_with_documented_actual_pathway,local_radiotherapy,20,30,15,,case,cases with at least one treatment record,45,0.6666666666666666,0.4444444444444444,,,,55
+S03,cases_with_documented_actual_pathway,neurosurgery,22,30,15,,case,cases with at least one treatment record,45,0.7333333333333333,0.4888888888888889,,,,55
+S03,cases_with_documented_actual_pathway,intrathecal,1,30,15,,case,cases with at least one treatment record,45,0.03333333333333333,0.022222222222222223,,,,55
+S03,actual_treatment_timing_relation,interval_ambiguous,12,852,194,,record_pair,all actual-treatment pairs,45,0.014084507042253521,,,,,55
+S03,cases_with_actual_treatment_timing_relation,interval_ambiguous,9,28,17,,case,cases with at least one qualifying timing pair,45,0.32142857142857145,0.2,,,,55
+S03,actual_treatment_timing_relation,nonoverlap_confirmed,633,658,194,,record_pair,pairs with confirmable sequence or overlap,45,0.9620060790273556,,,,,55
+S03,cases_with_actual_treatment_timing_relation,nonoverlap_confirmed,20,20,25,,case,cases with at least one qualifying timing pair,45,1.0,0.4444444444444444,,,,55
+S03,actual_treatment_timing_relation,overlap_confirmed,25,658,194,,record_pair,pairs with confirmable sequence or overlap,45,0.037993920972644375,,,,,55
+S03,cases_with_actual_treatment_timing_relation,overlap_confirmed,4,20,25,,case,cases with at least one qualifying timing pair,45,0.2,0.08888888888888889,,,,55
+S03,actual_treatment_timing_relation,unknown_open_or_missing_boundary,182,852,194,,record_pair,all actual-treatment pairs,45,0.2136150234741784,,,,,55
+S03,cases_with_actual_treatment_timing_relation,unknown_open_or_missing_boundary,23,28,17,,case,cases with at least one qualifying timing pair,45,0.8214285714285714,0.5111111111111111,,,,55
+S04,cases_assessable_30_day_window,same_regimen_compartment_pair,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S04,paired_observation_30_day_window,CNS_worse_extracranial_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_30_day_window,CNS_worse_extracranial_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_30_day_window,extracranial_worse_CNS_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_30_day_window,extracranial_worse_CNS_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_30_day_window,same_direction,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_30_day_window,same_direction,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_30_day_window,either_discordance,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_30_day_window,either_discordance,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,ambiguous_pair_groups,equal_distance_tie,0,0,,,record_pair,assessable pairs and excluded tie groups,45,,,,,,55
+S04,case_unassessability_reason,date_coverage_unknown,6,45,,,case,all selected cases; reasons can co-occur,45,0.13333333333333333,0.13333333333333333,,,,55
+S04,case_unassessability_reason,explicit_unmatched_or_outside_stage,4,45,,,case,all selected cases; reasons can co-occur,45,0.08888888888888889,0.08888888888888889,,,,55
+S04,case_unassessability_reason,extraction_incomplete,14,45,,,case,all selected cases; reasons can co-occur,45,0.3111111111111111,0.3111111111111111,,,,55
+S04,case_unassessability_reason,missing_brain_or_extracranial_compartment_observations,21,45,,,case,all selected cases; reasons can co-occur,45,0.4666666666666667,0.4666666666666667,,,,55
+S04,case_unassessability_reason,missing_day_precision,7,45,,,case,all selected cases; reasons can co-occur,45,0.15555555555555556,0.15555555555555556,,,,55
+S04,case_unassessability_reason,mixed,2,45,,,case,all selected cases; reasons can co-occur,45,0.044444444444444446,0.044444444444444446,,,,55
+S04,case_unassessability_reason,unknown_or_not_evaluable,1,45,,,case,all selected cases; reasons can co-occur,45,0.022222222222222223,0.022222222222222223,,,,55
+S04,observation_exclusion_reason,date_coverage_unknown,29,90,,,record,excluded candidates of the same unit,45,0.32222222222222224,,,,,55
+S04,observation_exclusion_reason,explicit_unmatched_or_outside_stage,11,90,,,record,excluded candidates of the same unit,45,0.12222222222222222,,,,,55
+S04,observation_exclusion_reason,missing_day_precision,45,90,,,record,excluded candidates of the same unit,45,0.5,,,,,55
+S04,observation_exclusion_reason,mixed,3,90,,,record,excluded candidates of the same unit,45,0.03333333333333333,,,,,55
+S04,observation_exclusion_reason,unknown_or_not_evaluable,2,90,,,record,excluded candidates of the same unit,45,0.022222222222222223,,,,,55
+S04,cases_assessable_14_day_window,same_regimen_compartment_pair,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S04,paired_observation_14_day_window,CNS_worse_extracranial_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_14_day_window,CNS_worse_extracranial_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_14_day_window,extracranial_worse_CNS_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_14_day_window,extracranial_worse_CNS_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_14_day_window,same_direction,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_14_day_window,same_direction,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_14_day_window,either_discordance,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_14_day_window,either_discordance,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,cases_assessable_60_day_window,same_regimen_compartment_pair,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S04,paired_observation_60_day_window,CNS_worse_extracranial_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_60_day_window,CNS_worse_extracranial_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_60_day_window,extracranial_worse_CNS_stable_or_improved,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_60_day_window,extracranial_worse_CNS_stable_or_improved,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_60_day_window,same_direction,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_60_day_window,same_direction,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S04,paired_observation_60_day_window,either_discordance,,0,,,record_pair,assessable one-to-one same-regimen compartment assessment pairs,45,,,,,,55
+S04,case_distribution_60_day_window,either_discordance,,0,45,,case,cases with at least one assessable paired observation,45,,,,,,55
+S05,cases_with_assessable_post_radiotherapy_observation,explicit_same_lesion_and_confirmable_sequence,3,45,22,20,case,all cohort cases,45,0.06666666666666667,0.06666666666666667,,,,55
+S05,assessability_among_candidate_cases,explicit_same_lesion_and_confirmable_sequence,3,11,8,,case,completed cases with a brain lesion observation and candidate prior radiotherapy,45,0.2727272727272727,0.06666666666666667,,,,55
+S05,post_radiotherapy_observation_direction,new_or_increased,6,9,,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.6666666666666666,,,,Direction is counted separately from the documented interpretation distribution.,55
+S05,cases_with_post_radiotherapy_observation_direction,new_or_increased,3,3,22,20,case,cases with an assessable same-lesion post-radiotherapy observation,45,1.0,0.06666666666666667,,,,55
+S05,post_local_radiotherapy_assessment,decreased,2,9,20,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.2222222222222222,,,,,55
+S05,cases_with_post_radiotherapy_category,decreased,2,3,22,20,case,cases with an assessable same-lesion post-radiotherapy observation,45,0.6666666666666666,0.044444444444444446,,,,55
+S05,post_local_radiotherapy_assessment,direction_or_interpretation_unreported,1,9,20,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.1111111111111111,,,,,55
+S05,cases_with_post_radiotherapy_category,direction_or_interpretation_unreported,1,3,22,20,case,cases with an assessable same-lesion post-radiotherapy observation,45,0.3333333333333333,0.022222222222222223,,,,55
+S05,post_local_radiotherapy_assessment,documented_tumor_progression,2,9,20,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.2222222222222222,,,,,55
+S05,cases_with_post_radiotherapy_category,documented_tumor_progression,2,3,22,20,case,cases with an assessable same-lesion post-radiotherapy observation,45,0.6666666666666666,0.044444444444444446,,,,55
+S05,post_local_radiotherapy_assessment,new_or_increased_interpretation_not_stated,4,9,20,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.4444444444444444,,,,,55
+S05,cases_with_post_radiotherapy_category,new_or_increased_interpretation_not_stated,2,3,22,20,case,cases with an assessable same-lesion post-radiotherapy observation,45,0.6666666666666666,0.044444444444444446,,,,55
+S05,post_radiotherapy_pairing_exclusion,explicit_different_site,1,30,,,record,brain lesion observations with candidate prior brain radiotherapy,45,0.03333333333333333,,,,,55
+S05,post_radiotherapy_pairing_exclusion,no_same_site_radiotherapy_with_confirmable_sequence,10,30,,,record,brain lesion observations with candidate prior brain radiotherapy,45,0.3333333333333333,,,,,55
+S05,post_radiotherapy_pairing_exclusion,same_lesion_link_missing,10,30,,,record,brain lesion observations with candidate prior brain radiotherapy,45,0.3333333333333333,,,,,55
+S05,post_radiotherapy_course_attribution,multiple_explicit_same_site_prior_courses,3,9,,,record,brain parenchymal lesion observations after explicitly linked same-site radiotherapy,45,0.3333333333333333,,,,,55
+S06,systemic_local_exposure_relation,interval_ambiguous,2,188,,,record_pair,all pairs of actual systemic and CNS-local treatment records,45,0.010638297872340425,,,,,55
+S06,systemic_local_exposure_relation,nonoverlap_confirmed,135,188,,,record_pair,all pairs of actual systemic and CNS-local treatment records,45,0.7180851063829787,,,,,55
+S06,systemic_local_exposure_relation,overlap_confirmed,6,188,,,record_pair,all pairs of actual systemic and CNS-local treatment records,45,0.031914893617021274,,,,,55
+S06,systemic_local_exposure_relation,overlap_explicit_concurrent,2,188,,,record_pair,all pairs of actual systemic and CNS-local treatment records,45,0.010638297872340425,,,,,55
+S06,systemic_local_exposure_relation,unknown_open_or_missing_boundary,43,188,,,record_pair,all pairs of actual systemic and CNS-local treatment records,45,0.22872340425531915,,,,,55
+S06,cases_with_both_actual_exposure_types,systemic_and_CNS_local,20,45,14,,case,all cohort cases,45,0.4444444444444444,0.4444444444444444,,,,55
+S06,cases_with_assessable_exposure_relation,overlap_or_nonoverlap_determinable,11,20,23,11,case,cases with both actual exposure types,45,0.55,0.24444444444444444,,,,55
+S06,case_exposure_overlap,overlap,5,11,23,11,case,cases with both actual exposure types and a confirmable time relationship,45,0.45454545454545453,0.1111111111111111,0.18181818181818182,0.7272727272727273,,55
+S06,case_exposure_overlap,nonoverlap,6,11,23,11,case,cases with both actual exposure types and a confirmable time relationship,45,0.5454545454545454,0.13333333333333333,0.2727272727272727,0.8181818181818182,,55
+S06,cases_with_concurrent_assessment,assessment_in_confirmed_systemic_and_local_intersection,0,1,27,17,case,overlap cases with assessment timing provably inside or outside the exposure intersection,45,0.0,0.0,,,,55
+S07,documented_adjustment_record,diagnostic|defer|declined,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,diagnostic|investigate|documented_implementation,10,69,,,record,extracted documented_decisions records in completed cases,45,0.14492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,intrathecal|start|documented_implementation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,local|defer|declined,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,local|defer|documented_recommendation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,local|local_salvage|documented_implementation,6,69,,,record,extracted documented_decisions records in completed cases,45,0.08695652173913043,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,local|other|declined,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,local|start|documented_implementation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,multimodal|investigate|documented_implementation,2,69,,,record,extracted documented_decisions records in completed cases,45,0.028985507246376812,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,other|investigate|documented_implementation,2,69,,,record,extracted documented_decisions records in completed cases,45,0.028985507246376812,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,other|other|documented_decision,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,other|other|documented_implementation,4,69,,,record,extracted documented_decisions records in completed cases,45,0.057971014492753624,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,other|start|documented_implementation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,supportive|other|documented_implementation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,surveillance|observe|documented_decision,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,surveillance|observe|documented_recommendation,2,69,,,record,extracted documented_decisions records in completed cases,45,0.028985507246376812,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|continue|documented_implementation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|hold|documented_implementation,2,69,,,record,extracted documented_decisions records in completed cases,45,0.028985507246376812,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|other|declined,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|start|documented_decision,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|start|documented_implementation,12,69,,,record,extracted documented_decisions records in completed cases,45,0.17391304347826086,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|start|documented_recommendation,1,69,,,record,extracted documented_decisions records in completed cases,45,0.014492753623188406,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|stop|documented_decision,2,69,,,record,extracted documented_decisions records in completed cases,45,0.028985507246376812,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|stop|documented_implementation,4,69,,,record,extracted documented_decisions records in completed cases,45,0.057971014492753624,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,documented_adjustment_record,systemic|switch|documented_implementation,9,69,,,record,extracted documented_decisions records in completed cases,45,0.13043478260869565,,,,"Recommendations, decisions, implementations, and declines remain separate.",55
+S07,explicit_reason_recorded,reason_raw_present,54,69,15,,record,extracted documented_decisions records in completed cases,45,0.782608695652174,,,,,55
+S07,cases_with_documented_adjustment,any_status,29,45,16,,case,all cohort cases,45,0.6444444444444445,0.6444444444444445,,,,55
+S07,cases_with_documented_adjustment_status,declined,4,29,16,,case,cases with at least one documented adjustment,45,0.13793103448275862,0.08888888888888889,,,,55
+S07,cases_with_documented_adjustment_status,documented_decision,4,29,16,,case,cases with at least one documented adjustment,45,0.13793103448275862,0.08888888888888889,,,,55
+S07,cases_with_documented_adjustment_status,documented_implementation,26,29,16,,case,cases with at least one documented adjustment,45,0.896551724137931,0.5777777777777777,,,,55
+S07,cases_with_documented_adjustment_status,documented_recommendation,4,29,16,,case,cases with at least one documented adjustment,45,0.13793103448275862,0.08888888888888889,,,,55
+S08,evidence_applicability_field_coverage,primary_cancer_or_histology,31,45,14,0,case,all selected cohort cases; not documented is treated as unknown,45,0.6888888888888889,0.6888888888888889,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,histology,24,45,21,0,case,all selected cohort cases; not documented is treated as unknown,45,0.5333333333333333,0.5333333333333333,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,marker_result_and_specimen_site,15,45,30,0,case,all selected cohort cases; not documented is treated as unknown,45,0.3333333333333333,0.3333333333333333,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,prior_actual_regimen,24,45,21,0,case,all selected cohort cases; not documented is treated as unknown,45,0.5333333333333333,0.5333333333333333,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,prior_actual_treatment_line_reported,8,45,37,0,case,all selected cohort cases; not documented is treated as unknown,45,0.17777777777777778,0.17777777777777778,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,CNS_compartment_and_state,31,45,14,0,case,all selected cohort cases; not documented is treated as unknown,45,0.6888888888888889,0.6888888888888889,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,neurologic_symptoms,25,45,20,0,case,all selected cohort cases; not documented is treated as unknown,45,0.5555555555555556,0.5555555555555556,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,KPS_or_ECOG,0,45,45,0,case,all selected cohort cases; not documented is treated as unknown,45,0.0,0.0,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,prior_local_intervention,24,45,21,0,case,all selected cohort cases; not documented is treated as unknown,45,0.5333333333333333,0.5333333333333333,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S08,evidence_applicability_field_coverage,documented_drug_toxicity,6,45,39,0,case,all selected cohort cases; not documented is treated as unknown,45,0.13333333333333333,0.13333333333333333,,,Completed extractions: 31. No trial matching or clinical applicability judgment was performed.,55
+S09,followup_material_type,pathology_confirmation,1,37,,,record,all follow-up records in completed cases,45,0.02702702702702703,,,,,55
+S09,cases_with_followup_material,pathology_confirmation,1,45,44,,case,all cohort cases,45,0.022222222222222223,0.022222222222222223,,,,55
+S09,cases_with_ordered_followup,pathology_confirmation,1,1,44,,case,cases with follow-up material of this type,45,1.0,0.022222222222222223,,,,55
+S09,cases_with_explicit_prior_event_link,pathology_confirmation,0,1,44,,case,cases with follow-up material of this type and confirmable later timing,45,0.0,0.0,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_temporal_linkage,pathology_confirmation|sequence_not_assessable,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,pathology_confirmation|later_date_only_relationship_unproven,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,pathology_confirmation|same_site_wording_and_later_date,1,1,,,record,follow-up records of this type,45,1.0,,,,,55
+S09,followup_temporal_linkage,pathology_confirmation|explicit_prior_event_link_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_material_type,CSF_result,1,37,,,record,all follow-up records in completed cases,45,0.02702702702702703,,,,,55
+S09,cases_with_followup_material,CSF_result,1,45,44,,case,all cohort cases,45,0.022222222222222223,0.022222222222222223,,,,55
+S09,cases_with_ordered_followup,CSF_result,1,1,44,,case,cases with follow-up material of this type,45,1.0,0.022222222222222223,,,,55
+S09,cases_with_explicit_prior_event_link,CSF_result,0,1,44,,case,cases with follow-up material of this type and confirmable later timing,45,0.0,0.0,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_temporal_linkage,CSF_result|sequence_not_assessable,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,CSF_result|later_date_only_relationship_unproven,1,1,,,record,follow-up records of this type,45,1.0,,,,,55
+S09,followup_temporal_linkage,CSF_result|same_site_wording_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,CSF_result|explicit_prior_event_link_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_material_type,repeat_imaging,33,37,,,record,all follow-up records in completed cases,45,0.8918918918918919,,,,,55
+S09,cases_with_followup_material,repeat_imaging,15,45,30,,case,all cohort cases,45,0.3333333333333333,0.3333333333333333,,,,55
+S09,cases_with_ordered_followup,repeat_imaging,15,15,30,,case,cases with follow-up material of this type,45,1.0,0.3333333333333333,,,,55
+S09,cases_with_explicit_prior_event_link,repeat_imaging,0,15,30,,case,cases with follow-up material of this type and confirmable later timing,45,0.0,0.0,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_temporal_linkage,repeat_imaging|sequence_not_assessable,1,33,,,record,follow-up records of this type,45,0.030303030303030304,,,,,55
+S09,followup_temporal_linkage,repeat_imaging|later_date_only_relationship_unproven,26,33,,,record,follow-up records of this type,45,0.7878787878787878,,,,,55
+S09,followup_temporal_linkage,repeat_imaging|same_site_wording_and_later_date,6,33,,,record,follow-up records of this type,45,0.18181818181818182,,,,,55
+S09,followup_temporal_linkage,repeat_imaging|explicit_prior_event_link_and_later_date,0,33,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_material_type,clinician_diagnosis,1,37,,,record,all follow-up records in completed cases,45,0.02702702702702703,,,,,55
+S09,cases_with_followup_material,clinician_diagnosis,1,45,44,,case,all cohort cases,45,0.022222222222222223,0.022222222222222223,,,,55
+S09,cases_with_ordered_followup,clinician_diagnosis,1,1,44,,case,cases with follow-up material of this type,45,1.0,0.022222222222222223,,,,55
+S09,cases_with_explicit_prior_event_link,clinician_diagnosis,0,1,44,,case,cases with follow-up material of this type and confirmable later timing,45,0.0,0.0,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_temporal_linkage,clinician_diagnosis|sequence_not_assessable,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,clinician_diagnosis|later_date_only_relationship_unproven,1,1,,,record,follow-up records of this type,45,1.0,,,,,55
+S09,followup_temporal_linkage,clinician_diagnosis|same_site_wording_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,clinician_diagnosis|explicit_prior_event_link_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_material_type,toxicity,1,37,,,record,all follow-up records in completed cases,45,0.02702702702702703,,,,,55
+S09,cases_with_followup_material,toxicity,1,45,44,,case,all cohort cases,45,0.022222222222222223,0.022222222222222223,,,,55
+S09,cases_with_ordered_followup,toxicity,1,1,44,,case,cases with follow-up material of this type,45,1.0,0.022222222222222223,,,,55
+S09,cases_with_explicit_prior_event_link,toxicity,0,1,44,,case,cases with follow-up material of this type and confirmable later timing,45,0.0,0.0,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_temporal_linkage,toxicity|sequence_not_assessable,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,toxicity|later_date_only_relationship_unproven,1,1,,,record,follow-up records of this type,45,1.0,,,,,55
+S09,followup_temporal_linkage,toxicity|same_site_wording_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_temporal_linkage,toxicity|explicit_prior_event_link_and_later_date,0,1,,,record,follow-up records of this type,45,0.0,,,,,55
+S09,followup_material_type,death,0,37,,,record,all follow-up records in completed cases,45,0.0,,,,,55
+S09,cases_with_followup_material,death,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S09,cases_with_ordered_followup,death,0,0,45,,case,cases with follow-up material of this type,45,,0.0,,,,55
+S09,cases_with_explicit_prior_event_link,death,,0,45,,case,cases with follow-up material of this type and confirmable later timing,45,,,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_material_type,last_contact,0,37,,,record,all follow-up records in completed cases,45,0.0,,,,,55
+S09,cases_with_followup_material,last_contact,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S09,cases_with_ordered_followup,last_contact,0,0,45,,case,cases with follow-up material of this type,45,,0.0,,,,55
+S09,cases_with_explicit_prior_event_link,last_contact,,0,45,,case,cases with follow-up material of this type and confirmable later timing,45,,,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,followup_material_type,other,0,37,,,record,all follow-up records in completed cases,45,0.0,,,,,55
+S09,cases_with_followup_material,other,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S09,cases_with_ordered_followup,other,0,0,45,,case,cases with follow-up material of this type,45,,0.0,,,,55
+S09,cases_with_explicit_prior_event_link,other,,0,45,,case,cases with follow-up material of this type and confirmable later timing,45,,,,,Exact explicit relation binding and date order required. Clinical review remains pending.,55
+S09,any_followup_material,all_material_types,16,45,29,,case,all cohort cases,45,0.35555555555555557,0.35555555555555557,,,,55
+S09,any_ordered_followup,all_material_types,16,45,29,,case,all cohort cases,45,0.35555555555555557,0.35555555555555557,,,,55
+S09,any_explicit_prior_event_link,all_material_types,0,45,45,,case,all cohort cases,45,0.0,0.0,,,,55
+S09,explicit_link_among_ordered_cases,all_material_types,0,16,29,,case,cases with any follow-up material and confirmable later timing,45,0.0,0.0,,,,55
+S10,schema_and_semantic_validation,completed_cases_without_issues,31,45,14,,case,all selected source cases,45,0.6888888888888889,0.6888888888888889,,,"Includes fixed schema, date precision, case_id, and exact source quote checks.",55
+S10,valid_provenance_quote_rate,exact_continuous_substring,1001,1001,,,provenance,provenance entries in completed extractions,45,1.0,,,,A quote repeated in the source may map to multiple exact offsets; entries remain traceable by source_id and quote.,55
+S10,records_with_null_or_unknown_values,any_unknown_field,456,832,,,record,all records in completed extractions,45,0.5480769230769231,,,,Schema-valid unknowns are not structural errors.,55
+S10,duplicate_semantic_record_count,exact_duplicate_within_case_and_array,1,832,,,record,all records in completed extractions,45,0.001201923076923077,,,,,55
+S10,explicit_conflict_record_count,conflicts_array,6,832,,,record,all records in completed extractions,45,0.007211538461538462,,,,,55
+S10,provider_call_count,all_attempts,185,45,,,record_count,selected source cases; count per case,45,,,,,,55
+S10,provider_input_tokens_total,reported_usage,788068,185,19,,usage_total,all recorded Provider attempts,45,,,,,,55
+S10,provider_output_tokens_total,reported_usage,1241108,185,19,,usage_total,all recorded Provider attempts,45,,,,,,55
+S10,provider_reasoning_tokens_total,reported_usage,829247,185,19,,usage_total,all recorded Provider attempts,45,,,,,,55
+S10,provider_elapsed_seconds_total,reported_usage,19476.332718,185,1,,usage_total,all recorded Provider attempts,45,,,,,,55
+S10,provider_failed_attempts,noncompleted,19,185,,,attempt,all recorded Provider attempts,45,0.10270270270270271,,,,,55
+S10,targeted_repair_attempts,local_structural_repair,125,185,,,attempt,all recorded Provider attempts,45,0.6756756756756757,,,,,55
+S10,possibly_duplicate_transport_outcomes,outcome_unknown,19,185,,,attempt,all recorded Provider attempts,45,0.10270270270270271,,,,,55
+S10,provider_model_receipt,deepseek-v4-pro,166,185,19,,attempt,all recorded Provider attempts,45,0.8972972972972973,,,,,55
+S10,unresolved_extraction_findings,calendar_date_or_precision,66,116,,,record,unresolved final validation findings in incomplete cases,45,0.5689655172413793,,,,,55
+S10,unresolved_extraction_findings,other_schema_or_validation_issue,1,116,,,record,unresolved final validation findings in incomplete cases,45,0.008620689655172414,,,,,55
+S10,unresolved_extraction_findings,unlocated_quote,49,116,,,record,unresolved final validation findings in incomplete cases,45,0.4224137931034483,,,,,55
+S10,array_coverage,demographics,31,31,14,,case,completed extraction cases,45,1.0,0.6888888888888889,,,,55
+S10,array_coverage,cancers,31,31,14,,case,completed extraction cases,45,1.0,0.6888888888888889,,,,55
+S10,array_coverage,biomarkers,16,31,29,,case,completed extraction cases,45,0.5161290322580645,0.35555555555555557,,,,55
+S10,array_coverage,disease_sites,31,31,14,,case,completed extraction cases,45,1.0,0.6888888888888889,,,,55
+S10,array_coverage,treatments,30,31,15,,case,completed extraction cases,45,0.967741935483871,0.6666666666666666,,,,55
+S10,array_coverage,assessments,31,31,14,,case,completed extraction cases,45,1.0,0.6888888888888889,,,,55
+S10,array_coverage,clinical_statuses,29,31,16,,case,completed extraction cases,45,0.9354838709677419,0.6444444444444445,,,,55
+S10,array_coverage,documented_decisions,29,31,16,,case,completed extraction cases,45,0.9354838709677419,0.6444444444444445,,,,55
+S10,array_coverage,followups,16,31,29,,case,completed extraction cases,45,0.5161290322580645,0.35555555555555557,,,,55
+S10,array_coverage,conflicts,5,31,40,,case,completed extraction cases,45,0.16129032258064516,0.1111111111111111,,,,55
+S10,codex_fixed_window_fact_coverage,actual_treatment,41,41,,,record,source facts manually enumerated from fixed audit windows,45,1.0,,,,Candidate presence in completed or partial output. Clinical recall remains unvalidated.,55
+S10,codex_fixed_window_fact_coverage,assessment_observation,13,29,,,record,source facts manually enumerated from fixed audit windows,45,0.4482758620689655,,,,Candidate presence in completed or partial output. Clinical recall remains unvalidated.,55
+S10,codex_fixed_window_fact_coverage,neurologic_status,7,20,,,record,source facts manually enumerated from fixed audit windows,45,0.35,,,,Candidate presence in completed or partial output. Clinical recall remains unvalidated.,55
+S10,codex_fixed_window_fact_coverage,documented_decision,4,6,,,record,source facts manually enumerated from fixed audit windows,45,0.6666666666666666,,,,Candidate presence in completed or partial output. Clinical recall remains unvalidated.,55
+S10,codex_source_backcheck,records_with_factual_discrepancy,40,50,0,,record,random critical extraction records reviewed against the source,45,0.8,,,,,55
+S10,codex_backcheck_issue,concurrency,5,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.1,,,,,55
+S10,codex_backcheck_issue,date,12,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.24,,,,,55
+S10,codex_backcheck_issue,decision,2,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.04,,,,,55
+S10,codex_backcheck_issue,direction,11,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.22,,,,,55
+S10,codex_backcheck_issue,interpretation,8,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.16,,,,,55
+S10,codex_backcheck_issue,provenance,9,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.18,,,,,55
+S10,codex_backcheck_issue,site_link,1,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.02,,,,,55
+S10,codex_backcheck_issue,treatment,12,50,0,,record,reviewed critical records; multiple issues can share a record,45,0.24,,,,,55
+S10,provider_monetary_cost,reported_currency_unavailable,,185,185,,usage_total,all recorded Provider attempts,45,,,,,,55

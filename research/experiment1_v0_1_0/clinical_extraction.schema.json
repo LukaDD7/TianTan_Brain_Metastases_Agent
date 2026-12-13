@@ -1,0 +1,1322 @@
+{
+  "type": "object",
+  "description": "一次抽取一个原始病例包；没有相关记录返回空数组；未知标量 null 或指定 unknown/not_stated；不要求推理治疗合理性。",
+  "properties": {
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "case_id": {
+      "type": "string",
+      "description": "Runtime 提供脱敏病例ID，不得改变",
+      "minLength": 1
+    },
+    "demographics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/demographics"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "cancers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cancer"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "biomarkers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/biomarker"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "disease_sites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/disease_site"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "treatments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/treatment"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "assessments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/assessment"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "clinical_statuses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/clinical_status"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "documented_decisions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "followups": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/followup"
+      },
+      "minItems": 0,
+      "description": ""
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/conflict"
+      },
+      "minItems": 0,
+      "description": ""
+    }
+  },
+  "required": [
+    "schema_version",
+    "case_id",
+    "demographics",
+    "cancers",
+    "biomarkers",
+    "disease_sites",
+    "treatments",
+    "assessments",
+    "clinical_statuses",
+    "documented_decisions",
+    "followups",
+    "conflicts"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ttbm:exp1:clinical-extraction:0.1.0",
+  "$defs": {
+    "date": {
+      "type": "object",
+      "description": "日期只取原文可支持精度；relative/unknown 时 value=null；日期实际有效性和精度由程序验证。",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\d{4}(-\\d{2}(-\\d{2})?)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "precision": {
+          "type": "string",
+          "enum": [
+            "day",
+            "month",
+            "year",
+            "relative",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "原文时间表达，含相对时间；不猜测",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "value",
+        "precision",
+        "raw"
+      ],
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "description": "availability_date 仅在原始资料明确提供文书可用/形成日期时填写，不将检查日期自动当作可用日期。",
+      "properties": {
+        "source_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "输入原始 P ID",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": ""
+        },
+        "quote": {
+          "type": "string",
+          "description": "支持本记录的短原文摘录，必须逐字可定位；不复制完整病历",
+          "minLength": 1
+        },
+        "availability_date": {
+          "$ref": "#/$defs/date"
+        }
+      },
+      "required": [
+        "source_ids",
+        "quote",
+        "availability_date"
+      ],
+      "additionalProperties": false
+    },
+    "compartment": {
+      "type": "string",
+      "enum": [
+        "brain_parenchyma",
+        "leptomeningeal",
+        "spinal_non_LM",
+        "extracranial",
+        "CNS_unspecified",
+        "whole_body_unspecified",
+        "other",
+        "unknown"
+      ],
+      "description": "脑实质、脑膜、非脑膜脊柱/脊髓病变、颅外分开；不把未知 CNS 归为脑实质。"
+    },
+    "assertion": {
+      "type": "string",
+      "enum": [
+        "confirmed_documented",
+        "suspected_documented",
+        "explicit_negative",
+        "indeterminate_documented",
+        "conflicting_documented",
+        "unknown"
+      ],
+      "description": "记录原文的断言，不代表研究者独立确诊。"
+    },
+    "direction": {
+      "type": "string",
+      "enum": [
+        "new",
+        "increased",
+        "decreased",
+        "stable",
+        "disappeared",
+        "mixed",
+        "not_evaluable",
+        "not_stated"
+      ],
+      "description": "仅观察方向，不等价 RECIST/RANO 结论。"
+    },
+    "response": {
+      "type": "string",
+      "enum": [
+        "CR",
+        "PR",
+        "SD",
+        "PD",
+        "mixed",
+        "non_CR_non_PD",
+        "NE",
+        "not_stated"
+      ],
+      "description": "仅当病历明确给出相应疗效判定才填写；不可由方向推导。"
+    },
+    "response_criteria": {
+      "type": "string",
+      "enum": [
+        "RECIST_1_1",
+        "RECIST_other",
+        "RANO_BM",
+        "RANO_LM",
+        "other_explicit",
+        "not_stated"
+      ],
+      "description": ""
+    },
+    "demographics": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "age_years": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 120,
+              "description": "病历明确年龄，不由生日推算"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "age_date": {
+          "$ref": "#/$defs/date"
+        },
+        "sex": {
+          "type": "string",
+          "enum": [
+            "female",
+            "male",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "age_years",
+        "age_date",
+        "sex",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "cancer": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "primary_site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "primary_group": {
+          "type": "string",
+          "enum": [
+            "lung",
+            "breast",
+            "melanoma",
+            "renal",
+            "colorectal",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "histology_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnosis_status": {
+          "$ref": "#/$defs/assertion"
+        },
+        "specimen_site": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "primary_site_raw",
+        "primary_group",
+        "histology_raw",
+        "diagnosis_status",
+        "specimen_site",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "biomarker": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "specimen_site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "specimen_type": {
+          "type": "string",
+          "enum": [
+            "primary_tumor",
+            "brain_metastasis",
+            "other_metastasis",
+            "blood",
+            "CSF",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "assay_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "marker": {
+          "type": "string",
+          "description": "例如 EGFR、ALK、HER2、PD-L1；不得推断未测 marker",
+          "minLength": 1
+        },
+        "result_raw": {
+          "type": "string",
+          "description": "",
+          "minLength": 1
+        },
+        "result_status": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "negative",
+            "equivocal",
+            "numeric_or_descriptive",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "specimen_site_raw",
+        "specimen_type",
+        "assay_raw",
+        "marker",
+        "result_raw",
+        "result_status",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "disease_site": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "compartment": {
+          "$ref": "#/$defs/compartment"
+        },
+        "site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/assertion"
+        },
+        "diagnostic_basis": {
+          "type": "string",
+          "enum": [
+            "pathology",
+            "cytology",
+            "imaging",
+            "clinical_documentation",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "compartment",
+        "site_raw",
+        "status",
+        "diagnostic_basis",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "treatment": {
+      "type": "object",
+      "description": "一条同一方案连续阶段或一次明确局部干预；联合/维持/换药区分；不把计划当实际。",
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/date"
+        },
+        "end": {
+          "$ref": "#/$defs/date"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "systemic",
+            "intrathecal",
+            "neurosurgery",
+            "radiotherapy",
+            "other_local",
+            "supportive",
+            "other"
+          ],
+          "description": ""
+        },
+        "modality": {
+          "type": "string",
+          "enum": [
+            "targeted",
+            "chemotherapy",
+            "immunotherapy",
+            "endocrine",
+            "antibody_ADC",
+            "combination",
+            "systemic_unspecified",
+            "intrathecal",
+            "resection",
+            "biopsy",
+            "SRS",
+            "FSRT",
+            "WBRT",
+            "other_radiotherapy",
+            "radiotherapy_unspecified",
+            "other_local",
+            "supportive",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "regimen_raw": {
+          "type": "string",
+          "description": "原始方案、操作或照射名称；简称未明则原样保留",
+          "minLength": 1
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "仅原文确认的成分通用名",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "description": ""
+        },
+        "route_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "line_reported": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "明确记载线次，禁止推算"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "induction",
+            "maintenance",
+            "adjuvant",
+            "neoadjuvant",
+            "salvage",
+            "other",
+            "not_stated"
+          ],
+          "description": ""
+        },
+        "delivery_status": {
+          "type": "string",
+          "enum": [
+            "administered",
+            "ongoing_documented",
+            "completed_documented",
+            "stopped_documented",
+            "planned_only",
+            "declined",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "stop_reason": {
+          "type": "string",
+          "enum": [
+            "progression",
+            "toxicity",
+            "planned_completion",
+            "patient_preference",
+            "access_cost",
+            "death",
+            "other",
+            "not_stated"
+          ],
+          "description": ""
+        },
+        "stop_reason_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_compartment": {
+          "$ref": "#/$defs/compartment"
+        },
+        "target_site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "radiation_total_gy": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "description": "原文明确总剂量 Gy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "radiation_fractions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "原文分次数"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dose_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "原文剂量和单位，含用药剂量",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concurrent_treatment_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "仅原文明确与本次治疗同期的其他实际方案/干预，保留原词",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "category",
+        "modality",
+        "regimen_raw",
+        "components",
+        "route_raw",
+        "line_reported",
+        "phase",
+        "delivery_status",
+        "stop_reason",
+        "stop_reason_raw",
+        "target_compartment",
+        "target_site_raw",
+        "radiation_total_gy",
+        "radiation_fractions",
+        "dose_raw",
+        "concurrent_treatment_raw",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "assessment": {
+      "type": "object",
+      "description": "一个评估时点×区室/明确病灶；同报告不同病灶分行；仅有全身判定不拆分。",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "comparison_date": {
+          "$ref": "#/$defs/date"
+        },
+        "comparison_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concurrent_regimen_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "原文明确该次评估对应的实际系统治疗阶段；不根据日期推测",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compartment": {
+          "$ref": "#/$defs/compartment"
+        },
+        "site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modality": {
+          "type": "string",
+          "enum": [
+            "MRI",
+            "CT",
+            "PET_CT",
+            "pathology",
+            "CSF_cytology",
+            "clinical",
+            "other",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "lesion",
+            "compartment",
+            "overall_unspecified"
+          ],
+          "description": ""
+        },
+        "direction": {
+          "$ref": "#/$defs/direction"
+        },
+        "response_reported": {
+          "$ref": "#/$defs/response"
+        },
+        "criteria_reported": {
+          "$ref": "#/$defs/response_criteria"
+        },
+        "interpretation_reported": {
+          "type": "string",
+          "enum": [
+            "tumor_progression",
+            "treatment_effect",
+            "mixed_tumor_treatment_effect",
+            "uncertain_recurrence_vs_effect",
+            "other",
+            "not_stated"
+          ],
+          "description": ""
+        },
+        "interpretation_certainty": {
+          "$ref": "#/$defs/assertion"
+        },
+        "lesion_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "description": "仅精确数字"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lesion_count_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "例如 多发、约3个",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_diameter_mm": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "description": "明确最大径；允许确定性 cm→mm，禁止推算"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "measurement_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "edema": {
+          "type": "string",
+          "enum": [
+            "present",
+            "explicit_absent",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "mass_effect": {
+          "type": "string",
+          "enum": [
+            "present",
+            "explicit_absent",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "prior_local_treatment_relation": {
+          "type": "string",
+          "enum": [
+            "same_site_explicit",
+            "different_site_explicit",
+            "unclear",
+            "not_stated"
+          ],
+          "description": ""
+        },
+        "clinical_statement_raw": {
+          "type": "string",
+          "description": "原文观察或临床解释，不自行推断原因",
+          "minLength": 1
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "comparison_date",
+        "comparison_raw",
+        "concurrent_regimen_raw",
+        "compartment",
+        "site_raw",
+        "modality",
+        "scope",
+        "direction",
+        "response_reported",
+        "criteria_reported",
+        "interpretation_reported",
+        "interpretation_certainty",
+        "lesion_count",
+        "lesion_count_raw",
+        "max_diameter_mm",
+        "measurement_raw",
+        "edema",
+        "mass_effect",
+        "prior_local_treatment_relation",
+        "clinical_statement_raw",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "clinical_status": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "neurologic_symptoms": {
+          "type": "string",
+          "enum": [
+            "present",
+            "explicit_absent",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "symptom_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "neurologic_change": {
+          "type": "string",
+          "enum": [
+            "improved",
+            "stable",
+            "worsened",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "KPS": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "明确评分"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ECOG": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5,
+              "description": "明确评分"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "steroid_status": {
+          "type": "string",
+          "enum": [
+            "in_use",
+            "not_in_use_explicit",
+            "unknown"
+          ],
+          "description": ""
+        },
+        "steroid_dose_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toxicity_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "organ_function_or_comorbidity_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "patient_preference_or_access_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "neurologic_symptoms",
+        "symptom_raw",
+        "neurologic_change",
+        "KPS",
+        "ECOG",
+        "steroid_status",
+        "steroid_dose_raw",
+        "toxicity_raw",
+        "organ_function_or_comorbidity_raw",
+        "patient_preference_or_access_raw",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "decision": {
+      "type": "object",
+      "description": "真实医生记录的行动；不是 Agent 建议，不以实际治疗倒推出决策理由。",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "domain": {
+          "type": "string",
+          "enum": [
+            "systemic",
+            "intrathecal",
+            "local",
+            "diagnostic",
+            "surveillance",
+            "supportive",
+            "multimodal",
+            "other"
+          ],
+          "description": ""
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "continue",
+            "switch",
+            "stop",
+            "hold",
+            "local_salvage",
+            "defer",
+            "investigate",
+            "observe",
+            "other"
+          ],
+          "description": ""
+        },
+        "action_raw": {
+          "type": "string",
+          "description": "",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "documented_recommendation",
+            "documented_decision",
+            "documented_implementation",
+            "declined",
+            "unclear"
+          ],
+          "description": ""
+        },
+        "reason_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "仅原文明确理由；不根据时间推断",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_compartment": {
+          "$ref": "#/$defs/compartment"
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "domain",
+        "action",
+        "action_raw",
+        "status",
+        "reason_raw",
+        "target_compartment",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "followup": {
+      "type": "object",
+      "description": "只保存后续可验证记录；不把后续资料当早期可得证据；不自动生成反事实治疗结局。",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pathology_confirmation",
+            "CSF_result",
+            "repeat_imaging",
+            "clinician_diagnosis",
+            "toxicity",
+            "death",
+            "last_contact",
+            "other"
+          ],
+          "description": ""
+        },
+        "compartment": {
+          "$ref": "#/$defs/compartment"
+        },
+        "result_raw": {
+          "type": "string",
+          "description": "",
+          "minLength": 1
+        },
+        "site_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "related_prior_event_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "description": "仅原文明确关联的既往事件或病灶",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostic_status": {
+          "$ref": "#/$defs/assertion"
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "date",
+        "kind",
+        "compartment",
+        "result_raw",
+        "site_raw",
+        "related_prior_event_raw",
+        "diagnostic_status",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "conflict": {
+      "type": "object",
+      "description": "",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "description": "",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "description": "",
+          "minLength": 1
+        },
+        "resolution": {
+          "type": "string",
+          "enum": [
+            "resolved_in_source",
+            "unresolved",
+            "unclear"
+          ],
+          "description": ""
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provenance"
+          },
+          "minItems": 1,
+          "description": ""
+        }
+      },
+      "required": [
+        "topic",
+        "description",
+        "resolution",
+        "provenance"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "title": "TTBM Experiment 1 factual clinical extraction v0.1.0"
+}
