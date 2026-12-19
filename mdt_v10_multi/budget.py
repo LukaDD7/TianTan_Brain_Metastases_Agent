@@ -8,6 +8,7 @@ import time
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 from threading import Lock, RLock
 from uuid import uuid4
@@ -15,19 +16,33 @@ from uuid import uuid4
 from pydantic import Field, model_validator
 from pydantic_core import from_json
 
-from mdt_v10.boyue import BoyueProvider
+from mdt_v10.boyue import BoyueProvider, LIVE_PROVIDERS
 from mdt_v10.llm import BudgetExhausted, RequestBudget
 from mdt_v10.models import ProviderResponse, RunConfig, TokenUsage, ToolCallRecord
 
 from .models import ClinicalRole, ModelRequest
 from . import transport
 from .fields import WireModel
+from .memory.schema import MemoryMode
 
 LOGGER = logging.getLogger(__name__)
 FLASH_OUTPUT_SETTING = 32_768
 RECOVERY_INPUT_RESERVATION = 48_000
 INPUT_SEPARATOR = '\n\n输入：\n'
 KIMI_PRO = 'kimi-k3.1-pro'
+MINIMAX_M4 = 'MiniMax-M4'
+# Explicit allowlist for provider-reported canonical model IDs (e.g. Azure chat/completions reports 'Kimi-K3.1' for 'kimi-k3.1-pro').
+REPORTED_MODEL_ALIASES = {
+    'kimi-k3.1-pro': frozenset({'kimi-k3.1-pro', 'kimi-k3.1'}),
+}
+
+
+def reported_model_matches(actual, expected):
+    if not isinstance(actual, str) or not isinstance(expected, str):
+        return False
+    a, e = actual.casefold(), expected.casefold()
+    return a == e or a in REPORTED_MODEL_ALIASES.get(e, ())
+MINIMAX_M4_TEMPERATURE = 0.7
 KIMI_TOOL_INSTRUCTION = (
     '本轮通过唯一注册工具提交。阅读该工具的参数定义，调用它一次并填齐必填参数。助手消息正文留空。\n\n'
 )
@@ -36,7 +51,8 @@ KIMI_TOOL_INSTRUCTION = (
 def tool_choice_matches(body, name):
     choice = body.get('tool_choice')
     return (choice == {'type': 'function', 'function': {'name': name}}
-            or (body.get('model') == KIMI_PRO and choice == 'auto'))
+            or choice == {'type': 'function', 'name': name}
+            or (str(body.get('model') or '').casefold() == KIMI_PRO.casefold() and choice == 'auto'))
 
 
 @dataclass(frozen=True)
@@ -85,11 +101,18 @@ EXPECTED_SECONDS = dict.fromkeys(INITIAL_STAGES + CONDITIONAL_STAGES, 120) | {
 
 
 class MultiConfig(RunConfig):
-    model_name: str = KIMI_PRO
+    model_name: str = MINIMAX_M4
+    auditor_model_name: str | None = Field(default=None, min_length=1)
+    memory_mode: MemoryMode = 'none'
+    memory_pack: Path | None = None
+    case_rag_index: Path | None = None
+    disable_auditor: bool = False
+    memory_top_k: int = Field(default=5, ge=1, le=5)
+    allow_dev_case: bool = False
     budget_mode: Literal['observe', 'bounded', 'governed'] = 'observe'
     upstream_interface: Literal['focused', 'legacy'] = 'focused'
     active_evidence: bool = True
-    reasoning_effort: Literal['low', 'high', 'max'] | None = 'high'
+    reasoning_effort: Literal['low', 'high', 'max'] | None = 'low'
     external_tools: list[Literal['pubmed', 'label', 'oncokb']] = Field(default_factory=lambda: ['pubmed', 'label'])
     max_model_requests: int = Field(default=22, ge=1, le=80)
     max_physical_requests: int = Field(default=30, ge=1, le=80)
@@ -118,7 +141,10 @@ class MultiConfig(RunConfig):
     def run_defaults(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get('model_name', KIMI_PRO) == KIMI_PRO:
+        model = data.get('model_name', MINIMAX_M4)
+        if model == MINIMAX_M4:
+            data = {**data, 'temperature': MINIMAX_M4_TEMPERATURE}
+        elif model == KIMI_PRO:
             data = {**data, 'temperature': 1.0}
         if data.get('budget_mode') == 'bounded':
             return {'upstream_interface': 'legacy', 'max_output_tokens': 12_000, 'request_timeout_seconds': 150,
@@ -150,6 +176,13 @@ class MultiConfig(RunConfig):
         elif self.governed and self.max_output_tokens >= self.context_window_tokens:
             raise ValueError('output setting must leave space in the configured context window')
         return self
+
+    @property
+    def effective_auditor_model(self):
+        return self.auditor_model_name or self.model_name
+
+    def model_for_stage(self, stage):
+        return self.effective_auditor_model if stage in {'evidence_auditor', 're_review'} else self.model_name
 
     @property
     def bounded(self):
@@ -224,6 +257,7 @@ class StageBoyue(BoyueProvider):
     """Use Boyue function calling with stage-specific limits and run-bound replies."""
 
     stage = 'prepare'
+    requires_exact_model = False
     enforces_transport_deadline = True  # HTTP wait_for bounds the wire, excluding local validation and receipt I/O.
     execution_id = None
     ledger = None
@@ -246,7 +280,7 @@ class StageBoyue(BoyueProvider):
         self.execution_id = uuid4().hex
         if self.ledger is not None:
             self.ledger.next_request_id = self.execution_id
-        if self.config.model_name == KIMI_PRO:
+        if self.config.model_for_stage(self.stage) == KIMI_PRO:
             return KIMI_TOOL_INSTRUCTION + prompt
         return prompt
 
@@ -257,17 +291,36 @@ class StageBoyue(BoyueProvider):
 
     def _body(self, response_model, prompt):
         body = super()._body(response_model, prompt)
+        body['model'] = self.config.model_for_stage(self.stage)
+        if body['model'] == MINIMAX_M4:
+            body['temperature'] = MINIMAX_M4_TEMPERATURE
+        elif body['model'] != KIMI_PRO and self.config.model_name == KIMI_PRO:
+            body['temperature'] = RunConfig.model_fields['temperature'].default
         output_limit = self.ledger.output_for_request(self.stage) if self.ledger else self.config.output_limit(self.stage)
+        if self.api_protocol == 'responses':
+            if output_limit is None:
+                body.pop('max_output_tokens', None)
+            else:
+                body['max_output_tokens'] = output_limit
+            name = response_model.__name__[:30]
+            body['tools'][0]['name'] = name
+            body['tool_choice']['name'] = name
+            if body['model'].casefold() == KIMI_PRO.casefold():
+                body.update(temperature=1.0, tool_choice='auto')
+            instruction, separator, context = prompt.partition(INPUT_SEPARATOR)
+            if separator:
+                body['instructions'] = instruction
+                body['input'] = context
+            return body
         if output_limit is None:
             body.pop('max_tokens')
         else:
             body['max_tokens'] = output_limit
-        if self.execution_id:
-            # The request-specific name binds the response without a clinical output field.
-            name = f'{response_model.__name__[:30]}_{self.execution_id}'
-            body['tools'][0]['function']['name'] = name
-            body['tool_choice']['function']['name'] = name
-        if self.config.model_name == KIMI_PRO:
+        # Keep the tool name stable across calls so provider prompt caching can hit the prefix.
+        name = response_model.__name__[:30]
+        body['tools'][0]['function']['name'] = name
+        body['tool_choice']['function']['name'] = name
+        if body['model'].casefold() == KIMI_PRO.casefold():
             # Kimi thinking mode accepts only auto here. The exact tool name still binds the reply.
             body.update(temperature=1.0, tool_choice='auto')
         instruction, separator, context = prompt.partition(INPUT_SEPARATOR)
@@ -290,10 +343,12 @@ class StageBoyue(BoyueProvider):
             self.ledger.request_receipt(stage, self.execution_id, body)
         response = transport.send(self.ledger, body, self.url, self.api_key, self.execution_id, timeout_seconds,
                                   error_capture=getattr(self, 'synthetic_error_capture', None),
-                                  response_capture=getattr(self, 'synthetic_response_capture', None))
+                                  response_capture=getattr(self, 'synthetic_response_capture', None),
+                                  auth_headers=self.auth_headers(),
+                                  provider_name=self.config.provider)
         attempt = self.ledger.pending.transport_attempts[-1]
         try:
-            envelope = transport.decode_json(response.content)
+            envelope = transport.decode_envelope(response.content, streamed=bool(body.get('stream')))
         except (ValueError, RecursionError):
             envelope = None
         invalid_envelope = not isinstance(envelope, dict)
@@ -303,14 +358,24 @@ class StageBoyue(BoyueProvider):
             envelope = {}
         usage_data = envelope.get('usage')
         usage_data = usage_data if isinstance(usage_data, dict) else {}
-        details = usage_data.get('completion_tokens_details')
+        if self.api_protocol == 'responses':
+            input_details = usage_data.get('input_tokens_details')
+            details = usage_data.get('output_tokens_details')
+            input_tokens = _token(usage_data, 'input_tokens')
+            output_tokens = _token(usage_data, 'output_tokens')
+        else:
+            input_details = usage_data.get('prompt_tokens_details')
+            details = usage_data.get('completion_tokens_details')
+            input_tokens = _token(usage_data, 'prompt_tokens')
+            output_tokens = _token(usage_data, 'completion_tokens')
+        input_details = input_details if isinstance(input_details, dict) else {}
         details = details if isinstance(details, dict) else {}
         usage = None
-        input_tokens, output_tokens = _token(usage_data, 'prompt_tokens'), _token(usage_data, 'completion_tokens')
         if input_tokens is not None or output_tokens is not None:
             usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens,
+                               cached_tokens=_token(input_details, 'cached_tokens'),
                                reasoning_tokens=_token(details, 'reasoning_tokens'), text_tokens=_token(details, 'text_tokens'))
-        expected = body['tools'][0]['function']['name']
+        expected, _ = transport.body_tool_spec(body)
         reply = transport.structured_reply(envelope, expected)
         attempt.completion_id = transport.safe_id(envelope.get('id'), self.api_key)
         attempt.finish_reason = reply.finish
@@ -320,9 +385,9 @@ class StageBoyue(BoyueProvider):
                    'expected_function': expected, **transport.structured_projection(reply, self.api_key)}
         if invalid_envelope:
             receipt['invalid_envelope'] = True
-        message, _, _ = transport._reply_message(envelope)
-        if isinstance(message.get('content'), str):
-            receipt['assistant_text'] = message['content']
+        assistant_text = transport.assistant_text_from_envelope(envelope)
+        if isinstance(assistant_text, str):
+            receipt['assistant_text'] = assistant_text
         repeated = None
         if self.config.budget_mode == 'observe' and not invalid_envelope and (
                 reply.value is not None or reply.name == expected or reply.malformed_tool_name
@@ -331,8 +396,14 @@ class StageBoyue(BoyueProvider):
             if repeated:
                 receipt['repeating_reference_list'] = repeated
         self.responses.append(receipt)
+        reported_model = transport.safe_id(envelope.get('model'), self.api_key)
+        if self.requires_exact_model:
+            if envelope.get('error') is not None:
+                raise transport.TransportFailure('Boyue returned an error envelope for the requested model')
+            if (reported_model or reply.value is not None) and not reported_model_matches(reported_model, body['model']):
+                raise transport.TransportFailure('Boyue response did not identify the exact requested model')
         return ProviderResponse(
-            value=reply.value, usage=usage, model_name=transport.safe_id(envelope.get('model'), self.api_key),
+            value=reply.value, usage=usage, model_name=reported_model,
             finish_reason=reply.finish,
             invalid_reason=transport.structured_error(reply, response_model.__name__),
             invalid_kind='invalid_envelope' if invalid_envelope else reply.error,
@@ -601,7 +672,7 @@ class GlobalBudget(RequestBudget):
 
     def counts(self, *, delta=False):
         calls = [call for call in self.calls if (call.stage == 'pharmacy_delta') == delta
-                 and not (call.provider == 'boyue' and not call.transport_attempts
+                 and not (call.provider in LIVE_PROVIDERS and not call.transport_attempts
                           and call.transport_status == 'TRANSPORT_FAILED')]
         attempts, inputs = 0, 0
         outputs = []
@@ -634,7 +705,7 @@ class GlobalBudget(RequestBudget):
                  'http_calls': sum(row['http'] for row in self.tool_details)}
         for operation in ('field_repair', 'regenerate', 'semantic_revision'):
             usage[operation] = sum(call.operation == operation for call in self.calls)
-        for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'text_tokens'):
+        for key in ('input_tokens', 'output_tokens', 'cached_tokens', 'reasoning_tokens', 'text_tokens'):
             values = [getattr(call, key) for call in self.calls if getattr(call, key) is not None]
             usage[key] = sum(values) if values else None
             usage[f'{key}_reported_requests'] = len(values)
@@ -843,7 +914,7 @@ class GlobalBudget(RequestBudget):
             for index, row in enumerate(rows):
                 attempt = by_attempt.get(row.attempt_id)
                 known_unsent = (attempt is not None and not attempt.post_observed_or_uncertain) or (
-                                    attempt is None and not call.transport_attempts and call.provider == 'boyue'
+                                    attempt is None and not call.transport_attempts and call.provider in LIVE_PROVIDERS
                                     and call.transport_status == 'TRANSPORT_FAILED')
                 before = self.totals()
                 if known_unsent:
@@ -959,7 +1030,7 @@ class GlobalBudget(RequestBudget):
         call.error, call.finish_reason, call.model_name = error, finish_reason, model_name
         call.elapsed_seconds = max(0, time.monotonic() - started)
         if usage:
-            for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'text_tokens'):
+            for key in ('input_tokens', 'output_tokens', 'cached_tokens', 'reasoning_tokens', 'text_tokens'):
                 setattr(call, key, getattr(usage, key))
         if self.receipt:
             self.receipt(call)

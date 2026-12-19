@@ -91,6 +91,15 @@ def parse_model_string(model_str: str):
         base_url = os.getenv("BOYU_API_BASE", "").rstrip("/")
         if not base_url:
             raise ValueError("Boyue requires BOYU_API_BASE; no network request was made")
+    elif provider == "keystar":
+        model_name = model_name.strip()
+        base_url = os.getenv("KEYSTAR_API_BASE", "").rstrip("/")
+        if not base_url:
+            raise ValueError("Keystar requires KEYSTAR_API_BASE; no network request was made")
+        if "minimax" in model_name.lower():
+            api_key = os.getenv("KEYSTAR_MINIMAX_API_KEY")
+        else:
+            api_key = os.getenv("KEYSTAR_GENERAL_API_KEY")
     elif provider in ["dashscope", "bailian", "qwen", "aliyun"]:
         # 百炼/DashScope/Qwen 的模型名称官方规范全为小写
         model_name = model_name.lower()
@@ -102,7 +111,7 @@ def parse_model_string(model_str: str):
         api_key = os.getenv("DEEPSEEK_API_KEY")
         base_url = "https://api.deepseek.com"
     else:
-        raise ValueError(f"Unknown provider: {provider} (Supported: azure, boyue, boyu, dashscope, bailian, deepseek, qwen)")
+        raise ValueError(f"Unknown provider: {provider} (Supported: azure, boyue, boyu, keystar, dashscope, bailian, deepseek, qwen)")
         
     return model_name, api_key, base_url, api_version
 

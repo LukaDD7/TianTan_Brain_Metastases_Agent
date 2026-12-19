@@ -49,6 +49,22 @@ def _invalid_fields(problems):
     return frozenset(fields)
 
 
+def validation_feedback(error):
+    if isinstance(error, ValidationError):
+        return "; ".join(
+            f"{'.'.join(map(str, issue['loc'])) or 'output'}: {issue['msg']}"
+            for issue in error.errors(include_input=False, include_url=False, include_context=False)[:8]
+        )
+    return str(error)
+
+
+def regeneration_prompt(prompt, feedback):
+    return (
+        f"{prompt}\n\n上一次输出未完成：{feedback}。"
+        "只返回符合指定 schema 的完整结果，不要解释错误。"
+    )
+
+
 class RequestBudget:
     def __init__(self, config: RunConfig):
         self.config = config
@@ -178,10 +194,7 @@ class StructuredLLM(Generic[T]):
             if repair:
                 current_prompt = repair.prompt(current_prompt)
             elif validation_error is not None:
-                current_prompt = (
-                    f"{current_prompt}\n\n上一次输出未完成：{validation_error}。"
-                    "只返回符合指定 schema 的完整结果，不要解释错误。"
-                )
+                current_prompt = regeneration_prompt(current_prompt, validation_error)
             if prepare_request_prompt is not None:
                 current_prompt = prepare_request_prompt(current_prompt)
             if recovery is not None and recovery.before_request is not None:
@@ -249,13 +262,7 @@ class StructuredLLM(Generic[T]):
                     raise LLMCallError("structured output invalid on single submission") from exc
                 if not progressive and attempt == 1:
                     raise LLMCallError(f"structured output invalid after one retry: {exc}") from exc
-                if isinstance(exc, ValidationError):
-                    validation_error = "; ".join(
-                        f"{'.'.join(map(str, issue['loc'])) or 'output'}: {issue['msg']}"
-                        for issue in exc.errors(include_input=False, include_url=False, include_context=False)[:8]
-                    )
-                else:
-                    validation_error = str(exc)
+                validation_error = validation_feedback(exc)
                 if progressive:
                     if response and (response.stop_recovery or response.finish_reason == 'content_filter'):
                         raise LLMCallError(f'structured recovery stopped: {validation_error}') from exc

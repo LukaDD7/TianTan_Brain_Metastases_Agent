@@ -350,6 +350,28 @@ def is_verbatim_patient_statement(row, patient_text):
             and row.get('statement') == '\n'.join(patient_text[ref] for ref in refs))
 
 
+class MemoryReferenceError(OutputValidationError):
+    def __init__(self, paths):
+        self.paths = paths
+        super().__init__('memory_ebm_violation: use only this case’s P and E to support clinical output')
+
+
+def memory_reference_paths(value, *, exempt_fields=()):
+    """Locate MEM references before the normal P/E validator can obscure their origin."""
+    def visit(node, path):
+        if isinstance(node, dict):
+            for field, child in node.items():
+                if path or field not in exempt_fields:
+                    yield from visit(child, (*path, field))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                yield from visit(child, (*path, index))
+        elif isinstance(node, str) and 'mem-' in normalize('NFKC', node).casefold():
+            yield path
+
+    return list(visit(value.model_dump(mode='json') if isinstance(value, BaseModel) else value, ()))
+
+
 def validate_refs(value, patient_ids, evidence_ids, *, patient_text=None, check_duplicates=True):
     visible = patient_ids | evidence_ids
 

@@ -24,6 +24,7 @@ from .models import (ActionProposal, AssessmentItem, AuditFinding, ChairDraft, C
                      Procedure, RadiationDetails, SpecialistAssessment,
                      SpecialistDifference, SpecialistDisposition, TOOL_ARGUMENTS, TreatmentEpisode)
 from .validation import MOLECULAR_RESULT_RUNTIME_FIELDS, validate_refs
+from .memory.injector import AUDIT_METADATA
 
 
 # These aliases are local to one answer. A descriptive key can be used before a formal ID exists.
@@ -164,6 +165,7 @@ class RequestContract:
         editable_findings = (self.findings if revision_view is None
                              else {row['finding_id'] for row in visible['findings']})
         self.eligible_pharmacy_actions = payload.get('eligible_pharmacy_action_ids', [])
+        memory_ids = [row['memory_id'] for row in payload.get(AUDIT_METADATA, ())]
         self.domains = {field: vocabulary(name, values) for field, name, values in (
             ('p_refs', 'PatientSource', self.patient), ('e_refs', 'ExternalSource', self.evidence),
             ('corpus_ids', 'Corpus', self.corpora), ('findings', 'OriginalFinding', editable_findings),
@@ -173,7 +175,8 @@ class RequestContract:
             ('adoptable_judgment', 'AdoptableProposal', self.adoptable_judgments),
             ('status_adoption', 'StatusAdoption', self.adoptions['current_status']),
             ('timeline_adoption', 'TimelineAdoption', self.adoptions['timeline']),
-            ('confirmed_pharmacy_actions', 'ReviewedAction', self.eligible_pharmacy_actions))}
+            ('confirmed_pharmacy_actions', 'ReviewedAction', self.eligible_pharmacy_actions),
+            ('memory_overtriggered_ids', 'TriggeredAuditMemory', memory_ids))}
         self._models = {}
         self.schema = self.action_revision.wire_model(self) if self.action_revision else self._model(schema)
 
@@ -336,6 +339,8 @@ class RequestContract:
                 if (model is AssessmentItem and name == 'p_refs' and self.focused
                         and projection_stage in FOCUSED_JUDGMENT_ROLES):
                     definition = Field(min_length=1)
+            elif name == 'memory_overtriggered_ids':
+                annotation = distinct_list(self.domains[name])
             elif issubclass(model, TreatmentEpisode) and name == 'components':
                 component = self._fields(DrugComponent)
                 component['name'][1].description = 'Use one medication name as written in the cited record for this course.'

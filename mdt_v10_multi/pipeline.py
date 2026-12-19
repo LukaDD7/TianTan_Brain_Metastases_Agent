@@ -10,17 +10,23 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from mdt_v10.boyue import BoyueProvider
+from mdt_v10.boyue import BoyueProvider, LIVE_PROVIDERS
 from mdt_v10.llm import BudgetExhausted, LLMCallError, OutputValidationError, StructuredLLM
 from mdt_v10.models import StrictModel
 from mdt_v10.pipeline import _current_commit, atomic_write_text, parse_source_spans
 
-from .budget import INITIAL_STAGES, INPUT_SEPARATOR, GlobalBudget, MultiConfig, StageBoyue, _token
+from .budget import INITIAL_STAGES, INPUT_SEPARATOR, MINIMAX_M4, GlobalBudget, MultiConfig, StageBoyue, _token
 from .chair_assembly import disputed_observation
 from .decision import (DRAFT_SECTIONS, apply_revision, corrective_targets, episode_response_targets, finding_issue_keys,
                        finding_topics, repeated_source_assertions, revision_problems, revision_row_keys, revision_view,
                        specialist_object, unresolved_findings, validate_dispositions)
 from .interface import LocalReferences, finding_id
+from .memory.case_rag import load_index, retrieve as retrieve_cases
+from .memory.cohort import verify_seal
+from .memory.guardrails import load_memory_pack
+from .memory.injector import (AUDIT_INSTRUCTION, AUDIT_METADATA, CASE_RAG, CHECKLIST, CHECKLIST_NOTICE,
+                              RAG_NOTICE, reminder, triggered_entries)
+from .memory.schema import MEMORY_ROLES
 from .contract import attached_sources
 from .fields import (PROMPT_FIELDS, SCOPED_REVISION_INPUT, SCOPED_RE_REVIEW_INPUT, evidence_handoff,
                      evidence_planner_view, handoff_dump)
@@ -37,10 +43,10 @@ from .scoped_revision import is_revision_finding
 from .safety import (
     assess_chair_readiness, unresolved_draft_sources, validate_draft_structure,
 )
-from .transport import TransportFailure
+from .transport import TransportFailure, body_tool_spec
 from .models import (
     AssessmentItem, AuditorOutput, ChairDraft, ClinicalRoles, DraftRevision, EvidencePlan, Foundation, Local, MDTDraft, MDTReport,
-    MedicationCoverage, PatientFinding, PharmacyDeltaOutput, Preparation, ReviewFollowup, SpecialistSection, SpecialistStatus,
+    MedicationCoverage, MemoryAuditorOutput, MemoryReReviewOutput, PatientFinding, PharmacyDeltaOutput, Preparation, ReviewFollowup, SpecialistSection, SpecialistStatus,
     ReReviewOutput, ReviewRecord, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun, TreatmentEpisode,
 )
 
@@ -189,7 +195,7 @@ def _utc_now():
 def _source_hashes():
     local = Path(__file__).parent
     baseline = local.parent / 'mdt_v10'
-    files = [*local.glob('*.py'), *PROMPTS.rglob('*.md'), *baseline.glob('*.py'), baseline / 'guidelines.json']
+    files = [*local.glob('*.py'), *(local / 'memory').glob('*.py'), *PROMPTS.rglob('*.md'), *baseline.glob('*.py'), baseline / 'guidelines.json']
     return {str(file.relative_to(local.parent)): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
 
 
@@ -205,6 +211,8 @@ def stage_prompt(instruction, payload, stage, *, refs=None, focused=False):
     if stage == 're_review' and refs is not None and refs.resolvable_findings is not None:
         fields = SCOPED_RE_REVIEW_INPUT
     visible = {key: value for key, value in payload.items() if key in fields}
+    if stage in {'evidence_auditor', 're_review'} and AUDIT_METADATA in visible:
+        instruction = instruction.rstrip() + '\n\n' + AUDIT_INSTRUCTION
     if focused:
         instruction = instruction.rstrip() + '\n\n' + SOURCE_FACTS
     return instruction + INPUT_SEPARATOR + json.dumps(
@@ -218,6 +226,71 @@ def submission_prompt(instruction, payload, stage, refs, recovery, *, focused):
     return stage_prompt(instruction, payload, stage, refs=refs, focused=focused)
 
 
+def blind_audit_view(draft, refs):
+    view = refs.draft_view(draft)
+    view.pop('unresolved_items', None)
+    notes = [*view.pop('specialist_differences'), *view.pop('specialist_dispositions')]
+    if notes:
+        view['decision_context'] = [{key: value for key, value in row.items() if key not in {'roles', 'target'}}
+                                    for row in notes]
+    for action in view['actions']:
+        for key in ('pharmacy_match', 'pharmacy_review_status', 'pharmacy_change'):
+            action.pop(key, None)
+    return view
+
+
+def blind_audit_check(output):
+    if any(finding.scope != 'decision' for finding in output.findings):
+        raise OutputValidationError('blind findings must refer to the effective decision')
+    return output
+
+
+def audit_eligible_actions(draft):
+    return [action.action_id for action in draft.actions if action.pharmacy_match
+            and action.pharmacy_match.status in {'conditional', 'reviewed'}]
+
+
+def audit_output_check(draft, prior_findings):
+    action_ids = {action.action_id for action in draft.actions}
+    eligible = audit_eligible_actions(draft)
+
+    def check(output):
+        if getattr(output, 'memory_overtriggered_ids', ()) and not any(f.scope == 'decision' for f in output.findings):
+            raise LocalError(Problem(('memory_overtriggered_ids',), 'each reported misuse must be addressed by a decision finding', list[str]))
+        confirmed = output.confirmed_pharmacy_actions
+        if len(set(confirmed)) != len(confirmed) or not set(confirmed) <= action_ids:
+            raise LocalError(Problem(('confirmed_pharmacy_actions',), f'use distinct eligible action IDs from {eligible}', list[str]))
+        if isinstance(output, ReReviewOutput):
+            resolved = output.resolved_prior_findings
+            if len(set(resolved)) != len(resolved) or not set(resolved) <= set(range(len(prior_findings))):
+                raise OutputValidationError('resolved_prior_findings must use unique indices from prior_findings')
+        return output
+
+    return check
+
+
+def prior_audit_view(prior_draft, prior_findings, specialists, current_refs, edits, *, pharmacy_targets,
+                     prior_pharmacy, include_episode_responses):
+    previous = {}
+    if prior_pharmacy is None:
+        # Reproduce pre-snapshot requests in the offline archive reader.
+        refs = LocalReferences(specialists, pharmacy_targets, prior_draft, prior=True,
+                               include_episode_responses=include_episode_responses)
+    else:
+        targets, checks = prior_pharmacy
+        used = {target for action in prior_draft.actions if action.pharmacy_match
+                for target in action.pharmacy_match.check_targets}
+        targets = [target for target in targets if target.id in used]
+        refs = LocalReferences(specialists, targets, prior_draft, prior=True, pharmacy_prefix='prior.',
+                               include_episode_responses=include_episode_responses)
+        previous['prior_pharmacy_targets'] = refs.pharmacy_view(targets)
+        previous['prior_pharmacy_checks'] = refs.checks_view([check for check in checks if check.target in used])
+    previous.update(prior_findings=refs.findings_view(prior_findings), prior_draft=refs.draft_view(prior_draft))
+    if edits is not None:
+        previous['revision_edits'] = refs.edits_view(edits, current_refs)
+    return previous
+
+
 def unavailable_patch_reason(exc, call, replies):
     """Identify missing or truncated replies that permit revalidation of the preceding merge."""
     if isinstance(exc, TransportFailure):
@@ -227,8 +300,8 @@ def unavailable_patch_reason(exc, call, replies):
     if not isinstance(exc.__cause__, OutputValidationError):
         return None
     if not replies:
-        # A non-Boyue adapter may provide a length receipt without a wire envelope.
-        return 'truncated_patch' if call.provider != 'boyue' and call.finish_reason == 'length' else None
+        # A non-live adapter may provide a length receipt without a wire envelope.
+        return 'truncated_patch' if call.provider not in LIVE_PROVIDERS and call.finish_reason == 'length' else None
     reply = replies[-1]
     attempts = call.transport_attempts
     if (reply.get('unexpected_tool_call') or reply.get('invalid_envelope') or reply['stage'] != call.stage
@@ -275,13 +348,13 @@ def validate_provider(config, provider):
     if isinstance(provider, BoyueProvider) and not isinstance(provider, StageBoyue):
         raise ValueError('V10.1 requires its stage-limited Boyue adapter')
     if isinstance(provider, StageBoyue):
-        if config.provider not in {'boyue', 'fake'}:
-            raise ValueError('StageBoyue requires explicit Boyue or synthetic fixture configuration')
+        if config.provider not in (LIVE_PROVIDERS | {'fake'}):
+            raise ValueError('StageBoyue requires explicit live provider or synthetic fixture configuration')
         if provider.config != config:
             raise ValueError('provider configuration must match the run budget configuration')
         return
-    if config.provider == 'boyue':
-        raise ValueError('Boyue runs require StageBoyue; a test provider requires explicit fake configuration')
+    if config.provider in LIVE_PROVIDERS:
+        raise ValueError('Live provider runs require StageBoyue; a test provider requires explicit fake configuration')
     if config.provider != 'fake' or not getattr(provider, 'test_only', False):
         raise ValueError('a test provider requires explicit fake configuration and test_only=True')
 
@@ -299,14 +372,46 @@ class RunResult(StrictModel):
 
 
 class Run:
-    def __init__(self, config, output_root, provider, *, input_bytes, clinical_as_of, knowledge_cutoff, campaign=None):
+    def __init__(self, config, output_root, provider, *, input_bytes, clinical_as_of, knowledge_cutoff, campaign=None,
+                 frozen_evidence=None, blind_review=False, single_model=False, strict_provider=False):
         validate_provider(config, provider)
         self.config = config
         self.started_at = _utc_now()
         self.input_sha256 = hashlib.sha256(input_bytes).hexdigest()
+        self.patient_text = input_bytes.decode('utf-8')
+        self.memory_pack = None
+        self.case_rag_index_sha256 = None
+        self.case_rag_passages = []
+        self.memory_violations = []
+        if config.allow_dev_case and frozen_evidence is not None:
+            raise RuntimeError('--allow-dev-case cannot be used in a frozen-evidence study')
+        if config.memory_mode == 'audit_memory':
+            self.memory_pack = load_memory_pack(
+                config.memory_pack, () if config.allow_dev_case else (self.input_sha256,))
+        elif config.memory_mode == 'naive_case_rag':
+            index, manifest = load_index(config.case_rag_index)
+            self.case_rag_index_sha256 = index.index_sha256
+            self.case_rag_passages = retrieve_cases(index, manifest, self.patient_text, self.input_sha256)
+        self.frozen_evidence = frozen_evidence
+        if frozen_evidence is not None:
+            verify_seal(frozen_evidence, 'snapshot_sha256')
+            if frozen_evidence.input_sha256 != self.input_sha256:
+                raise RuntimeError('frozen evidence is bound to a different case')
+            if (clinical_as_of not in (None, frozen_evidence.clinical_as_of)
+                    or knowledge_cutoff not in (None, frozen_evidence.knowledge_cutoff)):
+                raise RuntimeError('runtime dates disagree with the frozen evidence snapshot')
+            clinical_as_of, knowledge_cutoff = frozen_evidence.clinical_as_of, frozen_evidence.knowledge_cutoff
+        self.blind_review_enabled = blind_review
+        self.single_model = single_model
+        self.blind_review_sha256 = None
+        self.strict_gateway = config.provider == 'boyue' and (
+            strict_provider or config.auditor_model_name == MINIMAX_M4
+            or config.memory_mode != 'none' or self.frozen_evidence is not None)
+        if isinstance(provider, StageBoyue) and self.strict_gateway:
+            provider.validate_configuration()
         self.clinical_as_of = self.checked_boundary(clinical_as_of)
         self.knowledge_cutoff = self.checked_boundary(knowledge_cutoff)
-        self.spans = parse_source_spans(input_bytes.decode('utf-8'))
+        self.spans = parse_source_spans(self.patient_text)
         self.stages = []
         self.active_stage = 'prepare'
         self.specialists = []
@@ -315,6 +420,8 @@ class Run:
         self.run_dir.mkdir(parents=True, mode=0o700)
         self.budget = GlobalBudget(config, self.checkpoint, campaign=campaign, run_id=self.run_dir.name)
         self.provider = provider.for_run(self.budget) if isinstance(provider, StageBoyue) else provider
+        if isinstance(self.provider, StageBoyue):
+            self.provider.requires_exact_model = self.strict_gateway
         self.llm = StructuredLLM(self.provider, config)
         self.llm.budget = self.budget
         self.budget.receipt = self.record_provider_receipt
@@ -327,6 +434,9 @@ class Run:
         self.git_commit = _current_commit()
         self.retrieval = RunEvidence(config, self.budget, knowledge_cutoff=self.knowledge_cutoff,
                                      clinical_as_of=self.clinical_as_of, spans=self.spans, save=self.write)
+        if self.frozen_evidence is not None:
+            self.retrieval.registry.restore(self.frozen_evidence.evidence)
+            self.evidence = self.retrieval.freeze()
         self.pharmacy_targets = []
         self.delta_targets = []
         self.delta_checks = []
@@ -350,6 +460,28 @@ class Run:
         self.grouped_molecular = True
         self.active_role_dir = 'roles/prepare'
         self.role_request_start = 0
+
+    def role_memory_context(self, stage, payload):
+        if stage not in MEMORY_ROLES or self.config.memory_mode == 'none':
+            return payload, {}
+        metadata = {'memory_mode': self.config.memory_mode}
+        if self.memory_pack is not None:
+            entries = triggered_entries(self.memory_pack, stage, self.patient_text, self.config.memory_top_k)
+            metadata.update(memory_pack_sha256=self.memory_pack.pack_sha256,
+                            injected_memory_ids=[entry.memory_id for entry in entries])
+            if entries:
+                payload = {**payload, CHECKLIST: {'notice': CHECKLIST_NOTICE, 'items': [reminder(entry) for entry in entries]}}
+        elif self.case_rag_passages:
+            payload = {**payload, CASE_RAG: {'notice': RAG_NOTICE, 'passages': [
+                passage for _, passage in self.case_rag_passages]}}
+        return payload, metadata
+
+    def audit_memory_context(self):
+        if self.memory_pack is None:
+            return []
+        entries = {entry.memory_id: entry for entry in self.memory_pack.entries}
+        return [{'role': stage.role, **reminder(entries[memory_id])}
+                for stage in self.stages for memory_id in stage.injected_memory_ids]
 
     @staticmethod
     def checked_boundary(value):
@@ -377,8 +509,9 @@ class Run:
             receipt = raw[-1]
             request = next((row for row in self.provider_requests.get(call.stage, ())
                             if row['logical_request_id'] == call.logical_request_id), None)
+            request_tool_name, _ = body_tool_spec(request['body']) if request is not None else (None, None)
             if (request is None or receipt.get('logical_request_id') != call.logical_request_id
-                    or receipt['expected_function'] != request['body']['tools'][0]['function']['name']
+                    or receipt['expected_function'] != request_tool_name
                     or not call.transport_attempts
                     or receipt.get('physical_attempt_id') != call.transport_attempts[-1].attempt_id
                     or request['request_sha256'] != digest(request['body'])):
@@ -397,10 +530,10 @@ class Run:
         usage = response.get('usage')
         usage = usage if isinstance(usage, dict) else {}
         if call.input_tokens is None:
-            call.input_tokens = _token(usage, 'prompt_tokens')
+            call.input_tokens = _token(usage, 'prompt_tokens') if 'prompt_tokens' in usage else _token(usage, 'input_tokens')
         if call.output_tokens is None:
-            call.output_tokens = _token(usage, 'completion_tokens')
-        details = usage.get('completion_tokens_details')
+            call.output_tokens = _token(usage, 'completion_tokens') if 'completion_tokens' in usage else _token(usage, 'output_tokens')
+        details = usage.get('completion_tokens_details') or usage.get('output_tokens_details')
         if isinstance(details, dict):
             for field in ('reasoning_tokens', 'text_tokens'):
                 if getattr(call, field) is None:
@@ -422,6 +555,17 @@ class Run:
             'execution_kind': self.execution_kind, 'origin': self.origin,
             'initial_draft_sha256': self.initial_draft_sha256,
             'configuration': self.config, 'status': status, 'started_at': self.started_at,
+            'model_name': self.config.model_name, 'auditor_model_name': self.config.effective_auditor_model,
+            'memory_mode': self.config.memory_mode, 'disable_auditor': self.config.disable_auditor,
+            'memory_pack_sha256': self.memory_pack.pack_sha256 if self.memory_pack else None,
+            'case_rag_index_sha256': self.case_rag_index_sha256,
+            'retrieved_dev_case_sha256s': [value for value, _ in self.case_rag_passages],
+            'memory_ebm_violation_count': len(self.memory_violations),
+            'memory_ebm_violations': self.memory_violations,
+            'memory_overtrigger_count': self.memory_overtrigger_count(),
+            'memory_trigger_count': len({row['memory_id'] for row in self.audit_memory_context()}),
+            'evidence_snapshot_sha256': self.frozen_evidence.snapshot_sha256 if self.frozen_evidence else None,
+            'single_model': self.single_model, 'blind_review_sha256': self.blind_review_sha256,
             'clinical_as_of': self.clinical_as_of, 'knowledge_cutoff': self.knowledge_cutoff,
             'elapsed_seconds': time.monotonic() - self.budget.started,
             'active_stage': self.active_stage if status == 'running' else None,
@@ -434,6 +578,13 @@ class Run:
             'regular_budget_used': self.budget.counts(), 'delta_budget_used': self.budget.counts(delta=True),
             'stop_reason': self.budget.tripped, **final,
         })
+
+    def memory_overtrigger_count(self):
+        assessments = [review.memory_overtriggered_ids for review in self.review_history
+                       if review.memory_overtriggered_ids is not None]
+        if not assessments and self.audit_memory_context():
+            return None
+        return len({memory_id for ids in assessments for memory_id in ids})
 
     def context(self, *, evidence=None):
         view = self.evidence if evidence is None else evidence
@@ -454,6 +605,8 @@ class Run:
         if stage not in INITIAL_STAGES:
             return ()
         remaining = INITIAL_STAGES[INITIAL_STAGES.index(stage) + 1:]
+        if self.config.disable_auditor:
+            remaining = tuple(name for name in remaining if name != 'evidence_auditor')
         if self.config.governed:
             return remaining
         extra = tuple(task for task in ('orchestrator', 'evidence_auditor') if task in remaining)
@@ -485,7 +638,8 @@ class Run:
                                  grouped_molecular=self.grouped_molecular,
                                  directed_sequence=directed_sequence)
 
-    def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
+    def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None, allow_structure_retry=True):
+        payload, memory_metadata = self.role_memory_context(stage, payload)
         self.last_submission = None
         first_call = len(self.budget.calls)
         wire_start = self._response_start = len(getattr(self.provider, 'responses', []))
@@ -500,6 +654,7 @@ class Run:
         suppressed_patch = None
         status = 'failed'
         interrupted = False
+        gateway_failure = None
         self.active_stage = stage
         role_dir = self.active_role_dir = self.stage_directory(stage)
         self.role_request_start = len(self.provider_requests.get(stage, ()))
@@ -512,7 +667,7 @@ class Run:
             nonlocal p_refs, e_refs
             wire_schema = request_model.model_json_schema()
             if isinstance(self.provider, StageBoyue):
-                wire_schema = self.provider._body(request_model, current_prompt)['tools'][0]['function']['parameters']
+                _, wire_schema = body_tool_spec(self.provider._body(request_model, current_prompt))
             self.budget.schema_sha256 = hashlib.sha256(json.dumps(wire_schema, sort_keys=True).encode()).hexdigest()
             attempt = 1 + len(self.budget.calls) - first_call
             if attempt > 1:
@@ -548,7 +703,7 @@ class Run:
             request_model = recovery.request_schema
             wire_schema = request_model.model_json_schema()
             if isinstance(self.provider, StageBoyue):
-                wire_schema = self.provider._body(request_model, prompt)['tools'][0]['function']['parameters']
+                _, wire_schema = body_tool_spec(self.provider._body(request_model, prompt))
             self.budget.start_stage(stage, wire_schema, self.reserve_after(stage),
                                     draft_sha256=payload.get('draft_sha256'), role=role)
             if refs.by_id:
@@ -559,8 +714,11 @@ class Run:
                     'targets': refs.by_id, 'prior_findings': recovery.findings})
             try:
                 output = self.llm.generate(stage=stage, response_model=request_model, prompt=prompt, recovery=recovery,
-                                           recover_while_progressing=self.config.budget_mode == 'observe')
+                                           recover_while_progressing=self.config.budget_mode == 'observe',
+                                           **({'allow_structure_retry': False} if not allow_structure_retry else {}))
             except LLMCallError as exc:
+                if isinstance(exc, TransportFailure) and self.strict_gateway:
+                    raise
                 calls = self.budget.calls[first_call:]
                 if self.budget.tripped:
                     raise
@@ -596,11 +754,13 @@ class Run:
             status = getattr(output, 'execution_status', 'completed')
         except BudgetExhausted as exc:
             dispatched = self.budget.calls[first_call:]
-            unsent = all(call.provider == 'boyue' and not call.transport_attempts for call in dispatched)
+            unsent = all(call.provider in LIVE_PROVIDERS and not call.transport_attempts for call in dispatched)
             status = 'not_attempted' if unsent else 'failed'
             detail = str(exc) if self.budget.pending is None else 'provider dispatch did not return a usable result'
             error_detail = str(exc)
         except (LLMCallError, UnicodeError) as exc:
+            if isinstance(exc, TransportFailure) and self.strict_gateway:
+                gateway_failure = exc
             detail = ('模型输出或请求失败，参见本地执行记录。' if len(self.budget.calls) > first_call
                       else '请求配置或角色提示不可用。')
             error_detail = f'{type(exc).__name__}: {exc}'
@@ -613,6 +773,9 @@ class Run:
                                    started=start, error='operator cancelled' if interrupted else
                                    'dispatch did not return a usable result')
         calls = self.budget.calls[first_call:]
+        if (memory_metadata.get('injected_memory_ids') and isinstance(self.provider, StageBoyue)
+                and not any(attempt.post_observed_or_uncertain for call in calls for attempt in call.transport_attempts)):
+            memory_metadata['injected_memory_ids'] = []
         transport_status = calls[-1].transport_status if calls else None
         if transport_status in ('TRANSPORT_FAILED', 'OUTCOME_UNKNOWN'):
             detail = ('定点补丁未取得，已重验最近完整稿并保留独立有效条目。' if output is not None
@@ -626,9 +789,13 @@ class Run:
             call_indices=list(range(first_call + 1, len(self.budget.calls) + 1)), p_refs=p_refs, e_refs=e_refs,
             isolated_items=recovery.isolated if output is not None else [],
             candidate_integrity=('partial' if recovery.isolated else 'full') if output is not None else None,
-            transport_status=transport_status,
+            transport_status=transport_status, **memory_metadata,
+            accepted_revision_sha256=(digest(self.last_submission) if self.frozen_evidence is not None
+                                      and stage == 'revise' and self.last_submission is not None else None),
         )
         self.stages.append(record)
+        self.memory_violations.extend({'stage': stage, 'role': role, 'directory': role_dir, **issue}
+                                      for issue in recovery.memory_violations)
         try:
             if error_detail:
                 self.write(f'{role_dir}/error.json', {'error': error_detail})
@@ -637,6 +804,7 @@ class Run:
             assembly = getattr(recovery, 'assembly_result', None) if output is not None else None
             self.write(f'{role_dir}/recovery.json', {'original_candidate': candidates[0]['value'] if candidates else None,
                        'validation_attempts': recovery.attempts, 'final_status': status,
+                       **({'memory_ebm_violations': recovery.memory_violations} if recovery.memory_violations else {}),
                        'rejection_reason': error_detail, 'action_bindings': recovery.action_mapping if output is not None else {},
                        'provenance': getattr(recovery, 'provenance', {}) if output is not None else {},
                        'normalizations': recovery.normalizations,
@@ -658,6 +826,8 @@ class Run:
                     len(record.call_indices), record.output_chars, record.elapsed_seconds)
         if interrupted:
             raise KeyboardInterrupt
+        if gateway_failure is not None:
+            raise RuntimeError(f'Boyue failed at {stage}; the requested route was stopped') from gateway_failure
         return output, record
 
     def prepare(self, *, catalog=None):
@@ -674,7 +844,7 @@ class Run:
         return output or Preparation(limitations=[PREPARATION_UNAVAILABLE])
 
     def supplement_evidence(self, stage, role, payload):
-        if (not self.config.active_evidence or self.config.budget_mode != 'observe'
+        if (self.frozen_evidence is not None or not self.config.active_evidence or self.config.budget_mode != 'observe'
                 or self.execution_kind == 'offline_replay' or not isinstance(self.provider, StageBoyue)):
             return set()
         catalog = [{'corpus_id': row['corpus_id'], 'title': row['title']} for row in self.retrieval.catalog]
@@ -703,7 +873,7 @@ class Run:
         return identifiers
 
     def specialist(self, role, prepared, upstream):
-        evidence = self.retrieval.view(role, upstream)
+        evidence = self.evidence if self.frozen_evidence is not None else self.retrieval.view(role, upstream)
         refs = LocalReferences(upstream, self.pharmacy_targets if role == 'oncology_pharmacy' else ())
         payload = {**self.context(evidence=evidence), 'role': role,
                    'upstream_isolated_items': [i.notice() for i in self.non_specialist_isolations()],
@@ -712,8 +882,9 @@ class Run:
 
         if role == 'oncology_pharmacy':
             payload['pharmacy_targets'] = refs.pharmacy_view(self.pharmacy_targets)
-        self.supplement_evidence(role, role, payload)
-        evidence = self.retrieval.view(role, upstream)
+        if self.frozen_evidence is None:
+            self.supplement_evidence(role, role, payload)
+            evidence = self.retrieval.view(role, upstream)
         payload.update(evidence=[evidence_handoff(item) for item in evidence],
                        retrieval_coverage=self.retrieval.coverage(role))
         validate_opinion = specialist_validator(role, self.pharmacy_targets, evidence)
@@ -930,7 +1101,8 @@ class Run:
             self.skip('pharmacy_delta', 'oncology_pharmacy', '本次运行关闭药学增量复核。')
             coverage, checks = self.pharmacy_coverage()
             return draft.model_copy(update={'actions': action_statuses(draft.actions, coverage, checks)})
-        if 'label' in self.config.external_tools and self.execution_kind != 'offline_replay':
+        if (self.frozen_evidence is None and 'label' in self.config.external_tools
+                and self.execution_kind != 'offline_replay'):
             self.retrieval.labels(targets, phase='pharmacy_delta')
             self.evidence = self.retrieval.registry.items
         prior = [*self.pharmacy_targets, *retained]
@@ -967,9 +1139,7 @@ class Run:
         repeated = repeated_source_assertions(draft, self.specialists, include_episode_responses=include_episode_responses)
         corrected = (corrective_targets(draft) - repeated
                      - {row.target for row in draft.specialist_dispositions if row.source_status == 'unresolved'})
-        action_ids = {action.action_id for action in draft.actions}
-        eligible = [action.action_id for action in draft.actions if action.pharmacy_match
-                    and action.pharmacy_match.status in {'conditional', 'reviewed'}]
+        eligible = audit_eligible_actions(draft)
         identifier = digest(draft)
         pharmacy_targets, checks = self.pharmacy_coverage()
         refs = LocalReferences(self.specialists, pharmacy_targets, draft, include_episode_responses=include_episode_responses)
@@ -984,38 +1154,11 @@ class Run:
         if prior is not None:
             if digest(initial) != prior.draft_sha256:
                 raise ValueError('prior review does not correspond to the supplied original draft')
-            prior_draft = MDTDraft.model_validate(initial)
-            if prior_pharmacy is None:
-                # Reproduce pre-snapshot requests in the offline archive reader.
-                prior_refs = LocalReferences(self.specialists, pharmacy_targets, prior_draft, prior=True,
-                                             include_episode_responses=include_episode_responses)
-            else:
-                targets, previous_checks = prior_pharmacy
-                used = {target for action in prior_draft.actions if action.pharmacy_match
-                        for target in action.pharmacy_match.check_targets}
-                targets = [target for target in targets if target.id in used]
-                prior_refs = LocalReferences(self.specialists, targets, prior_draft, prior=True,
-                                             pharmacy_prefix='prior.', include_episode_responses=include_episode_responses)
-                payload['prior_pharmacy_targets'] = prior_refs.pharmacy_view(targets)
-                payload['prior_pharmacy_checks'] = prior_refs.checks_view(
-                    [check for check in previous_checks if check.target in used])
-            payload['prior_findings'] = prior_refs.findings_view(prior_findings)
             payload['prior_draft_sha256'] = prior.draft_sha256
-            payload['prior_draft'] = prior_refs.draft_view(prior_draft)
-            if edits is not None:
-                payload['revision_edits'] = prior_refs.edits_view(edits, refs)
-
-        def check(output):
-            confirmed = output.confirmed_pharmacy_actions
-            if len(set(confirmed)) != len(confirmed) or not set(confirmed) <= action_ids:
-                raise LocalError(Problem(('confirmed_pharmacy_actions',), f'use distinct eligible action IDs from {eligible}', list[str]))
-            if isinstance(output, ReReviewOutput):
-                resolved = output.resolved_prior_findings
-                if len(set(resolved)) != len(resolved) or not set(resolved) <= set(range(len(prior_findings))):
-                    raise OutputValidationError('resolved_prior_findings must use unique indices from prior_findings')
-            return output
-
-        return payload, refs, check
+            payload.update(prior_audit_view(MDTDraft.model_validate(initial), prior_findings, self.specialists,
+                           refs, edits, pharmacy_targets=pharmacy_targets, prior_pharmacy=prior_pharmacy,
+                           include_episode_responses=include_episode_responses))
+        return payload, refs, audit_output_check(draft, prior_findings)
 
     def audit(self, draft, *, initial=None, prior=None, edits=None, prior_pharmacy=None,
               include_episode_responses=True, carried_followups=()):
@@ -1024,6 +1167,9 @@ class Run:
         if prior is not None and prior_pharmacy is None:
             raise ValueError('re-review requires the pharmacy scope of the prior draft')
         stage = 'evidence_auditor' if initial is None else 're_review'
+        if self.config.disable_auditor:
+            self.skip(stage, 'evidence_auditor', '本次运行关闭流程内独立审核。')
+            return None
         if draft is None:
             self.skip(stage, 'evidence_auditor', '没有生成可审核的主席稿。')
             return None
@@ -1050,10 +1196,21 @@ class Run:
                                                     include_episode_responses=include_episode_responses)
             if carried_followups:
                 payload['carried_review_findings'] = carried_view(refs)
+        if memory := self.audit_memory_context():
+            payload[AUDIT_METADATA] = memory
+            schema = MemoryAuditorOutput if initial is None else MemoryReReviewOutput
+        scope_sha256 = None
+        if self.frozen_evidence is not None:
+            scope = {'targets': self.pharmacy_targets, 'checks': self.base_pharmacy_checks(),
+                     'delta_targets': self.delta_targets, 'delta_checks': self.delta_checks}
+            self.write(f'{self.stage_directory(stage)}/audit_pharmacy_scope.json', scope)
+            scope_sha256 = digest(scope)
         result, record = self.generate(stage, 'evidence_auditor', schema, 'evidence_auditor.md', payload, check=check, refs=refs)
-        return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits)
+        return self._record_review(draft, payload, refs, result, record, initial=initial, prior=prior, edits=edits,
+                                   scope_sha256=scope_sha256)
 
-    def _record_review(self, draft, payload, refs, result, record, *, initial=None, prior=None, edits=None):
+    def _record_review(self, draft, payload, refs, result, record, *, initial=None, prior=None, edits=None,
+                       scope_sha256=None):
         stage = record.stage
         if (digest(draft) != payload['draft_sha256'] or record.draft_sha256 != payload['draft_sha256']
                 or result is not None and digest(result) != record.output_sha256):
@@ -1102,7 +1259,9 @@ class Run:
                             verification_notes=notes,
                             unresolved_prior_findings=unresolved,
                             confirmed_pharmacy_actions=result.confirmed_pharmacy_actions if result else [],
-                            resolved_prior_findings=sorted(verified))
+                            resolved_prior_findings=sorted(verified),
+                            memory_overtriggered_ids=getattr(result, 'memory_overtriggered_ids', None),
+                            pharmacy_scope_sha256=scope_sha256)
         if result is not None and record.call_indices:
             review_digest = digest(review)
             self.review_digests[self.review_key(record)] = review_digest
@@ -1206,6 +1365,8 @@ class Run:
             selected_before_attempt = draft
             active_carried_followups = carried_followups
             receipt = {'original_sha256': review.draft_sha256, 'prior_review_sha256': digest(review)}
+            if self.frozen_evidence is not None and active_carried_followups:
+                receipt['carried_inputs'] = [item.model_dump(mode='json') for item in active_carried_followups]
             rounds.append(receipt)
             selected_edits = self.revision_edits, self.revision_original
             # Audit the exact effective draft including its own pharmacy coverage.
@@ -1227,6 +1388,10 @@ class Run:
             identifier = digest(revision)
             receipt['draft_sha256'] = identifier
             self.write(f'{directory}/edits.json', self.revision_edits)
+            if self.frozen_evidence is not None:
+                self.write(f'{directory}/pharmacy_delta_checks.json', self.delta_checks)
+                receipt.update(edits_sha256=digest(self.revision_edits),
+                               pharmacy_delta_checks_sha256=digest(self.delta_checks))
             self.write(f'{directory}/draft.json', revision)
             if observe and identifier in seen_drafts:
                 receipt['status'] = 'draft_repeated'
@@ -1383,8 +1548,8 @@ class Run:
 
     def finalize(self, prepared, draft, review):
         affected = {run.record.role for run in self.specialists if run.record.execution_status in {'failed', 'not_attempted'}}
-        preparation_failed = not any(record.stage == 'prepare' and record.execution_status == 'completed'
-                                     for record in self.stages)
+        preparation_failed = not self.single_model and not any(
+            record.stage == 'prepare' and record.execution_status == 'completed' for record in self.stages)
         status = 'incomplete' if affected or preparation_failed or draft is None else 'complete'
         limitations = [self.medication_exposure_note] if self.medication_exposure_note else []
         if affected:
@@ -1412,7 +1577,7 @@ class Run:
             limitations.append('药学增量复核仍有缺项，实施前须核对受影响行动的药学条件。')
 
         self.retrieval.freeze()
-        if draft is None:
+        if draft is None or self.config.disable_auditor:
             review_status = 'not_generated'
         elif not reviewed:
             review_status = 'unavailable'
@@ -1455,6 +1620,8 @@ class Run:
                               render_markdown(research, research=True, initial=self.revision_original,
                                               revision_edits=research.revision_edits,
                                               disputed_observations=self.disputed_observations))
+        if draft is not None and self.frozen_evidence is not None:
+            self.write('drafts/selected.json', draft)
         self.write('report.json', report)
         atomic_write_text(self.run_dir / 'report.md', render_markdown(report, disputed_observations=self.disputed_observations))
         review_digests = dict(self.review_digests)
@@ -1499,6 +1666,28 @@ class Run:
             return None
         return self.chair(prepared, synthesis_mode=self.synthesis_mode, readiness=self.chair_readiness)
 
+    def blind_review(self, draft):
+        if draft is None:
+            return
+        refs = LocalReferences(draft=draft)
+        payload = {**self.context(), 'draft': blind_audit_view(draft, refs), 'draft_sha256': digest(draft)}
+
+        result, record = self.generate('evidence_auditor', 'evidence_auditor', AuditorOutput,
+                                       'blind_audit.md', payload, check=blind_audit_check, refs=refs)
+        review = ReviewRecord(run_id=self.run_dir.name, draft_sha256=digest(draft), execution=record,
+                              findings=result.findings if result is not None else None)
+        self.write('evaluation/blind_review.json', review)
+        self.blind_review_sha256 = digest(review)
+
+    def execute_single_model(self):
+        draft, _ = self.generate('orchestrator', 'orchestrator', ChairSynthesis, 'single_llm.md', self.context(),
+                                 check=self.chair_validator((), (), ()), allow_structure_retry=False)
+        if draft is not None:
+            self.write('drafts/initial.json', draft)
+            self.initial_draft_sha256 = digest(draft)
+        self.blind_review(draft)
+        return self.finalize(Preparation(), draft, None)
+
     def execute(self, *, requested=INITIAL_STAGES, prepared=None, initial=None, component=False,
                 archived_retrieval=(), prepare_catalog=None, prior_review=None):
         if self.config.governed:
@@ -1513,14 +1702,19 @@ class Run:
                 raise BudgetExhausted('infeasible governed preflight: ' + json.dumps(preflight['shortfalls'], sort_keys=True))
         self.checkpoint()
         self.write('sources/patient.json', self.spans)
+        if self.frozen_evidence is not None:
+            self.write('sources/evidence.json', self.evidence)
+        if self.single_model:
+            return self.execute_single_model()
         if 'prepare' in requested:
-            prepared = self.prepare(catalog=prepare_catalog)
-        elif (self.execution_kind != 'offline_replay'
+            prepared = self.prepare(catalog=[] if self.frozen_evidence is not None else prepare_catalog)
+        elif (self.frozen_evidence is None and self.execution_kind != 'offline_replay'
               and ((set(requested).intersection(ClinicalRoles) - set(archived_retrieval))
                    or self.config.active_evidence and self.config.budget_mode == 'observe')):
             self.retrieval.load_catalog()
         prepared = prepared or Preparation(limitations=[PREPARATION_UNAVAILABLE])
-        if set(requested).intersection(Foundation + Local + ('oncology_pharmacy',)) and 'shared' not in archived_retrieval:
+        if (self.frozen_evidence is None and set(requested).intersection(ClinicalRoles)
+                and 'shared' not in archived_retrieval):
             self.retrieval.retrieve('prepare', ('shared',), prepared.evidence_tasks)
         for group in (Foundation, Local):
             # Local roles share the same foundation snapshot, including when both are rerun.
@@ -1528,14 +1722,15 @@ class Run:
             active = tuple(role for role in group if role in requested)
             if active:
                 self.active_stage = active[0]
-                self.retrieval.retrieve(active[0], tuple(role for role in active if role not in archived_retrieval),
-                                        prepared.evidence_tasks)
+                if self.frozen_evidence is None:
+                    self.retrieval.retrieve(active[0], tuple(role for role in active if role not in archived_retrieval),
+                                            prepared.evidence_tasks)
                 for role in active:
                     self.specialist(role, prepared, upstream)
         if 'oncology_pharmacy' in requested:
             self.pharmacy_targets = collect_targets(prepared, self.specialists)
             self.active_stage = 'oncology_pharmacy'
-            if 'oncology_pharmacy' not in archived_retrieval:
+            if self.frozen_evidence is None and 'oncology_pharmacy' not in archived_retrieval:
                 self.retrieval.labels(self.pharmacy_targets)
                 self.retrieval.retrieve('oncology_pharmacy', ('oncology_pharmacy',), prepared.evidence_tasks)
             self.specialist('oncology_pharmacy', prepared, tuple(self.specialists))
@@ -1553,6 +1748,8 @@ class Run:
                 initial = self.review_changes(initial)
         if initial is not None:
             self.write('drafts/initial.json', initial)
+            if self.frozen_evidence is not None:
+                self.write('drafts/initial_pharmacy_delta_checks.json', self.delta_checks)
             self.initial_draft_sha256 = digest(initial)
             self.checkpoint()
         initial_review = None
@@ -1576,6 +1773,8 @@ class Run:
             self.checkpoint('component_finished', finished_at=_utc_now())
             return self.stages[-1]
         draft, review, _ = self.revise_and_reaudit(prepared, initial, initial_review)
+        if self.blind_review_enabled:
+            self.blind_review(draft)
         return self.finalize(prepared, draft, review)
 
     def abort(self, status, error):
@@ -1589,14 +1788,21 @@ class Run:
 
 
 def run_mdt(input_bytes: bytes, config: MultiConfig, *, output_root: Path, provider=None,
-            clinical_as_of=None, knowledge_cutoff=None, campaign=None):
+            clinical_as_of=None, knowledge_cutoff=None, campaign=None, frozen_evidence=None,
+            blind_review=False, single_model=False):
+    if (single_model or blind_review) and (frozen_evidence is None or config.budget_mode != 'observe'):
+        raise RuntimeError('comparative evaluation requires a frozen evidence snapshot and observe mode')
+    if single_model and (not config.disable_auditor or config.memory_mode != 'none' or not blind_review):
+        raise RuntimeError('single-model evaluation requires one synthesis request and an independent blind review')
+    strict_provider = provider is None and config.model_name == MINIMAX_M4
     if provider is None:
-        if config.provider != 'boyue':
+        if config.provider not in LIVE_PROVIDERS:
             raise ValueError('test configuration requires an explicit test provider')
         provider = StageBoyue(config)
     validate_provider(config, provider)
     run = Run(config, output_root, provider, input_bytes=input_bytes, clinical_as_of=clinical_as_of,
-              knowledge_cutoff=knowledge_cutoff, campaign=campaign)
+              knowledge_cutoff=knowledge_cutoff, campaign=campaign, frozen_evidence=frozen_evidence,
+              single_model=single_model, blind_review=blind_review, strict_provider=strict_provider)
     try:
         return run.execute()
     except KeyboardInterrupt:

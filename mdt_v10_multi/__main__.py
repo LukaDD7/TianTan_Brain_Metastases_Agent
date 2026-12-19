@@ -4,9 +4,10 @@ import argparse
 import logging
 from pathlib import Path
 
+from mdt_v10.boyue import DEFAULT_LIVE_PROVIDER, load_local_env
 from mdt_v10.llm import BudgetExhausted
 
-from .budget import INITIAL_STAGES, KIMI_PRO, MultiConfig
+from .budget import INITIAL_STAGES, KIMI_PRO, MINIMAX_M4, MultiConfig
 from .development import RunArchive, run_target
 from .models import ClinicalRoles
 from .pipeline import REVISION_NOT_NEEDED, run_mdt
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='TianTan V10.1 多专科 MDT 开发与研究运行')
+    parser = argparse.ArgumentParser(description='TianTan V10.2 多专科 MDT 开发与研究运行')
     parser.add_argument('-f', '--file', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     execution = parser.add_mutually_exclusive_group()
@@ -25,7 +26,17 @@ def main(argv=None):
     archive.add_argument('--reuse', type=Path, help='使用已有执行目录中的前序材料')
     archive.add_argument('--replay', type=Path, help='离线回放执行目录中指定阶段的完整提交')
     parser.add_argument('--replay-attempt', type=int, help='离线回放的逻辑提交序号，默认 1，支持完整重生成')
+    parser.add_argument('--provider', choices=('azure', 'boyu', 'boyue', 'keystar'),
+                        help='选择 API 渠道。新运行默认使用 azure（OpenAI Responses API），续跑沿用归档渠道。')
+    parser.add_argument('--api-base', help='可选：覆盖当前渠道的 API Base URL。')
     parser.add_argument('--model', help='覆盖模型。新运行默认使用 kimi-k3.1-pro，续跑沿用归档模型。')
+    parser.add_argument('--auditor-model', help='仅覆盖 Evidence Auditor 和重审模型。')
+    parser.add_argument('--memory-mode', choices=('none', 'audit_memory', 'naive_case_rag'))
+    parser.add_argument('--memory-pack', type=Path)
+    parser.add_argument('--case-rag-index', type=Path)
+    parser.add_argument('--disable-auditor', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--memory-top-k', type=int)
+    parser.add_argument('--allow-dev-case', action='store_true', help='允许授权 DEV 病例的开发重跑。')
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'))
     parser.add_argument('--budget-mode', choices=('observe', 'bounded', 'governed'), default='observe')
     parser.add_argument('--upstream-interface', choices=('focused', 'legacy'))
@@ -76,6 +87,8 @@ def main(argv=None):
     limits = {key: getattr(args, key) for key in option_names if getattr(args, key) is not None}
     if args.upstream_interface is not None:
         limits['upstream_interface'] = args.upstream_interface
+    if not args.replay:
+        load_local_env()
     try:
         archived = RunArchive(args.reuse or args.replay) if args.reuse or args.replay else None
         archived_settings = archived.execution['configuration'] if archived else {}
@@ -84,9 +97,22 @@ def main(argv=None):
             limits['chair_interface'] = archived_settings.get('chair_interface', 'semantic')
             limits['chair_projection'] = archived_settings.get('chair_projection', True)
             limits.setdefault('revision_interface', archived_settings.get('revision_interface', 'replacement'))
+        if args.api_base is not None:
+            limits['api_base'] = args.api_base
+        model_name = args.model or archived_settings.get('model_name') or KIMI_PRO
         config = MultiConfig(
-            model_name=args.model or archived_settings.get('model_name') or KIMI_PRO,
-            reasoning_effort=args.reasoning_effort or archived_settings.get('reasoning_effort') or 'high',
+            provider=args.provider or archived_settings.get('provider') or DEFAULT_LIVE_PROVIDER,
+            model_name=model_name,
+            auditor_model_name=args.auditor_model or archived_settings.get('auditor_model_name'),
+            reasoning_effort=args.reasoning_effort or archived_settings.get(
+                'reasoning_effort', 'high' if model_name == KIMI_PRO else 'low'),
+            memory_mode=args.memory_mode or archived_settings.get('memory_mode', 'none'),
+            memory_pack=args.memory_pack or archived_settings.get('memory_pack'),
+            case_rag_index=args.case_rag_index or archived_settings.get('case_rag_index'),
+            disable_auditor=(args.disable_auditor if args.disable_auditor is not None
+                             else archived_settings.get('disable_auditor', False)),
+            memory_top_k=args.memory_top_k if args.memory_top_k is not None else archived_settings.get('memory_top_k', 5),
+            allow_dev_case=args.allow_dev_case,
             guideline_manifest=str(args.guideline_manifest or archived_settings.get('guideline_manifest')
                                    or ROOT / 'mdt_v10/guidelines.json'),
             external_tools=args.external_tools if args.external_tools is not None else (

@@ -12,6 +12,7 @@ from . import models as m
 from .chair_schema import (ChairAction, ChairAdoptedAction, ChairDependency, ChairDisposition, ChairSynthesis,
                            ChairMedicationIntent, OverallAssessment, UnresolvedIssue)
 from .pharmacy import MedicationReport, PharmacyTarget
+from .memory.injector import AUDIT_METADATA, CASE_RAG, CHECKLIST
 
 
 class WireModel(StrictModel):
@@ -103,6 +104,9 @@ OUTPUT = {
                      'repairable_with_current_sources', 'scope'),
     m.AuditorOutput: ('findings', 'confirmed_pharmacy_actions'),
     m.ReReviewOutput: ('findings', 'confirmed_pharmacy_actions', 'resolved_prior_findings'),
+    m.MemoryAuditorOutput: ('findings', 'confirmed_pharmacy_actions', 'memory_overtriggered_ids'),
+    m.MemoryReReviewOutput: ('findings', 'confirmed_pharmacy_actions', 'resolved_prior_findings',
+                             'memory_overtriggered_ids'),
     m.PharmacyDeltaOutput: ('checks',),
 }
 
@@ -156,7 +160,8 @@ STAGES = {'prepare': m.Preparation, 'supplement_evidence': m.EvidencePlan, **m.S
 FOCUSED_JUDGMENT_ROLES = frozenset({'neurosurgery', 'primary_oncology', 'radiation'})
 
 SOURCES = ('clinical_as_of', 'knowledge_cutoff', 'patient_spans', 'evidence')
-OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage')
+OPINION_INPUT = (*SOURCES, 'role', 'upstream_isolated_items', 'prepared', 'upstream_opinions', 'retrieval_coverage',
+                 CHECKLIST, CASE_RAG)
 CHAIR_INPUT = (*SOURCES, 'prepared', 'prepare_limitations', 'synthesis_mode', 'missing_opinions',
                'upstream_opinions', 'independent_judgments', 'pharmacy_checks', 'pharmacy_targets',
                'upstream_isolated_items', 'medication_exposure_note')
@@ -165,7 +170,7 @@ AUDIT_INPUT = (*SOURCES, 'draft', 'upstream_isolated_items', 'upstream_opinions'
                'pharmacy_checks')
 SCOPED_REVISION_INPUT = (*SOURCES, 'draft_to_revise', 'findings', 'pharmacy_checks')
 SCOPED_RE_REVIEW_INPUT = (*AUDIT_INPUT, 'prior_findings', 'revision_edits', 'draft_sha256', 'prior_draft_sha256',
-                          'prior_review', 'draft_defaults', 'carried_review_findings')
+                          'prior_review', 'draft_defaults', 'carried_review_findings', AUDIT_METADATA)
 PROMPT_FIELDS = {
     'supplement_evidence': (*SOURCES, 'available_guidelines', 'available_providers', 'role_task',
                             'retrieval_coverage', 'prepared', 'upstream_opinions', 'draft',
@@ -173,10 +178,10 @@ PROMPT_FIELDS = {
     'prepare': (*SOURCES, 'available_guidelines'), **dict.fromkeys(m.ClinicalRoles, OPINION_INPUT),
     'oncology_pharmacy': (*OPINION_INPUT, 'pharmacy_targets'),
     'pharmacy_delta': (*SOURCES, 'pharmacy_targets', 'prior_pharmacy_targets', 'draft_actions', 'upstream_opinions'),
-    'orchestrator': CHAIR_INPUT, 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'revision_focus', 'historical_input'),
-    'evidence_auditor': AUDIT_INPUT,
+    'orchestrator': (*CHAIR_INPUT, CHECKLIST, CASE_RAG), 'revise': (*CHAIR_INPUT, 'draft_to_revise', 'findings', 'revision_focus', 'historical_input'),
+    'evidence_auditor': (*AUDIT_INPUT, AUDIT_METADATA),
     're_review': (*AUDIT_INPUT, 'prior_findings', 'prior_draft', 'revision_edits',
-                  'prior_pharmacy_targets', 'prior_pharmacy_checks', 'carried_review_findings'),
+                  'prior_pharmacy_targets', 'prior_pharmacy_checks', 'carried_review_findings', AUDIT_METADATA),
 }
 
 

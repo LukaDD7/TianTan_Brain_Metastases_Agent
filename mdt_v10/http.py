@@ -31,15 +31,27 @@ class HTTPInactivityError(TimeoutError):
     pass
 
 
+DEFAULT_USER_AGENT = "openai-python/1.60.0"
+
+
 def request(method: str, url: str, *, timeout_seconds: float | None, **kwargs) -> httpx.Response:
+    raw_headers = httpx.Headers(kwargs.get("headers"))
+    if "user-agent" not in raw_headers:
+        raw_headers["User-Agent"] = DEFAULT_USER_AGENT
+    if "accept" not in raw_headers:
+        raw_headers["Accept"] = "application/json"
+    kwargs["headers"] = dict(raw_headers)
+
     async def send(progress=None, refresh=None):
         observed = observation.get()
         if observed:
             observer, error_capture, credential, response_capture = observed
             if credential is None:
-                authorization = httpx.Headers(kwargs.get('headers')).get('Authorization', '')
+                headers = httpx.Headers(kwargs.get('headers'))
+                authorization = headers.get('Authorization', '')
                 credential = (authorization[7:] if authorization.startswith('Bearer ')
-                              else httpx.QueryParams(kwargs.get('params') or kwargs.get('data')).get('api_key'))
+                              else headers.get('api-key')
+                              or httpx.QueryParams(kwargs.get('params') or kwargs.get('data')).get('api_key'))
 
             async def trace(event, info):
                 await observer.trace(event, info)

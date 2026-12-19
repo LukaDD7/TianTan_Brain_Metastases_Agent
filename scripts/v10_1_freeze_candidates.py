@@ -36,8 +36,12 @@ def matches_completion(call, wire):
     # name before the wire projection gained its own identity and hash.
     legacy_dispatch = 'provider_envelope_sha256' not in call and 'logical_request_id' not in wire
     wire_identity_matches = wire.get('logical_request_id') == dispatch or (legacy_dispatch and bool(identifier))
+    expected_fn = wire.get('expected_function')
+    fn_matches = isinstance(expected_fn, str) and bool(expected_fn) and (
+        expected_fn.endswith('_' + dispatch) or not legacy_dispatch or expected_fn == wire.get('returned_function')
+    )
     attempts = call.get('transport_attempts', [])
-    if (not wire_identity_matches or not wire['expected_function'].endswith('_' + dispatch)
+    if (not wire_identity_matches or not fn_matches
             or not attempts or call.get('transport_status') != 'COMPLETED'):
         return False
     last = attempts[-1]
@@ -184,6 +188,7 @@ def entries(run, stages=None):
             if not (call['stage'] == candidate['stage'] == wire['stage'] == stage
                     and call['attempt'] == candidate['attempt']
                     and (not call.get('logical_request_id') or
+                         wire.get('logical_request_id') == call['logical_request_id'] or
                          wire['expected_function'].endswith('_' + call['logical_request_id']))
                     and matches_completion(call, wire)):
                 raise ValueError('receipt does not match local dispatch')

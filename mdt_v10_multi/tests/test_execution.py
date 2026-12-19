@@ -198,17 +198,17 @@ def test_boyue_adapter_separates_role_instruction_and_stage_limits():
 
 
 @pytest.mark.parametrize(('args', 'expected', 'temperature', 'archived_model'), [
-    ([], 'kimi-k3.1-pro', 1, None), (['--model', 'deepseek-v4-pro'], 'deepseek-v4-pro', 0, None),
-    (['--model', 'qwen3.8-max'], 'qwen3.8-max', 0, None), (['--model', 'fixture-override'], 'fixture-override', 0, None),
-    ([], 'deepseek-v4-pro', 0, 'deepseek-v4-pro'), (['--model', 'kimi-k3.1-pro'], 'kimi-k3.1-pro', 1, 'deepseek-v4-pro'),
+    ([], 'kimi-k3.1-pro', 1, None), (['--model', 'deepseek-v4-pro'], 'deepseek-v4-pro', 0.7, None),
+    (['--model', 'qwen3.8-max'], 'qwen3.8-max', 0.7, None), (['--model', 'fixture-override'], 'fixture-override', 0.7, None),
+    ([], 'deepseek-v4-pro', 0.7, 'deepseek-v4-pro'), (['--model', 'kimi-k3.1-pro'], 'kimi-k3.1-pro', 1, 'deepseek-v4-pro'),
 ])
 def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeypatch, args, expected, temperature,
                                                              archived_model):
     from mdt_v10_multi import __main__ as cli
 
     def capture(input_bytes, settings, *, output_root, **_):
-        assert input_bytes == PATIENT and settings.provider == 'boyue'
-        provider = StageBoyue(settings.model_copy(update={'api_base': 'https://example.invalid/v1'}), api_key='fixture')
+        assert input_bytes == PATIENT and settings.provider == 'azure'
+        provider = StageBoyue(settings.model_copy(update={'api_base': 'https://example.invalid/openai/v1/responses'}), api_key='fixture')
         body = provider._body(Preparation, 'role rules' + INPUT_SEPARATOR + '{}')
         assert body['model'] == expected and body['temperature'] == temperature
         assert body['tool_choice'] == ('auto' if expected == 'kimi-k3.1-pro' else
@@ -226,7 +226,6 @@ def test_cli_passes_the_boyue_default_and_exact_model_override(tmp_path, monkeyp
             data, settings, output_root=out)))
         args = ['--from-stage', 'orchestrator', '--reuse', str(tmp_path), *args]
     assert cli.main(['-f', str(input_path), '--out', str(tmp_path), *args]) == 0
-    assert MultiConfig().model_name == 'kimi-k3.1-pro'
 
 
 def test_observe_continues_past_aggregate_and_stage_thresholds(tmp_path):
@@ -335,7 +334,8 @@ def test_gateway_bad_response_keeps_role_progress_and_wire_receipt(tmp_path, mon
     assert calls[-1]['draft_sha256'] == read(result, 'drafts/initial_review.json')['draft_sha256']
     assert all('execution_id' not in req['tools'][0]['function']['parameters']['properties'] for req in sent)
     sent_ids = [req['tool_choice']['function']['name'] for req in sent]
-    assert len(set(sent_ids)) == len(sent_ids)
+    assert sent_ids[0] == sent_ids[1] == 'Preparation'
+    assert len({call['logical_request_id'] for call in calls}) == len(calls)
     assert calls[1]['retry_reason'] == calls[0]['error']
     if invalid == 'truncated':
         assert read(result, 'roles/prepare/provider_outputs.json')[0]['wire_arguments'] == '{"partial":'

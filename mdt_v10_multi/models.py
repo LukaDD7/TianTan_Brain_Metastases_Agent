@@ -547,6 +547,14 @@ class ReReviewOutput(AuditorOutput):
     resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
 
 
+class MemoryAuditorOutput(AuditorOutput):
+    memory_overtriggered_ids: list[str]
+
+
+class MemoryReReviewOutput(ReReviewOutput):
+    memory_overtriggered_ids: list[str]
+
+
 class RoleExecutionRecord(StrictModel):
     role: Role
     stage: NonEmpty
@@ -563,6 +571,11 @@ class RoleExecutionRecord(StrictModel):
     isolated_items: list[IsolatedItem] = Field(default_factory=list, exclude_if=lambda items: not items)
     candidate_integrity: Literal['full', 'partial'] | None = None
     transport_status: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    memory_mode: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    memory_pack_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    injected_memory_ids: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    accepted_revision_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def handoff(self):
         view = self.model_dump(include={'role', 'execution_status', 'detail', 'candidate_integrity'}, mode='json')
@@ -599,6 +612,9 @@ class ReviewRecord(StrictModel):
     verification_notes: list[str] = Field(default_factory=list)
     resolved_prior_findings: list[StrictInt] = Field(default_factory=list)
     confirmed_pharmacy_actions: list[ActionID] = Field(default_factory=list)
+
+    memory_overtriggered_ids: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    pharmacy_scope_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def material_findings(self):

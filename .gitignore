@@ -221,3 +221,5 @@ cache/
 !mdt_v10/tests/
 !mdt_v10/tests/**/test_*.py
 !mdt_v10_multi/tests/**/test_*.py
+# Local clinical inputs, run receipts, offline ID maps, and reports (NEVER commit)
+/private/

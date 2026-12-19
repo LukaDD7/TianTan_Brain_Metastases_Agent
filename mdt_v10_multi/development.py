@@ -13,10 +13,11 @@ from mdt_v10.llm import OutputValidationError
 from mdt_v10.models import EvidenceItem
 
 from .chair_schema import ChairSynthesis, upgrade_chair_dependencies, uses_archived_chair_dependencies
-from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, StageBoyue,
+from .budget import (INITIAL_STAGES, INPUT_SEPARATOR, KIMI_TOOL_INSTRUCTION, MINIMAX_M4, StageBoyue,
                      _compact_schema, tool_choice_matches)
 from .evidence import EvidenceAccess
 from .interface import LocalReferences, has_episode_response_ids
+from .memory.cohort import FrozenEvidence
 from .models import (Foundation, Local, MDTDraft, PharmacyCheck, PharmacyDeltaOutput, Preparation, ReviewRecord,
                      ReviewFollowup, RoleExecutionRecord, SPECIALTY_MODELS, SpecialistRun)
 from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, collect_targets, complete_checks,
@@ -24,8 +25,8 @@ from .pharmacy import (PharmacyTarget, action_statuses, bind_delta_isolations, c
 from .pipeline import (PROMPTS, PREPARATION_UNAVAILABLE, Run, _unchanged_action_for_finding, digest,
                        submission_prompt)
 from .scoped_revision import HISTORICAL_CONTEXT, revision_focus
-from .transport import (matches_structured_receipt, safe_id, structured_error, structured_reply, tool_reply_fields,
-                        verify_structured_projection)
+from .transport import (body_tool_spec, matches_structured_receipt, safe_id, structured_error, structured_reply,
+                        tool_reply_fields, verify_structured_projection)
 from .validation import validate_refs
 
 
@@ -153,7 +154,7 @@ class RunArchive:
             output = schema.model_validate(raw)
         return output, RoleExecutionRecord.model_validate(record)
 
-    def full_reply(self, stage, *, attempt=1, directory=None, record=None):
+    def full_reply(self, stage, *, attempt=1, directory=None, record=None, include_repair=False):
         """Verify a completed first submission or full regeneration against its POST."""
         if type(attempt) is not int or attempt < 1:
             raise ValueError('archived reply attempt must be a positive integer')
@@ -170,7 +171,8 @@ class RunArchive:
             calls = [calls[index - 1] for index in indices]
         candidates = [call for call in calls if call['stage'] == stage and call['attempt'] == attempt
                       and (record is None or call.get('draft_sha256') == record.get('draft_sha256'))]
-        if len(candidates) != 1 or (attempt > 1 and candidates[0].get('operation') != 'regenerate'):
+        later_operations = {'regenerate', 'field_repair'} if include_repair else {'regenerate'}
+        if len(candidates) != 1 or (attempt > 1 and candidates[0].get('operation') not in later_operations):
             raise ValueError(f'archived {stage} attempt {attempt} is not a unique full submission')
         call = candidates[0]
         physical = call.get('transport_attempts', [])
@@ -178,31 +180,15 @@ class RunArchive:
                 or physical[-1]['status'] != 'COMPLETED' or not physical[-1]['response_received']
                 or physical[-1]['outcome_unknown'] or physical[-1]['completion_id'] != call['completion_id']):
             raise ValueError('archived reply lacks a matching completed transport receipt')
-        request = self.read(f'{directory}/request_{attempt}.json')
-        call_label = 'the first call' if attempt == 1 else f'call attempt {attempt}'
-        if (hashlib.sha256(request['prompt'].encode()).hexdigest() != call['prompt_sha256']
-                or hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest() != call['schema_sha256']):
-            raise ValueError(f'archived prompt or schema does not match {call_label}')
-        requests = self.read(f'{directory}/provider_requests.json')
-        replies = self.read(f'{directory}/provider_outputs.json')
-        dispatch = call['logical_request_id']
-        sent_rows, reply_rows = ([row for row in items if row.get('logical_request_id') == dispatch]
-                                for items in (requests, replies))
-        if not dispatch or len(sent_rows) != 1 or len(reply_rows) != 1:
+        request, sent = self.request_dispatch(call, directory)
+        replies = [row for row in self.read(f'{directory}/provider_outputs.json')
+                   if row.get('logical_request_id') == call['logical_request_id']]
+        if len(replies) != 1:
             raise ValueError('archived reply is unavailable or unpaired')
-        sent, = sent_rows
-        reply, = reply_rows
-        if (digest(sent['body']) != sent['request_sha256']
-                or sent['request_sha256'] != call['request_fingerprint'] or reply['stage'] != stage):
-            raise ValueError('archived reply request fingerprint does not match the dispatch')
-        instruction, _, context = request['prompt'].partition(INPUT_SEPARATOR)
-        body = sent['body']
-        tool = body['tools'][0]['function']
-        if (body['messages'] != [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
-                or tool['parameters'] != request['schema']
-                or len(body['tools']) != 1 or not tool_choice_matches(body, tool['name'])
-                or reply['expected_function'] != tool['name'] or not tool['name'].endswith('_' + dispatch)):
-            raise ValueError('archived request differs from the dispatched body')
+        reply, = replies
+        tool_name, _ = body_tool_spec(sent['body'])
+        if reply['stage'] != stage or reply['expected_function'] != tool_name:
+            raise ValueError('archived reply belongs to a different function or stage')
         envelope = reply['provider_envelope']
         expected = call.get('provider_envelope_sha256')
         if (expected is not None and digest(envelope) != expected
@@ -210,7 +196,7 @@ class RunArchive:
                 or reply['response']['id'] != call['completion_id']):
             raise ValueError('archived Provider envelope differs from the call record')
         if call.get('provider_receipt_sha256') or 'structured_format' in reply or 'physical_attempt_id' in reply:
-            parsed = structured_reply(envelope, tool['name'])
+            parsed = structured_reply(envelope, tool_name)
             if (not matches_structured_receipt(call, reply, physical[-1])
                     or parsed.finish != call['finish_reason'] or not verify_structured_projection(reply, parsed)):
                 raise ValueError('archived structured projection differs from the completed Provider reply')
@@ -225,6 +211,36 @@ class RunArchive:
         if bool(reply.get('unexpected_tool_call')) != unexpected:
             raise ValueError('archived tool call ambiguity differs from the Provider envelope')
         return request, reply
+
+    def request_dispatch(self, call, directory):
+        attempt = call['attempt']
+        request = self.read(f'{directory}/request_{attempt}.json')
+        call_label = 'the first call' if attempt == 1 else f'call attempt {attempt}'
+        if (hashlib.sha256(request['prompt'].encode()).hexdigest() != call['prompt_sha256']
+                or hashlib.sha256(json.dumps(request['schema'], sort_keys=True).encode()).hexdigest() != call['schema_sha256']):
+            raise ValueError(f'archived prompt or schema does not match {call_label}')
+        dispatch = call['logical_request_id']
+        enqueued = [row for row in self.read(f'{directory}/provider_requests.json')
+                    if row.get('logical_request_id') == dispatch]
+        if not dispatch or len(enqueued) != 1:
+            raise ValueError('archived dispatch is missing or ambiguous')
+        sent, = enqueued
+        body = sent['body']
+        if (digest(body) != sent['request_sha256'] or sent['request_sha256'] != call['request_fingerprint']
+                or call.get('requested_model') is not None and body['model'] != call['requested_model']):
+            raise ValueError('archived request fingerprint or model does not match the dispatch')
+        instruction, _, context = request['prompt'].partition(INPUT_SEPARATOR)
+        tool_name, tool_parameters = body_tool_spec(body)
+        if 'messages' in body:
+            prompt_matches = body['messages'] == [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': context}]
+        else:
+            prompt_matches = body.get('instructions') == instruction and body.get('input') == context
+        if (not prompt_matches
+                or tool_parameters != request['schema']
+                or len(body.get('tools') or ()) != 1 or not tool_choice_matches(body, tool_name)
+                or not isinstance(tool_name, str) or not tool_name):
+            raise ValueError('archived request differs from the dispatched body')
+        return request, sent
 
     def first_reply(self, stage, *, directory=None, record=None):
         return self.full_reply(stage, directory=directory, record=record)
@@ -345,8 +361,10 @@ class RunArchive:
             context = request_context(request['prompt'])
             late_refs.update(item['id'] for item in context.get('evidence', ()))
         receipt_refs = {ref for row in access for ref in row['e_refs']}
+        if run.frozen_evidence is not None:
+            receipt_refs = {item.id for item in run.frozen_evidence.evidence}
         if not late_refs <= receipt_refs:
-            raise ValueError('archived stage evidence lacks a retrieval receipt')
+            raise ValueError('archived stage evidence lacks a retrieval receipt or a frozen source')
         allowed_phases = set(prefix) | set(Foundation) | set(Local)
         if replay:
             allowed_phases.add(stage)
@@ -361,7 +379,9 @@ class RunArchive:
                          and (not row.get('phase') or row['phase'] in late_stages)]) or early_receipt(row)
         ]
         visible_ids = {ref for row in run.retrieval.records for ref in row.e_refs}
-        if visible_ids:
+        if run.frozen_evidence is not None:
+            visible_ids = {item.id for item in run.frozen_evidence.evidence}
+        elif visible_ids:
             if evidence is None:
                 evidence = self.source('sources/evidence.json')
             items = [EvidenceItem.model_validate(row) for row in evidence if row['id'] in visible_ids]
@@ -569,6 +589,7 @@ class ReplayRun(Run):
 
     def generate(self, stage, role, schema, prompt_file, payload, *, check=None, refs=None):
         request, reply = self.archive.full_reply(stage, attempt=self.replay_attempt)
+        payload, memory_metadata = self.role_memory_context(stage, payload)
         self.active_stage = stage
         refs = refs if refs is not None else LocalReferences()
         archived_context = request_context(request['prompt'])
@@ -630,7 +651,9 @@ class ReplayRun(Run):
                     output_sha256=digest(output) if output is not None else None, draft_sha256=payload.get('draft_sha256'),
                     p_refs=p_refs, e_refs=e_refs,
                     candidate_integrity=('partial' if recovery.isolated else 'full') if output is not None else None,
-                    isolated_items=recovery.isolated if output is not None else [])
+                    isolated_items=recovery.isolated if output is not None else [], **memory_metadata)
+        self.memory_violations.extend({'stage': stage, 'role': role, 'directory': f'roles/{stage}', **issue}
+                                      for issue in recovery.memory_violations)
         self.write(f'roles/{stage}/recovery.json', {'execution_kind': 'offline_replay', 'source_run': self.origin,
                     'original_reply_sha256': digest(reply), 'original_attempt': self.replay_attempt,
                     'structured_format': parsed.format, 'structured_error': parsed.error,
@@ -652,13 +675,28 @@ def run_target(input_bytes, config, *, out, stage, archive=None, continuation=Fa
             clinical_as_of = archive.execution['clinical_as_of']
         if knowledge_cutoff is None:
             knowledge_cutoff = archive.execution['knowledge_cutoff']
+    frozen = None
+    if archive and (snapshot := archive.execution.get('evidence_snapshot_sha256')):
+        frozen = FrozenEvidence(input_sha256=archive.execution['input_sha256'],
+                                clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
+                                evidence=archive.source('sources/evidence.json'), snapshot_sha256=snapshot)
     run_type = ReplayRun if replay else Run
     provider = None if replay else StageBoyue(config)
-    run = run_type(config, out, provider, input_bytes=input_bytes,
-                   clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff)
+    run = run_type(config, out, provider, input_bytes=input_bytes, frozen_evidence=frozen,
+                   clinical_as_of=clinical_as_of, knowledge_cutoff=knowledge_cutoff,
+                   strict_provider=not replay and config.model_name == MINIMAX_M4)
     run.execution_kind = 'offline_replay' if replay else 'continued' if continuation else 'component_live'
     run.active_stage = stage
     try:
+        if archive:
+            archived_mode = archive.execution.get('memory_mode', 'none')
+            archived_binding = (archived_mode, archive.execution.get('memory_pack_sha256'),
+                                archive.execution.get('case_rag_index_sha256'))
+            current_binding = (config.memory_mode, run.memory_pack.pack_sha256 if run.memory_pack else None,
+                               run.case_rag_index_sha256)
+            if (archived_binding != current_binding or archived_mode == 'audit_memory'
+                    and archive.execution['configuration'].get('memory_top_k', 5) != config.memory_top_k):
+                raise RuntimeError('archive and requested memory bindings differ')
         sequence = INITIAL_STAGES[INITIAL_STAGES.index(stage):] if continuation else (stage,)
         prepared, restored = archive.restore(run, stage, replay=replay, requested=sequence,
                                              replay_attempt=replay_attempt) if archive else (None, set())

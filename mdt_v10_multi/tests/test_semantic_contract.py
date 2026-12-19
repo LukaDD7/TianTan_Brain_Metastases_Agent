@@ -1120,7 +1120,7 @@ def test_offline_cli_binds_re_review_to_archived_drafts_and_initial_review(tmp_p
         context, _ = json.JSONDecoder().raw_decode(body['messages'][1]['content'])
         reply = fixture.reply(adapter.stage, context)
         if adapter.stage == 're_review':
-            reply = ({'edit_1': ['F001']} if body['tool_choice']['function']['name'].startswith('FieldCorrections_')
+            reply = ({'edit_1': ['F001']} if body['tool_choice']['function']['name'] == 'FieldCorrections'
                      else {'findings': [], 'resolved_finding_ids': ['F001', 'F001']})
         function = {'name': body['tool_choice']['function']['name'], 'arguments': json.dumps(reply)}
         return httpx.Response(200, json={'id': 'fixture-' + function['name'], 'model': 'synthetic',

@@ -43,10 +43,152 @@ def decode_json(value):
     return json.loads(value, object_pairs_hook=unique_object, parse_constant=invalid_constant)
 
 
+def decode_sse_chat_completions(raw_bytes):
+    """Reassemble an OpenAI-compatible SSE chat.completions stream into one standard envelope dict."""
+    text = raw_bytes.decode('utf-8') if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+    envelope = {'object': 'chat.completion'}
+    choices_by_index = {}
+    parsed_chunks = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(':') or not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == '[DONE]':
+            continue
+        chunk = decode_json(payload)
+        if not isinstance(chunk, dict):
+            raise ValueError('non-object SSE chunk')
+        parsed_chunks += 1
+        if chunk.get('error') is not None:
+            envelope['error'] = chunk['error']
+        for field in ('id', 'created', 'model', 'system_fingerprint'):
+            if chunk.get(field) is not None:
+                envelope[field] = chunk[field]
+        if isinstance(chunk.get('usage'), dict):
+            envelope['usage'] = chunk['usage']
+        raw_choices = chunk.get('choices')
+        if not isinstance(raw_choices, list):
+            continue
+        for raw_choice in raw_choices:
+            if not isinstance(raw_choice, dict):
+                continue
+            idx = raw_choice.get('index', 0)
+            acc = choices_by_index.setdefault(idx, {
+                'index': idx, 'role': None, 'content': [], 'reasoning': [], 'refusal': [],
+                'tool_calls': {}, 'function_call': None, 'finish_reason': None,
+            })
+            if raw_choice.get('finish_reason') is not None:
+                acc['finish_reason'] = raw_choice['finish_reason']
+            delta = raw_choice.get('delta')
+            if not isinstance(delta, dict):
+                continue
+            if delta.get('role') is not None:
+                acc['role'] = delta['role']
+            if isinstance(delta.get('content'), str):
+                acc['content'].append(delta['content'])
+            for rkey in ('reasoning_content', 'reasoning'):
+                if isinstance(delta.get(rkey), str):
+                    acc['reasoning'].append(delta[rkey])
+            if isinstance(delta.get('refusal'), str):
+                acc['refusal'].append(delta['refusal'])
+            if isinstance(delta.get('function_call'), dict):
+                fc = acc['function_call'] or {'name': '', 'arguments': ''}
+                if isinstance(delta['function_call'].get('name'), str):
+                    fc['name'] += delta['function_call']['name']
+                if isinstance(delta['function_call'].get('arguments'), str):
+                    fc['arguments'] += delta['function_call']['arguments']
+                acc['function_call'] = fc
+            raw_tcs = delta.get('tool_calls')
+            if isinstance(raw_tcs, list):
+                for tc in raw_tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_idx = tc.get('index', 0)
+                    tc_acc = acc['tool_calls'].setdefault(tc_idx, {
+                        'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''},
+                    })
+                    if isinstance(tc.get('id'), str) and tc['id']:
+                        tc_acc['id'] = tc['id']
+                    if isinstance(tc.get('type'), str) and tc['type']:
+                        tc_acc['type'] = tc['type']
+                    fn = tc.get('function')
+                    if isinstance(fn, dict):
+                        if isinstance(fn.get('name'), str):
+                            tc_acc['function']['name'] += fn['name']
+                        if isinstance(fn.get('arguments'), str):
+                            tc_acc['function']['arguments'] += fn['arguments']
+    if not parsed_chunks:
+        raise ValueError('empty SSE stream')
+    choices = []
+    for idx in sorted(choices_by_index):
+        acc = choices_by_index[idx]
+        msg = {'role': acc['role'] or 'assistant'}
+        if acc['content']:
+            msg['content'] = ''.join(acc['content'])
+        else:
+            msg['content'] = None
+        if acc['reasoning']:
+            msg['reasoning_content'] = ''.join(acc['reasoning'])
+        if acc['refusal']:
+            msg['refusal'] = ''.join(acc['refusal'])
+        if acc['tool_calls']:
+            msg['tool_calls'] = [acc['tool_calls'][k] for k in sorted(acc['tool_calls'])]
+        if acc['function_call'] is not None:
+            msg['function_call'] = acc['function_call']
+        choices.append({'index': idx, 'message': msg, 'finish_reason': acc['finish_reason']})
+    envelope['choices'] = choices
+    return envelope
+
+
+def decode_envelope(content, *, streamed=False):
+    """Decode either a single JSON response body or an SSE chat.completions stream."""
+    if streamed:
+        stripped = content.lstrip() if isinstance(content, (bytes, bytearray)) else str(content).lstrip().encode('utf-8')
+        if not stripped.startswith(b'{'):
+            return decode_sse_chat_completions(content)
+    return decode_json(content)
+
+
 def safe_id(value, credential=None):
     if not isinstance(value, str) or credential and credential in value:
         return None
     return value if re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', value) else None
+
+
+def body_tool_spec(body):
+    """Extract (tool_name, parameters_schema) from either Chat Completions or Responses API body."""
+    tools = body.get('tools') if isinstance(body, dict) else None
+    if not isinstance(tools, list) or not tools or not isinstance(tools[0], dict):
+        return None, None
+    first = tools[0]
+    if isinstance(first.get('function'), dict):
+        fn = first['function']
+        return fn.get('name'), fn.get('parameters')
+    return first.get('name'), first.get('parameters')
+
+
+def _is_responses_envelope(envelope):
+    return isinstance(envelope, dict) and isinstance(envelope.get('output'), list) and 'choices' not in envelope
+
+
+def assistant_text_from_envelope(envelope):
+    if not isinstance(envelope, dict):
+        return None
+    if _is_responses_envelope(envelope):
+        chunks = []
+        for item in envelope.get('output', ()):
+            if isinstance(item, dict) and item.get('type') == 'message':
+                for part in item.get('content') or ():
+                    if isinstance(part, dict) and part.get('type') in ('output_text', 'text') and isinstance(part.get('text'), str):
+                        chunks.append(part['text'])
+        if chunks:
+            return ''.join(chunks)
+        output_text = envelope.get('output_text')
+        return output_text if isinstance(output_text, str) else None
+    message, _, _ = _reply_message(envelope)
+    content = message.get('content')
+    return content if isinstance(content, str) else None
 
 
 def _reply_message(envelope):
@@ -108,8 +250,86 @@ class StructuredReply:
         return self.format in ('tool_calls', 'function_call') and self.error in ('truncated_json', 'invalid_json')
 
 
+def _responses_structured_reply(envelope, expected):
+    status = envelope.get('status')
+    incomplete = envelope.get('incomplete_details') if isinstance(envelope.get('incomplete_details'), dict) else {}
+    incomplete_reason = incomplete.get('reason')
+    if status == 'completed':
+        finish = 'stop'
+    elif status == 'incomplete' and incomplete_reason == 'max_output_tokens':
+        finish = 'length'
+    elif status == 'incomplete' and incomplete_reason == 'content_filter':
+        finish = 'content_filter'
+    elif status in (None, 'failed', 'cancelled', 'incomplete'):
+        finish = 'other' if status is not None else None
+    else:
+        finish = 'other'
+
+    calls = []
+    refused = finish == 'content_filter'
+    text_parts = []
+    for item in envelope.get('output', ()):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get('type')
+        if item_type == 'function_call':
+            calls.append(item)
+        elif item_type == 'message':
+            for part in item.get('content') or ():
+                if not isinstance(part, dict):
+                    continue
+                if part.get('type') == 'refusal' or part.get('refusal') not in (None, ''):
+                    refused = True
+                elif part.get('type') in ('output_text', 'text') and isinstance(part.get('text'), str):
+                    text_parts.append(part['text'])
+    if refused:
+        return StructuredReply(None, finish, error='refused')
+
+    content = ''.join(text_parts) if text_parts else None
+    has_calls = bool(calls)
+    json_content = isinstance(content, str) and content.lstrip().startswith(('{', '['))
+    if json_content and has_calls:
+        try:
+            competing_candidate = isinstance(decode_json(content), (dict, list))
+        except (ValueError, RecursionError):
+            competing_candidate = False
+        if competing_candidate:
+            return StructuredReply(None, finish, error='ambiguous_reply', unexpected_tool_call=True)
+
+    if has_calls:
+        if len(calls) != 1:
+            return StructuredReply(None, finish, error='unexpected_tool_call', unexpected_tool_call=True)
+        format_name = 'tool_calls'
+        name, raw = calls[0].get('name'), calls[0].get('arguments')
+        if name != expected:
+            return StructuredReply(format_name, finish, name, raw, error='unexpected_tool_call',
+                                   unexpected_tool_call=True, malformed_tool_name=(
+                                       finish in ('stop', 'tool_calls', 'function_call')
+                                       and has_tool_name_markup(expected, name)))
+    elif json_content:
+        format_name, name, raw = 'content', None, content
+    else:
+        return StructuredReply(None, finish, error='missing_candidate')
+
+    try:
+        value = decode_json(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError as exc:
+        error = 'truncated_json' if _truncated_object(raw, exc) else 'invalid_json'
+    except (ValueError, RecursionError):
+        error = 'invalid_json'
+    else:
+        if isinstance(value, dict):
+            if finish == 'stop':
+                return StructuredReply(format_name, finish, name, raw, value)
+            return StructuredReply(format_name, finish, name, raw, error='incomplete_finish')
+        error = 'invalid_json'
+    return StructuredReply(format_name, finish, name, raw, error=error)
+
+
 def structured_reply(envelope, expected):
     """Decode one response to the current POST. Leave Schema and reference binding to the caller."""
+    if _is_responses_envelope(envelope):
+        return _responses_structured_reply(envelope, expected)
     message, ambiguous, finish = _reply_message(envelope)
     calls, legacy, content = (message.get(field) for field in ('tool_calls', 'function_call', 'content'))
     has_calls = calls not in (None, [])
@@ -421,23 +641,31 @@ def retry_after(raw):
         return None
 
 
+RATE_LIMIT_MIN_BACKOFF_SECONDS = 60.0
+
+
 def backoff(number, raw):
     base = min(60, 0.25 * 2 ** min(number - 1, 8))
     return max(retry_after(raw) or 0, base + random.uniform(0, base))
 
 
-def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_capture=None, response_capture=None):
+def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_capture=None, response_capture=None,
+         auth_headers=None, provider_name='boyue'):
     call = ledger.pending
     if (call is None or call.stage != ledger.stage or call.logical_request_id != execution_id
             or not execution_id or call.transport_attempts):
         raise RuntimeError('transport requires a fresh reserved logical request')
     call.endpoint_hostname = urlsplit(endpoint).hostname
-    call.provider = 'boyue'
+    call.provider = provider_name
     call.requested_model = body['model']
     call.request_fingerprint = fingerprint(body)
     if body.get('tools'):
-        parameters = body['tools'][0]['function']['parameters']
-        call.schema_sha256 = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode()).hexdigest()
+        _, parameters = body_tool_spec(body)
+        if parameters is not None:
+            call.schema_sha256 = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode()).hexdigest()
+    headers = dict(auth_headers) if auth_headers is not None else {'Authorization': f'Bearer {api_key}'}
+    if body.get('stream') is True:
+        headers.setdefault('Accept', 'text/event-stream')
     observe = ledger.config.budget_mode == 'observe'
     deadline = min(time.monotonic() + timeout, ledger.stage_deadline)
     attempts = call.transport_attempts
@@ -517,7 +745,7 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
         token = http.observation.set((attempt, error_capture, api_key, response_capture))
         idle_token = http.inactivity.set(progress)
         try:
-            response = http.request('POST', endpoint, timeout_seconds=wire_timeout, headers={'Authorization': f'Bearer {api_key}'},
+            response = http.request('POST', endpoint, timeout_seconds=wire_timeout, headers=headers,
                                     json=body)
             if attempt.http_status is None:
                 attempt.headers(response, api_key)
@@ -567,13 +795,20 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
         if reason:
             stop(reason)
         if observe:
-            if stalled:
-                # The quiet window has elapsed. Give this POST one fresh window,
-                # preserving the original attempt's delivery and billing uncertainty.
+            if attempt.http_status == 429:
+                # Honor a full 60s sliding-window cooldown for TPM/RPM rate limits
+                # without letting the intentional pause exhaust the idle window.
+                delay = max(RATE_LIMIT_MIN_BACKOFF_SECONDS,
+                            backoff(number, attempt.response_headers.get('retry-after')))
                 progress = RetryProgress()
-            delay = progress.pause(attempt)
-            if delay is None:
-                stop('no_transport_progress')
+            else:
+                if stalled:
+                    # The quiet window has elapsed. Give this POST one fresh window,
+                    # preserving the original attempt's delivery and billing uncertainty.
+                    progress = RetryProgress()
+                delay = progress.pause(attempt)
+                if delay is None:
+                    stop('no_transport_progress')
             if delay >= ledger.retry_seconds():
                 stop('deadline')
         else:
@@ -590,3 +825,5 @@ def send(ledger, body, endpoint, api_key, execution_id, timeout, *, error_captur
             transition(call, 'OUTCOME_UNKNOWN' if any(a.outcome_unknown for a in attempts) else 'TRANSPORT_FAILED')
             checkpoint()
             raise
+        if observe and attempt.http_status == 429:
+            progress = RetryProgress()

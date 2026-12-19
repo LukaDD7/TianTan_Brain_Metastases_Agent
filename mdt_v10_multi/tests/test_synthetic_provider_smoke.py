@@ -110,7 +110,7 @@ def test_duplicate_audit_confirmation_fails_component_validation_and_preserves_s
     settings = smoke_settings()
     def duplicate(req, body, n):
         raw = valid_probe_result(body)
-        if body['tools'][0]['function']['name'].startswith('AuditorOutput_'):
+        if body['tools'][0]['function']['name'] == 'AuditorOutput':
             raw['confirmed_pharmacy_actions'] = ['A1', 'A1']
         return returned(body, raw)
     Gateway(monkeypatch, duplicate)

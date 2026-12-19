@@ -346,8 +346,11 @@ class ReviewAssessment(StrictModel):
         )
 
 
+ProviderName = Literal["azure", "boyu", "boyue", "keystar", "fake"]
+
+
 class RunConfig(StrictModel):
-    provider: Literal["boyue", "fake"] = "boyue"
+    provider: ProviderName = "boyue"
     model_name: str = "deepseek-v4-pro"
     reasoning_effort: Literal["low", "high", "max"] | None = None
     api_base: str | None = Field(default=None, exclude=True)
@@ -357,7 +360,7 @@ class RunConfig(StrictModel):
     guideline_manifest: str = "mdt_v10/guidelines.json"
     external_tools: list[Literal["pubmed", "label", "oncokb"]] = Field(default_factory=list)
     tool_timeout_seconds: float = Field(default=20.0, gt=0)
-    temperature: float = 0.0
+    temperature: float = 0.7
     request_timeout_seconds: float = Field(default=150.0, gt=0)
     wall_time_seconds: float = Field(default=600.0, gt=0)
     finalize_reserve_seconds: float = Field(default=5.0, ge=0)
@@ -371,6 +374,7 @@ class RunConfig(StrictModel):
 class TokenUsage(StrictModel):
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
     reasoning_tokens: int | None = Field(default=None, ge=0)
     text_tokens: int | None = Field(default=None, ge=0)
 
@@ -381,6 +385,7 @@ class ModelCallRecord(StrictModel):
     estimated_input_tokens: int = Field(ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
     reasoning_tokens: int | None = Field(default=None, ge=0)
     text_tokens: int | None = Field(default=None, ge=0)
     finish_reason: str | None = None

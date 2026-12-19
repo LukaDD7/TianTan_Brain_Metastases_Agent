@@ -108,7 +108,7 @@ def test_transient_fault_then_one_candidate(tmp_path, monkeypatch, fault, kind, 
     assert a.attempt_id != b.attempt_id and [a.number, b.number] == [1, 2]
     assert gateway.requests == [gateway.requests[0]] * 2
     assert call.request_fingerprint == transport.fingerprint(gateway.requests[0])
-    assert gateway.requests[0]['tools'][0]['function']['name'].endswith(call.logical_request_id)
+    assert gateway.requests[0]['tools'][0]['function']['name'] == 'ImagingAssessment'
     assert call.transport_states == ['PENDING','IN_PROGRESS','RETRYING','IN_PROGRESS','COMPLETED']
     assert a.retry_decision == 'retry' and gateway.delays == [a.retry_delay]
     assert 0.25 <= a.retry_delay <= 0.5
@@ -813,7 +813,8 @@ def test_concurrent_runs_with_shared_initial_adapter_are_isolated(tmp_path, monk
         outputs = list(pool.map(imaging, [first, second]))
     for (value, record), run in zip(outputs, (first, second), strict=True):
         assert value.assessment[0].statement == run.spans[0].text and record.execution_status == 'completed'
-        assert run.provider.responses[0]['expected_function'].endswith(run.budget.calls[0].logical_request_id)
+        assert run.provider.responses[0]['expected_function'] == 'ImagingAssessment'
+        assert run.provider.responses[0]['logical_request_id'] == run.budget.calls[0].logical_request_id
     assert first.provider is not second.provider
     assert first.budget.calls[0].logical_request_id != second.budget.calls[0].logical_request_id
 
@@ -828,3 +829,24 @@ def test_new_run_never_inherits_an_active_synthetic_error_collector(tmp_path, mo
     assert imaging(second)[0] is None
     assert captured == []
     assert imaging(first)[0] is None and captured == ['response body']
+
+
+def test_observe_http_429_enforces_60s_cooldown_and_recovers(tmp_path, monkeypatch):
+    run = fixture_run(tmp_path, budget_mode='observe', max_output_tokens=None,
+                      request_timeout_seconds=None, max_transport_retries=6)
+
+    def handle(_req, body, n):
+        if n == 1:
+            return httpx.Response(429)
+        if n == 2:
+            return httpx.Response(429, headers={'Retry-After': '10'})
+        if n == 3:
+            return httpx.Response(429, headers={'Retry-After': '75'})
+        return returned(body)
+
+    gateway = Gateway(monkeypatch, handle)
+    result, record = imaging(run)
+    assert result and record.transport_status == 'COMPLETED'
+    assert len(gateway.requests) == 4
+    assert gateway.delays == [60.0, 60.0, 75.0]
+

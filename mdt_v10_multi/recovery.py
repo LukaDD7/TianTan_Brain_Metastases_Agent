@@ -40,7 +40,8 @@ def _json_object_without_duplicate_keys(pairs):
     return value
 
 
-from .validation import (LocalError, MOLECULAR_RESULT_RUNTIME_FIELDS, MOLECULAR_STATUS_TEXT, Problem,
+from .validation import (LocalError, MemoryReferenceError, MOLECULAR_RESULT_RUNTIME_FIELDS,
+                         MOLECULAR_STATUS_TEXT, Problem, memory_reference_paths,
                          action_reason_problem, bind_molecular_result_excerpt, decision_content_problem,
                          dependent_edit_problem, disposition_problems, location, molecular_result_problems,
                          pharmacy_check_problems, task_problems)
@@ -332,6 +333,7 @@ class CandidateRecovery:
         self.final_fields = []
         self.isolated = []
         self.attempts = []
+        self.memory_violations = []
         self.patch_error = None
         self.before_request = before_request
         self.repair = None
@@ -803,6 +805,7 @@ class CandidateRecovery:
             self.accepted_input = typed
             return final
         semantic = self._semantic_input(candidate)
+        self.validate_memory_references(semantic)
         wire = self.contract.schema
         slots = {p:(t,v) for p,t,v in typed_locations(wire, semantic, check_shape=True,
                                                      repair_sources=self.revision_scope is not None)}
@@ -1010,6 +1013,19 @@ class CandidateRecovery:
             result.append(replace(issue, path=path, annotation=annotation))
         return result
 
+    def validate_memory_references(self, value, *, repair=None):
+        if self.stage not in (*ClinicalRoles, 'orchestrator', 'revise', 'pharmacy_delta', 'evidence_auditor', 're_review'):
+            return
+        exempt = ()
+        if 'memory_overtriggered_ids' in self.schema.model_fields:
+            exempt = ('memory_overtriggered_ids',) if repair is None else tuple(
+                f'edit_{i}' for i, issue in enumerate(repair.issues, 1) if issue.path == ('memory_overtriggered_ids',))
+        if paths := memory_reference_paths(value, exempt_fields=exempt):
+            issue = {'category': 'memory_ebm_violation', 'paths': [list(path) for path in paths],
+                     'submission': len(self.attempts)}
+            self.memory_violations.append(issue)
+            raise MemoryReferenceError(paths)
+
     def submit(self, raw, *, repair=None, last=False, expanded=False):
         if repair is not None and repair is not self.repair:
             raise OutputValidationError('field repair does not belong to this request and candidate')
@@ -1035,11 +1051,13 @@ class CandidateRecovery:
                 self.submitted = deepcopy(raw)
                 self.original_candidate = None
                 self.applied_repair_paths.clear()
+            self.validate_memory_references(raw, repair=repair)
             check_submission_identity(raw)
             if 'role' in raw and (repair or self.stage not in ClinicalRoles or raw['role'] != self.stage):
                 raise OutputValidationError('wrong role for this submission')
             if self.revision_scope is not None and not repair and not expanded:
                 raw = self.revision_scope.expand(raw, self.contract.schema)
+                self.validate_memory_references(raw)
             if not repair and not expanded:
                 self.original_candidate = deepcopy(raw) if self.revision_scope is not None else self.submitted
             raw, removed = self._deduplicate_sources(repair.schema if repair else self.contract.schema, raw)
@@ -1058,6 +1076,7 @@ class CandidateRecovery:
                     self.patch_error = ' | '.join(f"{location(e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False))
                     candidate = repair.valid_edits(raw)
             if repair:
+                self.validate_memory_references(candidate)
                 if not semantic_chair:
                     self.contract.validate_sources(candidate, check_duplicates=False)
                 if self.guard:
@@ -1078,6 +1097,7 @@ class CandidateRecovery:
             self.merged = candidate
             try:
                 result = self._validated(candidate)
+                self.validate_memory_references(result)
             except LocalError as exc:
                 self.detected = list(exc.problems)
                 if not last:
@@ -1096,11 +1116,14 @@ class CandidateRecovery:
                 if not last or not exc.problems or not all(p.isolate for p in exc.problems):
                     raise
                 result = self._isolate(candidate, exc.problems)
+                self.validate_memory_references(result)
             else:
                 self.final_fields = list(leaf_paths(self._semantic_input(candidate)))
         except (OutputValidationError, ValidationError) as exc:
+            if isinstance(exc, MemoryReferenceError):
+                record['detected_problems'] = [self.memory_violations[-1]]
             record['rejection_reason'] = str(exc)
-            if not self.detected:
+            if not self.detected and not record['detected_problems']:
                 record['detected_problems'] = [{'category': 'submission', 'reason': str(exc), 'allowed_fields': []}]
             raise
         else:
@@ -1150,6 +1173,7 @@ class CandidateRecovery:
             value = arguments
         if not isinstance(value, dict):
             raise OutputValidationError('patch arguments must be an object')
+        self.validate_memory_references(value, repair=self.repair)
         check_submission_identity(value)
         self.contract.validate_sources(value)
         if value.keys() - self.repair.schema.model_fields.keys():
