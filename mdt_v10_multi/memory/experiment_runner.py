@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 from contextlib import contextmanager
@@ -101,7 +102,7 @@ def experiment_context(manifest_path, case_dir, evidence_dir, pack_path, index_p
 
 def run_experiment(*, manifest, case_dir, evidence_dir, pack, index, out, resume,
                    provider='boyue', model_name=MINIMAX_M4, reasoning_effort='low',
-                   request_timeout_seconds=480, max_transport_retries=0):
+                   request_timeout_seconds=480, max_transport_retries=0, workers=1):
     route = {'provider': provider, 'model_name': model_name, 'reasoning_effort': reasoning_effort,
              'request_timeout_seconds': request_timeout_seconds, 'max_transport_retries': max_transport_retries}
     plan, memory, rag, cases = experiment_context(manifest, case_dir, evidence_dir, pack, index, **route)
@@ -113,14 +114,25 @@ def run_experiment(*, manifest, case_dir, evidence_dir, pack, index, out, resume
             require(not any(out.glob('*/*/*/execution.json')), 'study directories already exist without a manifest')
             write_json(plan_path, plan)
         runs = {arm: [] for arm in ARMS}
-        for case, patient, snapshot in cases:
-            for arm in ARMS:
-                checked = run_job(out / case.case_id / arm, case=case, patient=patient, snapshot=snapshot,
-                                  config=arm_config(arm, pack, index, **route),
-                                  pack=memory if arm == ARMS[4] else None,
-                                  rag_index=rag if arm == ARMS[3] else None,
-                                  single=arm == ARMS[0], blind=True, resume=resume)
-                runs[arm].append(checked)
+        workers = max(1, workers)
+        # Run arm-major so concurrent workers share identical arm-level prompts/tools for provider prompt caching.
+        for arm in ARMS:
+            cfg = arm_config(arm, pack, index, **route)
+            arm_pack = memory if arm == ARMS[4] else None
+            arm_rag = rag if arm == ARMS[3] else None
+            is_single = arm == ARMS[0]
+            if workers > 1 and len(cases) > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(run_job, out / case.case_id / arm, case=case, patient=patient,
+                                           snapshot=snapshot, config=cfg, pack=arm_pack, rag_index=arm_rag,
+                                           single=is_single, blind=True, resume=resume)
+                               for case, patient, snapshot in cases]
+                    runs[arm] = [future.result() for future in futures]
+            else:
+                runs[arm] = [run_job(out / case.case_id / arm, case=case, patient=patient, snapshot=snapshot,
+                                     config=cfg, pack=arm_pack, rag_index=arm_rag,
+                                     single=is_single, blind=True, resume=resume)
+                             for case, patient, snapshot in cases]
         metrics = experiment_metrics(runs)
         write_json(out / 'experiment_results.json', metrics)
     return metrics
@@ -177,6 +189,7 @@ def main(argv=None):
     parser.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
     parser.add_argument('--request-timeout-seconds', type=float, default=480)
     parser.add_argument('--max-transport-retries', type=int, default=6)
+    parser.add_argument('--workers', type=int, default=1)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--test-count', type=int, default=15)
@@ -197,7 +210,7 @@ def main(argv=None):
                                 pack=args.memory_pack, index=args.case_rag_index, out=args.out, resume=args.resume,
                                 provider=args.provider, model_name=args.model, reasoning_effort=args.reasoning_effort,
                                 request_timeout_seconds=args.request_timeout_seconds,
-                                max_transport_retries=args.max_transport_retries)
+                                max_transport_retries=args.max_transport_retries, workers=max(1, args.workers))
     print(json.dumps(result, indent=2))
     return 0
 

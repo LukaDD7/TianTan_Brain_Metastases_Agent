@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 from collections import Counter, defaultdict
@@ -551,7 +552,7 @@ def _parent_val_runs(parent_pack_path, parent, validation, route):
 def run_round(*, round_number, out, manifest=None, case_dir=None, evidence_dir=None, dev_runs=None, val_baseline=None,
               distiller_fn=None, val_replay_fn=None, parent_pack=None, dry_run=False,
               provider='boyue', model_name=MINIMAX_M4, reasoning_effort='low',
-              request_timeout_seconds=480, max_transport_retries=0):
+              request_timeout_seconds=480, max_transport_retries=0, workers=1):
     if dry_run:
         return dry_budget()
     if not callable(distiller_fn) or not callable(val_replay_fn):
@@ -601,9 +602,17 @@ def run_round(*, round_number, out, manifest=None, case_dir=None, evidence_dir=N
                 pack_path = directory / 'candidate_memory_pack.json'
                 write_json(pack_path, pack)
                 replays = directory / 'val_gate_replay'
-                for case, patient, snapshot in validation:
-                    val_replay_fn(replays / case.case_id, case=case, patient=patient, snapshot=snapshot,
-                                  pack_path=pack_path, pack=pack)
+                if workers > 1 and len(validation) > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(val_replay_fn, replays / case.case_id, case=case, patient=patient,
+                                               snapshot=snapshot, pack_path=pack_path, pack=pack)
+                                   for case, patient, snapshot in validation]
+                        for future in futures:
+                            future.result()
+                else:
+                    for case, patient, snapshot in validation:
+                        val_replay_fn(replays / case.case_id, case=case, patient=patient, snapshot=snapshot,
+                                      pack_path=pack_path, pack=pack)
                 checked = study_runs(replays, validation, memory_mode='audit_memory', pack=pack, **route)
                 no_reused_dispatches([*original, *baseline, *checked])
                 require(not any(distiller_posts & run.completed_posts for run in checked),
@@ -741,8 +750,16 @@ def run_baseline(args):
             require(args.resume and read_json(manifest) == plan, 'baseline inputs changed or --resume is absent')
         else:
             write_json(manifest, plan)
-        results = [run_job(args.out / case.case_id, case=case, patient=patient, snapshot=snapshot,
-                           config=config, resume=args.resume) for case, patient, snapshot in cases]
+        workers = max(1, getattr(args, 'workers', 1))
+        if workers > 1 and len(cases) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_job, args.out / case.case_id, case=case, patient=patient,
+                                       snapshot=snapshot, config=config, resume=args.resume)
+                           for case, patient, snapshot in cases]
+                results = [future.result() for future in futures]
+        else:
+            results = [run_job(args.out / case.case_id, case=case, patient=patient, snapshot=snapshot,
+                               config=config, resume=args.resume) for case, patient, snapshot in cases]
         no_reused_dispatches(results)
         metrics = summarize_runs(results)
         write_json(args.out / 'baseline_results.json', metrics)
@@ -804,6 +821,7 @@ def main(argv=None):
         live_cmd.add_argument('--reasoning-effort', choices=('low', 'high', 'max'), default='low')
         live_cmd.add_argument('--request-timeout-seconds', type=float, default=480)
         live_cmd.add_argument('--max-transport-retries', type=int, default=6)
+        live_cmd.add_argument('--workers', type=int, default=1)
     verify = subs.add_parser('verify-memory-run')
     verify.add_argument('--strict', action='store_true', required=True)
     verify.add_argument('--root', type=Path, required=True)
@@ -848,7 +866,8 @@ def main(argv=None):
         replay_fn = lambda directory, **kw: real_val_replay(directory, **kw, **route)
         result = run_round(round_number=args.round, out=args.out, manifest=args.manifest, case_dir=args.case_dir,
                            evidence_dir=args.evidence_dir, dev_runs=args.dev_runs, val_baseline=args.val_baseline,
-                           parent_pack=args.parent_pack, distiller_fn=distiller, val_replay_fn=replay_fn, **route)
+                           parent_pack=args.parent_pack, distiller_fn=distiller, val_replay_fn=replay_fn,
+                           workers=max(1, args.workers), **route)
     print(json.dumps(result, indent=2))
     return 0
 
