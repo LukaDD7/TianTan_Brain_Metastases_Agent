@@ -1,5 +1,7 @@
 # TianTan Brain Metastases MDT Agent
 
+> **V10.3 研究总方案与文档索引**：完整四支柱顶刊协议、防泄漏队列重构、6 大临床安全桶、开发线启动清单及临床 Reader Study SOP 均已归档索引于 [`docs/INDEX.md`](docs/INDEX.md)。
+
 > **V10 minimal rebuild (M0):** the current branch provides `mdt_v10/`, an
 > independent sequential reference pipeline. It is tested only with synthetic
 > inputs and fake providers; no live model, real retrieval, or clinical validation
