@@ -552,7 +552,7 @@ def _parent_val_runs(parent_pack_path, parent, validation, route):
 def run_round(*, round_number, out, manifest=None, case_dir=None, evidence_dir=None, dev_runs=None, val_baseline=None,
               distiller_fn=None, val_replay_fn=None, parent_pack=None, dry_run=False,
               provider='boyue', model_name=MINIMAX_M4, reasoning_effort='low',
-              request_timeout_seconds=480, max_transport_retries=0, workers=1):
+              request_timeout_seconds=480, max_transport_retries=0, workers=1, allow_mixed_dev_provider=False):
     if dry_run:
         return dry_budget()
     if not callable(distiller_fn) or not callable(val_replay_fn):
@@ -566,14 +566,15 @@ def run_round(*, round_number, out, manifest=None, case_dir=None, evidence_dir=N
     directory = out / f'round_{round_number}'
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     receipt = {'round': round_number, 'manifest_sha256': cohort.manifest_sha256,
-               'parent_pack_sha256': parent.pack_sha256 if parent else None, **route}
+               'parent_pack_sha256': parent.pack_sha256 if parent else None, **route,
+               **({'allow_mixed_dev_provider': True} if allow_mixed_dev_provider else {})}
     write_json(directory / 'round_input.json', {**receipt, 'manifest': str(manifest.resolve()),
                'case_dir': str(case_dir.resolve()), 'evidence_dir': str(evidence_dir.resolve()),
                'val_baseline': str(val_baseline.resolve()), 'dev_runs': str(dev_runs.resolve()),
                'parent_pack': str(parent_pack.resolve()) if parent_pack else None})
     try:
         dev = study_cases(cohort, 'DEV_EVOLUTION', case_dir, evidence_dir)
-        original = study_runs(dev_runs, dev, **route)
+        original = study_runs(dev_runs, dev, allow_mixed_provider=allow_mixed_dev_provider, **route)
         no_reused_dispatches(original)
         clusters = extract_defects(original)
         receipt['material_findings'] = sum(map(len, clusters.values()))
@@ -671,7 +672,8 @@ def verify_round(directory):
     require(plan['parent_pack_sha256'] == receipt['parent_pack_sha256'] == (parent.pack_sha256 if parent else None),
             'candidate pack parent changed')
     dev = study_cases(cohort, 'DEV_EVOLUTION', Path(plan['case_dir']), Path(plan['evidence_dir']))
-    original = study_runs(Path(plan['dev_runs']), dev, **route)
+    original = study_runs(Path(plan['dev_runs']), dev,
+                          allow_mixed_provider=bool(plan.get('allow_mixed_dev_provider')), **route)
     no_reused_dispatches(original)
     clusters = extract_defects(original)
     require(receipt['material_findings'] == sum(map(len, clusters.values())),
@@ -815,6 +817,7 @@ def main(argv=None):
         round_parser.add_argument('--' + name, type=Path)
     round_parser.add_argument('--dry-run', action='store_true')
     round_parser.add_argument('--distiller-clusters', type=int, default=8)
+    round_parser.add_argument('--allow-mixed-dev-provider', action='store_true')
     for live_cmd in (baseline, round_parser):
         live_cmd.add_argument('--provider', choices=sorted(LIVE_PROVIDERS), default='boyue')
         live_cmd.add_argument('--model', default=MINIMAX_M4)
@@ -867,7 +870,8 @@ def main(argv=None):
         result = run_round(round_number=args.round, out=args.out, manifest=args.manifest, case_dir=args.case_dir,
                            evidence_dir=args.evidence_dir, dev_runs=args.dev_runs, val_baseline=args.val_baseline,
                            parent_pack=args.parent_pack, distiller_fn=distiller, val_replay_fn=replay_fn,
-                           workers=max(1, args.workers), **route)
+                           workers=max(1, args.workers),
+                           allow_mixed_dev_provider=args.allow_mixed_dev_provider, **route)
     print(json.dumps(result, indent=2))
     return 0
 

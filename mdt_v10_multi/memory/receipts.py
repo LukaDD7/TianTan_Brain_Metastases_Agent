@@ -110,7 +110,8 @@ def load_run_paths(root, cases):
 class StudyRun:
     def __init__(self, path, *, case, patient, snapshot, memory_mode='none', pack=None, rag_index=None,
                  disable_auditor=False, single=False, blind=False, provider='boyue', model_name=MINIMAX_M4,
-                 reasoning_effort='low', request_timeout_seconds=480, max_transport_retries=0):
+                 reasoning_effort='low', request_timeout_seconds=480, max_transport_retries=0,
+                 allow_mixed_provider=False):
         self.archive = RunArchive(path)
         self.execution = data = self.archive.execution
         self.case = case
@@ -131,13 +132,16 @@ class StudyRun:
                 and data['execution_kind'] == 'fresh' and data.get('origin') is None
                 and data['finished_at'] and data['status'] in FINAL_STATUSES,
                 'study requires a final fresh run paired with the assigned original input')
-        require(provider in LIVE_PROVIDERS and config.get('provider') == provider
+        actual_provider = config.get('provider')
+        provider_ok = (actual_provider in LIVE_PROVIDERS) if allow_mixed_provider else (actual_provider == provider)
+        require(provider in LIVE_PROVIDERS and provider_ok
                 and same_model(data.get('model_name'), model_name)
                 and same_model(data.get('auditor_model_name'), model_name)
                 and same_model(config.get('model_name'), model_name)
                 and (config.get('auditor_model_name') is None or same_model(config.get('auditor_model_name'), model_name)),
                 f'study requires the exact {model_name} ({provider}) route throughout')
-        expected_config = study_config(mode=memory_mode, disable_auditor=disable_auditor, provider=provider,
+        expected_config = study_config(mode=memory_mode, disable_auditor=disable_auditor,
+                                       provider=actual_provider if allow_mixed_provider else provider,
                                        model_name=model_name, reasoning_effort=reasoning_effort,
                                        request_timeout_seconds=request_timeout_seconds,
                                        max_transport_retries=max_transport_retries)
