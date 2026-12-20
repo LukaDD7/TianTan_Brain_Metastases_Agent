@@ -59,7 +59,10 @@ LABELED_NAME_RE = re.compile(
     r"((?:患者姓名|姓名|联系人|家属姓名)\s*[:：]\s*)([\u4e00-\u9fff·]{2,6})"
 )
 DOCTOR_NAME_IN_TITLE_RE = re.compile(
-    r"[\u4e00-\u9fff]{1,4}(?=(?:主任医师|副主任医师|主治医师|住院医师|医师|教授))"
+    r"[\u4e00-\u9fff]{1,4}(?=(?:主任医师|副主任医师|主治医师|住院医师|医师|教授|主任(?![医师科])))"
+)
+DOCTOR_NAME_AFTER_COLON_RE = re.compile(
+    r"((?:主任医师|副主任医师|主治医师|住院医师|管床医师|主诊医师|记录医师|签字医师|医师|医生签名|医师签名)[ \t]*[:：][ \t]*)([\u4e00-\u9fff]{2,4})(?=[ \t,;，；。\n]|$)"
 )
 MULTI_DOC_TOKEN_RE = re.compile(r"(?:\[医师\])+")
 ADDRESS_RE = re.compile(
@@ -79,6 +82,11 @@ POST_DECISION_DOC_KEYWORDS = (
     "知情同意", "同意书", "死亡", "谈话记录", "授权委托", "自费", "输血", "病理报告",
     "查房记录", "日常病程", "阶段小结",
 )
+PRIOR_VISIT_EXCLUDED_KEYWORDS = (
+    "FirstPage", "病案首页", "术前讨论", "术前小结", "伽马刀-术前讨论", "伽玛刀-术前讨论",
+    "手术安全核查", "手术风险评估", "手术护理", "知情同意", "同意书", "谈话记录",
+    "授权委托", "自费", "输血", "查房记录", "日常病程", "阶段小结", "术后日常病程",
+)
 PRE_DECISION_DOC_KEYWORDS = (
     "入院记录", "住院记录", "首次病程", "会诊", "转入记录", "腰椎穿刺", "腰穿",
 )
@@ -87,9 +95,45 @@ ACTUAL_PROCEDURE_CUTOFF_RE = re.compile(
 )
 ADMISSION_NOTE_RE = re.compile(r"入院记录|住院记录|首次病程|转入记录")
 POST_OP_TEXT_LEAK_RE = re.compile(r"术后第\d+天|术后切口|开颅术后第|术后查房")
-PLAN_LINE_REDACT_RE = re.compile(
-    r"(?m)^[^\n]*(?:拟(?:明日|于明日|近期|择期|全麻下行|局麻下行)[^\n]*(?:手术|切除|伽[马玛]刀|活检)|完善术前准备[^\n]*手术|限期手术治疗|提交术前讨论|交待手术风险)[^\n]*$"
+
+# Index-visit strict cross-sectional anti-leakage redaction (blinds treatment intent & ward label)
+TREATMENT_PLAN_BLOCK_RE = re.compile(
+    r"(?:初步)?(?:诊疗计划|治疗计划|治疗方案|处理意见)\s*[:：][\s\S]*?(?=(?:\n\s*(?:医生签名|医师签名|记录医师|上级医师|住院医师|主治医师|签字|===))|\Z)"
 )
+WARD_LINE_REDACT_RE = re.compile(
+    r"((?:科别|科室|病区|入院科室|入院病区)\s*[:：]\s*)([^\n\r\t]{1,30})"
+)
+SURG_INTENT_NEUTRALIZE_PATTERNS = [
+    (re.compile(r"(?:为求|欲行|为行|拟行|拟于近期行|拟|要求)(?:进一步)?手术(?:治疗)?"), "为求进一步诊治"),
+    (re.compile(r"建议(?:行)?(?:外科)?手术(?:治疗)?(?:切除病变)?"), "建议进一步专科评估"),
+    (re.compile(r"(?:就诊于|来)(?:我院)?(?:神经外科|神外|伽[马玛]刀科|肿瘤内科)(?:门诊)?"), "就诊于我院门诊"),
+    (re.compile(r"(?:收入|收住)(?:我科|我病区|神经外科(?:肿瘤)?(?:病区|病房)?|神外(?:肿瘤)?|伽[马玛]刀(?:科|病区)?|肿瘤内科)"), "收住院"),
+    (re.compile(r"(?:完善|行)(?:相关|必要|常规)?术前(?:必要|常规|相关|化验)?(?:检查|准备)"), "[术前计划信息已盲法遮蔽]"),
+    (re.compile(r"未见明确手术禁忌"), "[术前评估信息已盲法遮蔽]"),
+    (re.compile(r"(?:择期|限期|拟行|拟于[^\n，。；]{0,12}行)[^\n，。；]{0,16}(?:手术|切除术?|开颅|伽[马玛]刀|活检|放疗|化疗)"), "[术前计划信息已盲法遮蔽]"),
+    (re.compile(r"(?:有|具备|存在|评估)手术指征"), "[术前计划信息已盲法遮蔽]"),
+    (re.compile(r"术后可能出现[^\n。；]*"), "[术前谈话信息已盲法遮蔽]"),
+    (re.compile(r"(?:提交术前讨论|交待手术风险|全麻下行[^\n，。；]{0,20})"), "[术前计划信息已盲法遮蔽]"),
+]
+
+
+def neutralize_doc_title(doc_title: str, is_index_visit: bool) -> str:
+    """Remove department-specific suffixes from admission note titles to prevent specialty priming."""
+    if is_index_visit:
+        if "入院记录" in doc_title or "住院记录" in doc_title:
+            return "入院记录"
+        if "首次病程" in doc_title:
+            return "首次病程记录"
+    return re.sub(r"[-－—](?:神经外科[^\s]*|神外[^\s]*|神经肿瘤[^\s]*|伽[马玛]刀[^\s]*|肿瘤内科[^\s]*)", "", doc_title)
+
+
+def blind_index_visit_text(text: str) -> str:
+    """Strip index-visit treatment plan blocks, ward headers, and surgical-intent phrasing."""
+    s = TREATMENT_PLAN_BLOCK_RE.sub("诊疗计划：[当次诊疗计划已盲法遮蔽]", text)
+    s = WARD_LINE_REDACT_RE.sub(r"\1[科室已盲法遮蔽]", s)
+    for rx, repl in SURG_INTENT_NEUTRALIZE_PATTERNS:
+        s = rx.sub(repl, s)
+    return s
 
 
 def decode_zip_name(info: zipfile.ZipInfo) -> str:
@@ -198,8 +242,9 @@ def desensitize_clinical_text(
     for oid in outp_ids:
         if oid and len(oid) >= 4:
             s = re.sub(rf"(?<!\d){re.escape(oid)}(?!\d)", "[门诊号]", s)
-    # 3. Mask attending physician names attached to titles
+    # 3. Mask attending physician names attached to titles (both prefix and colon-suffix)
     s = DOCTOR_NAME_IN_TITLE_RE.sub("[医师]", s)
+    s = DOCTOR_NAME_AFTER_COLON_RE.sub(r"\1[医师]", s)
     s = MULTI_DOC_TOKEN_RE.sub("[医师]", s)
     # 4. Residual check
     issues: List[str] = []
@@ -556,7 +601,13 @@ def run_ingestion(
                     if ddate is not None and ddate > as_of_date:
                         held_out_docs.append(doc_obj)
                     elif vnum < idx_v:
-                        input_docs.append(doc_obj)
+                        # Prior hospitalizations: retain clinical history, drop pre-op conference/admin noise
+                        if any(k in dmeta["doc_title"] for k in PRIOR_VISIT_EXCLUDED_KEYWORDS):
+                            held_out_docs.append(doc_obj)
+                        else:
+                            doc_obj["doc_title"] = neutralize_doc_title(doc_obj["doc_title"], is_index_visit=False)
+                            doc_obj["visit_role"] = "prior_history"
+                            input_docs.append(doc_obj)
                     elif vnum == idx_v:
                         if dmeta["timing_bucket"] != "pre_decision_allowed":
                             held_out_docs.append(doc_obj)
@@ -568,13 +619,17 @@ def run_ingestion(
                                 held_out_docs.append(doc_obj)
                             elif surgery_cutoff_date is not None and surgery_cutoff_date == idx_date:
                                 if (ddate is None or ddate == idx_date) and is_adm_note:
-                                    doc_obj["text"] = PLAN_LINE_REDACT_RE.sub("[术前诊疗计划已盲法遮蔽]", doc_obj["text"])
+                                    doc_obj["doc_title"] = neutralize_doc_title(doc_obj["doc_title"], is_index_visit=True)
+                                    doc_obj["text"] = blind_index_visit_text(doc_obj["text"])
+                                    doc_obj["visit_role"] = "index_visit"
                                     input_docs.append(doc_obj)
                                 else:
                                     held_out_docs.append(doc_obj)
                             else:
                                 if ddate is None or ddate <= as_of_date:
-                                    doc_obj["text"] = PLAN_LINE_REDACT_RE.sub("[术前诊疗计划已盲法遮蔽]", doc_obj["text"])
+                                    doc_obj["doc_title"] = neutralize_doc_title(doc_obj["doc_title"], is_index_visit=True)
+                                    doc_obj["text"] = blind_index_visit_text(doc_obj["text"])
+                                    doc_obj["visit_role"] = "index_visit"
                                     input_docs.append(doc_obj)
                                 else:
                                     held_out_docs.append(doc_obj)
@@ -639,17 +694,17 @@ def run_ingestion(
             cdir.mkdir(parents=True, exist_ok=True)
             (cdir / "mdt_input.json").write_bytes(payload_bytes)
 
-            # Also render a clean UTF-8 .txt clinical brief compatible with mdt_v10_multi & V10.2 cohort.py
+            # Also render a clean UTF-8 .txt clinical brief (NO specialty/department leakage header)
             txt_parts = [
                 f"病例编号：{anon_id}",
-                f"入院日期：{idx_date}",
+                f"就诊日期：{idx_date}",
                 f"临床决策基准日期（clinical_as_of）：{as_of_date}",
-                f"来源科室：{', '.join(cand['sources'])}",
                 "",
                 "=== 一、决策前临床病历记录 ===",
             ]
             for d in input_docs:
-                txt_parts.append(f"\n--- [Visit {d['visit']} | {d['doc_date'] or '日期未明'} | {d['doc_title']}] ---\n{d['text']}")
+                role_tag = "既往病史" if d.get("visit_role") == "prior_history" else "当次就诊"
+                txt_parts.append(f"\n--- [{role_tag} Visit {d['visit']} | {d['doc_date'] or '日期未明'} | {d['doc_title']}] ---\n{d['text']}")
             txt_parts.append("\n=== 二、决策前影像及辅助检查报告 ===")
             for r in sorted(deid_pre_img, key=lambda x: x["date"] or ""):
                 txt_parts.append(f"\n--- [影像检查 | {r['date'] or '日期未明'} | {r['source_folder_type']}] ---\n{r['text']}")
