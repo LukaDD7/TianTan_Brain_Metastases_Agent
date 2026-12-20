@@ -1008,3 +1008,129 @@ def test_prompt_caching_stable_tool_name_and_cached_tokens_tracking(monkeypatch)
     assert summary['confirmed_cached_tokens'] == 2560
     assert summary['cache_hit_rate'] == pytest.approx(2560 / 3000)
 
+
+def test_compact_schema_orders_static_fields_before_dynamic_enums():
+    from mdt_v10_multi.budget import _compact_schema
+
+    schema = {
+        '$defs': {
+            'PatientSource': {'enum': ['P0001', 'P0002'], 'type': 'string'},
+            'AssessmentItem': {
+                'properties': {'statement': {'type': 'string'}},
+                'required': ['statement'],
+                'type': 'object',
+            },
+            'ExternalSource': {'const': 'E0001', 'type': 'string'},
+        },
+        'properties': {'assessment': {'items': {'$ref': '#/$defs/AssessmentItem'}, 'type': 'array'}},
+        'required': ['assessment'],
+        'type': 'object',
+    }
+    original = json.loads(json.dumps(schema))
+    _compact_schema(schema)
+    assert schema == original  # Python dict equality stays intact for receipts.py
+    keys = list(schema.keys())
+    assert keys[-1] == '$defs'
+    def_keys = list(schema['$defs'].keys())
+    assert def_keys.index('AssessmentItem') < def_keys.index('PatientSource')
+    assert def_keys.index('AssessmentItem') < def_keys.index('ExternalSource')
+
+
+def test_recovery_unwraps_imaging_specialty_details_string_and_reports_extra_keys():
+    from mdt_v10.llm import OutputValidationError
+    from mdt_v10_multi.interface import LocalReferences
+    from mdt_v10_multi.models import ImagingAssessment
+    from mdt_v10_multi.recovery import CandidateRecovery
+
+    payload = {
+        'clinical_as_of': None, 'knowledge_cutoff': None,
+        'patient_spans': [{'id': 'P0001', 'text': '头颅MRI示右额叶占位 2.5cm，伴水肿。'}],
+        'evidence': [],
+    }
+    recovery = CandidateRecovery('imaging', ImagingAssessment, LocalReferences(), payload, focused=True)
+    details_str = json.dumps({
+        'lesions': [{
+            'statement': '右额叶占位 2.5cm，伴水肿。',
+            'p_refs': ['P0001'],
+            'location': '右额叶',
+            'imaging_appearance': '占位伴水肿',
+        }]
+    }, ensure_ascii=False)
+    valid = {
+        'applicability': 'applicable',
+        'assessment': [{'statement': '右额叶占位伴水肿。', 'p_refs': ['P0001']}],
+        'specialty_details': details_str,
+    }
+    out = recovery.submit(valid)
+    assert out.specialty_details.lesions[0].location == '右额叶'
+    assert recovery.normalizations and recovery.normalizations[0]['operation'] == 'json_object_string_to_schema_object'
+
+    # Extra key inside JSON-string specialty_details must NOT silently unwrap
+    bad_str = json.dumps({'lesions': [], 'extraBogusKey': 1})
+    with pytest.raises(LocalError):
+        recovery.submit({**valid, 'specialty_details': bad_str})
+
+    # Unexpected key in candidate object must report exact path and key name
+    bad_extra = {**valid, 'specialty_details': {'lesions': []}, 'limit': ['typo']}
+    with pytest.raises(OutputValidationError, match=r'unexpected object or fields.*unexpected keys limit'):
+        recovery.submit(bad_extra)
+
+
+def test_episode_date_problem_forbids_inferred_relative_dates():
+    from mdt_v10_multi.semantic import treatment_episode_problems
+
+    specialist = {
+        'specialty_details': {
+            'episodes': [{
+                'components': [{'name': 'osimertinib'}],
+                'administration_dates_as_reported': ['2022-01-05'],
+                'p_refs': ['P0001'],
+            }]
+        }
+    }
+    spans = [{'id': 'P0001', 'text': '昨日入院后给予奥希替尼治疗。'}]
+    problems = list(treatment_episode_problems(specialist, spans, focused=True))
+    assert len(problems) == 1
+    assert problems[0].reason.startswith('Copy the administration dates as written')
+    assert 'Do not infer calendar dates from relative expressions' in problems[0].reason
+    assert 'use []' in problems[0].reason
+
+
+def test_large_vocabulary_uses_wire_pattern_with_strict_local_literal():
+    from mdt_v10_multi.budget import _compact_schema
+    from mdt_v10_multi.contract import MAX_WIRE_ENUM_VALUES, RequestContract
+    from mdt_v10_multi.interface import LocalReferences
+
+    # Case 1: > MAX_WIRE_ENUM_VALUES (e.g. 950 spans) -> wire schema uses pattern, local Pydantic stays exact Literal
+    large_spans = [{'id': f'P{i:04d}', 'text': f'line {i}'} for i in range(1, MAX_WIRE_ENUM_VALUES + 51)]
+    payload_large = {'clinical_as_of': None, 'knowledge_cutoff': None, 'patient_spans': large_spans, 'evidence': []}
+    contract_large = RequestContract('prepare', Preparation, LocalReferences(), payload_large, focused=True)
+    schema_large = contract_large.schema.model_json_schema()
+    _compact_schema(schema_large)
+    ps_def = schema_large['$defs']['PatientSource']
+    assert 'enum' not in ps_def
+    assert ps_def['type'] == 'string' and ps_def['pattern'] == r'^P\d{4,}$'
+    def_keys = list(schema_large['$defs'].keys())
+    assert def_keys.index('PatientFinding') < def_keys.index('PatientSource')
+
+    base_ok = {
+        'patient_findings': [{'statement': '有明确依据。', 'p_refs': ['P0001', f'P{MAX_WIRE_ENUM_VALUES + 50:04d}']}],
+        'actual_medications': [], 'evidence_tasks': [], 'decision_gaps': [], 'limitations': [],
+        'medication_coverage': 'no_relevant_exposure',
+    }
+    parsed = contract_large.schema.model_validate(base_ok)
+    assert parsed.patient_findings[0].p_refs == ['P0001', f'P{MAX_WIRE_ENUM_VALUES + 50:04d}']
+
+    # Out-of-range P-ref matching regex MUST still be rejected locally by Pydantic Literal
+    bad = {**base_ok, 'patient_findings': [{'statement': '越界引用。', 'p_refs': ['P9999']}]}
+    with pytest.raises(ValidationError):
+        contract_large.schema.model_validate(bad)
+
+    # Case 2: <= MAX_WIRE_ENUM_VALUES -> wire schema retains exact enum
+    small_spans = [{'id': f'P{i:04d}', 'text': f'line {i}'} for i in range(1, 11)]
+    payload_small = {'clinical_as_of': None, 'knowledge_cutoff': None, 'patient_spans': small_spans, 'evidence': []}
+    contract_small = RequestContract('prepare', Preparation, LocalReferences(), payload_small, focused=True)
+    schema_small = contract_small.schema.model_json_schema()
+    assert schema_small['$defs']['PatientSource']['enum'] == [f'P{i:04d}' for i in range(1, 11)]
+
+

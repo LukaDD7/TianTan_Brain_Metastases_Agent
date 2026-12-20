@@ -61,11 +61,27 @@ def reject_empty_vocabulary(value):
     raise ValueError('no reference is available from this source view')
 
 
+MAX_WIRE_ENUM_VALUES = 900
+
+
 def vocabulary(name, values):
     values = tuple(sorted(set(values)))
     # Unsatisfiable item vocabulary, while a collection may still be empty if the field permits it.
-    scalar = (Literal[values] if values else
-              Annotated[str, AfterValidator(reject_empty_vocabulary), WithJsonSchema({'not': {}})])
+    if not values:
+        scalar = Annotated[str, AfterValidator(reject_empty_vocabulary), WithJsonSchema({'not': {}})]
+    elif len(values) > MAX_WIRE_ENUM_VALUES:
+        wire_schema = {'type': 'string'}
+        if all(re.fullmatch(r'P\d{4,}', v) for v in values):
+            wire_schema['pattern'] = r'^P\d{4,}$'
+        wire_schema['description'] = (
+            f'Exact reference ID from this request ({len(values)} visible IDs, '
+            f'{values[0]}..{values[-1]}).'
+        )
+        # Keep Literal[values] for strict local Pydantic validation while avoiding
+        # gateway JSON Schema enum size caps (>1000 items) on the wire.
+        scalar = Annotated[Literal[values], WithJsonSchema(wire_schema)]
+    else:
+        scalar = Literal[values]
     return TypeAliasType(name, scalar)
 
 

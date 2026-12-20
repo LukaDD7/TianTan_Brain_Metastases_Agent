@@ -25,7 +25,7 @@ from .content import chair_content_problems, specialist_content_problems, stage_
 from .contract import RequestContract, ActionKey, require_assessment_source, vocabulary
 from .decision import DRAFT_SECTIONS
 from .models import (ActionProposal, AssessmentItem, ClinicalRoles, DraftAssessment, EvidenceQuery, EvidenceTask, IsolatedItem, MDTAction, MDTDraft,
-                     ObservationTiming, PatientFinding, PharmacyDetails, TOOL_ARGUMENTS, TreatmentEpisode)
+                     ObservationTiming, PatientFinding, PharmacyDetails, SPECIALTY_MODELS, TOOL_ARGUMENTS, TreatmentEpisode)
 from .pharmacy import pharmacy_reference
 from .scoped_revision import RevisionScope
 from .transport import decode_json
@@ -69,10 +69,14 @@ def check_submission_identity(value):
 
 
 def check_error_shape(exc, errors=None):
+    bad = []
     for error in exc.errors(include_url=False) if errors is None else errors:
         kind = error['type']
         if kind == 'extra_forbidden' or (kind.endswith('_type') or kind in ('literal_error', 'enum')) and contains_object(error.get('input')):
-            raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema') from exc
+            bad.append(location(error['loc']) or 'root')
+    if bad:
+        detail = f" (offending paths: {', '.join(dict.fromkeys(bad))})"
+        raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema' + detail) from exc
 
 
 def discard_legacy_field(row, key, model):
@@ -189,7 +193,10 @@ def typed_locations(schema, value, path=(), *, check_shape=False, repair_sources
                 # A single offered branch cannot supply fields for a different provider.
                 model = (QUERY_SECTIONS[path[0]] if value.keys() <= {'provider', 'query', 'role', 'p_refs'} else None)
         if check_shape and (model is None or value.keys() - model.model_fields.keys()):
-            raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema')
+            extra = sorted(value.keys() - model.model_fields.keys()) if model is not None else []
+            where = location(path) or 'root'
+            detail = f' (at {where}: unexpected keys {", ".join(extra)})' if extra else f' (at {where})'
+            raise OutputValidationError('unexpected object or fields in candidate; regenerate within the role schema' + detail)
         if model:
             for name, field in model.model_fields.items():
                 if (check_shape and name in ('p_refs', 'e_refs') and field.is_required() and not value.get(name)
@@ -389,24 +396,27 @@ class CandidateRecovery:
         value = deepcopy(candidate)
         specialist = value if self.stage in ClinicalRoles else value.get('assessment')
         specialist_role = self.stage if self.stage in ClinicalRoles else self.specialist_role
-        if specialist_role == 'oncology_pharmacy' and isinstance(specialist, dict) \
+        if specialist_role in SPECIALTY_MODELS and isinstance(specialist, dict) \
                 and isinstance(specialist.get('specialty_details'), str):
             encoded_details = specialist['specialty_details']
-            try:
-                parsed_details = json.loads(encoded_details, object_pairs_hook=_json_object_without_duplicate_keys)
-                PharmacyDetails.model_validate(parsed_details)
-            except (TypeError, ValueError, ValidationError):
-                pass
-            else:
-                specialist['specialty_details'] = parsed_details
-                normalization = {
-                    'path': (['specialty_details'] if self.stage in ClinicalRoles
-                             else ['assessment', 'specialty_details']),
-                    'operation': 'json_object_string_to_schema_object',
-                    'original_sha256': hashlib.sha256(encoded_details.encode('utf-8')).hexdigest(),
-                }
-                if normalization not in self.normalizations:
-                    self.normalizations.append(normalization)
+            details_field = SPECIALTY_MODELS[specialist_role].model_fields.get('specialty_details')
+            details_model = details_field.annotation if details_field is not None else None
+            if isinstance(details_model, type) and issubclass(details_model, BaseModel):
+                try:
+                    parsed_details = json.loads(encoded_details, object_pairs_hook=_json_object_without_duplicate_keys)
+                    details_model.model_validate(parsed_details)
+                except (TypeError, ValueError, ValidationError):
+                    pass
+                else:
+                    specialist['specialty_details'] = parsed_details
+                    normalization = {
+                        'path': (['specialty_details'] if self.stage in ClinicalRoles
+                                 else ['assessment', 'specialty_details']),
+                        'operation': 'json_object_string_to_schema_object',
+                        'original_sha256': hashlib.sha256(encoded_details.encode('utf-8')).hexdigest(),
+                    }
+                    if normalization not in self.normalizations:
+                        self.normalizations.append(normalization)
         if specialist_role and isinstance(specialist, dict):
             specialist.pop('role', None)  # submit already checked the claimed role
             if 'execution_status' in specialist:

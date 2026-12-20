@@ -440,6 +440,11 @@ def repeating_reference_list(value, *, collapse=False):
     return first
 
 
+def _is_dynamic_enum_def(defn):
+    return (isinstance(defn, dict) and 'properties' not in defn
+            and ('enum' in defn or 'const' in defn or 'not' in defn or 'pattern' in defn))
+
+
 def _compact_schema(schema):
     for key in ('title', 'default'):
         schema.pop(key, None)
@@ -448,6 +453,19 @@ def _compact_schema(schema):
         _compact_schema(item)
     if isinstance(schema.get('items'), dict):
         _compact_schema(schema['items'])
+    # Order static schema fields before $defs, and static object defs before per-case
+    # dynamic enums (PatientSource, ExternalSource, AuditTarget, etc.), so serialized
+    # tool prefixes stay maximally identical across cases for provider prompt caching.
+    defs = schema.get('$defs')
+    if isinstance(defs, dict) and len(defs) > 1:
+        static_defs = [(k, v) for k, v in defs.items() if not _is_dynamic_enum_def(v)]
+        dynamic_defs = [(k, v) for k, v in defs.items() if _is_dynamic_enum_def(v)]
+        defs.clear()
+        defs.update(static_defs)
+        defs.update(dynamic_defs)
+    if '$defs' in schema and len(schema) > 1:
+        defs_val = schema.pop('$defs')
+        schema['$defs'] = defs_val
 
 
 def _token(mapping, key):

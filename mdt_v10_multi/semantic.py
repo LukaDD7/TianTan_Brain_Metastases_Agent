@@ -345,8 +345,9 @@ def treatment_episode_problems(value, patient_spans, *, focused=False):
             if not isinstance(reported, str):
                 continue  # The wire schema diagnoses wrongly typed entries.
             if _missing_episode_value(reported) or (focused and source_texts and not _date_in_source(reported, source_texts)):
-                yield Problem(date_path, 'Copy the administration dates as written in the cited passages for this course. '
-                              'Use [] if the date is undocumented.', list[str], isolate=scope,
+                yield Problem(date_path, 'Copy the administration dates as written verbatim in the cited p_refs passages for this course. '
+                              'Do not infer calendar dates from relative expressions (e.g., "昨日", "入院后") or uncited spans; '
+                              'use [] if no literal date string appears in the cited passages.', list[str], isolate=scope,
                               category='episode_source')
                 break
 
