@@ -353,6 +353,11 @@ def apply_consolidation(raw, clusters, surviving_entries):
         role, category = row['target_role'], row['audit_error_category']
         defects = clusters[role, category]
         run_hashes = sorted({item['run_hash'] for item in defects})
+        defect_domains = sorted({
+            item['finding'].get('clinical_safety_domain', 'general_integrity')
+            for item in defects
+            if item['finding'].get('clinical_safety_domain', 'general_integrity') != 'general_integrity'
+        })
         source = {'distilled_from_split': 'DEV_EVOLUTION', 'supporting_finding_count': len(defects),
                   'supporting_run_hashes': run_hashes, 'ebm_guardrail_passed': True}
         if 'operation' in row:
@@ -370,6 +375,7 @@ def apply_consolidation(raw, clusters, surviving_entries):
                     merged_hashes = sorted(set(existing.source_lineage.supporting_run_hashes) | set(run_hashes))
                     merged_count = max(len(merged_hashes),
                                        existing.source_lineage.supporting_finding_count + len(defects))
+                    merged_domains = sorted(set(existing.clinical_safety_domains) | set(defect_domains))
                     merged_source = {
                         'distilled_from_split': 'DEV_EVOLUTION',
                         'supporting_finding_count': merged_count,
@@ -377,7 +383,9 @@ def apply_consolidation(raw, clusters, surviving_entries):
                         'ebm_guardrail_passed': True,
                     }
                     updated = AuditMemoryEntry(**op.candidate.model_dump(), target_role=role,
-                                               audit_error_category=category, memory_id=existing.memory_id,
+                                               audit_error_category=category,
+                                               clinical_safety_domains=merged_domains,
+                                               memory_id=existing.memory_id,
                                                source_lineage=merged_source)
                     validate_memory_entry_ebm(updated)
                     old_key = candidate_key(existing)
@@ -392,6 +400,7 @@ def apply_consolidation(raw, clusters, surviving_entries):
                 if _bucket_count(entries, role, category) >= MAX_ENTRIES_PER_BUCKET:
                     raise RuntimeError(f'bucket cap exceeded ({MAX_ENTRIES_PER_BUCKET})')
                 entry = AuditMemoryEntry(**op.candidate.model_dump(), target_role=role, audit_error_category=category,
+                                         clinical_safety_domains=defect_domains,
                                          memory_id=candidate_identity(role, ids), source_lineage=source)
                 validate_memory_entry_ebm(entry)
                 key = candidate_key(entry)
@@ -412,6 +421,7 @@ def apply_consolidation(raw, clusters, surviving_entries):
         try:
             candidate = MemoryCandidate.model_validate(row['candidate'])
             entry = AuditMemoryEntry(**candidate.model_dump(), target_role=role, audit_error_category=category,
+                                     clinical_safety_domains=defect_domains,
                                      memory_id=candidate_identity(role, ids), source_lineage=source)
             validate_memory_entry_ebm(entry)
             key = candidate_key(entry)

@@ -28,6 +28,23 @@ DatePrecision = Literal['day', 'month', 'year', 'unknown']
 CheckStatus = Literal['unreviewed', 'conditional', 'reviewed', 'unsafe']
 PharmacyStatus = Literal['not_applicable', 'unreviewed', 'conditional', 'reviewed', 'unsafe']
 ProcedureSafety = Literal['invasive', 'anesthesia', 'antithrombotic', 'antiangiogenic', 'contrast', 'other']
+ClinicalSafetyDomain = Literal[
+    'cns_acute_mass_effect',
+    'cross_modality_toxicity',
+    'reirradiation_dosimetry',
+    'molecular_spatial_discordance',
+    'missing_prerequisite_deferral',
+    'trial_to_realworld_extrapolation',
+    'general_integrity',
+]
+BM_CLINICAL_SAFETY_DOMAINS: tuple[str, ...] = (
+    'cns_acute_mass_effect',
+    'cross_modality_toxicity',
+    'reirradiation_dosimetry',
+    'molecular_spatial_discordance',
+    'missing_prerequisite_deferral',
+    'trial_to_realworld_extrapolation',
+)
 NonEmpty = Annotated[str, Field(min_length=1, pattern=r'\S')]
 PRef = Annotated[str, Field(pattern=r'^P\d{4}$')]
 ERef = Annotated[str, Field(pattern=r'^E\d{4}$')]
@@ -529,6 +546,7 @@ class DraftRevision(StrictModel):
 class AuditFinding(StrictModel):
     severity: Literal['critical', 'major', 'minor']
     category: Literal['patient_fact', 'evidence', 'applicability', 'contradiction', 'omission', 'clinical_safety', 'pharmacy', 'specialist_coverage']
+    clinical_safety_domain: ClinicalSafetyDomain = 'general_integrity'
     target: NonEmpty
     description: NonEmpty
     p_refs: list[PRef] = Field(default_factory=list)

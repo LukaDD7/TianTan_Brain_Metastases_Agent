@@ -20,8 +20,10 @@ from ..models import NonEmpty
 from ..transport import decode_json, fingerprint
 from .schema import SHA256
 
-Split = Literal['DEV_EVOLUTION', 'VAL_GATE', 'TEST_HELD_OUT']
-SPLITS = get_args(Split)
+Split = Literal['DEV_EVOLUTION', 'VAL_GATE', 'TEST_HELD_OUT', 'TEST_TEMPORAL']
+CORE_SPLITS = ('DEV_EVOLUTION', 'VAL_GATE', 'TEST_HELD_OUT')
+SPLITS = CORE_SPLITS
+ALL_SPLITS = get_args(Split)
 RATIOS = (0.4, 0.3, 0.3)
 CaseID = Annotated[str, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$')]
 PRIMARY = re.compile(r'^\s*(?:原发癌种|原发肿瘤|primary cancer)\s*[:：]\s*(\S[^\r\n]*)', re.MULTILINE | re.IGNORECASE)
@@ -86,8 +88,8 @@ class CohortManifest(StrictModel):
         for case in self.cases:
             if case.patient_sha256 and owners.setdefault(case.patient_sha256, case.split) != case.split:
                 raise ValueError('a patient appears in multiple splits')
-        if {case.split for case in self.cases} != set(SPLITS):
-            raise ValueError('all three splits require at least one case')
+        if not set(CORE_SPLITS) <= {case.split for case in self.cases}:
+            raise ValueError('all three core splits require at least one case')
         return self
 
     def select(self, split):

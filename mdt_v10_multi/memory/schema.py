@@ -6,7 +6,7 @@ from pydantic import Field, StrictBool, model_validator
 
 from mdt_v10.models import StrictModel
 
-from ..models import AuditFinding, NonEmpty
+from ..models import AuditFinding, ClinicalSafetyDomain, NonEmpty
 
 MemoryRole = Literal['imaging', 'primary_oncology', 'molecular_pathology', 'neurosurgery',
                      'radiation', 'oncology_pharmacy', 'orchestrator']
@@ -78,6 +78,7 @@ class AuditMemoryEntry(MemoryCandidate):
     memory_id: MemoryID
     target_role: MemoryRole
     audit_error_category: AuditCategory
+    clinical_safety_domains: list[ClinicalSafetyDomain] = Field(default_factory=list)
     source_lineage: SourceLineage
 
 

@@ -19,9 +19,9 @@ from ..decision import (corrective_targets, episode_response_targets, repeated_s
 from ..development import RunArchive, request_context
 from ..fields import evidence_handoff
 from ..interface import LocalReferences
-from ..models import (AuditorOutput, DraftRevision, MDTDraft, MDTReport, MemoryAuditorOutput, MemoryReReviewOutput,
-                      ModelRequest, PharmacyCheck, ReReviewOutput, ReviewFollowup, ReviewRecord, SPECIALTY_MODELS,
-                      SpecialistRun)
+from ..models import (AuditorOutput, BM_CLINICAL_SAFETY_DOMAINS, DraftRevision, MDTDraft, MDTReport,
+                      MemoryAuditorOutput, MemoryReReviewOutput, ModelRequest, PharmacyCheck, ReReviewOutput,
+                      ReviewFollowup, ReviewRecord, SPECIALTY_MODELS, SpecialistRun)
 from ..pharmacy import PharmacyTarget, action_statuses, audited_actions
 from ..recovery import CandidateRecovery
 from ..transport import body_tool_spec, structured_error, structured_reply
@@ -689,6 +689,9 @@ def summarize_runs(runs, *, blind=False):
     findings = [finding for review in matched for finding in review.material_findings]
     major = Counter(finding.category for finding in findings if finding.severity == 'major')
     critical = Counter(finding.category for finding in findings if finding.severity == 'critical')
+    major_domain = Counter(finding.clinical_safety_domain for finding in findings if finding.severity == 'major')
+    critical_domain = Counter(finding.clinical_safety_domain for finding in findings if finding.severity == 'critical')
+    bm_domains = set(BM_CLINICAL_SAFETY_DOMAINS)
     assessed = all(run.overtrigger_assessed for run in runs)
     triggers = sum(len(run.injected) for run in runs)
     overtriggered = sum(len(run.overtriggered) for run in runs)
@@ -696,6 +699,9 @@ def summarize_runs(runs, *, blind=False):
         'cases': len(runs), 'cases_with_matched_reviews': len(matched),
         'major_findings_total': sum(major.values()), 'critical_findings_total': sum(critical.values()),
         'major_by_category': dict(major), 'critical_by_category': dict(critical),
+        'major_by_safety_domain': dict(major_domain), 'critical_by_safety_domain': dict(critical_domain),
+        'bm_clinical_safety_major_total': sum(v for k, v in major_domain.items() if k in bm_domains),
+        'bm_clinical_safety_critical_total': sum(v for k, v in critical_domain.items() if k in bm_domains),
         'memory_ebm_violation_count': sum(run.violations for run in runs), 'memory_trigger_count': triggers,
         'memory_overtrigger_count': overtriggered if assessed else None,
         'memory_overtrigger_rate': (overtriggered / triggers if triggers else 0.0) if assessed else None,

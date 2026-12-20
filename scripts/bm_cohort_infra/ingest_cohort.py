@@ -25,7 +25,7 @@ import re
 import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -59,8 +59,9 @@ LABELED_NAME_RE = re.compile(
     r"((?:患者姓名|姓名|联系人|家属姓名)\s*[:：]\s*)([\u4e00-\u9fff·]{2,6})"
 )
 DOCTOR_NAME_IN_TITLE_RE = re.compile(
-    r"[\u4e00-\u9fff]{2,4}(?=(?:主任医师|副主任医师|主治医师|住院医师|医师|教授))"
+    r"[\u4e00-\u9fff]{1,4}(?=(?:主任医师|副主任医师|主治医师|住院医师|医师|教授))"
 )
+MULTI_DOC_TOKEN_RE = re.compile(r"(?:\[医师\])+")
 ADDRESS_RE = re.compile(
     r"((?:现住址|家庭住址|联系地址|通讯地址|户口地址|出生地|籍贯|详细地址|住址)\s*[:：]\s*)([^\n\r；;]{2,80})"
 )
@@ -73,11 +74,21 @@ BM_RE = re.compile("|".join(BM_KEYWORDS))
 
 POST_DECISION_DOC_KEYWORDS = (
     "FirstPage", "病案首页", "手术记录", "术后", "出院", "麻醉",
-    "术前讨论", "术前小结", "手术安全核查", "手术风险评估", "手术",
-    "24小时入出院记录", "伽马刀-术前讨论", "知情同意", "同意书", "死亡",
+    "术前讨论", "术前小结", "手术安全核查", "手术风险评估", "手术护理",
+    "24小时入出院记录", "伽马刀-术前讨论", "伽玛刀-术前讨论", "伽玛刀手术", "伽马刀手术",
+    "知情同意", "同意书", "死亡", "谈话记录", "授权委托", "自费", "输血", "病理报告",
+    "查房记录", "日常病程", "阶段小结",
 )
 PRE_DECISION_DOC_KEYWORDS = (
-    "入院记录", "首次病程", "查房记录", "日常病程", "会诊", "阶段小结",
+    "入院记录", "住院记录", "首次病程", "会诊", "转入记录", "腰椎穿刺", "腰穿",
+)
+ACTUAL_PROCEDURE_CUTOFF_RE = re.compile(
+    r"手术记录|术后|麻醉记录|手术护理|伽[马玛]刀治疗|伽[马玛]刀手术|放射治疗记录|出院记录|出院小结|出院诊断|死亡记录"
+)
+ADMISSION_NOTE_RE = re.compile(r"入院记录|住院记录|首次病程|转入记录")
+POST_OP_TEXT_LEAK_RE = re.compile(r"术后第\d+天|术后切口|开颅术后第|术后查房")
+PLAN_LINE_REDACT_RE = re.compile(
+    r"(?m)^[^\n]*(?:拟(?:明日|于明日|近期|择期|全麻下行|局麻下行)[^\n]*(?:手术|切除|伽[马玛]刀|活检)|完善术前准备[^\n]*手术|限期手术治疗|提交术前讨论|交待手术风险)[^\n]*$"
 )
 
 
@@ -189,6 +200,7 @@ def desensitize_clinical_text(
             s = re.sub(rf"(?<!\d){re.escape(oid)}(?!\d)", "[门诊号]", s)
     # 3. Mask attending physician names attached to titles
     s = DOCTOR_NAME_IN_TITLE_RE.sub("[医师]", s)
+    s = MULTI_DOC_TOKEN_RE.sub("[医师]", s)
     # 4. Residual check
     issues: List[str] = []
     if mrn and len(mrn) >= 5 and re.search(rf"(?<!\d){re.escape(mrn)}(?!\d)", s):
@@ -214,7 +226,13 @@ def classify_doc_timing(doc_title: str) -> str:
     return "other_review_needed"
 
 
-def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 20261219) -> dict:
+def run_ingestion(
+    raw_dir: Path,
+    out_dir: Path,
+    pilot_n: int = 60,
+    seed: int = 20261219,
+    min_year: Optional[int] = None,
+) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Canonical patient table keyed by unique MRN (住院号)
@@ -395,8 +413,7 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
         if patients[mrn]["bm_visits"]
     ]
 
-    # === PASS 3: Export Clean De-identified Pilot Cases (with strict anti-leakage) ===
-    # Prioritize patients with BOTH inpatient & outpatient imaging + BM visit + pre-decision docs
+    # === PASS 3: Export Clean De-identified Cases (with strict anti-leakage & pre-op window) ===
     pilot_candidates = []
     with zipfile.ZipFile(img_zpath, "r") as img_zf:
         for mrn in eligible_bm_with_img:
@@ -416,6 +433,22 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
             if not vdates:
                 continue
             index_date = vdates[0]
+            if min_year is not None and int(index_date[:4]) < min_year:
+                continue
+
+            # Detect earliest ACTUAL procedure/discharge date (NOT admission-day admin forms)
+            idx_proc_dates = sorted(
+                d["doc_date"] for d in vdocs
+                if d["doc_date"] and ACTUAL_PROCEDURE_CUTOFF_RE.search(d["doc_title"])
+            )
+            surgery_cutoff_date = idx_proc_dates[0] if idx_proc_dates else None
+            if surgery_cutoff_date is not None and surgery_cutoff_date > index_date:
+                img_cutoff_date = (
+                    datetime.strptime(surgery_cutoff_date, "%Y-%m-%d") - timedelta(days=1)
+                ).strftime("%Y-%m-%d")
+            else:
+                img_cutoff_date = index_date
+
             # Parse imaging reports from linked folders
             img_reports = []
             for folder, match_type in pt["imaging_folders"]:
@@ -430,30 +463,35 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
                         "source_folder_type": match_type,
                         "text": rtext,
                     })
-            pre_img = [r for r in img_reports if r["date"] and r["date"] <= index_date]
-            post_img = [r for r in img_reports if not r["date"] or r["date"] > index_date]
+            pre_img = [r for r in img_reports if r["date"] and r["date"] <= img_cutoff_date]
+            post_img = [r for r in img_reports if not r["date"] or r["date"] > img_cutoff_date]
             if not pre_img:
-                # Allow imaging up to +2 days after admission if admission pre-op MRI
                 continue
             pilot_candidates.append({
                 "mrn": mrn,
                 "anon_id": mrn_to_anon[mrn],
                 "index_visit": index_visit,
                 "index_date": index_date,
+                "clinical_as_of": img_cutoff_date,
+                "surgery_cutoff_date": surgery_cutoff_date,
                 "index_year": index_date[:4],
                 "sources": sorted(pt["sources"]),
                 "has_both_img": mrn in set(pts_with_both_img),
+                "gained_preop_imaging": any(r["date"] > index_date for r in pre_img),
                 "pre_img_count": len(pre_img),
                 "post_img_count": len(post_img),
                 "pre_img": pre_img,
                 "post_img": post_img,
             })
 
-    # Deterministic selection of pilot_n cases (preferring multi-dept + both imaging + recent years)
-    rng = random.Random(seed)
-    pilot_candidates.sort(key=lambda x: (not x["has_both_img"], x["anon_id"]))
-    rng.shuffle(pilot_candidates)
-    selected = pilot_candidates[: min(pilot_n, len(pilot_candidates))]
+    # Export all eligible cases when pilot_n <= 0, otherwise deterministic subset
+    if pilot_n <= 0:
+        selected = sorted(pilot_candidates, key=lambda x: (x["index_date"], x["anon_id"]))
+    else:
+        rng = random.Random(seed)
+        pilot_candidates.sort(key=lambda x: (not x["has_both_img"], x["anon_id"]))
+        rng.shuffle(pilot_candidates)
+        selected = pilot_candidates[: min(pilot_n, len(pilot_candidates))]
 
     # Open clinical zips once to materialize de-identified JSONs for selected cases
     open_zips = {
@@ -466,6 +504,9 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
 
     exported_cases = []
     residual_failures = 0
+    zero_doc_rejected = 0
+    zero_img_rejected = 0
+    post_op_text_filtered_docs = 0
 
     try:
         for cand in selected:
@@ -474,18 +515,13 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
             pt = patients[mrn]
             idx_v = cand["index_visit"]
             idx_date = cand["index_date"]
+            as_of_date = cand["clinical_as_of"]
+            surgery_cutoff_date = cand["surgery_cutoff_date"]
 
             input_docs = []
             held_out_docs = []
             case_residual_issues = []
             seen_doc_keys: Set[Tuple[int, Optional[str], str, str]] = set()
-
-            # Detect earliest surgery/procedure date in index visit to prevent post-op leakage
-            idx_post_dates = sorted(
-                d["doc_date"] for d in pt["visits"][idx_v]
-                if d["doc_date"] and ("手术" in d["doc_title"] or "术后" in d["doc_title"] or "麻醉" in d["doc_title"])
-            )
-            surgery_cutoff_date = idx_post_dates[0] if idx_post_dates else None
 
             for vnum in sorted(pt["visits"].keys()):
                 for dmeta in pt["visits"][vnum]:
@@ -515,18 +551,33 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
                         "timing_bucket": dmeta["timing_bucket"],
                         "text": deid_txt,
                     }
-                    if vnum < idx_v:
+                    ddate = dmeta["doc_date"]
+                    # Global calendar-date hard barrier: NEVER allow any doc dated after clinical_as_of
+                    if ddate is not None and ddate > as_of_date:
+                        held_out_docs.append(doc_obj)
+                    elif vnum < idx_v:
                         input_docs.append(doc_obj)
                     elif vnum == idx_v:
-                        after_surgery = (
-                            surgery_cutoff_date is not None
-                            and dmeta["doc_date"] is not None
-                            and dmeta["doc_date"] >= surgery_cutoff_date
-                        )
-                        if dmeta["timing_bucket"] == "pre_decision_allowed" and not after_surgery:
-                            input_docs.append(doc_obj)
-                        else:
+                        if dmeta["timing_bucket"] != "pre_decision_allowed":
                             held_out_docs.append(doc_obj)
+                        else:
+                            is_adm_note = bool(ADMISSION_NOTE_RE.search(dmeta["doc_title"]))
+                            has_postop_text = (not is_adm_note) and bool(POST_OP_TEXT_LEAK_RE.search(deid_txt))
+                            if has_postop_text:
+                                post_op_text_filtered_docs += 1
+                                held_out_docs.append(doc_obj)
+                            elif surgery_cutoff_date is not None and surgery_cutoff_date == idx_date:
+                                if (ddate is None or ddate == idx_date) and is_adm_note:
+                                    doc_obj["text"] = PLAN_LINE_REDACT_RE.sub("[术前诊疗计划已盲法遮蔽]", doc_obj["text"])
+                                    input_docs.append(doc_obj)
+                                else:
+                                    held_out_docs.append(doc_obj)
+                            else:
+                                if ddate is None or ddate <= as_of_date:
+                                    doc_obj["text"] = PLAN_LINE_REDACT_RE.sub("[术前诊疗计划已盲法遮蔽]", doc_obj["text"])
+                                    input_docs.append(doc_obj)
+                                else:
+                                    held_out_docs.append(doc_obj)
                     else:
                         held_out_docs.append(doc_obj)
 
@@ -561,13 +612,21 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
                     "text": txt,
                 })
 
+            # Hard quality & zero-PHI invariants
             if case_residual_issues:
                 residual_failures += 1
+                continue
+            if not input_docs:
+                zero_doc_rejected += 1
+                continue
+            if not deid_pre_img:
+                zero_img_rejected += 1
                 continue
 
             mdt_payload = {
                 "case_id": anon_id,
-                "clinical_as_of": idx_date,
+                "admission_date": idx_date,
+                "clinical_as_of": as_of_date,
                 "index_visit": idx_v,
                 "source_departments": cand["sources"],
                 "pre_decision_clinical_docs": input_docs,
@@ -583,7 +642,8 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
             # Also render a clean UTF-8 .txt clinical brief compatible with mdt_v10_multi & V10.2 cohort.py
             txt_parts = [
                 f"病例编号：{anon_id}",
-                f"临床决策基准日期（clinical_as_of）：{idx_date}",
+                f"入院日期：{idx_date}",
+                f"临床决策基准日期（clinical_as_of）：{as_of_date}",
                 f"来源科室：{', '.join(cand['sources'])}",
                 "",
                 "=== 一、决策前临床病历记录 ===",
@@ -602,7 +662,8 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
                 json.dumps({
                     "case_id": anon_id,
                     "index_visit": idx_v,
-                    "clinical_as_of": idx_date,
+                    "admission_date": idx_date,
+                    "clinical_as_of": as_of_date,
                     "surgery_cutoff_date": surgery_cutoff_date,
                     "held_out_clinical_docs": held_out_docs,
                     "post_index_imaging_reports": deid_post_img,
@@ -613,9 +674,12 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
                 "case_id": anon_id,
                 "input_sha256": input_sha,
                 "txt_sha256": hashlib.sha256(txt_body.encode("utf-8")).hexdigest(),
-                "clinical_as_of": idx_date,
+                "admission_date": idx_date,
+                "clinical_as_of": as_of_date,
+                "surgery_cutoff_date": surgery_cutoff_date,
                 "index_year": cand["index_year"],
                 "source_departments": cand["sources"],
+                "gained_preop_imaging": cand["gained_preop_imaging"],
                 "pre_clinical_doc_count": len(input_docs),
                 "pre_imaging_count": len(deid_pre_img),
                 "held_out_doc_count": len(held_out_docs),
@@ -630,9 +694,10 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
     n_dev = int(round(n_exp * 0.40))
     n_val = int(round(n_exp * 0.25))
     split_manifest = {
-        "schema_version": "ttbm_v10_2_split_v1",
+        "schema_version": "ttbm_v10_3_pool_v1",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "seed": seed,
+        "min_year": min_year,
         "total_exported_cases": n_exp,
         "splits": {
             "DEV_EVOLUTION": exported_cases[:n_dev],
@@ -643,6 +708,10 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
     (out_dir / "cohort_split_manifest.json").write_text(
         json.dumps(split_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+    year_dist = dict(sorted(Counter(c["index_year"] for c in exported_cases).items()))
+    dept_dist = dict(Counter("+".join(c["source_departments"]) for c in exported_cases).most_common())
+    gained_preop_img_count = sum(1 for c in exported_cases if c["gained_preop_imaging"])
 
     summary = {
         "archive_stats": archive_stats,
@@ -666,6 +735,12 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
             "bm_patients_with_pre_index_imaging_and_docs": len(pilot_candidates),
             "pilot_exported_clean": len(exported_cases),
             "pilot_rejected_residual_phi": residual_failures,
+            "pilot_rejected_zero_pre_docs": zero_doc_rejected,
+            "pilot_rejected_zero_pre_img": zero_img_rejected,
+            "post_op_text_filtered_docs": post_op_text_filtered_docs,
+            "cases_gaining_preop_imaging": gained_preop_img_count,
+            "exported_year_distribution": year_dist,
+            "exported_dept_distribution": dept_dist,
             "split_counts": {k: len(v) for k, v in split_manifest["splits"].items()},
         },
     }
@@ -676,12 +751,13 @@ def run_ingestion(raw_dir: Path, out_dir: Path, pilot_n: int = 60, seed: int = 2
 
 
 def main():
-    parser = argparse.ArgumentParser(description="TTBM V10.2 Multi-Archive Cohort Ingestion")
+    parser = argparse.ArgumentParser(description="TTBM V10.3 Multi-Archive Cohort Ingestion")
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--pilot-n", type=int, default=60)
+    parser.add_argument("--pilot-n", type=int, default=60, help="0 = export all eligible cases")
+    parser.add_argument("--min-year", type=int, default=None, help="Optional minimum index year (e.g. 2020)")
     args = parser.parse_args()
-    summary = run_ingestion(args.raw_dir, args.out_dir, pilot_n=args.pilot_n)
+    summary = run_ingestion(args.raw_dir, args.out_dir, pilot_n=args.pilot_n, min_year=args.min_year)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
